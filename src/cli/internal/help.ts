@@ -154,7 +154,7 @@ const PAGES: Record<string, HelpPage> = {
         usage: "backupkit start [options]",
         summary: "Foreground scheduler in YOUR session (the home for encrypted keys)",
         description:
-            "Run the scheduler in this terminal for as long as the process lives; Ctrl-C stops it.\n\nThis is the supported home for passphrase-protected keys: it starts backupkit's own ssh-agent and adds every explicit remote's key, prompting here for each passphrase, then schedules exactly as the service does. A service has no terminal to prompt on, which is why `backupkit daemon` refuses such a key.",
+            "Run the scheduler in this terminal for as long as the process lives; Ctrl-C stops it.\n\nThis is the supported home for passphrase-protected keys: it starts backupkit's own ssh-agent and adds every explicit remote's key, prompting here for each passphrase, then schedules exactly as the service does. At a terminal, a key that fails to load (a mistyped passphrase, an unreadable file) stops it before it schedules anything. A service has no terminal to prompt on, which is why `backupkit daemon` refuses such a key.",
         options: [
             { term: "--force", text: "Back up every target once immediately, then schedule" },
             CONFIG_OPTION,

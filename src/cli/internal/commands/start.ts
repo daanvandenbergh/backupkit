@@ -8,6 +8,9 @@
  * on this terminal for each encrypted one, and the loop then schedules against
  * the unlocked agent for as long as the process lives. A service cannot do
  * that (no terminal to prompt on), which is why `daemon` refuses such a key.
+ * At a terminal a key that does NOT load (a mistyped passphrase, an unreadable
+ * file) aborts startup instead of scheduling with that key's targets failing
+ * on every tick - the person who can fix it is right there.
  *
  * `--force` runs every target once before the loop starts - the same pass
  * `backupkit run --force` performs - so a session does not have to wait for
@@ -28,8 +31,9 @@ export async function startCommand(argv: string[], deps: CliDeps): Promise<numbe
     }
     const { config, engine } = deps.loadContext(values.config as string | undefined);
     deps.wireSignals(() => engine.stop());
-    // No serviceMode: encrypted keys are prompted for here, not refused.
-    await engine.preflight();
+    // No serviceMode: encrypted keys are prompted for here, not refused. And
+    // every key must load (when a TTY is present - see `preflight`).
+    await engine.preflight({ requireKeys: true });
     const enabled = config.targets.filter((target) => target.enabled).length;
     deps.stdout(
         `Scheduler started - ${enabled} of ${count(config.targets.length, "configured target")} scheduled. ` +

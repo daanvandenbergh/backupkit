@@ -15,7 +15,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { Backupkit, defaultRuntimeDir } from "../backupkit.js";
 import { writeTargetReport } from "../internal/reports.js";
-import { ConfigError, TransferError } from "../../shared/errors.js";
+import { ConfigError, SshError, TransferError } from "../../shared/errors.js";
 import type { ResolvedTarget } from "../../config/types.js";
 import type { ResolvedRemote } from "../../shared/types.js";
 import {
@@ -1320,6 +1320,63 @@ describe("Backupkit", () => {
         const checkReport = await kit.check();
         expect(checkReport.ok).toBe(false);
         expect(checkReport.errors.some((error) => error.includes("remote srv"))).toBe(true);
+    });
+
+    // `backupkit start` at a terminal passes requireKeys: a key that did not
+    // load must stop startup, naming every affected remote - not schedule
+    // with that key's targets failing on every tick. If the throw goes, start
+    // silently reverts to the half-blind scheduler.
+    it("requireKeys at a TTY: any key-priming failure throws, naming each remote, and the memo clears for a retry", async () => {
+        let loads = 0;
+        const fixture = track(
+            await makeKit({
+                deps: {
+                    hasTty: true,
+                    loadKeysFn: async () => {
+                        loads += 1;
+                        return {
+                            sock: null,
+                            failures: new Map([
+                                ["srv", "ssh-add /k/a failed (exit 1)"],
+                                ["nas", "ssh-add /k/b failed (exit 1)"],
+                            ]),
+                        };
+                    },
+                },
+            }),
+        );
+        const attempt = fixture.kit.preflight({ requireKeys: true });
+        await expect(attempt).rejects.toBeInstanceOf(SshError);
+        await expect(attempt).rejects.toThrow(
+            'not every SSH key could be loaded into the agent, so the scheduler was not started - ' +
+                'remote "srv": ssh-add /k/a failed (exit 1); remote "nas": ssh-add /k/b failed (exit 1). ' +
+                "Fix the key (or retype its passphrase) and start again.",
+        );
+        // A failed preflight is not memoized: the next call primes again.
+        await expect(fixture.kit.preflight({ requireKeys: true })).rejects.toBeInstanceOf(SshError);
+        expect(loads).toBe(2);
+    });
+
+    // The other side of the gate: without a TTY (`start` under the user's own
+    // supervisor), without requireKeys (run, check, daemon), or with nothing
+    // failed, priming stays fault-isolated - a throw there is a crash loop.
+    it.each([
+        { label: "requireKeys without a TTY", hasTty: false, requireKeys: true, failed: true },
+        { label: "a TTY without requireKeys", hasTty: true, requireKeys: false, failed: true },
+        { label: "requireKeys at a TTY with every key loaded", hasTty: true, requireKeys: true, failed: false },
+    ])("$label: preflight resolves", async ({ hasTty, requireKeys, failed }) => {
+        const fixture = track(
+            await makeKit({
+                deps: {
+                    hasTty,
+                    loadKeysFn: async () => ({
+                        sock: null,
+                        failures: new Map(failed ? [["srv", "ssh-add /k/a failed (exit 1)"]] : []),
+                    }),
+                },
+            }),
+        );
+        await expect(fixture.kit.preflight({ requireKeys })).resolves.toBeUndefined();
     });
 
     it("a forced first-run failure enters backoff once, not twice (no rehydrate-after-write double count)", async () => {

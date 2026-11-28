@@ -9,6 +9,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { TargetStatus } from "../../engine/types.js";
+import { SshError } from "../../shared/errors.js";
 import { logStyleFor } from "../internal/context.js";
 import { main } from "../main.js";
 import { fakeDeps, makeConfig, makeRunReport, makeTarget, type FakeEngine } from "./fakes.js";
@@ -229,12 +230,24 @@ describe("daemon", () => {
 });
 
 describe("start", () => {
-    it("preflights in LOCAL mode (encrypted keys are prompted for, not refused), then schedules", async () => {
+    // LOCAL mode (no serviceMode: encrypted keys are prompted for, not
+    // refused) WITH requireKeys: at a terminal a key that did not load stops
+    // startup. Drop the flag and start silently schedules half-blind again.
+    it("preflights in LOCAL mode requiring every key, then schedules", async () => {
         const h = fakeDeps();
         expect(await main(["start"], h.deps)).toBe(0);
-        expect(h.engine.calls[0]).toEqual({ method: "preflight", options: undefined });
+        expect(h.engine.calls[0]).toEqual({ method: "preflight", options: { requireKeys: true } });
         expect(h.engine.calls.map((call) => call.method)).toEqual(["preflight", "status", "start"]);
         expect(h.stops).toHaveLength(1);
+    });
+
+    it("a preflight that refuses an unloaded key exits 1 before announcing or entering the loop", async () => {
+        const h = fakeDeps();
+        h.engine.failure = new SshError('not every SSH key could be loaded into the agent - remote "srv": bad');
+        expect(await main(["start"], h.deps)).toBe(1);
+        expect(h.engine.calls.map((call) => call.method)).toEqual(["preflight"]);
+        expect(h.out).toEqual([]);
+        expect(h.err.join("\n")).toContain('Error: not every SSH key could be loaded into the agent - remote "srv": bad');
     });
 
     it("says the schedule only lives as long as this process", async () => {

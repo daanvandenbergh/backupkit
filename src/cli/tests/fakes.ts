@@ -75,8 +75,8 @@ export class FakeEngine implements EngineLike {
         return Promise.resolve(value);
     }
 
-    /** Fake preflight (records the serviceMode options the command passed). */
-    preflight(options?: { serviceMode?: boolean }): Promise<void> {
+    /** Fake preflight (records the serviceMode/requireKeys options the command passed). */
+    preflight(options?: { serviceMode?: boolean; requireKeys?: boolean }): Promise<void> {
         return this.answer("preflight", options, undefined);
     }
 

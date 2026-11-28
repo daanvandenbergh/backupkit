@@ -13,7 +13,7 @@ keywords:
     - service
     - start
 image: "/assets/docs/cli-reference/hero.en.jpg"
-updated: "2026-08-15"
+updated: "2026-11-28"
 ---
 
 The `backupkit` binary is a thin layer over the engine. An unknown flag, subcommand, or target name is a hard error that lists the valid names, so a typo never turns into a surprise. This page covers every command, its flags, and the exit codes.
@@ -131,7 +131,7 @@ A target whose destination lock is held is skipped, its run still recorded, and 
 
 Run the scheduler in the foreground **in your own session**, for as long as the process lives. Ctrl-C stops it cleanly.
 
-This is the supported home for **passphrase-protected keys**. On startup it launches backupkit's ssh-agent and adds every explicit remote's key to it, prompting on your terminal for each encrypted one; the schedule then runs against that unlocked agent. Everything else - windows, retention, locking, the disk guard - is identical to the service.
+This is the supported home for **passphrase-protected keys**. On startup it launches backupkit's ssh-agent and adds every explicit remote's key to it, prompting on your terminal for each encrypted one; the schedule then runs against that unlocked agent. On a terminal, a key that fails to load - a mistyped passphrase, an unreadable file - makes `start` exit 1 naming each affected remote instead of scheduling; without a terminal it starts anyway and only that key's targets fail. Everything else - windows, retention, locking, the disk guard - is identical to the service.
 
 Use it when a key has a passphrase, when you want to watch a schedule run before installing it, or on a machine where you would rather not install a root service. Its schedule dies with the process: nothing runs while you are logged out, and nothing comes back after a reboot. See [Run It Yourself](/run-it-yourself/) for the whole mode - which config it reads, where its state lives, and how to survive a logout.
 

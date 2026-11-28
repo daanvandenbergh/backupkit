@@ -12,7 +12,7 @@ keywords:
     - ssh-agent
     - user config
 image: "/assets/docs/run-it-yourself/hero.en.jpg"
-updated: "2026-08-11"
+updated: "2026-11-28"
 ---
 
 There are exactly two ways to run backupkit on a schedule, and this page is one of them: **you run the scheduler, in your own session, under your own user**. The other is [an OS service](/daemon-setup/) supervised by systemd or launchd. They use different commands, different config files, different state directories, and they differ on the one thing that decides most setups - whether a key can have a passphrase.
@@ -77,7 +77,7 @@ On startup `backupkit start` starts backupkit's own ssh-agent - or adopts the on
 
 Four details worth knowing:
 
-- **A key that will not unlock does not stop the scheduler.** A mistyped passphrase or an unreadable key is recorded and `start` comes up anyway; only that key's targets fail, on every tick, with the reason logged. Fix the key and re-run `start` (or `check`).
+- **A key that will not unlock stops the scheduler before it starts.** A mistyped passphrase or an unreadable key makes `start` exit 1 with `Error: not every SSH key could be loaded into the agent, so the scheduler was not started - ...`, naming each remote and why - nothing is scheduled half-blind. Fix the key and re-run `start`; keys that did load stay in the agent and are not re-prompted. This applies only on a terminal: run without one (from your own launchd or systemd file, say) `start` comes up anyway and only that key's targets fail, on every tick, with the reason logged - an exit there would just be a restart loop.
 
 - **An undeclared encrypted key still works here.** If the key file turns out to be encrypted and the remote declares no `passphrase`, `start` prompts anyway, because a terminal is right there. Declaring it just tells you (and `check`) the truth up front.
 - **The agent outlives the process.** It is a persistent socket, and stopping the scheduler never kills it. Restart `backupkit start` and keys already loaded are not re-prompted.

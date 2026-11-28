@@ -33,8 +33,8 @@ export type ExecFn = (bin: string, args: readonly string[], options?: ExecOption
  * this shape, never the class, so tests inject a plain fake object.
  */
 export interface EngineLike {
-    /** Ensure agent + keys + permission checks; `serviceMode` refuses passphrase-protected keys. */
-    preflight(options?: { serviceMode?: boolean }): Promise<void>;
+    /** Ensure agent + keys + permission checks; `serviceMode` refuses passphrase-protected keys, `requireKeys` makes any unloaded key fatal at a TTY. */
+    preflight(options?: { serviceMode?: boolean; requireKeys?: boolean }): Promise<void>;
     /** Run every due target once (or the named subset); `quietFailures` leaves the per-target ERROR console lines to the caller's own report. */
     run(options?: { targets?: string[]; force?: boolean; dryRun?: boolean; quietFailures?: boolean }): Promise<RunReport>;
     /** Foreground scheduler loop; resolves after stop() completes. */

@@ -15,7 +15,7 @@ import { dirname, join, posix, resolve, sep } from "node:path";
 import { loadConfig } from "../config/config.js";
 import type { ResolvedConfig, ResolvedTarget } from "../config/types.js";
 import { exec, minimalEnv, type ExecOptions, type ExecResult } from "../exec/exec.js";
-import { ConfigError, describeError, isBackupkitError, isTransientFailure, RestoreError } from "../shared/errors.js";
+import { ConfigError, describeError, isBackupkitError, isTransientFailure, RestoreError, SshError } from "../shared/errors.js";
 import { formatEndpoint, formatUtc } from "../shared/format.js";
 import { Logger, type LoggerOptions } from "../shared/logger.js";
 import { sanitize } from "../shared/sanitize.js";
@@ -452,11 +452,18 @@ export class Backupkit {
      * `serviceMode` marks this process as the installed service (what
      * `backupkit daemon` passes): a passphrase-protected key is then a fatal
      * startup error instead of a per-remote failure, because no unattended
-     * process can ever unlock one. Memoized with the first call's options.
+     * process can ever unlock one.
+     *
+     * `requireKeys` (what `backupkit start` passes) makes any key that could
+     * not be loaded into the agent fatal - but only when a TTY is present, so
+     * a person is there to fix it. Without one (e.g. `start` under the user's
+     * own launchd/systemd file) priming stays per-remote fault-isolated, or a
+     * single bad key would become a crash loop. Memoized with the first call's
+     * options.
      */
-    preflight(options?: { serviceMode?: boolean }): Promise<void> {
+    preflight(options?: { serviceMode?: boolean; requireKeys?: boolean }): Promise<void> {
         if (this.preflightPromise === null) {
-            this.preflightPromise = this.runPreflight(options?.serviceMode === true);
+            this.preflightPromise = this.runPreflight(options?.serviceMode === true, options?.requireKeys === true);
             this.preflightPromise.catch(() => {
                 this.preflightPromise = null;
             });
@@ -465,7 +472,7 @@ export class Backupkit {
     }
 
     /** The actual preflight work behind the memoization. */
-    private async runPreflight(serviceMode: boolean): Promise<void> {
+    private async runPreflight(serviceMode: boolean, requireKeys: boolean): Promise<void> {
         const remotes = Object.values(this.config.remotes);
         const localRoots = [...new Set(this.config.targets.filter((t) => t.dst.kind === "local").map((t) => t.dst.path))];
         await checkFilePermissions(
@@ -492,6 +499,13 @@ export class Backupkit {
             hasTty: this.deps.hasTty,
             serviceMode,
         });
+        if (requireKeys && keys.failures.size > 0 && this.isInteractive()) {
+            const list = [...keys.failures].map(([remote, message]) => `remote "${remote}": ${message}`).join("; ");
+            throw new SshError(
+                `not every SSH key could be loaded into the agent, so the scheduler was not started - ${list}. ` +
+                    "Fix the key (or retype its passphrase) and start again.",
+            );
+        }
         this.agentSock = keys.sock;
         this.keyFailures = keys.failures;
     }
