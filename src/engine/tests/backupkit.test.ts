@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { Backupkit, defaultRuntimeDir, type BackupkitDeps } from "../backupkit.js";
-import { writeTargetReport } from "../internal/reports.js";
+import { readTargetReports, writeTargetReport } from "../internal/reports.js";
 import { ConfigError, SshError, TransferError } from "../../shared/errors.js";
 import type { ResolvedTarget } from "../../config/types.js";
 import type { ResolvedRemote } from "../../shared/types.js";
@@ -77,7 +77,7 @@ describe("Backupkit", () => {
         expect(existsSync(join(destination, "2026-08-10T120000Z"))).toBe(true);
         expect(existsSync(join(destination, "2026-08-10T120000Z.partial"))).toBe(false);
         const files = await readdir(join(stateDir, "runs", "web"));
-        expect(files).toEqual(["2026-08-10T120000Z_web.json"]);
+        expect(files).toEqual([expect.stringMatching(/^2026-08-10T120000Z_web\.[0-9a-f]{8}\.json$/)]);
     });
 
     it("run: a fulfilled window is not re-run without force", async () => {
@@ -181,9 +181,7 @@ describe("Backupkit", () => {
 
         // ...and the failing target left a report, so status and the backoff
         // derivation can see it - the whole point of the guard.
-        const persisted = JSON.parse(
-            await readFile(join(fixture.stateDir, "runs", "web", "2026-08-10T120000Z_web.json"), "utf8"),
-        );
+        const [persisted] = await readTargetReports(fixture.stateDir, "web", captureLogger().log);
         expect(persisted.status).toBe("failed");
         expect(persisted.reason).toBe("due-check-failed");
         expect(persisted.error).toMatch(/ENOTDIR|not a directory/);
@@ -631,7 +629,7 @@ describe("Backupkit", () => {
     // for good: it sorted newest, so every run failed clock-skew, and the store
     // refused to delete its newest snapshot so prune could never clear it.
     // Recovery needed shell on the archive host. Now `backupkit prune` clears it.
-    it("a future-dated snapshot fails the run, is pruned by prune, and the target then runs again", async () => {
+    it("a future-dated snapshot fails the run, is pruned by prune --force, and the target then runs again", async () => {
         const fixture = track(await makeKit({ target: { retention: { keepLast: 2 } } }));
         await fixture.kit.run({ force: true });
         // A compromised push source plants a future-dated directory in its own
@@ -645,7 +643,7 @@ describe("Backupkit", () => {
         expect(blocked.targets[0].status).toBe("failed");
         expect(blocked.targets[0].reason).toBe("clock-skew");
 
-        const pruned = await fixture.kit.prune();
+        const pruned = await fixture.kit.prune({ force: true });
         expect(pruned.targets[0].plan.prune).toEqual(["2099-01-01T000000Z"]);
         expect(existsSync(planted)).toBe(false);
 
@@ -654,26 +652,60 @@ describe("Backupkit", () => {
         expect(healed.targets[0].status).toBe("success");
     });
 
+    it("prune needs no --force for a future-dated snapshot with nothing in it", async () => {
+        const fixture = track(await makeKit({ target: { retention: { keepLast: 2 } } }));
+        await fixture.kit.run({ force: true });
+        await mkdir(join(fixture.destination, "2099-01-01T000000Z"));
+        expect((await fixture.kit.prune()).targets[0]).toMatchObject({ executed: true, errors: [], plan: { prune: ["2099-01-01T000000Z"] } });
+        expect(await readdir(fixture.destination)).toEqual(["2026-08-10T120000Z"]);
+    });
+
     // Every good snapshot newer than a wrong clock looks like a plant: 10 of 12
-    // were deleted, by the command the clock-skew error itself points at.
-    it("prune refuses on a clock that is behind this host's own snapshots, and --force overrules", async () => {
+    // were deleted, by the command the clock-skew error itself points at. With a
+    // new state directory, or snapshots of a second host, it still did that: only
+    // the ones in this host's own reports were a reason to refuse.
+    it.each([
+        ["this host's own snapshots", false],
+        ["snapshots that no report knows", true],
+    ])("prune refuses on a clock that is behind %s, and --force overrules", async (_whose, wiped) => {
         const fixture = track(await makeKit({ target: { retention: { keepLast: 5 } } }));
         await mkdir(join(fixture.destination, "2026-08-01T000000Z", "docs"), { recursive: true });
         for (const minute of [1, 2]) {
             fixture.clock.now = new Date(`2026-08-10T12:0${minute}:00Z`);
             await fixture.kit.run({ force: true });
         }
+        if (wiped) {
+            await rm(fixture.stateDir, { recursive: true });
+        }
         fixture.clock.now = new Date("2026-08-05T00:00:00Z");
+        const there = await readdir(fixture.destination);
         for (const dryRun of [true, false]) {
             const [target] = (await fixture.kit.prune({ dryRun })).targets;
             expect(target.executed).toBe(false);
-            expect(target.errors).toEqual([expect.stringContaining("clock reads 2026-08-05T00:00:00Z, but it made snapshot 2026-08-10T120200Z itself")]);
-            // By name: without one, `--force` is for the archives of all targets.
-            expect(target.errors[0]).toContain("run `backupkit prune web --force` to delete every snapshot dated after it.");
+            expect(target.errors).toEqual([expect.stringMatching(
+                /clock reads 2026-08-05T00:00:00Z, but snapshot 2026-08-10T120200Z and 1 more are dated after that and have files\. Check the clock first.*Only if it is right.*`backupkit prune web --force`/,
+            )]);
+            expect(await readdir(fixture.destination)).toEqual(there);
         }
-        expect(existsSync(join(fixture.destination, "2026-08-10T120100Z"))).toBe(true);
         expect((await fixture.kit.prune({ force: true })).targets[0].executed).toBe(true);
         expect(existsSync(join(fixture.destination, "2026-08-10T120100Z"))).toBe(false);
+    });
+
+    // `--force` overrules both guards. Who was told only about the clock had
+    // checked only the clock, and deleted the real history in favour of the plants.
+    it("prune names the clock and the planted snapshots at once", async () => {
+        const fixture = track(await makeKit({ target: { retention: { keepLast: 1 } } }));
+        await fixture.kit.run({ force: true });
+        for (const name of ["2026-08-01T000000Z", "2099-01-01T000000Z"]) {
+            await mkdir(join(fixture.destination, name, "docs"), { recursive: true });
+        }
+        const [{ errors, plan }] = (await fixture.kit.prune()).targets;
+        expect(errors).toEqual([
+            expect.stringContaining("snapshot 2099-01-01T000000Z is dated after that and has files"),
+            expect.stringContaining("1 snapshot(s) appeared at or below 2026-08-10T120000Z"),
+        ]);
+        expect(plan.prune).toEqual([]);
+        expect(await readdir(fixture.destination)).toHaveLength(3);
     });
 
     it("restore latest is the newest REAL snapshot, not a name from the future", async () => {
@@ -1864,6 +1896,8 @@ describe("Backupkit", () => {
         const { kit } = fixture;
         await kit.preflight();
         await utimes(config, new Date(), new Date(1_700_000_000_000));
+        const timers = vi.spyOn(globalThis, "setInterval");
+        const cleared = vi.spyOn(globalThis, "clearInterval");
         const started = kit.start();
         const said = () => lines.filter((line) => line.includes("WARN") && line.includes("the config was changed")).length;
         await vi.waitFor(() => expect(said()).toBe(1), 10_000);
@@ -1871,6 +1905,11 @@ describe("Backupkit", () => {
         expect(said()).toBe(1);
         await kit.stop();
         await started;
+        // A timer that is left keeps the process alive.
+        const timer = timers.mock.calls.findIndex(([, ms]) => ms === 20);
+        expect(cleared).toHaveBeenCalledWith(timers.mock.results[timer].value);
+        timers.mockRestore();
+        cleared.mockRestore();
     });
 
     // `check` passed, and the first run failed.
@@ -2080,7 +2119,7 @@ describe("Backupkit mirror targets", () => {
         // No lock directory is ever created inside the mirrored tree - it would
         // be deleted by the transfer's own --delete on the next run.
         expect(existsSync(join(destination, ".backupkit.lock"))).toBe(false);
-        expect(await readdir(join(stateDir, "runs", "web"))).toEqual(["2026-08-10T120000Z_web.json"]);
+        expect(await readdir(join(stateDir, "runs", "web"))).toEqual([expect.stringMatching(/^2026-08-10T120000Z_web\.[0-9a-f]{8}\.json$/)]);
     });
 
     // A mirror writes no snapshot, so its run reports are the ONLY record that

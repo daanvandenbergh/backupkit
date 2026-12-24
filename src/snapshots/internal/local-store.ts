@@ -678,7 +678,11 @@ export class LocalSnapshotStore implements SnapshotStore {
 
     /** See `SnapshotStore.removeEmpty`: `rmdir` refuses a folder with anything in it. */
     async removeEmpty(name: string): Promise<boolean> {
-        assertSnapshotName(name);
+        // Not through a symlink: that `.DS_Store` is in somebody else's folder.
+        if (!(await this.isEmpty(name)) || !(await lstat(join(this.root, name))).isDirectory()) {
+            return false;
+        }
+        await rm(join(this.root, name, ".DS_Store"), { force: true });
         return rmdir(join(this.root, name)).then(
             () => true,
             (error: unknown) => {
@@ -693,7 +697,8 @@ export class LocalSnapshotStore implements SnapshotStore {
     /** See `SnapshotStore.isEmpty`. */
     async isEmpty(name: string): Promise<boolean> {
         assertSnapshotName(name);
-        return (await readdir(join(this.root, name))).length === 0;
+        const entries = await readdir(join(this.root, name), { withFileTypes: true });
+        return entries.every((entry) => entry.name === ".DS_Store" && entry.isFile());
     }
 
     /** Free bytes on the archive filesystem via statfs (bavail * bsize). */

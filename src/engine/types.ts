@@ -28,7 +28,7 @@ export interface RunStats {
 
 /**
  * One target's run outcome - the persisted JSON at
- * `<stateDir>/runs/<target>/<runId>.json` (atomic write, 0600, newest 50
+ * `<stateDir>/runs/<target>/<runId>.<archive>.json` (atomic write, 0600, newest 50
  * kept). These files are the single persistent record: `status()`, the
  * backoff derivation, and restart recovery read nothing else.
  */
@@ -37,6 +37,13 @@ export interface TargetRunReport {
     runId: string;
     /** Target name. */
     target: string;
+    /**
+     * The archive (for a mirror: the copy) that this run was about. A report about
+     * another one says nothing about the target: two configs can have a target of
+     * the same name, and one can be moved to another archive, and back. Absent on
+     * the reports of 2.5.0, which count for every archive.
+     */
+    archive?: string;
     /** Human-facing transfer direction word. */
     direction: "pull" | "push";
     /** Snapshot name this run created (or resumed into), or null when none was attempted. */
@@ -91,8 +98,6 @@ export interface TargetRunReport {
      * it: every snapshot up to this name has files, so nobody has to look again.
      */
     lookedUpTo?: string;
-    /** The archive that `lookedUpTo` is about: a target can be moved to another one, and back. */
-    lookedIn?: string;
     /**
      * Set when the content-collapse tripwire fired: this snapshot holds far
      * fewer files than the previous run's, so the snapshot was promoted but
@@ -111,6 +116,12 @@ export interface TargetRunReport {
          */
         files: number | null;
     } | null;
+    /**
+     * Set by a successful `backupkit prune` on the newest completed run, when
+     * that one has a `contentCollapse`: the source really is that much smaller,
+     * and the next run compares with this one.
+     */
+    collapseAccepted?: true;
     /**
      * Number of COMPLETE snapshots in the archive when this run finished, or
      * null/absent when the run never got far enough to list them. Persisted for
@@ -142,9 +153,20 @@ export interface TargetRunReport {
         count: number;
     } | null;
     /**
-     * Set by `backupkit prune --force` on the newest report that has a
-     * `completeCount`: the archive as the operator accepted it. The next run
-     * compares against this instead.
+     * On a run without a `completeCount`: what the next run compares with, handed
+     * on from the run before, so that it outlives the report it comes from.
+     * Absent when there is none.
+     */
+    historyMark?: {
+        /** Newest complete snapshot at that moment. */
+        newest: string;
+        /** How many complete snapshots there were. */
+        count: number;
+    };
+    /**
+     * Set by `backupkit prune --force`, and by a `prune` that deleted something,
+     * on the report that the next run compares with: the archive as the operator
+     * accepted it. It counts instead of what the report says itself.
      */
     historyAccepted?: {
         /** Newest complete snapshot at that moment. */

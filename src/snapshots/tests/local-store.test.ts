@@ -424,6 +424,28 @@ describe("LocalSnapshotStore", () => {
             expect(await readdir(join(root, MID))).toEqual(["a.txt"]);
         });
 
+        // Finder writes one into every folder it shows. The snapshot of a source without
+        // files then was a backup with files, and the source refused every day.
+        it("a .DS_Store does not make a snapshot one with files, and a folder of that name does", async () => {
+            for (const name of [OLD, MID, NEW]) {
+                await mkdir(join(root, name), { recursive: true });
+                await (name === NEW ? mkdir(join(root, name, ".DS_Store")) : writeFile(join(root, name, ".DS_Store"), "x"));
+            }
+            await writeFile(join(root, MID, ".ds_store.txt"), "a");
+            expect(await Promise.all([OLD, MID, NEW].map((name) => store.isEmpty(name)))).toEqual([true, false, false]);
+            expect(await Promise.all([OLD, MID, NEW].map((name) => store.removeEmpty(name)))).toEqual([true, false, false]);
+            expect((await readdir(root)).sort()).toEqual([MID, NEW]);
+            expect((await readdir(join(root, MID))).sort()).toEqual([".DS_Store", ".ds_store.txt"]);
+        });
+
+        it("nothing is deleted from a folder that a snapshot is a symlink to", async () => {
+            await mkdir(join(root, "elsewhere"), { recursive: true });
+            await writeFile(join(root, "elsewhere", ".DS_Store"), "x");
+            await symlink(join(root, "elsewhere"), join(root, OLD));
+            expect(await store.removeEmpty(OLD)).toBe(false);
+            expect(await readdir(join(root, "elsewhere"))).toEqual([".DS_Store"]);
+        });
+
         it("a .deleting crash artifact from a killed remove is swept by the next claimPartial", async () => {
             await makeDir(OLD);
             await makeDir(NEW);

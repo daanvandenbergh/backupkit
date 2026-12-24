@@ -193,6 +193,7 @@ describe("mergedNames", () => {
                 expect(await mergedNames(dir, 5)).toBe(0);
                 expect(await mergedNames(dir, 7)).toBe(2);
                 expect(await sidecarsAmong(dir, ["._.", "._readme", "sub/._."])).toEqual(new Set(["._.", "._readme"]));
+                expect(await sidecarsAmong(dir, ["._readme"])).toEqual(new Set(["._readme"]));
             });
 
             it("not without that one", async () => {

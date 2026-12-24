@@ -854,10 +854,11 @@ export class RemoteSnapshotStore implements SnapshotStore {
         return true;
     }
 
-    /** See `SnapshotStore.isEmpty`. */
+    /** See `SnapshotStore.isEmpty`. The whole output has to match: a file whose name is a line break is a file. */
     async isEmpty(name: string): Promise<boolean> {
         assertSnapshotName(name);
-        return (await this.run(listArgv(posix.join(this.root, name), this.jailed), "look into a snapshot")).stdout === "";
+        const { stdout } = await this.run(listArgv(posix.join(this.root, name), this.jailed), "look into a snapshot");
+        return /^(?:\.DS_Store\n|[^\0]*\/\.DS_Store\0)?$/.test(stdout);
     }
 
     /** The two phases of deleting `<name>`. */

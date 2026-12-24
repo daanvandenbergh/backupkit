@@ -44,10 +44,10 @@ export interface SnapshotStore {
     promote(name: string): Promise<void>;
     /** Two-phase delete: rename to `<name>.deleting`, then recursive delete. Never the newest complete snapshot. */
     remove(name: string): Promise<void>;
-    /** Delete a complete snapshot that holds nothing at all, the newest one too. False when there is something in it, which then stays. */
+    /** Delete a complete snapshot that is empty (`isEmpty`), the newest one too. False when there is something in it, which then stays. */
     removeEmpty(name: string): Promise<boolean>;
 
-    /** Whether there is nothing at all in the snapshot `<name>`. Throws when nobody can tell. */
+    /** Whether there is nothing in the snapshot `<name>`, or only the `.DS_Store` that Finder leaves in a folder it has shown. Throws when nobody can tell. */
     isEmpty(name: string): Promise<boolean>;
     /** Free bytes on the archive filesystem (statfs locally, `df -Pk --` remotely). */
     freeBytes(): Promise<number>;

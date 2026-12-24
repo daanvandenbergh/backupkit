@@ -334,11 +334,6 @@ describe("runTarget pipeline", () => {
             expect(await runTarget(target, deps)).not.toHaveProperty("lastSuccessAt");
         });
 
-        it("says which archive the look was at", async () => {
-            const { deps } = world(GOOD);
-            expect(await runTarget(makeTarget(), deps)).toMatchObject({ lookedUpTo: SNAP, lookedIn: "/data/archive" });
-        });
-
         // The clock was ahead when 2.5.0 saved it: it is ours, and can be the only copy.
         it("one with files in it that is dated in the future is not taken for a plant", async () => {
             const ahead = "2027-01-01T000000Z";
@@ -383,7 +378,7 @@ describe("runTarget pipeline", () => {
         const report = await runTarget(makeTarget(), makeDeps(store, { transfer: fakeTransfer(makeTransferResult(), seen) }));
         expect(report.status).toBe("failed");
         expect(report.reason).toBe("clock-skew");
-        expect(report.error).toContain("2026-08-11T000000Z, so nothing was saved - check the clock; if it is right, `backupkit prune web` clears");
+        expect(report.error).toContain("2026-08-11T000000Z, so nothing was saved - check the clock first; only if it is right, delete the snapshots dated in the future with `backupkit prune web --force`");
         expect(seen).toHaveLength(0);
         expect(store.calls.some((call) => call.startsWith("promote"))).toBe(false);
     });
@@ -1002,6 +997,14 @@ describe("runTarget pipeline", () => {
             expect(report.error).toContain("`backupkit prune web --force`");
         });
 
+        it("asks for the baseline of the archive that it has just listed", async () => {
+            const store = new FakeStore();
+            store.names = ["2026-08-01T000000Z"];
+            const asked: string[][] = [];
+            await runTarget(makeTarget(), makeDeps(store, { previousHistory: async (complete) => (asked.push([...complete]), null) }));
+            expect(asked).toEqual([["2026-08-01T000000Z", SNAP]]);
+        });
+
         it("records how much history existed, so the next run has a baseline to count against", async () => {
             const store = new FakeStore();
             store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
@@ -1142,6 +1145,52 @@ describe("runTarget pipeline", () => {
         expect(report.status).toBe("warning");
         expect(report.error).toContain("retention failed");
         expect(store.names).toContain(SNAP);
+    });
+
+    // The oldest goes first, so one locked folder kept every later one: 25
+    // snapshots with keepLast 3, until somebody ran `backupkit prune` by hand.
+    describe("a snapshot that cannot be deleted", () => {
+        const OLD = ["2026-08-01T000000Z", "2026-08-02T000000Z", "2026-08-03T000000Z", "2026-08-04T000000Z"];
+        /** A run with keepLast 1 over OLD, of which deleting the ones in `stuck` throws `error`. */
+        async function pruning(stuck: string[], error: Error, options: Parameters<typeof runTarget>[2] = {}) {
+            const store = new FakeStore();
+            store.names = [...OLD];
+            const remove = store.remove.bind(store);
+            store.remove = async (name) => (stuck.includes(name) ? Promise.reject(error) : remove(name));
+            const { log, lines } = captureLogger("info");
+            const report = await runTarget(makeTarget({ retention: { keepLast: 1 } }), makeDeps(store, { log }), options);
+            return { report, names: store.names, lines: lines.filter((line) => line.includes("prune")) };
+        }
+
+        it("does not keep the others, and is named", async () => {
+            const { report, names, lines } = await pruning([OLD[0]], new Error("EPERM"));
+            expect(names).toEqual([OLD[0], SNAP]);
+            expect(report).toMatchObject({ status: "warning", error: `retention failed: ${OLD[0]}: EPERM`, completeCount: 2 });
+            expect(lines).toEqual([expect.stringContaining("pruned 3 old snapshots"), expect.stringContaining(`could not prune old snapshots - ${OLD[0]}: EPERM`)]);
+        });
+
+        it("is counted with the others that cannot be", async () => {
+            const { report, names } = await pruning([OLD[0], OLD[2], OLD[3]], new Error("EPERM"));
+            expect(names).toEqual([OLD[0], OLD[2], OLD[3], SNAP]);
+            expect(report).toMatchObject({ error: `retention failed: ${OLD[0]}: EPERM, and 2 more`, completeCount: 4 });
+        });
+
+        it("ends it when the server is gone, or the run is stopped", async () => {
+            for (const error of [new SshError("no route to host"), new Error("killed")]) {
+                const stop = new AbortController();
+                const store = new FakeStore();
+                store.names = [...OLD];
+                const asked: string[] = [];
+                store.remove = async (name) => {
+                    asked.push(name);
+                    stop.abort();
+                    throw error;
+                };
+                const report = await runTarget(makeTarget({ retention: { keepLast: 1 } }), makeDeps(store), error instanceof SshError ? {} : { signal: stop.signal });
+                expect(asked).toEqual([OLD[0]]);
+                expect(report).toMatchObject({ status: "warning", error: `retention failed: ${error.message}`, completeCount: 5 });
+            }
+        });
     });
 
     // The snapshot has its final name by then. Reported as FAILED it showed the

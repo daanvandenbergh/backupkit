@@ -92,6 +92,8 @@ Remote and target keys have to match `/^[a-z0-9][a-z0-9._@-]*$/` and be at most 
 
 The `stateDir` default is picked from the **identity running the command**, not from the config file. A config shared between the root daemon and your own unprivileged `backupkit status` therefore resolves to two different report directories unless you set `stateDir` explicitly - see [Root service, per-user config](/daemon-setup/#root-service-per-user-config).
 
+Every run report names the archive it is about, and one about another archive does not count. So two configs can share a `stateDir`, also when both have a target of the same name. And when you move an archive and change the `destination`, the target goes on from the snapshots it finds there: nothing is refused, but the first run has no earlier file count to compare its own with. A mirror has no snapshots to go by, so it runs once at the next opportunity. Reports of version 2.5.0 and older do not name an archive, and count for every one.
+
 ## Remotes
 
 A remote comes in one of two shapes, and they are mutually exclusive. If there is an `alias` key, it is an alias remote; otherwise it is an explicit one.
@@ -246,7 +248,7 @@ What changes for a mirror:
 
 In snapshot mode this can never reach your history: each run writes a fresh `<snapshot>.partial` directory, so the sweep only ever touches the snapshot being built. Snapshots already promoted keep whatever they held when they were made.
 
-**A broad exclude can trip the collapse guard on its first run.** The guard compares the file count against the last successful run, so excluding something that was more than half the tree looks exactly like a source that has gone missing: a mirror refuses the transfer and reports `content-collapse`, and a snapshot target saves the snapshot with a warning but prunes nothing. That is the guard doing its job - confirm the shrink is the exclude you just added. For a mirror, run `backupkit run --force <target>` once; from the following run the new count is the baseline. For a snapshot target, `backupkit prune` applies retention by hand, and scheduled retention [resumes by itself](/retention/#the-content-collapse-tripwire) once the older run reports have rotated out.
+**A broad exclude can trip the collapse guard on its first run.** The guard compares the file count against the last successful run, so excluding something that was more than half the tree looks exactly like a source that has gone missing: a mirror refuses the transfer and reports `content-collapse`, and a snapshot target saves the snapshot with a warning but prunes nothing. That is the guard doing its job - confirm the shrink is the exclude you just added. For a mirror, run `backupkit run --force <target>` once; from the following run the new count is the baseline. For a snapshot target, run `backupkit prune <target>` once: it applies retention, and makes the new count [the baseline](/retention/#the-content-collapse-tripwire).
 
 Only `NUL` and newline are refused in a pattern; everything else rsync's filter syntax accepts is passed through untouched.
 

@@ -294,6 +294,12 @@ describe("two push destinations on one server", () => {
             expect(await readdir(join(root, "server"))).toEqual(["link", "web"]);
         });
 
+        it("one that is not to be jailed is not asked about", async () => {
+            const { kit, target } = await pair({ mode: "snapshot", jail: false, src: { kind: "local", path: "/" } }, JAIL);
+            target.jail = true;
+            expect((await kit.check()).errors.filter((error) => error.startsWith("target"))).toEqual([]);
+        });
+
         it("a disabled one is not asked about", async () => {
             const { kit, target } = await pair({ ...jailed, enabled: false }, JAIL);
             target.jail = true;

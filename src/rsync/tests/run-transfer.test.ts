@@ -992,7 +992,8 @@ describe("runTransfer: retry wiring", () => {
             const { log, lines } = captureLogger();
             const there: boolean[] = [];
             let discards = 0;
-            const spec: TransferSpec = { ...localSpec(), dst: { kind: "local", path: dir }, rewritesNames, sidecars: true, ...(kind === "mirror" ? { mirror: { maxDelete: 0 } } : {}) };
+            const how = kind === "mirror" ? { mirror: { maxDelete: 0 } } : { linkDestBase: "2026-08-09T031500Z" };
+            const spec: TransferSpec = { ...localSpec(), dst: { kind: "local", path: dir }, rewritesNames, sidecars: true, ...how };
             const outcome = await settle(
                 runTransfer({
                     rsyncBin: "/bin/rsync",

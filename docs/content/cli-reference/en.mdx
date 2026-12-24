@@ -200,7 +200,7 @@ List complete snapshots per target, oldest first. A snapshot counts as complete 
 photos: Warning: snapshot 2026-08-23T083000Z is NOT complete - missing /srv/photos/private.db
 ```
 
-That comes from the run reports, which go back 50 runs per target; an older snapshot is listed without it. Backupkit also looks into an archive on this machine itself, and names every snapshot that has nothing in it. `ls` is the only alias in the CLI. If a push target's archive directory does not exist yet it says there are no snapshots, points at `backupkit run`, and exits 0. A pull target's missing destination folder is an error and exit 1, because its disk may simply not be mounted. A target that cannot be listed does not hide the others: they are printed, each error goes to stderr, and the exit code is 1.
+That comes from the run reports, which go back 50 runs per target and archive; an older snapshot is listed without it. Backupkit also looks into an archive on this machine itself, and names every snapshot that has nothing in it. `ls` is the only alias in the CLI. If a push target's archive directory does not exist yet it says there are no snapshots, points at `backupkit run`, and exits 0. A pull target's missing destination folder is an error and exit 1, because its disk may simply not be mounted. A target that cannot be listed does not hide the others: they are printed, each error goes to stderr, and the exit code is 1.
 
 A [mirror target](/configuration/#snapshot-or-mirror) has no snapshots, only one live copy. It is left out of the listing, and when you name it, a line says where the copy is. Directories inside a mirrored tree are the source's own files, never archive entries, so backupkit never reads one as a listing.
 
@@ -214,7 +214,7 @@ Both time columns are **relative** - `20h ago`, `3d 4h ago`, `never`; `in 17h`, 
 
 `LAST SNAPSHOT` stays a snapshot **name**, not a time: it is the identifier you hand to `backupkit restore`.
 
-`LAST SNAPSHOT` and `LAST SUCCESS` follow the newest backup this host knows of, which includes one that another host or another `backupkit run` made: this host knows of it from its next `run` or scheduled check on, also when its own run reports are gone or the `stateDir` is a new one. A date that lies in the future (`in the future`) was written while this host's clock was wrong; it never replaces a real one.
+`LAST SNAPSHOT` and `LAST SUCCESS` follow the newest backup this host knows of, which includes one that another host or another `backupkit run` made: this host knows of it from its next `run` or scheduled check on, also when its own run reports are gone, the `stateDir` is a new one, or the target has a new `destination`. When its snapshot was deleted from an archive on this machine, the newest one that is left takes its place. A date that lies in the future (`in the future`) was written while this host's clock was wrong; it never replaces a real one.
 
 The `LOCK` column covers **local** destinations only. A push target's lock lives on the archive server, and probing it would cost an ssh round-trip on a command that promises to be instant, so a push target always reports no lock here - `backupkit unlock` is what reads the real remote state.
 
@@ -308,7 +308,11 @@ Restoring a mirror target is an error naming its destination: a mirror keeps one
 
 Apply retention now. `--dry-run` prints the plan - what is kept and why, then what would be deleted - and stops without deleting anything. Mirror targets are skipped: they keep no history to prune. With several targets, one that cannot be pruned now - another run holds its lock, its server is down, or its disk is not mounted - is reported as an error, exit 1, and the others are still pruned. When you name a single target, a lock held by another run is exit 3, as in `run`.
 
-`prune` refuses if snapshots have appeared in the archive that no run created (see [the planted-snapshot guard](/retention/#the-planted-snapshot-guard)), because retention picks by name and a list with extra names in it would have it delete the real snapshots. Review with `--dry-run`, remove anything that is not yours, then `--force` to prune anyway and accept what is there. It also refuses when this machine's clock is behind snapshots it made itself, because it would then delete good ones as dated in the future. If the clock is right now and was ahead when they were made, `--force` deletes them. An archive with nothing but snapshots from the future is left alone either way: `prune` then names the folders to move away by hand.
+`prune` refuses if snapshots have appeared in the archive that no run created (see [the planted-snapshot guard](/retention/#the-planted-snapshot-guard)), because retention picks by name and a list with extra names in it would have it delete the real snapshots. Review with `--dry-run`, remove anything that is not yours, then `--force` to prune anyway and accept what is there.
+
+It also refuses while a snapshot with files in it is dated in the future, whoever made it: to a clock that is behind, every good snapshot newer than that clock looks like this. Check the clock first. If it is behind, set it right and there is nothing to delete. Only if it is right, `backupkit prune <target> --force` deletes them. `--force` overrules both refusals at once, so read every one that `prune` prints. An archive with nothing but snapshots from the future is left alone either way: `prune` then names the folders to move away by hand.
+
+A `prune` that succeeds also accepts a source that [has shrunk](/retention/#the-content-collapse-tripwire): it says so in one line, and from then on later runs are compared with the smaller count. A dry run, a refusal, or a snapshot that could not be deleted accepts nothing.
 
 ### unlock
 

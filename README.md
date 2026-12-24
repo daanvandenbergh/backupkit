@@ -97,7 +97,7 @@ The one guard that stays is the one a mirror cannot recover from without: before
 | `backupkit target [TARGET]` | Dump one target's settings as backupkit resolved them - every default filled in; no name lists every target (`--json`). |
 | `backupkit remote [REMOTE]` | Dump one remote's settings as backupkit resolved them, and the targets using it; no name lists every remote (`--json`). |
 | `backupkit restore TARGET SNAP` | Copy a snapshot (`SNAP` may be `latest`) to a fresh `--output` path; never overwrites, never deletes. `--dry-run` previews it. |
-| `backupkit prune [TARGET...]` | Apply retention now (`--dry-run` prints the keep/prune plan; `--force` overrides the planted-snapshot guard). |
+| `backupkit prune [TARGET...]` | Apply retention now (`--dry-run` prints the keep/prune plan; `--force` overrides the guards against planted snapshots and a wrong clock). |
 | `backupkit unlock [TARGET...]` | Clear a destination lock backupkit cannot retake itself - one left by another machine. A live lock is reported, not removed, unless `--force`. |
 | `backupkit service <verb>` | `install`/`uninstall`/`start`/`stop`/`restart`/`status` the systemd unit or launchd job. |
 | `backupkit logs [-f] [-n N]` | Tail the daemon logs (journald on Linux, log files on macOS). |

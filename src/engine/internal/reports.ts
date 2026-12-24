@@ -1,7 +1,7 @@
 /**
  * Run-report persistence and the backoff derivation (spec section 6/8): one
- * JSON per run at `<stateDir>/runs/<target>/<runId>.json`, written atomically
- * (tmp + rename, 0600), newest 50 kept per target. There is no state file -
+ * JSON per run at `<stateDir>/runs/<target>/<runId>.<archive>.json`, written
+ * atomically (tmp + rename, 0600), newest 50 kept per target and archive. There is no state file -
  * backoff counters, `lastResult`, and restart recovery all derive from these
  * reports. A report that reads fine but is unparseable/wrong-shaped is renamed
  * aside to `.corrupt` and ignored (treat as absent, never block). A report that
@@ -9,6 +9,7 @@
  * is not corruption, and renaming it would destroy valid history.
  */
 
+import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -39,18 +40,34 @@ export function reportDir(stateDir: string, target: string): string {
 }
 
 /**
- * Persist one target run report atomically: write `<runId>.json.tmp` (0600),
- * rename over the final name, then rotate the directory down to the newest
- * 50 reports (lexical order on the runId filename = chronological). Reports
+ * How the file name of a report ends: with eight characters that stand for its
+ * archive. Two configs with a target of the same name can start it in the same
+ * second, as cron does, and the one report then replaced the other. A target that
+ * loses its reports has nothing for its guards to compare with.
+ */
+function fileSuffix(archive: string | undefined): string {
+    return `${archive === undefined ? "" : `.${createHash("sha256").update(archive).digest("hex").slice(0, 8)}`}.json`;
+}
+
+/** The file of a report. */
+function fileOf(stateDir: string, report: TargetRunReport): string {
+    return join(reportDir(stateDir, report.target), `${report.runId}${fileSuffix(report.archive)}`);
+}
+
+/**
+ * Persist one target run report atomically: write a `.tmp` file (0600), rename
+ * it over the final name, then rotate the directory down to the newest 50
+ * reports (lexical order on the runId filename = chronological). Reports
  * dated after this one ENDED were written while the clock ran ahead, or it is
  * behind now. They are counted on their own: together with the others they would
- * push out every real one from here on, or be pushed out. And only they tell
- * `prune` that a snapshot dated in the future is ours, and no plant.
+ * push out every real one from here on, or be pushed out. Those about another
+ * archive stay as well: the target of the same name in another config, run every
+ * hour, pushed out all that the weekly one had to compare with.
  */
 export async function writeTargetReport(stateDir: string, report: TargetRunReport): Promise<void> {
     const dir = reportDir(stateDir, report.target);
     await mkdir(dir, { recursive: true, mode: 0o700 });
-    const final = join(dir, `${report.runId}.json`);
+    const final = fileOf(stateDir, report);
     const tmp = `${final}.tmp`;
     await writeFile(tmp, JSON.stringify(report, null, 4) + "\n", { mode: 0o600 });
     await rename(tmp, final);
@@ -59,10 +76,11 @@ export async function writeTargetReport(stateDir: string, report: TargetRunRepor
     // removes them, so without their own pass a directory that keeps producing
     // unparseable reports grows without bound.
     const names = await readdir(dir);
+    const own = [fileSuffix(undefined), fileSuffix(report.archive)].map((suffix) => `_${report.target}${suffix}`);
     const ended = formatSnapshotName(new Date(report.finishedAt));
-    for (const suffix of [".json", ".json.corrupt"]) {
+    for (const suffixes of [own, [".json.corrupt"]]) {
         for (const ahead of [false, true]) {
-            const kept = names.filter((name) => name.endsWith(suffix) && name.slice(0, ended.length) > ended === ahead).sort();
+            const kept = names.filter((name) => suffixes.some((suffix) => name.endsWith(suffix)) && name.slice(0, ended.length) > ended === ahead).sort();
             for (const stale of kept.slice(0, -REPORTS_KEPT)) {
                 await rm(join(dir, stale), { force: true });
             }
@@ -70,7 +88,7 @@ export async function writeTargetReport(stateDir: string, report: TargetRunRepor
     }
 }
 
-/** Whether `value` is absent, or an object with the text `name` and the number `count`, as the two history fields have them. */
+/** Whether `value` is absent, or an object with the text `name` and the number `count`, as the history fields have them. */
 function isMark(value: unknown, name: string, count: string): boolean {
     const mark = (value ?? { [name]: "", [count]: 0 }) as Record<string, unknown>;
     return typeof mark[name] === "string" && typeof mark[count] === "number";
@@ -89,7 +107,8 @@ function isReportShaped(value: unknown): value is TargetRunReport {
         typeof report.finishedAt === "string" &&
         STATUSES.includes(report.status as RunStatus) &&
         isMark(report.historyInsertion, "previousNewest", "previousCount") &&
-        isMark(report.historyAccepted, "newest", "count")
+        isMark(report.historyAccepted, "newest", "count") &&
+        isMark(report.historyMark, "newest", "count")
     );
 }
 
@@ -106,12 +125,19 @@ function isReportShaped(value: unknown): value is TargetRunReport {
  * Reports dated ahead of `now` were written while this host's clock was wrong.
  * They sort LAST: as the newest, one of them hid every later run for as long as
  * the clock had been wrong.
+ *
+ * With `archive`, only the reports about that one: a target can be moved to
+ * another archive, and two configs of one user can both have a target of this
+ * name. The second was then never backed up, because the first had been, and
+ * said that all was well. A report of 2.5.0 does not say which archive it is
+ * about, and counts for every one.
  */
 export async function readTargetReports(
     stateDir: string,
     target: string,
     log: Logger,
     now: Date = new Date(),
+    archive?: string,
 ): Promise<TargetRunReport[]> {
     const dir = reportDir(stateDir, target);
     let names: string[];
@@ -162,6 +188,9 @@ export async function readTargetReports(
             await rename(path, `${path}.corrupt`).catch(() => undefined);
             continue;
         }
+        if (archive !== undefined && (parsed.archive ?? archive) !== archive) {
+            continue;
+        }
         const skippedFiles = Array.isArray(parsed.skippedFiles) ? parsed.skippedFiles.filter((path) => typeof path === "string") : [];
         const report = { ...parsed, skippedFiles };
         reports.push(completed(report) && foundNoSource(report) ? { ...report, status: "failed", error: NOTHING_SAVED } : report);
@@ -197,6 +226,11 @@ export function foundNoSource(report: TargetRunReport): boolean {
 /** Whether a report claims a completed backup. */
 function completed(report: TargetRunReport): boolean {
     return report.status === "success" || report.status === "warning";
+}
+
+/** Whether the snapshot of a run has far fewer files than an earlier one, and nobody has said since that this is right. */
+function shrunk(report: TargetRunReport): boolean {
+    return (report.contentCollapse ?? null) !== null && report.collapseAccepted !== true;
 }
 
 /** Whether a report claims a snapshot of a source without a single file: a backup only while no other snapshot has any. */
@@ -272,7 +306,7 @@ export async function recordEmpty(stateDir: string, reports: readonly TargetRunR
 }
 
 /** Whether a recorded time lies further ahead of `now` than an ordinary clock correction explains. */
-function isAhead(time: Date, now: Date): boolean {
+export function isAhead(time: Date, now: Date): boolean {
     return time.getTime() - now.getTime() > CLOCK_SLACK_MS;
 }
 
@@ -308,8 +342,9 @@ export function latestBackup(a: Date | null, b: Date | null, now: Date): Date | 
  * intended direction (a false trip costs disk, a missed trip is permanent) and
  * is bounded rather than permanent: reports rotate at REPORTS_KEPT, so
  * once every pre-collapse report has aged out this returns null, the wire stops
- * tripping, and scheduled retention resumes. `backupkit prune` remains the
- * operator's immediate override - it never consults the tripwire at all.
+ * tripping, and scheduled retention resumes. `backupkit prune` is the operator's
+ * immediate override: it never consults the tripwire, and makes the smaller
+ * count the baseline (`acceptShrink`).
  *
  * Reports dated ahead of `now` are kept apart and never rotate (`writeTargetReport`),
  * so they stop counting once as many others are there as would have pushed them out.
@@ -320,7 +355,13 @@ export function newestStats(reports: readonly TargetRunReport[], now: Date = new
         if (typeof report.baselineFiles === "number") {
             return { filesTransferred: 0, bytesTransferred: 0, totalFiles: report.baselineFiles, deltaBytes: 0 };
         }
-        if (report.contentCollapse !== null && report.contentCollapse !== undefined) {
+        if (shrunk(report)) {
+            continue;
+        }
+        // Version 2.5.0 kept the names of 100 files it could not copy, and not how many
+        // there were. With more of them its count is too high, and every snapshot
+        // after the upgrade looked like a collapse.
+        if (report.archive === undefined && report.skippedFiles.length === 100 && report.skippedCount === undefined) {
             continue;
         }
         // Only a run that SAVED something is a baseline. A verify-failed run
@@ -349,7 +390,25 @@ export function newestStats(reports: readonly TargetRunReport[], now: Date = new
  */
 export function baselineToCarry(reports: readonly TargetRunReport[], now: Date = new Date()): number | undefined {
     const saved = reports.find(completed);
-    return (saved?.contentCollapse ?? null) === null ? newestStats(reports, now)?.totalFiles : undefined;
+    return saved === undefined || !shrunk(saved) ? newestStats(reports, now)?.totalFiles : undefined;
+}
+
+/**
+ * `backupkit prune` has succeeded, and that is how a person says that a source
+ * really did shrink: the last backup is the one to compare with from now on.
+ * Without this every later run went on asking for that `prune`, and pruned
+ * nothing, until 50 runs had gone by. Returns the number of files that was
+ * accepted, or null when there was nothing to accept: no shrink, or a count that
+ * is not known.
+ */
+export async function acceptShrink(stateDir: string, reports: readonly TargetRunReport[]): Promise<number | null> {
+    const saved = reports.find(completed);
+    const files = saved?.contentCollapse?.files ?? null;
+    if (saved === undefined || files === null || !shrunk(saved)) {
+        return null;
+    }
+    await writeTargetReport(stateDir, { ...saved, collapseAccepted: true });
+    return files;
 }
 
 /** A known point in a target's history: how much of it existed, and up to which name. */
@@ -361,52 +420,83 @@ export interface HistoryMark {
 }
 
 /**
- * The newest recorded history mark - the most recent report that recorded both
- * the snapshot it created and how many complete snapshots existed when it
- * finished - or null when no such run is on record (a first run, a fresh state
- * dir, or reports written before the field existed).
- *
- * A run that found snapshots it did not make hands on the mark it compared
- * against, never its own count: that count includes the foreign names, and
- * taking it as the new normal switched the guard off after exactly one run -
- * the next one pruned every real snapshot and kept the planted ones. The guard
- * stays up until the extra names are gone or `backupkit prune --force` accepts
- * them (`historyAccepted`).
+ * The history mark on one report, or null. A run that found snapshots it did not
+ * make hands on the mark it compared against, never its own count: that count
+ * includes the foreign names, and taking it as the new normal switched the guard
+ * off after exactly one run - the next one pruned every real snapshot and kept the
+ * planted ones. The guard stays up until the extra names are gone or
+ * `backupkit prune --force` accepts them (`historyAccepted`).
  */
-export function newestHistoryMark(reports: readonly TargetRunReport[]): HistoryMark | null {
-    for (const report of reports) {
-        if (typeof report.snapshot === "string" && typeof report.completeCount === "number") {
-            const { historyAccepted: accepted, historyInsertion: tripped } = report;
-            if (accepted !== null && accepted !== undefined) {
-                return accepted;
-            }
-            return tripped === null || tripped === undefined
-                ? { newest: report.snapshot, count: report.completeCount }
-                : { newest: tripped.previousNewest, count: tripped.previousCount };
-        }
+function markOn({ snapshot, completeCount, historyAccepted, historyInsertion, historyMark }: TargetRunReport): HistoryMark | null {
+    if (historyAccepted) {
+        return historyAccepted;
     }
-    return null;
+    if (historyInsertion) {
+        return { newest: historyInsertion.previousNewest, count: historyInsertion.previousCount };
+    }
+    return snapshot !== null && typeof completeCount === "number" ? { newest: snapshot, count: completeCount } : (historyMark ?? null);
 }
 
-/** Forget the run that made `snapshot`, which `prune` deleted for its date in the future: once that time came, it would pass for the backup of that day. */
+/**
+ * The report whose mark the insertion guard goes by for an archive with the
+ * snapshots `complete`: the newest one that was counted in that very archive.
+ * Two disks that take turns at one destination have a history each, and compared
+ * with the other's every swap looked like planted snapshots. When none is known
+ * to be, it is the newest of all: a false alarm costs disk, a missed one the archive.
+ */
+function historyReport(reports: readonly TargetRunReport[], complete: readonly string[]): TargetRunReport | undefined {
+    const marked = reports.filter((report) => markOn(report) !== null);
+    return (
+        marked.find(
+            (report) =>
+                complete.includes(markOn(report)?.newest ?? "") ||
+                // The mark that a tripped run hands on is older than the run, and its snapshot can be gone.
+                (report.historyInsertion && !report.historyAccepted && complete.includes(report.snapshot ?? "")),
+        ) ?? marked[0]
+    );
+}
+
+/**
+ * The history mark to compare an archive with the snapshots `complete` with, or
+ * null when no run is on record that counted one (a first run, a fresh state
+ * dir). A run that never got to counting has the mark of the one before it
+ * (`TargetRunReport.historyMark`): 50 failures in a row pushed out every other
+ * report, and the next good run deleted the real snapshots and kept the planted ones.
+ */
+export function newestHistoryMark(reports: readonly TargetRunReport[], complete: readonly string[] = []): HistoryMark | null {
+    const report = historyReport(reports, complete);
+    return report === undefined ? null : markOn(report);
+}
+
+/**
+ * Forget the run that made `snapshot`, which `prune` deleted for its date in the
+ * future, and that date in the reports that hand it on: once that time came, it
+ * would pass for the backup of that day.
+ */
 export async function forgetReport(stateDir: string, reports: readonly TargetRunReport[], snapshot: string): Promise<void> {
-    for (const report of reports.filter((entry) => entry.snapshot === snapshot)) {
-        await rm(join(reportDir(stateDir, report.target), `${report.runId}.json`), { force: true });
+    for (const [index, report] of disown(reports, new Set([snapshot])).entries()) {
+        if (report.snapshot === snapshot) {
+            await rm(fileOf(stateDir, report), { force: true });
+        } else if (report !== reports[index]) {
+            await writeTargetReport(stateDir, report);
+        }
     }
 }
 
 /**
  * `backupkit prune --force` has looked at the archive and accepted what is in
- * it: put `mark` on the report that the insertion guard goes by. Without this one
+ * it, the snapshots `complete`: put `mark` on the report that the insertion guard
+ * goes by. Without this one
  * old snapshot copied back by hand would switch retention off for ever, whether a
  * run has noticed it already or only this `prune`.
  */
 export async function acceptHistory(
     stateDir: string,
     reports: readonly TargetRunReport[],
+    complete: readonly string[],
     mark: HistoryMark,
 ): Promise<void> {
-    const report = reports.find((r) => typeof r.snapshot === "string" && typeof r.completeCount === "number");
+    const report = historyReport(reports, complete);
     if (report !== undefined) {
         await writeTargetReport(stateDir, { ...report, historyAccepted: mark });
     }

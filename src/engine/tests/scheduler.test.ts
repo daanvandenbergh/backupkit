@@ -281,6 +281,37 @@ describe("BackoffTracker transitions", () => {
         tracker.sawBackup("web", finished);
         tracker.rehydrate("web", deriveBackoff([]));
         expect(tracker.lastSuccessFor("web")).toEqual(finished);
+        // Also after a failure and a run of its own, and not once it is known to be empty.
+        tracker.record("web", "failed", finished);
+        tracker.record("web", "success", new Date(finished.getTime() + 60_000));
+        tracker.rehydrate("web", deriveBackoff([]));
+        expect(tracker.lastSuccessFor("web")).toEqual(finished);
+        tracker.disown("web");
+        tracker.rehydrate("web", deriveBackoff([]));
+        expect(tracker.lastSuccessFor("web")).toBeNull();
+    });
+
+    // Another process had deleted the snapshot, and its run from the reports. This
+    // one kept the later date, and made no backup in the window of that day.
+    it("reading the history again takes back a last success that is no longer in it, unless it could not be written", () => {
+        const tracker = new BackoffTracker(captureLogger("error").log, () => finished);
+        const real = new Date(finished.getTime() - 86_400_000);
+        tracker.record("web", "success", finished);
+        tracker.rehydrate("web", { ...deriveBackoff([]), lastSuccessAt: real }, true);
+        expect(tracker.lastSuccessFor("web")).toEqual(finished);
+        tracker.rehydrate("web", { ...deriveBackoff([]), lastSuccessAt: real });
+        expect(tracker.lastSuccessFor("web")).toEqual(real);
+    });
+
+    it("a backup in the archive that is dated in the future is forgotten for good, before that time comes", () => {
+        let now = new Date("2026-08-12T10:00:00Z");
+        const tracker = new BackoffTracker(captureLogger("error").log, () => now);
+        tracker.sawBackup("web", now);
+        for (const clock of ["2026-08-11T10:00:00Z", "2026-08-12T11:00:00Z"]) {
+            now = new Date(clock);
+            tracker.rehydrate("web", deriveBackoff([]));
+            expect(tracker.lastSuccessFor("web")).toBeNull();
+        }
     });
 
     it("aborted and skipped never change the failure count", () => {
@@ -439,6 +470,50 @@ describe("Scheduler loop (fake timers)", () => {
         await vi.advanceTimersByTimeAsync(30_000);
         expect(runs).toEqual(["web"]);
         scheduler.stop();
+        await loop;
+    });
+
+    // The clock was a day ahead for one backup. `prune --force`, in another
+    // process, deleted that one, and on its date nothing was backed up or said.
+    it.each([
+        ["before its window, while the failed runs are waited out", "2026-08-11T23:10:00Z", "2026-08-12T01:45"],
+        // Five minutes early: up to there it is an ordinary correction of the clock.
+        ["in its window", "2026-08-12T05:00:00Z", "2026-08-12T09:55"],
+    ])("a last backup dated in the future that is deleted %s is not taken for the backup of that day", async (_when, deletedAt, backedUpAt) => {
+        const wrong = new Date("2026-08-12T10:00:00Z");
+        const archive = [new Date("2026-08-10T10:00:00Z"), wrong];
+        let clockIsRight = false;
+        /** The snapshots that are there by now, oldest first. */
+        const there = (): Date[] => archive.filter((at) => at !== wrong || !clockIsRight || Date.now() < Date.parse(deletedAt)).sort((x, y) => Number(x) - Number(y));
+        const asked: string[] = [];
+        vi.setSystemTime(new Date("2026-08-12T10:01:00Z"));
+        const { scheduler, runs } = makeLoop({
+            targets: [makeTarget({ name: "web", schedule: DAILY })],
+            lastFulfilledAt: async () => {
+                asked.push(new Date().toISOString().slice(0, 16));
+                return there().at(-1) ?? null;
+            },
+            // As a run answers it while a snapshot is newer than the clock.
+            outcome: () => {
+                if (Number(there().at(-1)) > Date.now()) {
+                    return report("web", "failed", null);
+                }
+                archive.push(new Date());
+                return report("web", "success", null);
+            },
+        });
+        const loop = scheduler.start();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(runs).toEqual([]);
+        // It is set right, and the runs of that day fail.
+        vi.setSystemTime(new Date("2026-08-11T12:00:00Z"));
+        clockIsRight = true;
+        await vi.advanceTimersByTimeAsync(24 * 3_600_000);
+        expect(archive.slice(2).map((at) => at.toISOString().slice(0, 16))).toEqual([backedUpAt]);
+        // Not on every tick: on a push target each of these is a connection.
+        expect(asked.length).toBeLessThan(6);
+        scheduler.stop();
+        await vi.advanceTimersByTimeAsync(0);
         await loop;
     });
 

@@ -54,11 +54,12 @@ import { LockJournal, openStore, RestoreNotes, type SnapshotStore } from "../sna
 import { newestUndeletable, splitFutureSnapshots, type SnapshotInfo } from "../snapshots/types.js";
 import { isDue } from "../shared/time.js";
 import {
+    acceptHistory,
+    acceptShrink,
     baselineToCarry,
     deriveBackoff,
     type DerivedBackoff,
     detectHistoryInsertion,
-    acceptHistory,
     disownEmpty,
     forgetReport,
     KIND_CAVEAT,
@@ -585,7 +586,7 @@ export class Backupkit {
     private async runPreflight(remotes: ResolvedRemote[], requireKeys: boolean, signal: AbortSignal): Promise<void> {
         if (!this.logFileTrusted) {
             const configFiles = [this.config.configPath, ...this.config.includedFiles];
-            this.configTimes ??= new Map(
+            this.configTimes = new Map(
                 await Promise.all(configFiles.map(async (file) => [file, await stat(file).then((found) => found.mtimeMs, () => 0)] as const)),
             );
             await checkFilePermissions(
@@ -1018,9 +1019,20 @@ export class Backupkit {
         return newest === null ? onRecord() : parseSnapshotName(newest);
     }
 
-    /** A target's run reports, newest first by this instance's clock, corrected by what is known of its archive. */
-    private async reportsOf(target: ResolvedTarget): Promise<TargetRunReport[]> {
-        const reports = await readTargetReports(this.config.stateDir, target.name, this.log, this.deps.now());
+    /**
+     * A target's run reports, newest first by this instance's clock, corrected by
+     * what is known of its archive. Only those about this archive, unless they are
+     * asked about one snapshot by name: that one can have come along `fromElsewhere`.
+     */
+    private async reportsOf(target: ResolvedTarget, fromElsewhere = false): Promise<TargetRunReport[]> {
+        const archive = fromElsewhere ? undefined : formatEndpoint(target.dst);
+        const reports = await readTargetReports(this.config.stateDir, target.name, this.log, this.deps.now(), archive);
+        if (fromElsewhere) {
+            // Two configs can both have made one of this name.
+            const own = new Set((await this.reportsOf(target)).map((report) => report.runId));
+            const here = formatEndpoint(target.dst);
+            return reports.filter((report) => (report.archive ?? here) === here || !own.has(report.runId));
+        }
         const kinds = [...this.kindsOf(target)];
         const empty = kinds.filter(([, kind]) => kind === "empty").map(([name]) => name);
         return empty.length < kinds.length ? disownEmpty(reports, empty) : reports;
@@ -1036,13 +1048,11 @@ export class Backupkit {
     /**
      * The reports to go by for what is in a target's snapshots; none when they
      * cannot be read. On this disk a look costs nothing, so there nobody takes an
-     * earlier look for an answer: a name can have come in between since. One at
-     * another archive says nothing about this one.
+     * earlier look for an answer: a name can have come in between since.
      */
     private async wordOf(target: ResolvedTarget): Promise<TargetRunReport[]> {
         const reports = await this.reportsOf(target).catch(() => []);
-        const here = target.dst.kind === "local" ? null : formatEndpoint(target.dst);
-        return reports.map((report) => (report.lookedIn === here ? report : { ...report, lookedUpTo: undefined }));
+        return target.dst.kind === "remote" ? reports : reports.map((report) => ({ ...report, lookedUpTo: undefined }));
     }
 
     /** `sortArchive` for a target. */
@@ -1055,8 +1065,7 @@ export class Backupkit {
     /**
      * `SnapshotStore.removeEmpty` for a target. The run history has to be corrected
      * for every later process while it can still be known. And a snapshot that has
-     * something in it after all (Finder writes a file into every folder it shows)
-     * has to be looked into again.
+     * something in it after all has to be looked into again.
      */
     private async removeEmpty(target: ResolvedTarget, store: SnapshotStore, name: string): Promise<boolean> {
         const removed = await store.removeEmpty(name);
@@ -1071,7 +1080,7 @@ export class Backupkit {
     /** Change the run history of a target as it is on disk. What was done to the archive is done, so a state directory that takes nothing is a warning. */
     private async correctHistory(target: ResolvedTarget, change: (reports: TargetRunReport[]) => Promise<void>): Promise<void> {
         try {
-            await change(await readTargetReports(this.config.stateDir, target.name, this.log, this.deps.now()));
+            await change(await readTargetReports(this.config.stateDir, target.name, this.log, this.deps.now(), formatEndpoint(target.dst)));
         } catch (error) {
             this.log.warn("could not correct the run history, so `backupkit status` can be out of date", {
                 target: target.name,
@@ -1106,21 +1115,27 @@ export class Backupkit {
         const now = this.deps.now();
         const reports = await this.reportsOf(target);
         const derived = deriveBackoff(reports, now);
-        // Fifty failures in a row leave no success among the reports that are
-        // kept, and those of 2.5.0 do not carry its date, or call an empty
-        // snapshot one. A local archive can be asked at once; a remote one is on
-        // record from its next due check on.
-        if (target.mode === "mirror" || target.dst.kind !== "local" || (derived.lastSuccessAt !== null && !reports.some(mayBeEmpty))) {
-            return derived;
-        }
-        if (!(await answers(target.dst.path, undefined, signal))) {
+        // A local archive can be asked at once; a remote one is on record from its next due check on.
+        if (target.mode === "mirror" || target.dst.kind !== "local" || !(await answers(target.dst.path, undefined, signal))) {
             return derived;
         }
         const store = this.storeFor(target, "unattended");
-        const names = splitFutureSnapshots(await store.listComplete().catch(() => []), now).genuine;
-        const newest = await newestBackup(names, await this.wordOf(target), store, this.kindsOf(target));
+        const names = await store.listComplete().catch((): string[] => []);
+        /** Whether the snapshot of `last` was deleted. An archive without a single one is a disk that is not mounted. */
+        const gone = (last: Date | null): boolean => last !== null && names.length > 0 && !names.includes(formatSnapshotName(last));
+        this.backoff.unsee(target.name, gone);
+        // Fifty failures in a row leave no success among the reports that are
+        // kept, and those of 2.5.0 do not carry its date, or call an empty
+        // snapshot one.
+        if (derived.lastSuccessAt !== null && !gone(derived.lastSuccessAt) && !reports.some(mayBeEmpty)) {
+            return derived;
+        }
+        const { genuine, future } = splitFutureSnapshots(names, now);
+        const word = await this.wordOf(target);
+        const newest = (await newestBackup(genuine, word, store, this.kindsOf(target))) ?? (await newestBackup(future, word, store, this.kindsOf(target)));
         const corrected = deriveBackoff(await this.reportsOf(target), now);
-        const lastSuccessAt = latestBackup(corrected.lastSuccessAt, parseSnapshotName(newest ?? ""), now);
+        const known = gone(corrected.lastSuccessAt) ? null : corrected.lastSuccessAt;
+        const lastSuccessAt = latestBackup(known, parseSnapshotName(newest ?? ""), now);
         // A warning is about the backup of its own run, not about a later one.
         const lastWarning = lastSuccessAt?.getTime() === corrected.lastSuccessAt?.getTime() ? corrected.lastWarning : null;
         return { ...corrected, lastSuccessAt, lastWarning };
@@ -1183,9 +1198,14 @@ export class Backupkit {
             this.backoff.sawBackup(target.name, new Date(report.lastSuccessAt), report.reason === "window");
         }
         this.stampLastSuccess(report);
+        report.archive = formatEndpoint(target.dst);
         try {
+            const earlier = await this.reportsOf(target);
             if (report.lastSuccessAt !== undefined) {
-                report.baselineFiles = baselineToCarry(await this.reportsOf(target), this.deps.now());
+                report.baselineFiles = baselineToCarry(earlier, this.deps.now());
+            }
+            if (typeof report.completeCount !== "number") {
+                report.historyMark = newestHistoryMark(earlier) ?? undefined;
             }
             await writeTargetReport(this.config.stateDir, report);
             this.unsaved.delete(target.name);
@@ -1252,7 +1272,7 @@ export class Backupkit {
      */
     private async loadBackoffState(target: ResolvedTarget, signal?: AbortSignal): Promise<void> {
         try {
-            this.backoff.rehydrate(target.name, await this.historyOf(target, signal));
+            this.backoff.rehydrate(target.name, await this.historyOf(target, signal), this.unsaved.has(target.name));
             this.rehydrated.add(target.name);
         } catch (error) {
             this.rehydrated.delete(target.name);
@@ -1578,14 +1598,14 @@ export class Backupkit {
                 diskLowTargets: this.diskLowTargets,
                 previousStats: async () =>
                     newestStats(await this.reportsOf(target), this.deps.now()),
-                previousHistory: async () =>
-                    newestHistoryMark(await this.reportsOf(target)),
+                previousHistory: async (complete) =>
+                    newestHistoryMark(await this.reportsOf(target), complete),
                 sort: (names) => this.sortFor(target, store, names),
                 removeEmpty: (name) => this.removeEmpty(target, store, name),
                 lastSuccessAt: async () =>
                     (await this.historyOf(target)).lastSuccessAt,
                 // Only noted: when it fails, `persistReport` says so for the final one.
-                saved: (saved) => writeTargetReport(this.config.stateDir, saved).catch(() => undefined),
+                saved: (saved) => writeTargetReport(this.config.stateDir, { ...saved, archive: formatEndpoint(target.dst) }).catch(() => undefined),
                 beingRestored: (snapshot) => this.restores.reading(target.name, snapshot),
             };
             try {
@@ -1991,7 +2011,7 @@ export class Backupkit {
         const caveats = new Map<string, string>();
         // The snapshots are what was asked for: another user's run history must
         // not stand between them and a restore.
-        const reports = await this.reportsOf(target).catch((error: unknown) => {
+        const reports = await this.reportsOf(target, true).catch((error: unknown) => {
             this.log.warn("cannot tell which snapshots are incomplete", { target: target.name, error: describeError(error) });
             return [];
         });
@@ -2381,6 +2401,13 @@ export class Backupkit {
         const store = this.storeFor(target, "unattended");
         const errors: string[] = [];
         const targetReports = await this.reportsOf(target);
+        // The snapshots of an archive that was moved here have their reports at the old place.
+        const everyReport = await this.reportsOf(target, true);
+        /** Why this listing may not be pruned; empty when it may be. */
+        const refusals = (complete: string[], contents: ArchiveContents): string[] => {
+            const stuck = this.onlyFuture(target, complete, contents);
+            return stuck !== null ? [stuck] : options.force === true ? [] : this.pruneRefusals(target, complete, contents, targetReports, everyReport);
+        };
 
         // --dry-run is READ-ONLY, so it takes no lock: it writes nothing
         // either way, and a listing that goes stale under it can only make
@@ -2390,13 +2417,10 @@ export class Backupkit {
         if (options.dryRun === true) {
             const complete = await store.listComplete();
             const contents = await this.sortFor(target, store, complete);
-            const refusal = this.onlyFuture(target, complete, contents) ?? (options.force === true ? null : this.pruneRefusal(target, complete, targetReports));
-            if (refusal !== null) {
-                // A refusal must still SHOW the plan: --dry-run is the review
-                // step the refusal message sends the operator to, and a
-                // refusal that also refuses to explain itself is a dead end.
-                errors.push(refusal);
-            }
+            // A refusal must still SHOW the plan: --dry-run is the review
+            // step the refusal message sends the operator to, and a
+            // refusal that also refuses to explain itself is a dead end.
+            errors.push(...refusals(complete, contents));
             const plan = planPruning(complete, contents, target.retention, this.deps.now());
             return { target: target.name, plan, executed: false, errors };
         }
@@ -2419,9 +2443,8 @@ export class Backupkit {
         const plan = await store.withLock(async () => {
             const complete = await store.listComplete();
             const contents = await this.sortFor(target, store, complete);
-            const refusal = this.onlyFuture(target, complete, contents) ?? (options.force === true ? null : this.pruneRefusal(target, complete, targetReports));
-            if (refusal !== null) {
-                errors.push(refusal);
+            errors.push(...refusals(complete, contents));
+            if (errors.length > 0) {
                 return { keep: [], prune: [] };
             }
             const inner = planPruning(complete, contents, target.retention, this.deps.now());
@@ -2458,8 +2481,19 @@ export class Backupkit {
                 const left = splitFutureSnapshots(await store.listComplete(), this.deps.now()).genuine;
                 const newest = left.at(-1);
                 if (newest !== undefined) {
-                    await this.correctHistory(target, (reports) => acceptHistory(this.config.stateDir, reports, { newest, count: left.length }));
+                    await this.correctHistory(target, (reports) => acceptHistory(this.config.stateDir, reports, complete, { newest, count: left.length }));
                 }
+            }
+            // The message about a source that has shrunk sends people here.
+            if (errors.length === 0) {
+                await this.correctHistory(target, async (reports) => {
+                    const files = await acceptShrink(this.config.stateDir, reports);
+                    if (files !== null) {
+                        this.log.info(`the smaller source is accepted: later backups are compared with its ${files} files`, {
+                            target: target.name,
+                        });
+                    }
+                });
             }
             return { ...inner, prune: inner.prune.filter((name) => !kept.has(name)) };
         });
@@ -2467,14 +2501,15 @@ export class Backupkit {
     }
 
     /**
-     * Why `prune` must not touch this listing without `--force`, or null.
+     * Why `prune` must not touch this listing without `--force`; empty when it may.
      *
-     * First the clock: a snapshot this host saved itself and now sees in the
-     * future proves its clock is behind, and every good snapshot newer than
-     * that clock would be deleted as "future-dated, not ours" - 10 of 12, on
-     * the very command the clock-skew error sends people to.
+     * First the clock: when it is behind, every good snapshot newer than it looks
+     * like one with a made-up date - 10 of 12 were deleted, by the very command the
+     * clock-skew error sends people to. Whoever made them: that this host's reports
+     * did not know them only meant that the state directory was new, or that there
+     * is a second host. Empty ones may go, there is nothing in them.
      *
-     * Then a history that GREW underneath us - the past-dated-insertion guard
+     * And a history that GREW underneath us - the past-dated-insertion guard
      * on the operator's path.
      *
      * The run pipeline skips retention when names appear below the previous
@@ -2491,42 +2526,48 @@ export class Backupkit {
      * never WHICH - naming suspects is best-effort context for a human, never
      * grounds for the machine to delete.
      *
+     * Both are said at once: `--force` overrules both, and whoever has checked only
+     * the clock would accept planted snapshots with it.
+     *
      * A method rather than two inline copies because `prune` asks it on two
      * paths - the lock-free preview and the destructive pass inside the lock -
      * and those must ask the same question of whichever listing they will act
      * on. `complete` is the listing the CALLER will plan over; passing a
      * different one is the bug this shape exists to prevent.
      */
-    private pruneRefusal(
+    private pruneRefusals(
         target: ResolvedTarget,
         complete: readonly string[],
+        contents: ArchiveContents,
         reports: readonly TargetRunReport[],
-    ): string | null {
+        everyReport: readonly TargetRunReport[],
+    ): string[] {
         const now = this.deps.now();
-        const ours = splitFutureSnapshots(complete, now)
-            .future.filter((name) => reports.some((report) => report.snapshot === name))
-            .at(-1);
-        if (ours !== undefined) {
-            this.log.error("not pruning - this host's clock is behind its own snapshots", { target: target.name, newest: ours });
-            return (
-                `this host's clock reads ${formatUtc(now)}, but it made snapshot ${ours} itself. If the clock is behind, ` +
-                "pruning now would delete good backups as future-dated: fix the clock and try again. If it is right, it " +
-                `was ahead back then: run \`backupkit prune ${target.name} --force\` to delete every snapshot dated after it.`
+        const refusals: string[] = [];
+        const ahead = splitFutureSnapshots(contents.hasFiles ? contents.good : [], now).future;
+        if (ahead.length > 0) {
+            const newest = ahead.at(-1) as string;
+            this.log.error("not pruning - this host's clock is behind good snapshots", { target: target.name, newest, count: ahead.length });
+            refusals.push(
+                `this host's clock reads ${formatUtc(now)}, but snapshot ${newest} ` +
+                    `${ahead.length === 1 ? "is dated after that and has" : `and ${ahead.length - 1} more are dated after that and have`} files. ` +
+                    "Check the clock first: if it is behind, pruning now would delete good backups, so fix it and try again. Only if it is " +
+                    `right, delete every snapshot dated after it with \`backupkit prune ${target.name} --force\`.`,
             );
         }
-        const mark = newestHistoryMark(reports);
+        const mark = newestHistoryMark(reports, complete);
         const insertion = detectHistoryInsertion(complete, mark);
         if (insertion === null || mark === null) {
-            return null;
+            return refusals;
         }
-        const suspects = unattestedBelow(complete, reports, mark);
+        const suspects = unattestedBelow(complete, everyReport, mark);
         this.log.error("not pruning - snapshots appeared below the previous run's newest", {
             target: target.name,
             previousNewest: sanitize(insertion.previousNewest),
             previousCount: insertion.previousCount,
             count: insertion.count,
         });
-        return (
+        refusals.push(
             `${insertion.count - insertion.previousCount} snapshot(s) appeared at or below ` +
             `${sanitize(insertion.previousNewest)} since the last run recorded ${insertion.previousCount} ` +
             `there - this client only ever creates snapshots dated now, so something else wrote into the ` +
@@ -2537,8 +2578,9 @@ export class Backupkit {
                 : ` Not created by any recorded run (best effort - reports rotate): ` +
                   `${suspects.slice(0, 10).map(sanitize).join(", ")}.`) +
             ` Review with \`backupkit prune ${target.name} --dry-run\`, remove anything that is not yours, then prune ` +
-            `anyway with \`backupkit prune ${target.name} --force\`.`
+            `anyway with \`backupkit prune ${target.name} --force\`.`,
         );
+        return refusals;
     }
 
     /**

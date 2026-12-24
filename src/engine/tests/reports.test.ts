@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
     acceptHistory,
+    acceptShrink,
     baselineToCarry,
     deriveBackoff,
     disownEmpty,
@@ -61,6 +62,45 @@ describe("newestHistoryMark", () => {
     it("what `prune --force` accepted counts from then on", () => {
         const accepted = { newest: "2026-08-09T000000Z", count: 4 };
         expect(newestHistoryMark([{ ...tripped, historyAccepted: accepted }])).toEqual(accepted);
+    });
+
+    // Fifty failures in a row pushed out every report with a count. The next good
+    // run then deleted 6 of 10 real snapshots, and kept 5 planted ones.
+    it.each([
+        ["what a good run counted", makeReport({ completeCount: 7 }), { newest: "2026-08-10T120000Z", count: 7 }],
+        ["what a run went by that found foreign snapshots", tripped, mark],
+    ])("runs that save nothing hand on %s, so rotation cannot lose it", (_what, first, expected) => {
+        let kept = [first];
+        for (let run = 0; run < 60; run += 1) {
+            const failed = makeReport({ status: "failed", snapshot: null, historyMark: newestHistoryMark(kept) ?? undefined });
+            kept = [failed, ...kept].slice(0, REPORTS_KEPT);
+        }
+        expect(kept.some((report) => report.status !== "failed")).toBe(false);
+        expect(newestHistoryMark(kept)).toEqual(expected);
+    });
+
+    // A year of weekly swaps called the other disk's snapshots planted on 154 of 365 days.
+    describe("with the snapshots of the archive", () => {
+        const [OTHER, OURS, BEFORE] = ["2026-08-09T000000Z", "2026-08-02T000000Z", "2026-08-01T000000Z"];
+        const other = makeReport({ snapshot: OTHER, completeCount: 1 });
+        const ours = makeReport({ snapshot: OURS, completeCount: 2 });
+
+        it("is the newest one that was counted in it", () => {
+            expect(newestHistoryMark([other, ours, makeReport({ snapshot: BEFORE, completeCount: 1 })], [BEFORE, OURS])).toEqual({ newest: OURS, count: 2 });
+            const carried = makeReport({ status: "failed", snapshot: null, historyMark: { newest: OURS, count: 9 } });
+            expect(newestHistoryMark([other, carried, ours], [BEFORE, OURS])).toEqual({ newest: OURS, count: 9 });
+        });
+
+        it("is the newest of all when none was, which can only be a false alarm", () => {
+            expect(newestHistoryMark([other, ours], [BEFORE])).toEqual({ newest: OTHER, count: 1 });
+        });
+
+        it("a run that found foreign ones counts by its own snapshot too, once the one it went by is gone", () => {
+            const found = { ...ours, historyInsertion: { previousNewest: BEFORE, previousCount: 1, count: 5 } };
+            expect(newestHistoryMark([other, found], [OURS])).toEqual({ newest: BEFORE, count: 1 });
+            // Not when that was accepted: then it is the accepted one that counts.
+            expect(newestHistoryMark([other, { ...found, historyAccepted: { newest: BEFORE, count: 5 } }], [OURS])).toEqual({ newest: OTHER, count: 1 });
+        });
     });
 });
 
@@ -131,15 +171,61 @@ describe("report persistence", () => {
     it("acceptHistory marks the run that the guard goes by, and writes nothing when there is none", async () => {
         const mark = { newest: "2026-08-10T120000Z", count: 2 };
         const clean = makeReport({ completeCount: 5 });
-        await acceptHistory(stateDir, [], mark);
-        await acceptHistory(stateDir, [makeReport({ status: "failed", completeCount: null })], mark);
+        await acceptHistory(stateDir, [], [], mark);
+        await acceptHistory(stateDir, [makeReport({ status: "failed", completeCount: null })], [], mark);
         expect(await readTargetReports(stateDir, "web", log)).toEqual([]);
         // Only this `prune` noticed the extra ones: no run has yet.
-        await acceptHistory(stateDir, [clean], mark);
+        await acceptHistory(stateDir, [clean], [], mark);
         expect(await readTargetReports(stateDir, "web", log)).toEqual([{ ...clean, historyAccepted: mark }]);
         const tripped = { ...clean, historyInsertion: { previousNewest: "2026-08-01T000000Z", previousCount: 1, count: 4 } };
-        await acceptHistory(stateDir, [makeReport({ status: "failed" }), tripped], mark);
+        await acceptHistory(stateDir, [makeReport({ status: "failed" }), tripped], [], mark);
         expect(await readTargetReports(stateDir, "web", log)).toEqual([{ ...tripped, historyAccepted: mark }]);
+        // The one that counts for the archive at hand, which a failed run can be as well.
+        const carrier = onDay("12", { status: "failed", snapshot: null, historyMark: { newest: "2026-08-01T000000Z", count: 1 } });
+        await acceptHistory(stateDir, [onDay("13", { completeCount: 3 }), carrier], ["2026-08-01T000000Z"], mark);
+        expect((await readTargetReports(stateDir, "web", log))[0]).toEqual({ ...carrier, historyAccepted: mark });
+    });
+
+    // Two configs of one user, both with a target `web`. The second was never
+    // backed up, because the first had been, and said that all was well.
+    describe("of another archive", () => {
+        const [here, there] = [onDay("08", { archive: "/disk/a" }), onDay("08", { archive: "srv:/b" })];
+
+        it("are not read, and those of 2.5.0 count for every one", async () => {
+            const old = onDay("07");
+            for (const report of [old, here, there]) {
+                await writeTargetReport(stateDir, report);
+            }
+            const now = new Date("2026-08-10T00:00:00Z");
+            expect(await readTargetReports(stateDir, "web", log, now, "/disk/a")).toEqual([here, old]);
+            expect(await readTargetReports(stateDir, "web", log, now, "srv:/b")).toEqual([there, old]);
+            expect(await readTargetReports(stateDir, "web", log, now, "/disk/c")).toEqual([old]);
+            // Both runs began in the same second, as cron starts them.
+            expect(await readTargetReports(stateDir, "web", log, now)).toHaveLength(3);
+        });
+
+        it("do not say either whether a snapshot of this one is empty", async () => {
+            const empty = onDay("08", { archive: "/disk/a", status: "warning", stats: { filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, deltaBytes: 0 } });
+            for (const report of [empty, there]) {
+                await writeTargetReport(stateDir, report);
+            }
+            expect((await readTargetReports(stateDir, "web", log, undefined, "/disk/a"))[0].status).toBe("warning");
+        });
+
+        it("do not push out those of this one, while those of 2.5.0 rotate with them", async () => {
+            const at = (index: number, over: Partial<TargetRunReport>): TargetRunReport => {
+                const start = new Date(Date.UTC(2026, 7, 10, index));
+                return makeReport({ runId: runIdFor(start, "web"), startedAt: start.toISOString(), finishedAt: start.toISOString(), ...over });
+            };
+            await writeTargetReport(stateDir, there);
+            await writeTargetReport(stateDir, at(0, {}));
+            for (let index = 1; index <= REPORTS_KEPT; index += 1) {
+                await writeTargetReport(stateDir, at(index, { archive: "/disk/a" }));
+            }
+            const names = await readdir(reportDir(stateDir, "web"));
+            expect(names).toHaveLength(REPORTS_KEPT + 1);
+            expect(await readTargetReports(stateDir, "web", log, undefined, "srv:/b")).toEqual([there]);
+        });
     });
 
     /** The report of a run on 2026-08-`day`. */
@@ -197,10 +283,22 @@ describe("report persistence", () => {
         expect(await readTargetReports(stateDir, "web", log)).toEqual([reports[1]]);
     });
 
+    // The failed runs after it still said "last backup: the 8th".
+    it("forgetReport takes the date of that snapshot out of the other reports", async () => {
+        const failed = (day: string, last: string): TargetRunReport => onDay(day, { status: "failed", snapshot: null, lastSuccessAt: `2026-08-${last}T00:00:00.321Z` });
+        const reports = [failed("05", "04"), failed("06", "08"), onDay("08", { archive: "/disk/a" })];
+        for (const report of reports) {
+            await writeTargetReport(stateDir, report);
+        }
+        await forgetReport(stateDir, reports, "2026-08-08T000000Z");
+        expect(await readTargetReports(stateDir, "web", log)).toEqual([{ ...reports[1], lastSuccessAt: undefined }, reports[0]]);
+    });
+
     // `prune` threw on them, and every run failed.
     it.each([
         { historyInsertion: {} }, { historyInsertion: true }, { historyAccepted: {} }, { historyAccepted: "x" },
         { historyAccepted: { newest: "2026-08-08T000000Z", count: "2" } }, { historyInsertion: { previousNewest: 5, previousCount: 2 } },
+        { historyMark: { newest: "2026-08-08T000000Z" } },
     ])("a report with a damaged history mark (%j) is set aside", async (damage) => {
         await writeTargetReport(stateDir, onDay("08"));
         await writeTargetReport(stateDir, { ...onDay("09"), ...damage } as unknown as TargetRunReport);
@@ -754,6 +852,55 @@ describe("newestStats - the content-collapse baseline", () => {
         const failed = Array.from({ length: 50 }, () => makeReport({ status: "failed", stats: null }));
         expect(baselineToCarry([...failed.slice(1), ahead], now)).toBe(120_433);
         expect(baselineToCarry([...failed, ahead], now)).toBeUndefined();
+    });
+
+    // `backupkit prune`, which the message about it asks for, changed nothing: the
+    // same error came back on 50 runs, 350 days on a weekly schedule.
+    describe("a shrink that a person has accepted", () => {
+        let stateDir = "";
+
+        beforeEach(async () => {
+            stateDir = await mkdtemp(join(tmpdir(), "backupkit-reports-"));
+        });
+
+        afterEach(async () => {
+            await rm(stateDir, { recursive: true, force: true });
+        });
+
+        /** Accept what `reports` have, and read what was written for it. */
+        async function accept(reports: TargetRunReport[]): Promise<[number | null, TargetRunReport[]]> {
+            const files = await acceptShrink(stateDir, reports);
+            return [files, await readTargetReports(stateDir, "web", captureLogger().log)];
+        }
+        const small = withFiles(21, { contentCollapse: { previousFiles: 101, files: 21 } });
+
+        it("is the baseline from then on, and is handed on", async () => {
+            const [files, [accepted]] = await accept([makeReport({ status: "failed", stats: null }), small, withFiles(101)]);
+            expect([files, accepted]).toEqual([21, { ...small, collapseAccepted: true }]);
+            expect(newestStats([accepted, withFiles(101)])?.totalFiles).toBe(21);
+            expect(baselineToCarry([accepted, withFiles(101)])).toBe(21);
+            expect(await acceptShrink(join(stateDir, "nowhere"), [accepted, small])).toBeNull();
+        });
+
+        it.each<[string, TargetRunReport[]]>([
+            ["no backup", [makeReport({ status: "failed", contentCollapse: { previousFiles: 101, files: 21 } })]],
+            ["a last backup without one", [withFiles(101), small]],
+            ["a source whose files nobody could count", [withFiles(0, { contentCollapse: { previousFiles: 101, files: null } }), withFiles(101)]],
+        ])("there is none with %s", async (_what, reports) => {
+            expect(await accept(reports)).toEqual([null, []]);
+        });
+    });
+
+    // Version 2.5.0 kept the names of 100 files that it could not copy, and no
+    // count. Of 1000 files with 600 unreadable it said 900, so the first run after
+    // the upgrade was a collapse, and retention was off for 50 runs.
+    it("of 2.5.0, one with a hundred skipped files is no baseline: there can have been any number", () => {
+        const names = (count: number): string[] => Array.from({ length: count }, (_, index) => `/${index}`);
+        const older = withFiles(400);
+        expect(newestStats([withFiles(1000, { skippedFiles: names(100) }), older])?.totalFiles).toBe(400);
+        expect(newestStats([withFiles(1000, { skippedFiles: names(99) }), older])?.totalFiles).toBe(901);
+        expect(newestStats([withFiles(1000, { skippedFiles: names(100), skippedCount: 600 }), older])?.totalFiles).toBe(400);
+        expect(newestStats([withFiles(1000, { skippedFiles: names(100), archive: "/disk/a" }), older])?.totalFiles).toBe(900);
     });
 
     it("ignores reports that completed no transfer, and takes the newest trusted one", () => {

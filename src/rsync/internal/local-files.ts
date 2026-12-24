@@ -153,8 +153,7 @@ export async function deleteRewritten(dir: string, paths: Iterable<string>, swee
                 const doom = REWRITTEN.test(entry.name) && (sweep === "all" || (entry.isFile() && (await half(path))));
                 const now = doom ? await renamed(path) : path;
                 if (entry.isDirectory()) {
-                    // What is in a folder that goes has to go with it.
-                    (doom ? todo : folders).push(now);
+                    folders.push(now);
                 }
             }
         }

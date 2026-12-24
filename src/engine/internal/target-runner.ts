@@ -20,7 +20,7 @@ import { join, posix } from "node:path";
 
 import type { ResolvedTarget } from "../../config/types.js";
 import type { ExecOptions, ExecResult } from "../../exec/exec.js";
-import { describeError, isBackupkitError, isTransientFailure, SnapshotStoreError, TransferError } from "../../shared/errors.js";
+import { describeError, isBackupkitError, isTransientFailure, SnapshotStoreError, SshError, TransferError } from "../../shared/errors.js";
 import type { Logger } from "../../shared/logger.js";
 import { sleep } from "../../shared/retry.js";
 import { sanitize } from "../../shared/sanitize.js";
@@ -80,11 +80,12 @@ export interface TargetRunnerDeps {
      */
     previousStats: () => Promise<RunStats | null>;
     /**
-     * How much history existed at this target's newest recorded run, or null
-     * when there is no such run - the baseline for the past-dated-insertion
-     * check. Called at most once per run, after the transfer.
+     * How much history there was in the archive with the snapshots `complete` at
+     * the newest recorded run, or null when there is no such run - the baseline
+     * for the past-dated-insertion check. Called at most once per run, after the
+     * transfer.
      */
-    previousHistory: () => Promise<HistoryMark | null>;
+    previousHistory: (complete: string[]) => Promise<HistoryMark | null>;
     /**
      * When this target last completed a backup, or null when none is on record -
      * what tells a brand-new archive from one whose disk is not mounted.
@@ -819,7 +820,7 @@ export async function runTarget(
         contentCollapse,
         historyInsertion,
         completeCount,
-        ...(lookedUpTo === undefined ? {} : { lookedUpTo, lookedIn: formatEndpoint(target.dst) }),
+        ...(lookedUpTo === undefined ? {} : { lookedUpTo }),
         // The archive knows it, also when no report does.
         ...(status !== "success" && status !== "warning" && lastBackup !== null ? { lastSuccessAt: lastBackup.toISOString() } : {}),
     });
@@ -882,7 +883,7 @@ export async function runTarget(
             // otherwise write a snapshot that sorts before existing history) or
             // something a jailed writer planted, and the two are
             // indistinguishable from here. The escape hatch for the planted case
-            // is `backupkit prune`, which CAN now delete a future-dated name (see
+            // is `backupkit prune --force`, which CAN delete a future-dated name (see
             // `newestUndeletable`); auto-ignoring it would mean auto-deleting real
             // snapshots on any machine whose clock jumps backwards.
             if (newest !== null && snapName <= newest) {
@@ -894,8 +895,11 @@ export async function runTarget(
                 const { future } = splitFutureSnapshots(complete, start);
                 // The remedy is part of the reason: it is all that `run` and `status` show.
                 const problem =
-                    `this host's clock (${formatUtc(start)}) is behind the newest snapshot in the archive, ${newest}, so nothing was saved - check the clock` +
-                    (future.length === 0 ? "" : `; if it is right, \`backupkit prune ${target.name}\` clears the snapshots dated in the future, or says how`);
+                    `this host's clock (${formatUtc(start)}) is behind the newest snapshot in the archive, ${newest}, so nothing was saved - check the clock first` +
+                    (future.length === 0
+                        ? ""
+                        : `; only if it is right, delete the snapshots dated in the future with \`backupkit prune ${target.name} --force\` ` +
+                          `(\`backupkit prune ${target.name} --dry-run\` shows them)`);
                 deps.log.error(problem, { newName: snapName, newest, futureDated: future.slice(0, 10).map(sanitize).join(", ") });
                 return report("failed", "clock-skew", problem);
             }
@@ -1153,11 +1157,11 @@ export async function runTarget(
             // log loudly - because the safe direction is identical: an
             // unnecessary skip costs disk, a missed one costs the archive. An
             // operator restoring an old snapshot into the archive by hand trips
-            // this too, and `backupkit prune` is their override.
+            // this too, and `backupkit prune --force` is their override.
             let completeNow: string[] | null = null;
             try {
                 const listed = await deps.store.listComplete();
-                historyInsertion = detectHistoryInsertion(listed, await deps.previousHistory());
+                historyInsertion = detectHistoryInsertion(listed, await deps.previousHistory(listed));
                 completeCount = listed.filter((name) => name <= snapName).length;
                 completeNow = listed;
             } catch (error) {
@@ -1231,6 +1235,7 @@ export async function runTarget(
                         });
                     }
                     const pruned: string[] = [];
+                    const stuck: string[] = [];
                     if (prune.length > 0) {
                         await deps.saved(outcome());
                     }
@@ -1241,7 +1246,18 @@ export async function runTarget(
                                 deps.log.info(`not pruning ${sanitize(name)} yet - ${restore}`);
                                 continue;
                             }
-                            await deletePlanned(name, now, { remove: (old) => deps.store.remove(old), removeEmpty: deps.removeEmpty });
+                            try {
+                                await deletePlanned(name, now, { remove: (old) => deps.store.remove(old), removeEmpty: deps.removeEmpty });
+                            } catch (error) {
+                                // The oldest goes first, so one folder that cannot be deleted
+                                // kept every later one as well, until the disk was full.
+                                // Without the server there is no next one.
+                                if (error instanceof SshError || options.signal?.aborted === true) {
+                                    throw error;
+                                }
+                                stuck.push(`${sanitize(name)}: ${describeError(error)}`);
+                                continue;
+                            }
                             pruned.push(name);
                             // A name that appears later must not go unnoticed in the place of this one.
                             completeCount = (completeCount ?? 0) - (name <= snapName ? 1 : 0);
@@ -1252,6 +1268,9 @@ export async function runTarget(
                                 snapshots: pruned.map(sanitize).join(", "),
                             });
                         }
+                    }
+                    if (stuck.length > 0) {
+                        throw new Error(`${stuck[0]}${stuck.length === 1 ? "" : `, and ${stuck.length - 1} more`}`);
                     }
                 } catch (error) {
                     problems.push(`retention failed: ${describeError(error)}`);

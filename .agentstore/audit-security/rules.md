@@ -274,16 +274,23 @@ even when nothing visibly fails.
     newest complete snapshot" makes a future-dated snapshot both permanently fatal to every run
     and impossible for `prune` to clear. Comparisons against a marker or name age use
     `Math.abs`, and `prune` can always clear a future-dated name - EXCEPT when it is the only
-    snapshot, since it might be the sole copy. Do NOT solve this by excluding future names from
+    snapshot, since it might be the sole copy, and with files in it only with `--force`: to a clock
+    that is behind, every good snapshot newer than it looks planted. Only those in this host's own
+    reports were a reason to refuse, so with a new state directory, or a second host, the command that
+    the clock-skew error advises deleted the 5 newest of 10. A text that sends somebody there says
+    "check the clock first". `--force` overrules every refusal, so `prune` prints them all at once. Do NOT solve this by excluding future names from
     the newest computation: a backwards clock makes real snapshots look future-dated, and that
     would auto-prune real data. And before a lock past its TTL is taken over, they say that OUR
     clock is wrong, to which every live lock looks out of date (`clockIsBehind`). That is asked only
     where age is the ONLY evidence: a lock of our own is retaken whatever the archive says about the
     clock, or one snapshot from the future blocks a target on a lock that nobody holds.
+    ✗ `future.filter((name) => reports.some((report) => report.snapshot === name))`   // the reason to refuse
+    ✓ `splitFutureSnapshots(contents.hasFiles ? contents.good : [], now).future`
     *graduated: `src/snapshots/tests/remote-store.test.ts` (future
     marker is stale), `src/engine/tests/backupkit.test.ts` ("a future-dated snapshot fails the
-    run, is pruned by prune, and the target then runs again", "...that is the ONLY snapshot is
-    never pruned away").*
+    run, is pruned by prune --force, and the target then runs again", "prune refuses on a clock that is
+    behind %s", "prune names the clock and the planted snapshots at once", "...that is the ONLY snapshot
+    is never pruned away").*
 27. A run whose content COLLAPSES against the previous snapshot promotes but prunes nothing - and a
     completely EMPTY source, once there is history, does not promote at all (`emptySource`, no
     `--force` override: it is what an unmounted disk looks like, and an empty snapshot becomes both
@@ -295,7 +302,7 @@ even when nothing visibly fails.
     counts, so it has no content signal of its own; the tripwire supplies one. It fails SAFE in
     one direction only: skipping a prune costs disk, never data, so a false trip is cheap and a
     missed trip is permanent. `backupkit prune` is the operator's override once a human has
-    confirmed the shrink is real. What counts is what is IN a snapshot (`savedFiles`), on both sides
+    confirmed the shrink is real, and one that succeeds is that confirmation (invariant 40). What counts is what is IN a snapshot (`savedFiles`), on both sides
     of the comparison: a source of files that nobody may read any more lists as many as ever, and
     folders alone made a "backup" of it. *graduated: `src/engine/tests/target-runner.test.ts` (collapse
     -> no removes + an error log; a shrink inside the threshold still prunes; "counts what is in the
@@ -496,13 +503,17 @@ the sink, not the file.
     the trusted count itself (`baselineFiles`, invariant 48). The cost is
     bounded rather than permanent: reports rotate at `REPORTS_KEPT`, so once every pre-collapse
     report has aged out the wire stops tripping and scheduled retention resumes; `backupkit prune`
-    stays the operator's immediate override. Note also the asymmetry inside the comparison - NO
+    stays the operator's immediate override, and `acceptShrink` makes the smaller count the baseline.
+    It did not, so everybody who did what the message says got the same error for 50 more runs, 350
+    days on a weekly schedule. Only a `prune` that was not refused and deleted all it planned accepts
+    anything: ✗ `await acceptShrink(dir, reports)` / ✓ `if (errors.length === 0) { ... }`. Note also the asymmetry inside the comparison - NO
     BASELINE (a first run) means "nothing to compare", but NO CURRENT STATS with a baseline on
     record means the wire cannot do its job, and the destructive path used to score that as "no
     collapse" while its read-only sibling `dryRunStats` THREW on the same unparsable output. A
     hostile source picks whether its rsync emits a parsable stats block, so it picked the branch.
     *graduated: `src/engine/tests/reports.test.ts` ("newestStats - the content-collapse baseline",
-    5 rows incl. the rotation bound), `src/engine/tests/target-runner.test.ts` ("trips when this
+    5 rows incl. the rotation bound, and "a shrink that a person has accepted"),
+    `src/engine/tests/run-history.test.ts` ("after a source has shrunk"), `src/engine/tests/target-runner.test.ts` ("trips when this
     run's file count cannot be measured at all, rather than pruning blind").*
 41. A planted snapshot name is not always a FUTURE-dated one. `splitFutureSnapshots` (invariant 26)
     only separates names dated ahead of now - and the party planting names chooses the timestamp, so
@@ -517,7 +528,15 @@ the sink, not the file.
     the safe direction is identical. A run that TRIPPED hands on the mark it compared against, never
     its own count: that count includes the plants, and recording it as the baseline disarmed the
     guard after one run - the next one deleted 10 of 10 real snapshots. Only `prune --force`
-    (`historyAccepted`) moves the mark. The listing counted and the listing retention plans over must be
+    (`historyAccepted`) moves the mark. A run that never got to counting hands it on as well
+    (`historyMark`): fifty failures in a row pushed out every report with a count, and the next good run
+    deleted 6 of 10 real snapshots and kept 5 planted ones, with status `success`. And the mark is that
+    of the archive at hand: with two disks that take turns, the other one's called every swap planted,
+    on 154 of 365 days, and an alarm that is always false is one that nobody reads. When no mark is of
+    this archive, the newest one counts - a false alarm costs disk, a missed one the archive.
+    ✗ `reports.find((report) => typeof report.completeCount === "number")`
+    ✓ `newestHistoryMark(reports, complete)`, and `report.historyMark = newestHistoryMark(earlier)` on what counted nothing
+    The listing counted and the listing retention plans over must be
     the SAME listing - re-listing between them reopens the window for the very party the check exists
     to catch. `prune` runs the SAME check through the same owner (`detectHistoryInsertion`) - the run
     path and the prune path drifting apart is this codebase's most repeated bug shape, so the
@@ -545,7 +564,9 @@ the sink, not the file.
     `src/engine/tests/backupkit.test.ts` ("prune: the past-dated insertion guard", 6 rows incl.
     --force and --dry-run) - expect: at least one reject row and three accept rows in each, so
     neither guard can be satisfied by tripping on everything. And across runs: "stays up run after
-    run, for `run` and `prune` alike, until --force accepts what is there".*
+    run, for `run` and `prune` alike, until --force accepts what is there", and in
+    `src/engine/tests/run-history.test.ts` "snapshots that appear %s an outage of fifty runs are found
+    when it is over" and "two disks that take turns at one destination".*
 42. The reachability probe (`src/ssh/reach.ts`) opens the ONLY TCP socket in this codebase that is
     not an ssh/rsync child, and it may dial exactly one destination: the host and port of the
     remote it was handed - `remote.host`/`remote.port` for an explicit remote, or the `ssh -G`
@@ -952,6 +973,9 @@ the sink, not the file.
     change the meaning of one; and repair an old record where it is READ, not in every reader. It works
     the other way round as well: a 2.5.0 record has only the local `pidStartTime`, so one that is whole
     quarter hours off is the same process seen from another time zone (`isPidRecycled`).
+    And what an old record leaves out is not known, never zero: 2.5.0 kept the names of 100 files it
+    could not copy, and not how many there were, so the first run after an upgrade looked like a
+    collapse, and retention was off for 50 runs. It is not a baseline then (`newestStats`).
     ✗ `pidStartTime: <the same moment, written differently>`
     ✓ `{ pidStartTime, pidStartTimeUtc }`, and `foundNoSource(report)` inside `readTargetReports`
     ```hunt
@@ -960,7 +984,8 @@ the sink, not the file.
     witness: src/snapshots/internal/lock.ts
     ```
     *graduated: `src/snapshots/tests/lock.test.ts` ("keeps the form that 2.5.0 compares"),
-    `src/engine/tests/reports.test.ts` ("a %s that backed up nothing at all is read as a failure").*
+    `src/engine/tests/reports.test.ts` ("a %s that backed up nothing at all is read as a failure",
+    "of 2.5.0, one with a hundred skipped files is no baseline").*
 
 67. Every rsync with `-H` gets `--no-inc-recursive`, dry runs too, and after a pass that gave up on a
     file comes one WITHOUT `-H`. rsync lets the second name of a hard-linked file wait for the first.
@@ -1059,7 +1084,9 @@ the sink, not the file.
     be written used to turn a saved backup into a failed run (and a mirror was sent again every 30 s);
     a missing rsync or a held lock threw out of `runPass`, so the later targets never ran, or the
     rows of the ones that had FAILED were thrown away. `persistReport` does not throw, and `runPass`
-    turns every throw into that target's own row.
+    turns every throw into that target's own row. The same for one snapshot: the oldest is deleted
+    first, so a single locked folder kept every later one, 25 with `keepLast: 3`. The loop goes on, and
+    names what is left. Only a server that is gone, or a stop, ends it.
     ✗ `await writeTargetReport(dir, report); return report;`   // ENOSPC = "backup failed"
     ✓ `try { await writeTargetReport(dir, report); } catch (error) { warnOncePerEpisode(error); }`
     ```hunt
@@ -1068,7 +1095,8 @@ the sink, not the file.
     witness: src/engine/backupkit.ts
     ```
     *graduated: `src/engine/tests/run-history.test.ts` ("a one-shot pass", "a state directory that
-    cannot be written") and `src/cli/tests/commands.test.ts` ("exits 3 when another run holds a
+    cannot be written"), `src/engine/tests/target-runner.test.ts` ("a snapshot that cannot be deleted")
+    and `src/cli/tests/commands.test.ts` ("exits 3 when another run holds a
     target, with every other row still printed").*
 74. The reachability probe dials what SSH will dial, or nothing (invariant 43's other half). It took an
     explicit remote's `host:port` from the config, but ssh reads `~/.ssh/config` for those too: a
@@ -1103,6 +1131,14 @@ the sink, not the file.
     process that prints it. The `backupkit run` it advises is another process: after it had
     succeeded the daemon went on saying NOT BACKED UP, with the date of the day before, every 6 hours.
     Every such line of the `Scheduler` class goes through `stillBehind`.
+    It holds for a backup that is NO LONGER there too. The clock was a day ahead for one run, and
+    `prune --force` deleted that snapshot: the daemon kept the later date, so on that day there was no
+    backup and no line. The reports win over the memory (`rehydrate`), unless they could not be written
+    (`unsaved`). What only the archive told us stays (`seenAt`), but nothing dated in the future does,
+    and the archive is asked again when that day comes. On this disk, a last success whose snapshot is
+    gone is not one (`historyOf`).
+    ✗ `lastSuccessAt: latestBackup(this.lastSuccessFor(target), derived.lastSuccessAt, now)`
+    ✓ `lastSuccessAt: latestBackup(unsaved ? current.lastSuccessAt : seenAt, derived.lastSuccessAt, now)`
     ✗ `log.error(`NOT BACKED UP - ${describeLastSuccess(backoff.lastSuccessFor(name), now)}`)`
     ✓ `if (!(await this.stillBehind(target))) { return; }`
     ```hunt
@@ -1110,8 +1146,10 @@ the sink, not the file.
     expect: >= 6
     witness: src/engine/internal/scheduler.ts
     ```
-    *graduated: `src/engine/tests/scheduler.test.ts` ("a backup made by hand meanwhile is looked up")
-    and `src/engine/tests/run-history.test.ts` ("made by hand next to a running scheduler").*
+    *graduated: `src/engine/tests/scheduler.test.ts` ("a backup made by hand meanwhile is looked up",
+    "a last backup dated in the future that is deleted %s", "reading the history again takes back a last
+    success") and `src/engine/tests/run-history.test.ts` ("made by hand next to a running scheduler",
+    "a last backup whose snapshot is gone").*
 77. Time passes between two commands, and a command without an answer is not over. A laptop can sleep
     for a day between winning a lock and marking it, and the server can run a command 100 s after its
     sender was killed. Both ended with two backupkits in one archive. So whoever marks a lock looks
@@ -1259,7 +1297,10 @@ the sink, not the file.
     that it has none, or that nothing is known, is a question for the archive. Once an empty one is
     deleted nobody can ask any more, and its run was the last successful backup again. So the engine
     deletes them through `Backupkit.removeEmpty` only, which corrects the history (`recordEmpty`). And
-    what a report says about an archive (`lookedUpTo`) holds for that archive only (`lookedIn`).
+    what a report says about an archive (`lookedUpTo`) holds for that archive only (invariant 98).
+    A `.DS_Store` is nothing: Finder writes one into every folder it shows, and the source without
+    files whose snapshot had one was refused every day. No other name is, and on a server the WHOLE
+    listing is compared, because a file can be called "a line break".
     ✗ `const newest = (await store.listComplete()).at(-1);`   / ✗ `if (reports.some(foundNoSource)) await store.remove(name)`
     ✓ `await newestBackup(await store.listComplete(), reports, store, kinds)`
     ✓ `contents.empty.includes(name) && (await store.removeEmpty(name))`   // false, and nothing deleted, with files in it
@@ -1507,3 +1548,20 @@ the sink, not the file.
     `src/rsync/tests/local-files.test.ts` ("never writes a name with a NUL"),
     `src/rsync/tests/names.test.ts` ("nothing outside the folder, whatever path is given") and
     `src/rsync/tests/run-transfer.test.ts` ("a file name that is no path ends the run").*
+100. A run report is about one archive, and says nothing about another. Reports were kept by target name
+    only, and the default `stateDir` is the same for every config of a user: with a target `web` in two
+    configs, the second was never backed up. It said "already backed up in this window", exit 0, and
+    `status` showed the snapshot of the first. Where both did run, each tripped the other's guards, or
+    disarmed them with its file count. So `persistReport` and `saved` write the archive on every report,
+    whoever reads them for a decision names the archive (`reportsOf`), and only what is asked about ONE
+    snapshot by name (its caveat) may come from elsewhere. The file name has it too: cron starts two
+    configs in the same second, and one report replaced the other.
+    ✗ `newestStats(await readTargetReports(stateDir, target.name, log, now), now)`
+    ✓ `newestStats(await this.reportsOf(target), now)`
+    ```hunt
+    rg -n "readTargetReports\(|reportsOf\(|writeTargetReport\(|\barchive: formatEndpoint|\.archive\b" src/engine --glob '!**/tests/**'
+    expect: >= 28
+    witness: src/engine/backupkit.ts
+    ```
+    *graduated: `src/engine/tests/run-history.test.ts` ("a report about another archive") and
+    `src/engine/tests/reports.test.ts` ("of another archive").*

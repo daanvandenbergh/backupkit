@@ -260,11 +260,11 @@ const PAGES: Record<string, HelpPage> = {
         usage: "backupkit prune [options] [TARGET...]",
         summary: "Apply the retention policy now",
         description:
-            "Apply each snapshot target's retention policy immediately, instead of waiting for the next run to do it. Mirror targets keep no history and are skipped.",
+            "Apply each snapshot target's retention policy immediately, instead of waiting for the next run to do it. When a source has shrunk to under half, this also accepts the smaller count, so that later runs prune again. Mirror targets keep no history and are skipped.",
         args: [targetsArg("Targets to prune (default: all of them)")],
         options: [
             { term: "--dry-run", text: "Print the plan (what is kept, and why) and delete nothing" },
-            { term: "--force", text: "Prune even when snapshots appeared that no run created" },
+            { term: "--force", text: "Prune even when snapshots appeared that no run created, or are dated in the future (check the clock first)" },
             CONFIG_OPTION,
         ],
     },

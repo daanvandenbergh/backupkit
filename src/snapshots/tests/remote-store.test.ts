@@ -450,6 +450,26 @@ describe("RemoteSnapshotStore", () => {
             expect(calls.some((argv) => argv[0] === "mv" || argv[0] === "rm")).toBe(false);
         });
 
+        it.each([
+            [true, "", true],
+            [false, "", true],
+            [true, `${ROOT}/${NEW}/.DS_Store\0`, true],
+            [false, ".DS_Store\n", true],
+            [true, `${ROOT}/${NEW}/.DS_Store\0${ROOT}/${NEW}/a\0`, false],
+            [true, `${ROOT}/${NEW}/a\0${ROOT}/${NEW}/.DS_Store\0`, false],
+            [true, `${ROOT}/${NEW}/a.DS_Store\0`, false],
+            [true, `${ROOT}/${NEW}/.DS_Store\n\0`, false],
+            [false, ".DS_Store\na\n", false],
+            [false, "a\n.DS_Store\n", false],
+            // A file whose name is a line break, or has one in it.
+            [false, "\n\n", false],
+            [false, ".DS_Store\n\n", false],
+            [false, ".DS_Store\n.DS_Store\n", false],
+        ])("isEmpty (jailed: %s) of the listing %j is %s", async (jailed, stdout, empty) => {
+            const { runner } = fakeRunner(() => ({ stdout }));
+            await expect(new RemoteSnapshotStore(ROOT, runner, log, () => NOW, jailed).isEmpty(NEW)).resolves.toBe(empty);
+        });
+
         it("refuses an invalid name before any remote command", async () => {
             const { runner, calls } = fakeRunner();
             await expect(new RemoteSnapshotStore(ROOT, runner, log).removeEmpty("../x")).rejects.toBeInstanceOf(SnapshotStoreError);

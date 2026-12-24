@@ -20,7 +20,7 @@ import type { Logger } from "../../shared/logger.js";
 import { describeError, isBackupkitError, isTransientFailure } from "../../shared/errors.js";
 import { CLOCK_SLACK_MS, describeLastSuccess, formatDuration, formatUtc } from "../../shared/format.js";
 import { isDue, windowAnchor, windowIndex, type ScheduleSpec } from "../../shared/time.js";
-import { latestBackup, type DerivedBackoff } from "./reports.js";
+import { isAhead, latestBackup, type DerivedBackoff } from "./reports.js";
 import type { RunReason, RunStatus, TargetRunReport } from "../types.js";
 
 /** Milliseconds between scheduler ticks. */
@@ -112,12 +112,14 @@ interface BackoffState {
     anchor: Date | null;
     /** When this target last completed a backup, as far as anything on record knows. */
     lastSuccessAt: Date | null;
+    /** The part of that which was found in the archive, so that the reports need not have it, or null. */
+    seenAt: Date | null;
     /** The explained error behind the newest failure on record at startup, or null. */
     lastError: string | null;
 }
 
 /** The state of a target nothing is known about. */
-const NO_HISTORY: BackoffState = { failures: 0, anchor: null, lastSuccessAt: null, lastError: null };
+const NO_HISTORY: BackoffState = { failures: 0, anchor: null, lastSuccessAt: null, seenAt: null, lastError: null };
 
 /**
  * In-memory backoff bookkeeping, rehydrated from run reports at startup and
@@ -151,14 +153,21 @@ export class BackoffTracker {
 
     /**
      * Take one target's state from its report history (no log lines - nothing
-     * happened). A last success only the archive knew of is kept.
+     * happened). A last success only the archive knew of is kept, unless it is
+     * dated in the future: that one is for `prune` to delete, and once its time
+     * came, its window "had its backup". What the reports used to say is not kept:
+     * another process can have taken it back. Unless this process could not write
+     * them (`unsaved`), and knows more than they do.
      */
-    rehydrate(target: string, derived: DerivedBackoff): void {
+    rehydrate(target: string, derived: DerivedBackoff, unsaved = false): void {
         this.unread.delete(target);
+        const current = this.state.get(target) ?? NO_HISTORY;
+        const seenAt = current.seenAt !== null && isAhead(current.seenAt, this.now()) ? null : current.seenAt;
         this.state.set(target, {
             failures: derived.consecutiveFailures,
             anchor: derived.lastFailedAt,
-            lastSuccessAt: latestBackup(this.lastSuccessFor(target), derived.lastSuccessAt, this.now()),
+            lastSuccessAt: latestBackup(unsaved ? current.lastSuccessAt : seenAt, derived.lastSuccessAt, this.now()),
+            seenAt,
             lastError: derived.lastError,
         });
     }
@@ -196,7 +205,7 @@ export class BackoffTracker {
             return;
         }
         if (status === "success" || status === "warning") {
-            this.state.set(target, { failures: 0, anchor: null, lastSuccessAt: startedAt, lastError: null });
+            this.state.set(target, { ...NO_HISTORY, lastSuccessAt: startedAt, seenAt: current.seenAt });
         }
     }
 
@@ -216,14 +225,22 @@ export class BackoffTracker {
     sawBackup(target: string, at: Date, fulfils = false): boolean {
         const current = this.state.get(target) ?? NO_HISTORY;
         const lastSuccessAt = latestBackup(current.lastSuccessAt, at, this.now());
-        this.state.set(target, { ...(fulfils ? NO_HISTORY : current), lastSuccessAt });
+        this.state.set(target, { ...(fulfils ? NO_HISTORY : current), lastSuccessAt, seenAt: latestBackup(current.seenAt, at, this.now()) });
         const unknown = lastSuccessAt?.getTime() !== current.lastSuccessAt?.getTime();
         return fulfils && (unknown || current.failures > 0 || current.lastError !== null);
     }
 
+    /** Forget the backup that was seen in the archive when it is `gone` from there. The next `rehydrate` goes by the reports then. */
+    unsee(target: string, gone: (at: Date | null) => boolean): void {
+        const current = this.state.get(target);
+        if (current !== undefined && gone(current.seenAt)) {
+            this.state.set(target, { ...current, seenAt: null });
+        }
+    }
+
     /** Take back when the target last backed up: it is a snapshot with nothing in it. */
     disown(target: string): void {
-        this.state.set(target, { ...(this.state.get(target) ?? NO_HISTORY), lastSuccessAt: null });
+        this.state.set(target, { ...(this.state.get(target) ?? NO_HISTORY), lastSuccessAt: null, seenAt: null });
     }
 
     /** Whether the target's failures are past the point where a retry was going to fix it: an error, no longer a warning. */
@@ -337,6 +354,9 @@ export class Scheduler {
     /** Cached last-fulfilled time per target (avoids per-tick store I/O). */
     private readonly newestCache = new Map<string, Date | null>();
 
+    /** Targets whose last backup is dated in the future, as the clock was ahead when it was made, and the window in which that was last looked at. */
+    private readonly dated = new Map<string, number>();
+
     /** True once stop() was called; the loop exits at the next check. */
     private stopping = false;
 
@@ -407,6 +427,21 @@ export class Scheduler {
     private async tickTarget(target: ResolvedTarget): Promise<void> {
         const { backoff } = this.deps;
         const now = this.deps.now();
+        // `prune --force` deletes such a snapshot, in another process. In the
+        // window of its date this one went on believing that it had its backup, and
+        // said nothing. So the archive is asked again: once in every window until
+        // that time has come, and once then.
+        const ahead = [this.newestCache.get(target.name), backoff.lastSuccessFor(target.name)].some((at) => at != null && isAhead(at, now));
+        const window = ahead ? windowIndex(target.schedule, now) : undefined;
+        if (window !== this.dated.get(target.name)) {
+            if (window === undefined) {
+                this.dated.delete(target.name);
+            } else {
+                this.dated.set(target.name, window);
+            }
+            this.newestCache.delete(target.name);
+            await this.deps.refresh?.(target);
+        }
         // Respect the failure backoff BEFORE any remote work. A backed-off
         // target must not be LISTED or run: the due-check listing is an ssh
         // round-trip for push targets, so gating backoff only before
