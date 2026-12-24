@@ -2151,8 +2151,6 @@ export class Backupkit {
             );
         }
         await this.prepareArchives([target]);
-        // It does not throw for the Ctrl-C that ended its prompt.
-        signal.throwIfAborted();
         await this.checkRoot(target, signal);
         const store = this.storeFor(target, "unattended", signal);
         // Invariant 11: restore's rsync talks to the remote as SENDER - the

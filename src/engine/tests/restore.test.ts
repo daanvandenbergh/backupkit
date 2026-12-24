@@ -604,6 +604,22 @@ describe("restore", () => {
             expect(signals).toEqual([false, true]);
         });
 
+        it("while it waits to try a dropped link again, without another try", async () => {
+            let calls = 0;
+            fixture = await makeKit({
+                deps: {
+                    execFn: async () => {
+                        calls += 1;
+                        setTimeout(() => void fixture?.kit.stop(), 20);
+                        return makeExecResult({ exitCode: 12, stderr: "rsync: connection unexpectedly closed" });
+                    },
+                },
+            });
+            await seedSnapshots(fixture);
+            await expect(fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out") })).rejects.toThrow("nothing was copied");
+            expect(calls).toBe(1);
+        });
+
         it("before it began: nothing is started", async () => {
             const seen: unknown[] = [];
             fixture = await makeKit({ deps: { execFn: async (_bin, args) => (seen.push(args), makeExecResult()) } });

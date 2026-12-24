@@ -908,6 +908,11 @@ describe("newestStats - the content-collapse baseline", () => {
             expect(await acceptShrink(join(stateDir, "nowhere"), [accepted, small])).toBeNull();
         });
 
+        it("also when no report is left of the time before it", async () => {
+            const [files, read] = await accept([small]);
+            expect([files, read[0]?.collapseAccepted]).toEqual([21, true]);
+        });
+
         // `status` said "retention skipped" until the next run, and `list` that the
         // snapshot is possibly not complete for as long as its report was there.
         it("nothing goes on saying that retention is off, or that the snapshot may not be complete", async () => {

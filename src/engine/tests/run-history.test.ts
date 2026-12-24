@@ -1642,10 +1642,38 @@ describe("run history", () => {
             expect(list).toHaveBeenCalledTimes(1);
         });
 
+        // Inside the window of its date, a running `start` went on believing in it
+        // until the next window: four days on a weekly schedule.
+        it("`prune --force` in another process, and a running start backs up at once", async () => {
+            const fixture = await kit({ deps: { tickMs: 5 } });
+            fixture.clock.now = new Date("2026-08-09T12:00:00Z");
+            await fixture.kit.run({ force: true });
+            fixture.clock.now = new Date("2026-08-10T20:00:00Z");
+            await fixture.kit.run({ force: true });
+            fixture.clock.now = new Date("2026-08-10T12:00:00Z");
+            const daemon = again(fixture, { tickMs: 5 });
+            const loop = daemon.start();
+            // Until it has seen the wrong one, and has asked the archive once more.
+            const seen = daemon as unknown as { scheduler: { dated: Map<string, string>; newestCache: Map<string, Date> } | null };
+            await vi.waitFor(() => expect([seen.scheduler?.dated.size, seen.scheduler?.newestCache.size]).toEqual([1, 1]), 5000);
+            expect((await readdir(fixture.destination)).filter((name) => name.endsWith("Z")).sort()).toEqual(["2026-08-09T120000Z", "2026-08-10T200000Z"]);
+            expect((await again(fixture).prune({ force: true })).targets[0].plan.prune).toEqual(["2026-08-10T200000Z"]);
+            await vi.waitFor(async () => expect((await readdir(fixture.destination)).filter((name) => name.endsWith("Z")).sort()).toEqual(["2026-08-09T120000Z", "2026-08-10T120000Z"]), 5000);
+            await daemon.stop();
+            await loop;
+        });
+
         it("a mirror forgets every run that is dated ahead", async () => {
             const fixture = await kit({ target: { mode: "mirror", retention: null } });
             fixture.clock.now = ahead;
             await fixture.kit.run({ force: true, targets: ["web"] });
+            // Not on a failure, which says nothing about the clock.
+            fixture.clock.now = new Date("2026-08-10T11:00:00Z");
+            expect((await again(fixture, { transfer: badTransfer }).run({ force: true })).targets[0].status).toBe("failed");
+            expect((await reports(fixture)).map(({ startedAt }) => startedAt)).toContain(ahead.toISOString());
+            await rm(join(fixture.stateDir, "runs"), { recursive: true });
+            fixture.clock.now = ahead;
+            await again(fixture).run({ force: true, targets: ["web"] });
             fixture.clock.now = new Date("2026-08-10T12:00:00Z");
             expect((await again(fixture).run({ force: true })).targets[0].status).toBe("success");
             expect((await reports(fixture)).map(({ startedAt }) => startedAt)).toEqual(["2026-08-10T12:00:00.000Z"]);
