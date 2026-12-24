@@ -87,7 +87,9 @@ export function normalizeConfigPath(value: string, home: string): string {
     if ("error" in expanded) {
         throw new ConfigError(`config file path: ${expanded.error}`);
     }
-    value = expanded.path;
+    // First, so that the folder a relative path starts from is judged as well: from
+    // "/Volumes/My Disk", `check` passed and no backup over ssh ever worked.
+    value = resolve(expanded.path);
     if (/[\0\n\r]/.test(value)) {
         throw new ConfigError("config file path may not contain NUL or newline characters");
     }
@@ -103,7 +105,7 @@ export function normalizeConfigPath(value: string, home: string): string {
             'config file path may not contain "%" or "${" - its directory becomes the default known_hosts location, and ssh replaces them there',
         );
     }
-    return resolve(value);
+    return value;
 }
 
 /**

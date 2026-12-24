@@ -59,7 +59,9 @@ const asked = new Map<string, { answer: Promise<boolean>; at: number }>();
  * program goes first, one at a time per path. When that one cannot be killed
  * either it is given up on `patienceMs` after it was started, and from then on the
  * answer is no at once, until it ends. One that a signal ended has not answered:
- * Ctrl-C reaches it too. A stop (`signal`) is not kept waiting.
+ * Ctrl-C reaches it too. A stop (`signal`) is not kept waiting, and nothing keeps
+ * this process running once nobody waits: `run` had printed its last line, and
+ * stayed until the server of the share was back.
  */
 export async function answers(path: string, patienceMs = ANSWER_MS, signal?: AbortSignal): Promise<boolean> {
     if (signal?.aborted === true) {
@@ -67,7 +69,7 @@ export async function answers(path: string, patienceMs = ANSWER_MS, signal?: Abo
     }
     const look = asked.get(path) ?? {
         at: performance.now(),
-        answer: exec("ls", ["-d", `${path}/.`], { timeoutMs: patienceMs })
+        answer: exec("ls", ["-d", `${path}/.`], { timeoutMs: patienceMs, background: true, signal })
             .then((result) => result.exitCode !== null, () => true)
             .finally(() => asked.delete(path)),
     };
@@ -85,10 +87,14 @@ export async function answers(path: string, patienceMs = ANSWER_MS, signal?: Abo
         };
         const giveUp = (): void => done(false);
         const timer = setTimeout(giveUp, left);
-        timer.unref();
         signal?.addEventListener("abort", giveUp, { once: true });
         void look.answer.then(done);
     });
+}
+
+/** What is said about a disk that gave no answer. */
+export function noAnswer(path: string): string {
+    return `the disk of ${path} does not answer - a network share whose server is gone?`;
 }
 
 /**

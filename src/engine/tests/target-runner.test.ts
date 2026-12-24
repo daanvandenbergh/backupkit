@@ -66,7 +66,7 @@ function makeDeps(store: FakeStore, overrides: Partial<TargetRunnerDeps> = {}): 
         removeEmpty: (name) => store.removeEmpty(name),
         lastSuccessAt: async () => null,
         saved: async () => undefined,
-        beingRestored: async () => false,
+        beingRestored: async () => null,
         ...overrides,
     };
 }
@@ -652,7 +652,7 @@ describe("runTarget pipeline", () => {
         const { log, lines } = captureLogger();
         const report = await runTarget(
             makeTarget({ retention: { keepLast: 1 } }),
-            makeDeps(store, { log, beingRestored: async (name) => name === "2026-08-01T000000Z" }),
+            makeDeps(store, { log, beingRestored: async (name) => (name === "2026-08-01T000000Z" ? "it is being restored right now" : null) }),
         );
         expect(report).toMatchObject({ status: "success", error: null });
         expect(store.names).toEqual(["2026-08-01T000000Z", SNAP]);

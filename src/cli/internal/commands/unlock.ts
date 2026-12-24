@@ -28,16 +28,19 @@ export async function unlockCommand(argv: string[], deps: CliDeps): Promise<numb
             case "removed":
                 deps.stdout(`${row.target}: lock cleared (${row.detail})`);
                 break;
-            case "held":
+            case "held": {
                 // Not an error the operator mistyped - it is the answer. Name
                 // the holder and the one flag that overrides it, because the
                 // judgement ("is that run really dead?") is his to make.
-                deps.stderr(
-                    `Error: ${row.target} is locked by a backupkit that seems to be running (${row.detail}). ` +
-                        `Stop it, or clear the lock with \`backupkit unlock ${row.target} --force\` when you are sure that it is gone.`,
-                );
+                // Not for the lock of another user, which this one cannot delete:
+                // `detail` says who can.
+                const advice = row.detail.includes("that user or root")
+                    ? ""
+                    : ` Stop it, or clear the lock with \`backupkit unlock ${row.target} --force\` when you are sure that it is gone.`;
+                deps.stderr(`Error: ${row.target} is locked by a backupkit that seems to be running (${row.detail}).${advice}`);
                 failed = true;
                 break;
+            }
             case "failed":
                 deps.stderr(`Error: could not unlock ${row.target}: ${row.detail}`);
                 failed = true;

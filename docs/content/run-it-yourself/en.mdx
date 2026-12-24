@@ -107,7 +107,7 @@ backupkit start --force
 
 ## While it runs
 
-It prints one line on startup naming how many targets are scheduled, then logs each run: green when a backup finished, yellow for a warning, red when a target is not being backed up - always with the date of its last successful backup, and repeated every 6 hours until it works again. Logs go to this terminal - `backupkit logs` reads the *service's* logs (the journal on Linux, `/var/log/backupkit` on macOS) and has nothing to show for a session scheduler. To keep a file copy, set it in the config:
+It prints one line on startup naming how many targets are scheduled, then logs each run: green when a backup finished, yellow for a warning, red when a target is not being backed up - always with the date of its last successful backup, and repeated every 6 hours until it works again. A change to the config, such as a new target, counts only after you stop it and start it again; a yellow line says so when it sees one. Logs go to this terminal - `backupkit logs` reads the *service's* logs (the journal on Linux, `/var/log/backupkit` on macOS) and has nothing to show for a session scheduler. To keep a file copy, set it in the config:
 
 ```jsonc
 "logging": { "level": "info", "file": "/home/dan/.backupkit/backupkit.log" },

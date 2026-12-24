@@ -1,7 +1,7 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigError } from "../../shared/errors.js";
 import { loadConfig, resolveConfigPath } from "../config.js";
 
@@ -208,6 +208,21 @@ describe("resolveConfigPath: values that pointed at another file", () => {
         writeFileSync(file, VALID_CONFIG);
         expect(() => resolvePath("")).toThrow("config file path is empty");
         expect(resolvePath(undefined, { BACKUPKIT_CONFIG: "" })).toBe(file);
+    });
+
+    // `cd "/Volumes/My Disk"; backupkit check --config config.jsonc` passed, and no backup over ssh ever worked.
+    it.each([
+        ["/Volumes/My Disk", "whitespace or quote characters"],
+        ["/srv/a%hb", 'may not contain "%"'],
+    ])("judges the folder that a relative path starts from: %s", (cwd, problem) => {
+        const here = vi.spyOn(process, "cwd").mockReturnValue(cwd);
+        try {
+            expect(() => resolvePath("config.jsonc")).toThrow(problem);
+            expect(() => resolvePath(undefined, { BACKUPKIT_CONFIG: "./config.jsonc" })).toThrow(problem);
+            expect(() => resolvePath("../ok/config.jsonc")).toThrow("config file not found");
+        } finally {
+            here.mockRestore();
+        }
     });
 
     // known_hosts is beside the config, and ssh would look for it elsewhere.

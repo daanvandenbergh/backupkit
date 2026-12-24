@@ -8,7 +8,7 @@
 
 import { exec } from "../../exec/exec.js";
 import { existsSync, mkdirSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -668,6 +668,8 @@ describe("Backupkit", () => {
             const [target] = (await fixture.kit.prune({ dryRun })).targets;
             expect(target.executed).toBe(false);
             expect(target.errors).toEqual([expect.stringContaining("clock reads 2026-08-05T00:00:00Z, but it made snapshot 2026-08-10T120200Z itself")]);
+            // By name: without one, `--force` is for the archives of all targets.
+            expect(target.errors[0]).toContain("run `backupkit prune web --force` to delete every snapshot dated after it.");
         }
         expect(existsSync(join(fixture.destination, "2026-08-10T120100Z"))).toBe(true);
         expect((await fixture.kit.prune({ force: true })).targets[0].executed).toBe(true);
@@ -1821,10 +1823,44 @@ describe("Backupkit", () => {
     // preflight and backoff rehydration do real I/O. A stop landing in that
     // window used to be a no-op: the process ignored the signal and then went
     // on to start backing up, so systemd waited out TimeoutStopSec and killed it.
+    // `check` and `run` read the new config. The scheduler went on with the old one, all green, without the target that was added.
+    it("a config that is changed while the scheduler runs is said once, also for an included file", async () => {
+        const { log, lines } = captureLogger();
+        const fixture = track(await makeKit({ deps: { tickMs: 20, logger: log } }));
+        const files = [join(fixture.root, "config.jsonc"), join(fixture.root, "base.jsonc")];
+        for (const file of files) {
+            await writeFile(file, "{}", { mode: 0o600 });
+        }
+        const { kit } = fixture;
+        Object.assign((kit as unknown as { config: object }).config, { configPath: files[0], includedFiles: [files[1]] });
+        const said = () => lines.filter((line) => line.includes("the config was changed")).length;
+        const started = kit.start();
+        await vi.waitFor(() => expect(existsSync(join(fixture.destination, "2026-08-10T120000Z"))).toBe(true), 10_000);
+        expect(said()).toBe(0);
+        for (const [index, file] of files.entries()) {
+            await utimes(file, new Date(), new Date(1_700_000_000_000 + index));
+            await vi.waitFor(() => expect(said()).toBe(index + 1), 10_000);
+        }
+        // Other rights, the same content.
+        await chmod(files[0], 0o400);
+        // Gone for a moment, as an editor saves it, is no change yet.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await rm(files[0]);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(said()).toBe(2);
+        await kit.stop();
+        await started;
+        await writeFile(files[0], "{ }");
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(said()).toBe(2);
+    });
+
     it("a stop that lands before the scheduler exists prevents the loop from starting", async () => {
         const fixture = track(await makeKit({ deps: { tickMs: 20 } }));
         await fixture.kit.stop();
         await fixture.kit.start();
+        // Left behind it would end the next preflight before it began.
+        expect(fixture.kit).toMatchObject({ abortController: null });
         // No tick ran: nothing was backed up, and the loop resolved immediately.
         expect(existsSync(join(fixture.destination, "2026-08-10T120000Z"))).toBe(false);
         expect(existsSync(join(fixture.stateDir, "runs", "web"))).toBe(false);

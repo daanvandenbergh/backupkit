@@ -93,7 +93,7 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
             sort: allGood,
             removeEmpty: async () => false,
             lastSuccessAt: async () => null,
-            beingRestored: async () => false,
+            beingRestored: async () => null,
         }, options);
     }
 

@@ -88,7 +88,7 @@ Three reasons to do that:
 - **The host will not let you install one.** Storage appliances and hosted "storage box" products often offer rsync over ssh but no way to install a script or set a forced command.
 - **The target is a mirror.** A `"mode": "mirror"` push has no choice, and the validator refuses the pair rather than letting it fail at run time.
 
-Backups run exactly the same either way. The client always sends plain `rsync` plus ordinary POSIX commands; the jail only checks them and then runs them unchanged. For an unjailed target, `backupkit check` prints a warning in place of the `authorized_keys` line: `Warning: push target <name> has the jail disabled ("jail": false) - its key gets whatever access the server grants it.` It never probes the jail - `check` cannot tell whether the forced command is installed, so installing it is entirely on you.
+Backups run exactly the same either way. The client always sends plain `rsync` plus ordinary POSIX commands; the jail only checks them and then runs them unchanged. For an unjailed target, `backupkit check` prints a warning in place of the `authorized_keys` line: `Warning: push target <name> has the jail disabled ("jail": false) - its key gets whatever access the server grants it.` `check` cannot tell whether a key is really restricted to the jail, so that is entirely on you. What it does report is a key whose jail script is missing on the server or out of date.
 
 What you give up is containment. An unjailed key can do anything the account can, including deleting the whole archive with one command from a compromised source host. That is the exact scenario versioned backups exist for, so use the jail where you can - or better, [pull](#why-pull-is-the-default).
 

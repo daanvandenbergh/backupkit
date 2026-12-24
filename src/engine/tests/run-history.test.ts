@@ -682,6 +682,23 @@ describe("run history", () => {
             expect(await readdir(run.destination)).toEqual(["2026-08-10T120000Z", "2026-08-11T180000Z"]);
         });
 
+        it("the warning about the last backup on record is not about a later one in the archive", async () => {
+            const fixture = await kit({ deps: {
+                transfer: async ({ spec }) => {
+                    await mkdir(spec.dst.path, { recursive: true });
+                    await writeFile(join(spec.dst.path, "a.txt"), "a");
+                    return makeTransferResult({ status: "warning", skippedFiles: ["/srv/b"] });
+                },
+            } });
+            await fixture.kit.run({ force: true });
+            const [row] = await again(fixture).status();
+            expect(row).toMatchObject({ lastSuccessAt: "2026-08-10T12:00:00.000Z", lastWarning: expect.stringContaining("/srv/b") as string });
+            await mkdir(join(fixture.destination, EMPTY));
+            await writeFile(join(fixture.destination, EMPTY, "a.txt"), "a");
+            fixture.clock.now = new Date("2026-08-11T18:00:00Z");
+            expect((await again(fixture).status())[0]).toMatchObject({ lastSuccessAt: "2026-08-11T12:00:00.000Z", lastWarning: null });
+        });
+
         // 2.5.0 took over what a killed run had copied, and saved it on the next day
         // without looking. It was deleted as empty, with the only copy of a file.
         it.each(SOURCELESS)("a snapshot of 2.5.0 with files in it is kept, and named, also when its run found %s", async (_what, found) => {

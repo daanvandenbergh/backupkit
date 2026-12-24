@@ -833,7 +833,7 @@ describe("isPidAlive", () => {
  * that fails, a lock that cannot be read, and a lock caught mid-acquire.
  */
 function makeTokenWorld(options: { unreadable?: boolean } = {}) {
-    const world = { lock: null as { token: string | null } | null, next: 1, removes: 0, failRemove: false };
+    const world = { lock: null as { token: string | null; claim?: string } | null, next: 1, removes: 0, failRemove: false };
     const backend = (): LockBackend & { ownerToken?: string } => {
         const self = {
             lockPath: "/archive/web/.backupkit.lock",
@@ -859,7 +859,7 @@ function makeTokenWorld(options: { unreadable?: boolean } = {}) {
                 }
                 return world.lock === null
                     ? { stale: true, pid: null, hostname: null, detail: "lock disappeared", token: null }
-                    : { stale: false, pid: null, hostname: null, detail: "in TTL", token: world.lock.token };
+                    : { stale: false, pid: null, hostname: null, detail: "in TTL", token: world.lock.token, claim: world.lock.claim };
             },
             async takeOver() {
                 await self.remove();
@@ -1297,7 +1297,37 @@ describe("lock journal: reclaiming a lock this process could not release", () =>
                 };
                 expect(await attempt(backend(), journal, 15, watching, () => new Date(at))).toBe(ran);
                 expect(seen).toHaveLength(looks);
+                // It said "a run 15 minutes from now", and that one said it again.
+                if (!ran) {
+                    expect(await attempt(backend(), journal, (at - START) / MINUTE + 15)).toBe(true);
+                }
             }
+        });
+
+        it("a run 15 minutes after an `unlock` that left it alone clears it, as that `unlock` says", async () => {
+            for (const claim of [undefined, "9026-08-10T031502Z"]) {
+                const { world, backend } = leaked();
+                world.lock = { token: null, claim };
+                const journal = new LockJournal();
+                await expect(forceUnlock(backend(), false, journal, () => new Date(START))).resolves.toMatchObject({ status: "held" });
+                expect(await attempt(backend(), journal, 15)).toBe(true);
+            }
+        });
+
+        // One lost answer in ten, and each of them started the 15 minutes of an unfinished takeover again: days without a backup.
+        it("a command without an answer starts the time only when there is none yet", async () => {
+            const claim = "9026-08-10T031502Z";
+            const dir = await mkdtemp(join(tmpdir(), "backupkit-suspected-"));
+            for (const journal of [() => new LockJournal(dir), ((one) => () => one)(new LockJournal())]) {
+                const at = (minutes: number) => new Date(START + minutes * MINUTE);
+                await expect(journal().abandoned("k", null, at(0), claim)).resolves.toBe(false);
+                await journal().suspected("k", at(14));
+                await expect(journal().abandoned("k", null, at(15), claim)).resolves.toBe(true);
+                await journal().forgetMarkerless("k");
+                await journal().suspected("k", at(20));
+                await expect(journal().abandoned("k", null, at(35))).resolves.toBe(true);
+            }
+            await rm(dir, { recursive: true, force: true });
         });
 
         // The look itself was such a gap. On a server that needs 21 seconds for a
@@ -1960,13 +1990,28 @@ describe("lock journal: persisted across a restart", () => {
             const daemon = new LockJournal(dir);
             await daemon.held(KEY, MINE);
             const file = join(dir, (await readdir(dir))[0]);
-            const theirs = { ...(JSON.parse(await readFile(file, "utf8")) as object), pid: process.ppid, pidStartTime: null, pidStartTimeUtc: null };
+            const theirs = { ...(JSON.parse(await readFile(file, "utf8")) as object), pid: process.ppid, ...(await startTime(process.ppid)) };
             await writeFile(file, JSON.stringify(theirs));
             await daemon.orphaned(KEY, MINE, new Date());
             expect(JSON.parse(await readFile(file, "utf8"))).toEqual(theirs);
             await expect(daemon.holder(KEY, MINE, later())).resolves.toMatchObject({ gone: false, pid: process.ppid });
             await daemon.released(KEY, MINE);
             expect(await readdir(dir)).toHaveLength(1);
+        });
+
+        // After a restart of the machine its pid is that of a system program, and the push was refused for good.
+        it("does not know the holder whose start time nobody could read, unless it is this process or its pid is gone", async () => {
+            const own = await record(MINE, [], true);
+            const file = join(dir, (await readdir(dir))[0]);
+            const filed = { ...(JSON.parse(await readFile(file, "utf8")) as object), pidStartTime: null, pidStartTimeUtc: null };
+            await writeFile(file, JSON.stringify({ ...filed, pid: 1 }));
+            await expect(judged([MINE])).resolves.toBeNull();
+            await writeFile(file, JSON.stringify({ ...filed, pid: 2 ** 30 }));
+            await expect(judged([MINE])).resolves.toMatchObject({ gone: true });
+            await rm(file);
+            const remembered = (own as unknown as { records: Map<string, object> }).records.get(KEY);
+            Object.assign(remembered as object, { pidStartTime: null, pidStartTimeUtc: null });
+            await expect(own.holder(KEY, MINE, later())).resolves.toMatchObject({ gone: false, pid: process.pid });
         });
 
         it("keeps out of a lock whose holder still runs here, whatever else it shows", async () => {

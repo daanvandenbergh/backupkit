@@ -564,7 +564,15 @@ export class LockJournal {
             const gone = !(now.getTime() < free);
             return gone && forced ? null : { gone, pid: null, detail: gone ? "" : formatUtc(new Date(free)), forced };
         }
-        const gone = !isPidAlive(record.pid) || (await isPidRecycled(record.pid, record));
+        const alive = isPidAlive(record.pid);
+        // `ps` did not say when that process started, and any program can have its
+        // pid by now: "still running" kept a push out for good after a restart of
+        // the machine. The 24 h TTL decides, and the refreshes of a live run
+        // keep that away. What this process remembers itself is no guess.
+        if (alive && !record.pidStartTime && this.records.get(key) !== record) {
+            return null;
+        }
+        const gone = !alive || (await isPidRecycled(record.pid, record));
         return gone && forced ? null : { gone, pid: record.pid, detail: `pid ${record.pid} on this machine, still running`, forced: false };
     }
 
@@ -601,6 +609,18 @@ export class LockJournal {
                 .catch(() => undefined);
         }
         return false;
+    }
+
+    /**
+     * A lock may be there without its marker, because the answer to the command
+     * that makes it got lost. Only a first sighting, never a new one: on a link
+     * that loses one answer in ten, each loss started the time of a lock with a
+     * `claim` again, and it stayed for days with nobody in it.
+     */
+    async suspected(key: string, now: Date): Promise<void> {
+        if (!this.markerless.has(key) && (await this.readMarkerless(this.markerlessFileFor(key))) === null) {
+            await this.abandoned(key, null, now);
+        }
     }
 
     /** Read one persisted first sighting; anything unreadable or malformed reads as "none". */
@@ -727,7 +747,8 @@ export function clockIsBehind(names: readonly string[], now: Date, target: strin
 /**
  * Whether the lock just inspected keeps having no marker for as long as a live
  * holder could need to write one, looking all the time. `claim` is the
- * unfinished takeover it showed (`LockInspection.claim`), if any.
+ * unfinished takeover it showed (`LockInspection.claim`), if any. Null when it
+ * never changed, but nobody looked for long enough to know.
  *
  * All locks without a marker look the same. In a minute without a look (a
  * machine that slept, a look that got no answer twice) another host can clear this
@@ -738,7 +759,7 @@ export function clockIsBehind(names: readonly string[], now: Date, target: strin
  * It ends after three times the five minutes at most. By the clock, because no
  * other target is backed up meanwhile, and 90 looks took 84 minutes there.
  */
-async function staysUnmarked(backend: LockBackend, claim: string | undefined, now: () => Date): Promise<boolean> {
+async function staysUnmarked(backend: LockBackend, claim: string | undefined, now: () => Date): Promise<boolean | null> {
     let last = now().getTime();
     let since = last;
     for (let total = 0; total < 3 * UNMARKED_WATCH_MS; ) {
@@ -759,7 +780,7 @@ async function staysUnmarked(backend: LockBackend, claim: string | undefined, no
         total += Math.max(Math.abs(at - last), UNMARKED_LOOK_MS);
         last = at;
     }
-    return false;
+    return null;
 }
 
 /**
@@ -802,10 +823,15 @@ async function leave(backend: LockBackend, journal: LockJournal, where: string, 
     await journal.released(where, backend.ownerToken);
 }
 
+/** Whether whoever made the lock that was looked at, or is taking it over, may be about to say so. */
+function isUnmarked({ token, claim }: LockInspection, gone: boolean): boolean {
+    return token === null || (gone && claim !== undefined);
+}
+
 /** Note a lock that may be there without its marker, because the answer to the command that makes it got lost. */
 function noting(journal: LockJournal, where: string, now: () => Date): (error: unknown) => Promise<never> {
     return async (error) => {
-        await journal.abandoned(where, null, now());
+        await journal.suspected(where, now());
         throw error;
     };
 }
@@ -838,15 +864,20 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, 
             }
             throw inspection.absent;
         }
-        const { claim, token } = inspection;
-        // Whoever made this lock, or is taking it over, may be about to say so.
-        const unmarked = token === null || (gone && claim !== undefined);
-        let abandoned = await journal.abandoned(where, unmarked ? null : token, now(), claim);
+        const { claim } = inspection;
+        const unmarked = isUnmarked(inspection, gone);
+        const sighted = () => journal.abandoned(where, unmarked ? null : inspection.token, now(), claim);
+        let abandoned = await sighted();
         if (abandoned) {
             log.info(`nobody seems to hold the lock ${where} - watching it for ${formatDuration(UNMARKED_WATCH_MS)} before taking it over`);
-            abandoned = await staysUnmarked(backend, claim, now);
+            const stayed = await staysUnmarked(backend, claim, now);
+            abandoned = stayed === true;
             if (!abandoned) {
                 await journal.forgetMarkerless(where);
+            }
+            if (stayed === null) {
+                // Seen from now on, or the run that comes 15 minutes later is told the same again.
+                await sighted();
             }
         }
         if (unmarked ? !abandoned : !gone) {
@@ -963,6 +994,8 @@ export async function forceUnlock(
         throw notConfirmed(where, inspection.detail, forced);
     }
     if (!force && (!gone || inspection.claim !== undefined)) {
+        // The answer names the time from which on a run clears a lock like this one.
+        await journal.abandoned(where, isUnmarked(inspection, gone) ? null : inspection.token, now(), inspection.claim);
         return { status: "held", detail: inspection.detail };
     }
     // Without `force` this may only remove the lock it judged: a run that took

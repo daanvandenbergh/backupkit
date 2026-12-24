@@ -289,7 +289,7 @@ async function keyFingerprint(pubPath: string, deps: AgentDeps): Promise<string 
 async function sshAdd(key: string, env: Record<string, string>, deps: AgentDeps): Promise<void> {
     const result = await runTool("ssh-add", [key], env, deps);
     if (result.exitCode !== 0) {
-        throw new SshError(`ssh-add ${key} failed (exit ${result.exitCode}): ${toolTail(result.stderr)}`);
+        throw new SshError(`ssh-add ${key} failed (exit ${result.exitCode}): ${toolTail(result.stderr) || "it gave no reason - is the passphrase empty?"}`);
     }
     deps.log.info(`loaded key ${sanitize(key)} into the agent`, { key });
 }

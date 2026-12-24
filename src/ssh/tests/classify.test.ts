@@ -181,6 +181,11 @@ describe("describeRemoteStderr", () => {
     // told an operator that something was rejected and nothing more.
     it.each([
         ["backupkit-remote: rejected", "jail REFUSED this command"],
+        ["bash: line 1: /usr/local/bin/backupkit-remote: No such file or directory", 'does not run on the backup server - run "sudo backupkit jail install" there'],
+        ["bash: /usr/local/bin/backupkit-remote: Permission denied", "does not run on the backup server"],
+        ["sh: 1: /usr/local/bin/backupkit-remote: not found", "does not run on the backup server"],
+        ["zsh:1: no such file or directory: /usr/local/bin/backupkit-remote", "does not run on the backup server"],
+        ["/usr/local/bin/backupkit-remote: 570: exec: rsync: not found", "does not have that program installed"],
         ["mkdir: cannot create directory '/archive/x': Permission denied", "may not touch that path"],
         ["ls: cannot access '/archive': No such file or directory", "does not exist on the backup server"],
         ["mv: cannot move '/a' to '/b': Invalid cross-device link", "an archive root must be ONE filesystem"],

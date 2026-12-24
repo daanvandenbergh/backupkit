@@ -257,6 +257,19 @@ describe("probeRemoteRsync", () => {
         );
     });
 
+    // The jail works there; installing it again changed nothing, for ever.
+    it.each([
+        "/usr/local/bin/backupkit-remote: 570: exec: rsync: not found",
+        "/usr/local/bin/backupkit-remote: line 570: exec: rsync: not found",
+        "/usr/local/bin/backupkit-remote: line 570: rsync: command not found",
+    ])("a jail script that finds no rsync asks for rsync: %s", async (stderr) => {
+        const runner = fakeRunner([res({ exitCode: 127, stderr })]);
+        const outcome = await settle(probeRemoteRsync({ identity: "me@nas:22", runRemote: runner.run, remoteRsyncBin: null }));
+        const message = String((outcome.err as Error).message);
+        expect(message).toContain("rsync not found on me@nas:22 - install rsync >= 3.2.5 on the remote");
+        expect(message).not.toContain("jail install");
+    });
+
     it("any other refusal shows what the server said, and nothing when it said nothing", async () => {
         /** The message for one answer of the server. */
         const said = async (answer: Partial<ExecResult>): Promise<string> =>

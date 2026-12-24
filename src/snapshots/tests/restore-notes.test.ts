@@ -19,6 +19,8 @@ vi.mock("node:fs/promises", async (original) => {
     return { ...real, readlink };
 });
 
+/** What is said of a restore that certainly runs, and of one that may. */
+const [NOW, MAYBE] = ["it is being restored right now", "it is being restored, or was in the last week"];
 const SNAP = "2026-08-01T000000Z";
 const OTHER = "2026-08-02T000000Z";
 
@@ -56,8 +58,8 @@ describe("RestoreNotes", () => {
             await notes.reading("web", OTHER),
             await notes.reading("db", SNAP),
         ]);
-        expect(seen).toEqual([true, false, false]);
-        expect(await notes.reading("web", SNAP)).toBe(false);
+        expect(seen).toEqual([NOW, null, null]);
+        expect(await notes.reading("web", SNAP)).toBeNull();
         expect(await readdir(dir)).toEqual([]);
         expect(lines).toEqual([]);
     });
@@ -65,9 +67,9 @@ describe("RestoreNotes", () => {
     it("two restores of one snapshot: it stays protected until the last one is done", async () => {
         await notes.during("web", SNAP, log, async () => {
             await notes.during("web", SNAP, log, async () => undefined);
-            expect(await notes.reading("web", SNAP)).toBe(true);
+            expect(await notes.reading("web", SNAP)).toBe(NOW);
         });
-        expect(await notes.reading("web", SNAP)).toBe(false);
+        expect(await notes.reading("web", SNAP)).toBeNull();
     });
 
     it("a restore that fails leaves no note, and its error comes through", async () => {
@@ -83,7 +85,7 @@ describe("RestoreNotes", () => {
         // Above every platform's highest pid.
         await plant({ target: "web", snapshot: SNAP, pid: 2 ** 30, pidStartTime: "x" }, "restore-dead.json");
         await plant({ target: "web", snapshot: SNAP, pid: process.pid, pidStartTime: "Thu Jan  1 00:00:00 1970" }, "restore-recycled.json");
-        expect(await notes.reading("web", SNAP)).toBe(false);
+        expect(await notes.reading("web", SNAP)).toBeNull();
         expect(await readdir(dir)).toEqual([]);
     });
 
@@ -96,16 +98,31 @@ describe("RestoreNotes", () => {
         for (const [namespace, days] of [["pid:[2]", 0], [null, 0], ["pid:[2]", 6.9]] as const) {
             here.namespace = namespace;
             await utimes(file, new Date(), new Date(Date.now() - days * day));
-            expect(await notes.reading("web", SNAP)).toBe(true);
-            expect(await notes.reading("web", OTHER)).toBe(false);
+            expect(await notes.reading("web", SNAP)).toBe(MAYBE);
+            expect(await notes.reading("web", OTHER)).toBeNull();
+            // Another one that certainly runs is said first.
+            expect(await notes.during("web", SNAP, log, () => notes.reading("web", SNAP))).toBe(NOW);
         }
         await utimes(file, new Date(), new Date(Date.now() - 7.1 * day));
-        expect(await notes.reading("web", SNAP)).toBe(false);
+        expect(await notes.reading("web", SNAP)).toBeNull();
         expect(await readdir(dir)).toEqual([]);
         // In its own container the pid does say something.
         here.namespace = "pid:[1]";
         await plant({ target: "web", snapshot: SNAP, pid: 2 ** 30, pidStartTime: "x", pidNamespace: "pid:[1]" });
-        expect(await notes.reading("web", SNAP)).toBe(false);
+        expect(await notes.reading("web", SNAP)).toBeNull();
+    });
+
+    // Its pid can be that of any program after a restart, and the snapshot was protected for good.
+    it("a restore whose start time is not known is running for a week, unless its pid is gone", async () => {
+        const file = join(dir, "restore-x.json");
+        await plant({ target: "web", snapshot: SNAP, pid: process.pid, pidStartTime: null });
+        expect(await notes.reading("web", SNAP)).toBe(MAYBE);
+        await utimes(file, new Date(), new Date(Date.now() - 7.1 * 24 * 60 * 60_000));
+        expect(await notes.reading("web", SNAP)).toBeNull();
+        expect(await readdir(dir)).toEqual([]);
+        await plant({ target: "web", snapshot: SNAP, pid: 2 ** 30, pidStartTime: null });
+        expect(await notes.reading("web", SNAP)).toBeNull();
+        expect(await readdir(dir)).toEqual([]);
     });
 
     it("skips what is not a note, and does not delete it", async () => {
@@ -114,7 +131,7 @@ describe("RestoreNotes", () => {
         await plant({ target: "web", snapshot: SNAP, pid: "1" }, "restore-pid.json");
         await plant({ target: "web", snapshot: SNAP, pid: process.pid, pidStartTime: null }, "restore-other.txt");
         await plant({ target: "web", snapshot: SNAP, pid: process.pid, pidStartTime: null }, "other.json");
-        expect(await notes.reading("web", SNAP)).toBe(false);
+        expect(await notes.reading("web", SNAP)).toBeNull();
         expect(await readdir(dir)).toHaveLength(5);
     });
 
@@ -156,6 +173,6 @@ describe("RestoreNotes", () => {
 
     it("no state directory: nothing is being restored", async () => {
         await rm(dir, { recursive: true });
-        expect(await notes.reading("web", SNAP)).toBe(false);
+        expect(await notes.reading("web", SNAP)).toBeNull();
     });
 });

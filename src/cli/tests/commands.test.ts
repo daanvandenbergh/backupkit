@@ -701,7 +701,10 @@ describe("status", () => {
         ];
         expect(await main(["status"], h.deps)).toBe(0);
         expect(h.out).toContain("web: NOT BACKED UP - last successful backup was 19d ago (2026-08-22T03:00:00Z)");
-        expect(h.out.find((line) => line.includes("No failed run"))).toContain("`backupkit run web`");
+        expect(h.out.find((line) => line.includes("No failed run"))).toBe(
+            "  No failed run is on record: is `backupkit start` or the service running, was it started again after the last change of the config, " +
+                "and can it reach the server? `backupkit run web` backs it up now, or says what is wrong.",
+        );
         // A known failure explains itself; one block per target.
         expect(h.out.filter((line) => line.startsWith("db: "))).toEqual([
             "db: FAILED - last successful backup was 19d ago (2026-08-22T03:00:00Z), failed 2 times in a row",
@@ -923,6 +926,15 @@ describe("unlock", () => {
             "Error: web is locked by a backupkit that seems to be running (pid 4242 on mbprodaan). " +
                 "Stop it, or clear the lock with `backupkit unlock web --force` when you are sure that it is gone.",
         );
+    });
+
+    // It ended with `--force`, which this user cannot do: EACCES.
+    it("does not advise --force for the lock of another user", async () => {
+        const h = fakeDeps();
+        const detail = "taken by another user, uid 502; if that run is gone, that user or root can clear the lock with `backupkit unlock web`";
+        h.engine.unlockRows = [{ target: "web", status: "held", detail }];
+        expect(await main(["unlock"], h.deps)).toBe(1);
+        expect(h.err).toEqual([`Error: web is locked by a backupkit that seems to be running (${detail}).`]);
     });
 
     it("exits 1 when a target could not be reached", async () => {

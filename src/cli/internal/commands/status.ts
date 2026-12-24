@@ -45,8 +45,8 @@ function failureNotes(rows: TargetStatus[], now: Date): string[] {
         if (error === null) {
             lines.push(`${row.target}: NOT BACKED UP - ${lastSuccess}`);
             lines.push(
-                "  No failed run is on record: is `backupkit start` or the service running, and can it reach the " +
-                    `server? \`backupkit run ${row.target}\` backs it up now, or says what is wrong.`,
+                "  No failed run is on record: is `backupkit start` or the service running, was it started again after the " +
+                    `last change of the config, and can it reach the server? \`backupkit run ${row.target}\` backs it up now, or says what is wrong.`,
             );
             continue;
         }

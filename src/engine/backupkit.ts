@@ -7,7 +7,7 @@
  * methods.
  */
 
-import { closeSync, constants as fsConstants, openSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, openSync, type Stats, unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { access, lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, posix, resolve, sep } from "node:path";
@@ -75,7 +75,7 @@ import {
     writeTargetReport,
 } from "./internal/reports.js";
 import { type ArchiveContents, newestBackup, type SnapshotKind, sortArchive } from "./internal/contents.js";
-import { answers, checkPlace, checkServerPlace, holds, OWN_DISK_MS, placeOf, remoteIdentity } from "./internal/places.js";
+import { answers, checkPlace, checkServerPlace, holds, noAnswer, OWN_DISK_MS, placeOf, remoteIdentity } from "./internal/places.js";
 import { backoffUntil, BackoffTracker, isOverdue, nextDueAt, REMIND_MS, Scheduler } from "./internal/scheduler.js";
 import { deletePlanned, planPruning, runMirror, runTarget, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
 import type {
@@ -696,7 +696,7 @@ export class Backupkit {
                 if (signal?.aborted === true) {
                     throw new Error("stopped before the disk of the archive answered");
                 }
-                throw new ConfigError(`the disk of ${dst.path} does not answer - a network share whose server is gone?`);
+                throw new ConfigError(noAnswer(dst.path));
             }
             await checkDestinationRoot(dst.path, this.deps.permissionDeps);
             await checkPlace(target, this.config, this.runtimeDir);
@@ -1044,7 +1044,7 @@ export class Backupkit {
     }
 
     /** What a target's run reports say about its failures and its last backup. */
-    private async historyOf(target: ResolvedTarget): Promise<DerivedBackoff> {
+    private async historyOf(target: ResolvedTarget, signal?: AbortSignal): Promise<DerivedBackoff> {
         const now = this.deps.now();
         const reports = await this.reportsOf(target);
         const derived = deriveBackoff(reports, now);
@@ -1055,14 +1055,17 @@ export class Backupkit {
         if (target.mode === "mirror" || target.dst.kind !== "local" || (derived.lastSuccessAt !== null && !reports.some(mayBeEmpty))) {
             return derived;
         }
-        if (!(await answers(target.dst.path))) {
+        if (!(await answers(target.dst.path, undefined, signal))) {
             return derived;
         }
         const store = this.storeFor(target, "unattended");
         const names = splitFutureSnapshots(await store.listComplete().catch(() => []), now).genuine;
         const newest = await newestBackup(names, await this.wordOf(target), store, this.kindsOf(target));
         const corrected = deriveBackoff(await this.reportsOf(target), now);
-        return { ...corrected, lastSuccessAt: latestBackup(corrected.lastSuccessAt, parseSnapshotName(newest ?? ""), now) };
+        const lastSuccessAt = latestBackup(corrected.lastSuccessAt, parseSnapshotName(newest ?? ""), now);
+        // A warning is about the backup of its own run, not about a later one.
+        const lastWarning = lastSuccessAt?.getTime() === corrected.lastSuccessAt?.getTime() ? corrected.lastWarning : null;
+        return { ...corrected, lastSuccessAt, lastWarning };
     }
 
     /** Resolve target names to targets in CONFIG order; unknown names are a ConfigError listing the valid ones. */
@@ -1178,9 +1181,9 @@ export class Backupkit {
     }
 
     /** Read one target's backoff state from its persisted reports unless this instance already has it. */
-    private async ensureBackoffState(target: ResolvedTarget): Promise<void> {
+    private async ensureBackoffState(target: ResolvedTarget, signal?: AbortSignal): Promise<void> {
         if (!this.rehydrated.has(target.name)) {
-            await this.loadBackoffState(target);
+            await this.loadBackoffState(target, signal);
         }
     }
 
@@ -1189,9 +1192,9 @@ export class Backupkit {
      * history keeps what this process knows already. It is not said here: the
      * run that needs it fails on it, and any other says it was not saved.
      */
-    private async loadBackoffState(target: ResolvedTarget): Promise<void> {
+    private async loadBackoffState(target: ResolvedTarget, signal?: AbortSignal): Promise<void> {
         try {
-            this.backoff.rehydrate(target.name, await this.historyOf(target));
+            this.backoff.rehydrate(target.name, await this.historyOf(target, signal));
             this.rehydrated.add(target.name);
         } catch (error) {
             this.rehydrated.delete(target.name);
@@ -1362,6 +1365,24 @@ export class Backupkit {
     }
 
     /**
+     * A gate for a source on this machine: null when its disk answers, else the
+     * failed report. rsync waits for a dead network share for as long as that one
+     * is gone, whatever its own time limit is, and no other target runs meanwhile.
+     */
+    private async sourceGate(target: ResolvedTarget, signal?: AbortSignal): Promise<TargetRunReport | null> {
+        const { name, src } = target;
+        if (src.kind !== "local" || (await answers(src.path, OWN_DISK_MS, signal))) {
+            return null;
+        }
+        if (signal?.aborted === true) {
+            return this.syntheticReport(target, "aborted", "aborted", "stopped before the disk of the source answered");
+        }
+        const message = noAnswer(src.path);
+        this.log.failure("error", "cannot read the source", { target: name, error: message });
+        return this.syntheticReport(target, "failed", "source-unavailable", message);
+    }
+
+    /**
      * Whether this target's backup server is reachable right now. Local
      * targets (no remote) always are. Every failure to answer is reported as
      * REACHABLE: the probe exists to recognise a dead network, and an
@@ -1465,7 +1486,7 @@ export class Backupkit {
         // server and its key have to be in order first.
         const gates = [() => this.rootGate(target, options.signal), () => this.remoteGate(target, options.signal)];
         const [first, second] = target.dst.kind === "local" ? gates : gates.reverse();
-        let report = (await first()) ?? (await second());
+        let report = (await this.sourceGate(target, options.signal)) ?? (await first()) ?? (await second());
         if (report === null && target.mode === "mirror") {
             const { bin } = await this.localRsync();
             const mirrorDeps: MirrorRunnerDeps = {
@@ -1755,18 +1776,31 @@ export class Backupkit {
             return this.startPromise;
         }
         await this.preflight();
-        for (const target of this.config.targets) {
-            await this.ensureBackoffState(target);
+        this.abortController = new AbortController();
+        const signal = this.abortController.signal;
+        if (this.stopRequested) {
+            this.abortController.abort();
         }
+        // All at once: a share that is gone can hold the archives of many targets,
+        // and each look at one of them takes seconds.
+        await Promise.all(this.config.targets.map((target) => this.ensureBackoffState(target, signal)));
         if (this.stopRequested) {
             // Consumed here so a later start() is unaffected - the request
             // applies to the one startup it interrupted, nothing more.
             this.stopRequested = false;
+            this.abortController = null;
             this.log.info("stopped before the scheduler started");
             return;
         }
-        this.abortController = new AbortController();
-        const signal = this.abortController.signal;
+        // `check` and `run` read the new config and say that all is well, while a
+        // target that was added to it gets no backup and not a line here.
+        const changed = (now: Stats, before: Stats): void => {
+            if (now.mtimeMs !== 0 && now.mtimeMs !== before.mtimeMs) {
+                this.log.warn("the config was changed, but this scheduler goes on with the old one - stop it and start it again");
+            }
+        };
+        const configFiles = [this.config.configPath, ...this.config.includedFiles];
+        configFiles.forEach((file) => watchFile(file, { persistent: false, interval: this.deps.tickMs ?? 30_000 }, changed));
         this.scheduler = new Scheduler({
             targets: this.config.targets.filter((t) => t.enabled),
             log: this.log,
@@ -1790,6 +1824,7 @@ export class Backupkit {
             },
         });
         this.startPromise = this.scheduler.start().finally(() => {
+            configFiles.forEach((file) => unwatchFile(file, changed));
             this.scheduler = null;
             this.startPromise = null;
             this.abortController = null;
@@ -1816,8 +1851,8 @@ export class Backupkit {
 
     /** One row per target: last snapshot, next due, last result, consecutive failures, lock state. Read-only, always instant. */
     async status(options: { targets?: string[] } = {}): Promise<TargetStatus[]> {
-        const rows: TargetStatus[] = [];
-        for (const target of this.selectTargets(options.targets)) {
+        // All at once, for the same reason as in `start`.
+        return Promise.all(this.selectTargets(options.targets).map(async (target): Promise<TargetStatus> => {
             const derived = await this.historyOf(target);
             const now = this.deps.now();
             const until = backoffUntil(derived.consecutiveFailures, derived.lastFailedAt, now);
@@ -1843,7 +1878,7 @@ export class Backupkit {
                     () => false,
                 );
             }
-            rows.push({
+            return {
                 target: target.name,
                 lastSnapshot,
                 nextDueAt: target.enabled ? nextDueAt(target.schedule, newest, until, now).toISOString() : null,
@@ -1856,9 +1891,8 @@ export class Backupkit {
                 lastError: derived.lastError,
                 lastErrorAt: derived.lastErrorAt === null ? null : derived.lastErrorAt.toISOString(),
                 lastWarning: derived.lastWarning,
-            });
-        }
-        return rows;
+            };
+        }));
     }
 
     /**
@@ -2345,8 +2379,9 @@ export class Backupkit {
             const kept = new Set<string>();
             for (const name of [...inner.prune].reverse()) {
                 try {
-                    if (await this.restores.reading(target.name, name)) {
-                        this.log.info(`not pruning ${sanitize(name)} yet - it is being restored right now`, { target: target.name });
+                    const restore = await this.restores.reading(target.name, name);
+                    if (restore !== null) {
+                        this.log.info(`not pruning ${sanitize(name)} yet - ${restore}`, { target: target.name });
                         kept.add(name);
                         continue;
                     }
@@ -2423,7 +2458,7 @@ export class Backupkit {
             return (
                 `this host's clock reads ${formatUtc(now)}, but it made snapshot ${ours} itself. If the clock is behind, ` +
                 "pruning now would delete good backups as future-dated: fix the clock and try again. If it is right, it " +
-                "was ahead back then: re-run with --force to delete every snapshot dated after it."
+                `was ahead back then: run \`backupkit prune ${target.name} --force\` to delete every snapshot dated after it.`
             );
         }
         const mark = newestHistoryMark(reports);
@@ -2477,8 +2512,8 @@ export class Backupkit {
      * the interactive key flow, probe each remote (TOFU pinning happens by
      * running the probe in interactive context on a TTY), resolve aliases via
      * `ssh -G`, and produce jail-line DATA for push targets with the jail
-     * enabled (`jail: false` targets are omitted; the jail is never probed) -
-     * printing is the CLI's job.
+     * enabled (`jail: false` targets are omitted; whether a key is really
+     * jailed is not probed) - printing is the CLI's job.
      *
      * The trust gate runs FIRST, and a failed gate ENDS the verb (invariant 8).
      * Two bugs lived in the old order. The local probes came before

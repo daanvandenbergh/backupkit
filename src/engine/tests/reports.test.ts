@@ -521,10 +521,18 @@ describe("deriveBackoff - a backup that exists settles the failures before it", 
         [{}, null],
         [{ status: "success" }, null],
         [{ status: "success", error: "nothing to mention" }, null],
+        [{ mergedNames: 2, error: "retention failed: EIO" }, "NOT complete - missing 2 files or folders whose names differ from another one only in upper and lower case or in how an accent is written; retention failed: EIO"],
     ])("the last backup says what is wrong with it: %j", (over, expected) => {
         const window = makeReport({ status: "skipped", reason: "window", snapshot: null });
         const older = makeReport({ status: "warning", error: "older" });
         expect(deriveBackoff([window, makeReport({ status: "warning", error: null, ...over }), older]).lastWarning).toBe(expected);
+    });
+
+    it("not about a backup that was followed by another one, made from elsewhere", () => {
+        const warning = makeReport({ status: "warning", skippedFiles: ["/a"], startedAt: "2026-08-10T12:00:00.600Z" });
+        const window = (lastSuccessAt: string) => makeReport({ status: "skipped", reason: "window", snapshot: null, lastSuccessAt });
+        expect(deriveBackoff([window("2026-08-10T12:00:00.000Z"), warning]).lastWarning).toContain("missing /a");
+        expect(deriveBackoff([window("2026-08-10T14:00:00.000Z"), warning]).lastWarning).toBeNull();
     });
 
     // The reply to the final rename was lost: the run "failed" and its snapshot,

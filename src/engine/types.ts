@@ -193,6 +193,8 @@ export type RunReason =
     | "remote-unavailable"
     /** The local destination folder is missing (its disk is not mounted) or not safe to use. */
     | "destination-unavailable"
+    /** The disk of the local source does not answer. */
+    | "source-unavailable"
     /** The source holds far fewer files than at the last run. */
     | "content-collapse"
     /** Another backupkit run holds this target's destination lock. */

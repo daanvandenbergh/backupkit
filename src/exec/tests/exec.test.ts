@@ -29,6 +29,21 @@ describe("exec", () => {
         expect(result.durationMs).toBeGreaterThanOrEqual(0);
     });
 
+    // A look at a dead network share never ends, not even by SIGKILL, and `run` waited for it after its last line.
+    it("a background child does not keep this process running, is still waited for, and still ended", async () => {
+        /** What keeps this process running because of a child. */
+        const holding = () => process.getActiveResourcesInfo().filter((name) => /Process|Pipe|Timeout/.test(name)).sort();
+        const before = holding();
+        const stop = new AbortController();
+        const running = exec("sleep", ["30"], { background: true, timeoutMs: 30_000, signal: stop.signal });
+        expect(holding()).toEqual(before);
+        stop.abort();
+        expect(holding()).toEqual(before);
+        expect(await running).toMatchObject({ exitCode: null, signal: "SIGTERM", stdout: "" });
+        expect(await exec("sleep", ["30"], { background: true, timeoutMs: 50 })).toMatchObject({ exitCode: null, timedOut: true });
+        expect(await exec("sh", ["-c", "echo x; exit 3"], { background: true })).toMatchObject({ exitCode: 3, stdout: "" });
+    });
+
     it("resolves (never rejects) on a non-zero exit", async () => {
         const result = await exec(NODE, ["-e", "process.exit(1)"]);
         expect(result.exitCode).toBe(1);

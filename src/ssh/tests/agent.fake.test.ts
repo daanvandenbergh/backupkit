@@ -641,6 +641,14 @@ describe("ssh agent lifecycle (fake binaries)", () => {
         });
     });
 
+    it("the same with an empty passphrase in a file", async () => {
+        const remote = explicitRemote(keyPath, { kind: "file", value: join(fake.dir, "p") });
+        await writeFile(pubPath, "ssh-ed25519 VVVV c\n", { mode: 0o644 });
+        const behaviors = { "ssh-add": [{ exit: 0 }, { exit: 1 }, { exit: 1 }], "ssh-keygen": [{ stdout: "256 SHA256:VVVV c (ED25519)\n" }, LOCKED] };
+        const { failures } = await loadKeys([remote], deps(behaviors));
+        expect(failures.get("example")).toContain("failed (exit 1): it gave no reason - is the passphrase empty?");
+    });
+
     // ssh-add takes an empty passphrase as giving up, and prints nothing.
     it("a prompt that ended without the key says where the reason is", async () => {
         const { failures } = await loadKeys([explicitRemote(keyPath, null)], deps({ "ssh-add": [{ exit: 1 }, { exit: 1 }], "ssh-keygen": [LOCKED] }, { hasTty: true }));

@@ -189,6 +189,11 @@ const REMOTE_STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
             "does not help, a folder in that path is a symlink, which the jail never follows: delete the symlink on the server",
     },
     {
+        // Not the archive's path, which the two rows below would say. The spelling of zsh comes last.
+        needle: /backupkit-remote: (No such file|Permission denied|(command )?not found)|(no such file or directory|permission denied): \S*backupkit-remote/,
+        meaning: 'the jail script this key has to go through does not run on the backup server - run "sudo backupkit jail install" there',
+    },
+    {
         needle: ARCHIVE_BUSY,
         meaning:
             "the server is still busy with an earlier transfer, and lets nobody else change this archive until that one " +

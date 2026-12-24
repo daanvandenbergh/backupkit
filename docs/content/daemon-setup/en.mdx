@@ -115,7 +115,7 @@ sudo backupkit service status  --config /home/dan/.backupkit/config.jsonc
 
 `start`, `restart`, and `status` re-resolve the config themselves rather than reading it back out of the unit. A bare `sudo backupkit service start` after that install either fails with `no config file found` or - worse, if `/etc/backupkit/config.jsonc` also exists - quietly rewrites `ExecStart` to that other file and reloads, so the daemon backs up from a config you never installed.
 
-A root service may read a config you own: installing as root, the only rule is that the file is not group- or other-writable, and `install` refuses it by name with the exact `chmod go-w` otherwise. Ownership is not checked when the installer is root, since root can read and chown anything regardless.
+A root service may read a config you own: installing as root, the only rule is that the file, the files it includes and the folders they are in are not group- or other-writable, and `install` refuses them by name with the exact `chmod go-w` otherwise. Ownership is not checked when the installer is root, since root can read and chown anything regardless.
 
 **Set `stateDir` explicitly when you do this.** Its default depends on *who runs the command*, not on the config: root gets `/var/lib/backupkit` (`/var/db/backupkit` on macOS), you get `$XDG_STATE_HOME/backupkit`, or `~/.local/state/backupkit` when that is unset. Name it, so the daemon keeps one run history whatever runs it:
 
@@ -235,9 +235,11 @@ A blip is not logged at all. An outage that has kept a due target waiting for 5 
 
 The probe can only ever delay a backup, never stop one, and it never decides that a failure is permanent. A host that answers - even to refuse the port - passes it, as does any probe that cannot reach a verdict, so every real condition still reaches SSH and gets reported properly.
 
-## One bad destination does not stop the others
+## One bad disk does not stop the others
 
 A pull target's destination folder is checked before every run of that target. If it is not there - an external disk that is unplugged, a share that is not mounted - or others can write to it, **that target fails** with the reason and the date of its last successful backup, and is retried like after any other failure. Every other target is backed up as usual, and once the disk is back the next retry uses it, without a restart. Backupkit never creates the folder: with the disk away, that would start a second, empty archive on the system disk.
+
+A disk that gives no answer at all, such as a network share whose server is gone, gets a minute. After that the target fails in the same way. That goes for the source of a push target as well.
 
 While the backup of the current schedule window is on record nothing is due, so putting the disk away after its backup is not a failure.
 

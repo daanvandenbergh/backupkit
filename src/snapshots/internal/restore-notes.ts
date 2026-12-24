@@ -97,13 +97,13 @@ export class RestoreNotes {
     }
 
     /**
-     * Whether a restore that is still running reads `snapshot` of `target`.
+     * What to say of a restore that reads `snapshot` of `target`, or null when none does.
      * Notes of processes that are gone are deleted. One that cannot be read is
      * an error, not a no: the caller must not prune on a guess. The pid of one in
-     * another container (`isElsewhere`) says nothing here, so that note counts for
-     * a week.
+     * another container (`isElsewhere`) says nothing here, nor does one that is alive
+     * when `ps` did not say when it started, so those notes count for a week.
      */
-    async reading(target: string, snapshot: string): Promise<boolean> {
+    async reading(target: string, snapshot: string): Promise<string | null> {
         /** `fallback` when the file or directory is not there (any more). */
         const unlessGone = <T>(fallback: T) => (error: NodeJS.ErrnoException): T => {
             if (error.code === "ENOENT") {
@@ -112,20 +112,22 @@ export class RestoreNotes {
             throw error;
         };
         const names = await readdir(this.dir).catch(unlessGone<string[]>([]));
-        let found = false;
+        let found: string | null = null;
         for (const name of names.filter((entry) => NOTE_NAME.test(entry))) {
             const file = join(this.dir, name);
             const note = parseNote(await readFile(file, "utf8").catch(unlessGone("")));
             if (note === null) {
                 continue;
             }
-            const over = (await isElsewhere(note))
+            const alive = isPidAlive(note.pid);
+            const unsure = (await isElsewhere(note)) || (alive && !note.pidStartTime);
+            const over = unsure
                 ? Date.now() - (await stat(file).then(({ mtimeMs }) => mtimeMs, unlessGone(0))) > ELSEWHERE_MS
-                : !isPidAlive(note.pid) || (await isPidRecycled(note.pid, note));
+                : !alive || (await isPidRecycled(note.pid, note));
             if (over) {
                 await rm(file, { force: true }).catch(() => undefined);
             } else if (note.target === target && note.snapshot === snapshot) {
-                found = true;
+                found = unsure ? (found ?? "it is being restored, or was in the last week") : "it is being restored right now";
             }
         }
         return found;

@@ -2,7 +2,7 @@
  * The `backupkit check` command: print the engine's readiness report - local
  * binary versions, per-remote reachability + rsync version, `ssh -G` alias
  * resolution, the push-jail `authorized_keys` lines (informational - the jail
- * is recommended but optional, and never probed) with the backupkit-remote
+ * is recommended but optional, and whether a key is really in it is not probed) with the backupkit-remote
  * install instruction, a note per jail-disabled push target, and every
  * collected error. TOFU pinning and passphrase
  * prompts happen inside `Backupkit.check()` when a TTY is present (the engine

@@ -628,10 +628,13 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
         // The later of the two: a carried date comes from the memory of the
         // process that wrote it, and a daemon does not know about a backup
         // someone made by hand next to it.
-        lastSuccessAt = latestBackup(lastSuccessAt, validDate(report.startedAt), now);
-        if (report.status === "warning") {
+        const own = validDate(report.startedAt);
+        lastSuccessAt = latestBackup(lastSuccessAt, own, now);
+        // Not once a later backup is known, which another run made.
+        if (report.status === "warning" && (lastSuccessAt?.getTime() ?? 0) <= (own?.getTime() ?? 0)) {
             // The error says it all, except which files are missing.
-            const caveat = report.skippedFiles.length > 0 && (report.contentCollapse ?? null) === null ? snapshotCaveat(report) : null;
+            const missing = report.skippedFiles.length > 0 || (report.mergedNames ?? 0) > 0;
+            const caveat = missing && (report.contentCollapse ?? null) === null ? snapshotCaveat(report) : null;
             lastWarning = [caveat, report.error].filter((text) => typeof text === "string").join("; ") || snapshotCaveat(report);
         }
         break;

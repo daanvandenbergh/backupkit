@@ -99,7 +99,7 @@ export interface TargetRunnerDeps {
      */
     saved: (report: TargetRunReport) => Promise<void>;
     /** Whether a restore that is running reads this snapshot, which must then not be pruned. */
-    beingRestored: (snapshot: string) => Promise<boolean>;
+    beingRestored: (snapshot: string) => Promise<string | null>;
 }
 
 /** Per-run options. */
@@ -1223,8 +1223,9 @@ export async function runTarget(
                     }
                     try {
                         for (const name of [...prune].reverse()) {
-                            if (await deps.beingRestored(name)) {
-                                deps.log.info(`not pruning ${sanitize(name)} yet - it is being restored right now`);
+                            const restore = await deps.beingRestored(name);
+                            if (restore !== null) {
+                                deps.log.info(`not pruning ${sanitize(name)} yet - ${restore}`);
                                 continue;
                             }
                             await deletePlanned(name, now, { remove: (old) => deps.store.remove(old), removeEmpty: deps.removeEmpty });

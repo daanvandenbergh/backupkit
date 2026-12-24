@@ -49,7 +49,7 @@ it("is looked at when it answers, also with an error, and when nothing can ask i
 it("counts as not there when it gives no answer in time", async () => {
     vi.mocked(exec).mockResolvedValueOnce(makeExecResult({ exitCode: null, timedOut: true }));
     expect(await check()).toBe("went on");
-    expect(vi.mocked(exec).mock.calls).toEqual([["ls", ["-d", `${join(root, "web")}/.`], { timeoutMs: 10_000 }]]);
+    expect(vi.mocked(exec).mock.calls).toEqual([["ls", ["-d", `${join(root, "web")}/.`], { timeoutMs: 10_000, background: true, signal: undefined }]]);
 });
 
 // Ctrl-C reaches the program too. Taken for an answer, this process looked at the disk itself, and could not end.
@@ -110,7 +110,7 @@ describe("of a whole configuration", () => {
         const { targets } = await engine().run({ force: true });
         expect(targets).toMatchObject([{ target: "old", status: "failed", error: answer }, { target: "web", status: "success" }]);
         const asked = vi.mocked(exec).mock.calls.filter(([, args]) => args[1].startsWith(dead.path));
-        expect(asked[0]).toEqual(["ls", ["-d", `${dead.path}/.`], { timeoutMs: 60_000 }]);
+        expect(asked[0]).toEqual(["ls", ["-d", `${dead.path}/.`], { timeoutMs: 60_000, background: true, signal: expect.any(AbortSignal) }]);
         // Neither do the due check and `status` look at it by themselves.
         clock.now = new Date(clock.now.getTime() + 7 * 24 * 3_600_000);
         expect((await engine().run()).targets).toMatchObject([{ target: "old", status: "failed", error: answer }, { target: "web", status: "success" }]);
@@ -123,14 +123,57 @@ describe("of a whole configuration", () => {
         expect(await engine().status()).toMatchObject([{ target: "old", lockHeld: false }, { target: "web", lockHeld: true }]);
     });
 
-    it("a stop while the disk is asked is a stop, not a failure", async () => {
-        vi.mocked(exec).mockImplementation((bin) => {
+    it.each(["source", "archive"])("a stop while the disk of the %s is asked is a stop, not a failure", async (which) => {
+        const { kit, destination, target } = fixture;
+        const hung = which === "source" ? target.source : destination;
+        vi.mocked(exec).mockImplementation((_bin, args) => {
+            if (args[1] !== `${hung}/.`) {
+                return Promise.resolve(makeExecResult());
+            }
             setImmediate(() => void kit.stop());
-            return bin === "ls" ? new Promise(() => undefined) : Promise.resolve(makeExecResult());
+            return new Promise(() => undefined);
         });
-        const { kit } = fixture;
-        expect((await kit.run({ force: true })).targets).toMatchObject([{ target: "web", status: "aborted", error: "stopped before the disk of the archive answered" }]);
+        expect((await kit.run({ force: true })).targets).toMatchObject([{ target: "web", status: "aborted", error: `stopped before the disk of the ${which} answered` }]);
         expect((await kit.status({ targets: ["web"] }))[0]).toMatchObject({ consecutiveFailures: 0, lastError: null });
+    });
+
+    // rsync does not give up on such a source, whatever its own time limit: no other target ran, and nothing said why.
+    it("the dead share of a source fails that target, with the reason, and the archive can still be used", async () => {
+        const { kit, target, root } = fixture;
+        vi.mocked(exec).mockImplementation(async (_bin, args) => makeExecResult(args[1] === `${target.source}/.` ? { exitCode: null, timedOut: true } : {}));
+        expect((await kit.run({ force: true })).targets).toMatchObject([
+            { target: "web", status: "failed", reason: "source-unavailable", error: `the disk of ${target.source} does not answer - a network share whose server is gone?` },
+        ]);
+        expect(await kit.listSnapshots({ targets: ["web"] })).toHaveLength(1);
+        await expect(kit.restore({ target: "web", snapshot: "latest", output: join(root, "out"), dryRun: true })).resolves.toMatchObject({ target: "web" });
+    });
+
+    // One after another, three archives on one share kept `start` busy for a minute and a half.
+    it("the archives of all targets are asked at once, and a stop ends that", async () => {
+        const { clock, root, stateDir } = fixture;
+        const targets = ["a", "b", "c"].map((name) => makeTarget({ name, dst: { kind: "local", path: join(root, name) } }));
+        const engine = new Backupkit(makeConfig({ configPath: join(root, "config.jsonc"), stateDir, targets }), {
+            now: () => clock.now, runtimeDir: join(root, "run"), env: {}, hasTty: false, logger: captureLogger().log,
+        });
+        const ends: ((result: ExecResult) => void)[] = [];
+        vi.mocked(exec).mockImplementation((bin) => (bin === "ls" ? new Promise((resolve) => ends.push(resolve)) : Promise.resolve(makeExecResult())));
+        const asked = () => vi.mocked(exec).mock.calls.filter(([bin]) => bin === "ls").length;
+        const started = engine.start();
+        await vi.waitFor(() => expect(asked()).toBe(3));
+        const stopped = Date.now();
+        await engine.stop();
+        await started;
+        // Not the 10 seconds that such a disk gets.
+        expect(Date.now() - stopped).toBeLessThan(5_000);
+        ends.splice(0).forEach((end) => end(makeExecResult({ exitCode: null, signal: "SIGTERM" })));
+        await new Promise((resolve) => setImmediate(resolve));
+        vi.mocked(exec).mockClear();
+        const rows = engine.status();
+        await vi.waitFor(() => expect(asked()).toBe(3));
+        // Twice each: for the last backup, and for the lock.
+        const ending = setInterval(() => ends.splice(0).forEach((end) => end(makeExecResult({ exitCode: null, timedOut: true }))), 1);
+        expect((await rows).map((row) => row.target)).toEqual(["a", "b", "c"]);
+        clearInterval(ending);
     });
 
     it("a restore compares it only by how it is written", async () => {

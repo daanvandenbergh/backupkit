@@ -1231,6 +1231,8 @@ the sink, not the file.
     (`LockJournal.holder`) or to release (`holds`), and only its holder, who knows that nobody else can
     be inside, adds a stray one to its own list. A local lock has the same question about its pid: "it
     is alive" says nothing about the RUN that took the lock, so the meta names that as well (`scope`).
+    Without the time at which it started it says nothing about the PROCESS either: after a restart of
+    the machine every pid is alive again, and that lock was held for good (`judge`, `RestoreNotes`).
     A marker counts whole seconds, so a hold is a marker AND a pid (`sameHold`). One process can have
     two runs on one archive: a run ends only the record of its own marker, and a local scope is over
     only after its lock is deleted.
@@ -1278,15 +1280,18 @@ the sink, not the file.
     that target: "not there" would skip the comparison. Looked at directly, one dead share ended the
     backups of every target, without a line. Whatever else reads a local archive outside a run asks too
     (`historyOf`, and the look for a lock in `status`, which `start` shows before it schedules anything).
+    The SOURCE of a push is asked in the same way (`sourceGate`): rsync waits for a dead share for as long
+    as it is gone, whatever its own time limit is. And the program that asks is a `background` one:
+    not even SIGKILL ends it there, and `run` had printed its last line and stayed.
     ✗ `await placeOf(other.dst.path)`   / ✗ `if (!target.enabled && !(await answers(dst.path)))`
     ✓ `await placeOfOther(other.dst.path)`   / ✓ `if (!(await answers(dst.path, OWN_DISK_MS, signal)))`
     ```hunt
     rg -n "placeOf(Other)?\(|answers\(" src/engine --glob '!**/tests/**'
-    expect: >= 13
+    expect: >= 14
     witness: src/engine/internal/places.ts
     ```
     *graduated: `src/engine/tests/places-hung.test.ts` - expect: no answer in time, and a program that
-    cannot be ended, both count as "not there"; a dead share of one enabled target fails that one only.*
+    cannot be ended, both count as "not there"; a dead share of one enabled target, as archive or as source, fails that one only.*
 88. A problem with backupkit's own ssh-agent is the problem of the remotes that need it. Thrown from
     `loadKeys` it ended the whole pass: an agent that did not answer also stopped the targets with an
     alias or with a plain key, and `status` had no failure to show. Only one thing is thrown there:
@@ -1430,10 +1435,10 @@ the sink, not the file.
     into its archive. `prune --force` accepts planted snapshots everywhere in the same way. The one
     exception is `run --force`: a name next to it also gives up the guard of rule 79, so a text that is
     not about that guard leaves the name out.
-    ✗ `clear the lock with \`backupkit unlock --force\``
+    ✗ `clear the lock with \`backupkit unlock --force\``   / ✗ `re-run with --force to delete every snapshot`
     ✓ `clear the lock with \`backupkit unlock ${target} --force\``
     ```hunt
-    rg -n 'backupkit (unlock|prune|run)\b.*[`"]' src --glob '!**/tests/**' --glob '!src/cli/internal/help.ts'
+    rg -n 'backupkit (unlock|prune|run)\b.*[`"]|(re-run|again) with .?--force' src --glob '!**/tests/**' --glob '!src/cli/internal/help.ts'
     expect: >= 47
     witness: src/snapshots/internal/lock.ts
     ```

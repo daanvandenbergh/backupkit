@@ -47,6 +47,12 @@ export interface ExecOptions {
      */
     stopOn?: (part: string) => boolean;
     /**
+     * Do not keep this process running for the child: it ends when all else is
+     * done, whether the child has or not. For one that may never end, not even
+     * by SIGKILL. Its output is not captured.
+     */
+    background?: boolean;
+    /**
      * Override the per-stream capture cap (see MAX_CAPTURED_CHARS). The
      * transfer raises it, because it judges the WHOLE of rsync's stderr; tests
      * lower it to prove the cap without allocating hundreds of megabytes.
@@ -122,13 +128,21 @@ const STREAM_DRAIN_MS = 500;
 export function exec(bin: string, args: readonly string[], options: ExecOptions = {}): Promise<ExecResult> {
     const start = Date.now();
     const stdioMode = options.stdio ?? "pipe";
+    /** `setTimeout`, that does not keep this process running for a `background` child. */
+    const later = (work: () => void, ms: number): NodeJS.Timeout => {
+        const timer = setTimeout(work, ms);
+        return options.background === true ? timer.unref() : timer;
+    };
     return new Promise((resolve, reject) => {
         const child = spawn(bin, args, {
             shell: false,
             cwd: options.cwd,
             env: options.env ?? minimalEnv(),
-            stdio: stdioMode === "pipe" ? ["ignore", "pipe", "pipe"] : "inherit",
+            stdio: options.background === true ? "ignore" : stdioMode === "pipe" ? ["ignore", "pipe", "pipe"] : "inherit",
         });
+        if (options.background === true) {
+            child.unref();
+        }
 
         let stdout = "";
         let stderr = "";
@@ -143,14 +157,14 @@ export function exec(bin: string, args: readonly string[], options: ExecOptions 
         let drainTimer: NodeJS.Timeout | null = null;
 
         if (options.timeoutMs !== undefined) {
-            termTimer = setTimeout(() => {
+            termTimer = later(() => {
                 // A child that already exited cannot time out - only the pipes are draining.
                 if (exited) {
                     return;
                 }
                 timedOut = true;
                 child.kill("SIGTERM");
-                killTimer = setTimeout(() => child.kill("SIGKILL"), 2000);
+                killTimer = later(() => child.kill("SIGKILL"), 2000);
             }, options.timeoutMs);
         }
 
@@ -160,7 +174,7 @@ export function exec(bin: string, args: readonly string[], options: ExecOptions 
                 return;
             }
             child.kill("SIGTERM");
-            abortKillTimer = setTimeout(() => child.kill("SIGKILL"), 10_000);
+            abortKillTimer = later(() => child.kill("SIGKILL"), 10_000);
         };
         const signal = options.signal;
         if (signal !== undefined) {
@@ -240,7 +254,7 @@ export function exec(bin: string, args: readonly string[], options: ExecOptions 
         child.on("exit", (exitCode, exitSignal) => {
             exited = true;
             cleanup();
-            drainTimer = setTimeout(() => settle(exitCode, exitSignal), STREAM_DRAIN_MS);
+            drainTimer = later(() => settle(exitCode, exitSignal), STREAM_DRAIN_MS);
         });
 
         child.on("close", (exitCode, exitSignal) => {
