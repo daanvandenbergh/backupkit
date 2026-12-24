@@ -686,7 +686,7 @@ export class Scheduler {
      * A lock held by a real concurrent run clears in minutes and is nobody's
      * problem; one still there after LOCK_HELD_ESCALATE_TICKS is a target that
      * has stopped backing up, and the operator has to be told which command
-     * clears it.
+     * clears it. With `--force`: what plain `unlock` clears, a run clears too.
      */
     private async noteLockHeld(held: ResolvedTarget, detail: string): Promise<void> {
         const target = held.name;
@@ -709,7 +709,7 @@ export class Scheduler {
                 {
                     target,
                     error: detail,
-                    hint: `if no other backupkit is running, clear it with \`backupkit unlock ${target}\``,
+                    hint: `if no other backupkit is running, clear it with \`backupkit unlock --force ${target}\``,
                 },
             );
             return;

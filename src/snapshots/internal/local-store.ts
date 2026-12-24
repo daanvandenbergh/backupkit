@@ -21,6 +21,7 @@ import {
     forceUnlock,
     isPidAlive,
     isPidRecycled,
+    lostLock,
     startTime,
     withLockScope,
     type LockBackend,
@@ -153,7 +154,7 @@ class LocalLockBackend implements LockBackend {
      */
     private inspected: { ino: number; directory: boolean; mtimeMs: number; meta: string | null } | null = null;
 
-    /** Every meta text this backend has written, so that it can tell its own lock from the next holder's. */
+    /** Every meta text this backend has written or taken over, so that it can tell its own lock from the next holder's. */
     private readonly written = new Set<string>();
 
     /** Construct the backend for one store root. */
@@ -175,7 +176,12 @@ class LocalLockBackend implements LockBackend {
         }
     }
 
-    /** Write the holder meta file (0600) inside the fresh lock directory. */
+    /**
+     * Write the holder meta file (0600) inside the lock directory, unless
+     * somebody else's is there by now: 30 seconds without a meta make a lock
+     * free for the taking, and this process can have been suspended for longer.
+     * That is looked up last, right before the rename.
+     */
     async writeMeta(): Promise<void> {
         const meta: LockMeta = {
             pid: process.pid,
@@ -187,21 +193,21 @@ class LocalLockBackend implements LockBackend {
         const path = join(this.lockPath, "meta");
         const text = JSON.stringify(meta);
         await writeFile(`${path}.tmp`, text, { mode: 0o600 });
+        if (await this.changedHands()) {
+            throw lostLock(this.lockPath);
+        }
         this.written.add(text);
         await rename(`${path}.tmp`, path);
     }
 
     /** Move `createdAt` to now, for a contender on another host that has only the TTL to go by. */
-    async refresh(): Promise<void> {
-        if (await this.changedHands()) {
-            throw new SnapshotStoreError("the lock belongs to another backupkit by now");
-        }
-        await this.writeMeta();
+    refresh(): Promise<void> {
+        return this.writeMeta();
     }
 
     /**
-     * Whether the lock shows a meta this backend never wrote. It can only happen
-     * across hosts: a laptop that slept for a day lost its lock to another one.
+     * Whether the lock shows a meta that is not ours: this machine slept, and
+     * another backupkit rightly took the lock over.
      * No readable meta is no proof of that, and leaving our own lock behind would
      * keep this very process, which is alive, out of its archive for ever.
      */
@@ -360,7 +366,11 @@ class LocalLockBackend implements LockBackend {
             (stats) => stats.ino,
             () => null,
         );
-        return ino === seen.ino && (await this.metaText()) === seen.meta;
+        if (ino !== seen.ino || (await this.metaText()) !== seen.meta) {
+            return false;
+        }
+        this.written.add(seen.meta ?? "");
+        return true;
     }
 }
 

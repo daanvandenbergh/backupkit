@@ -1,14 +1,20 @@
 /**
- * Taking over a stale lock is won by ONE contender, whatever the timing.
+ * Taking a lock over is won by ONE contender, whatever the timing.
  *
  * Two pipelines over one archive root damage a snapshot without a word, and the
  * old "look again, then delete" let that happen in 29 of 905 tries on one
  * machine. A race is not proven gone by running it a few times, so the remote
- * half below runs EVERY order in which the commands of two contenders can reach
- * the server - and, with one reply that never arrives, every place to lose it.
+ * half below tries the orders in which the commands of two contenders can reach
+ * the server one by one: undisturbed, with a contender that falls asleep between
+ * any two of its commands, with one reply that never arrives, and with one
+ * command that the server runs long after its sender gave up on it.
+ *
+ * All orders would be millions, so the number of times that the turn passes from
+ * one contender to the other is limited: 5 times without trouble, twice with it.
+ * Every bug these tests were written for shows with two.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -48,31 +54,56 @@ const reply = (over: object) => ({
     ...over,
 });
 
-/** A journal that has watched a markerless lock (or an unfinished takeover) long enough to call it abandoned. */
+/** A journal that saw a lock without its marker (or an unfinished takeover) an hour ago, so its next look is a watch. */
 async function watched(claim?: string): Promise<LockJournal> {
     const journal = new LockJournal();
-    for (let look = 0; look < 5; look += 1) {
-        await journal.abandoned(LOCK, null, new Date(NOW.getTime() - 60 * 60_000), claim);
-    }
+    await journal.abandoned(LOCK, null, new Date(NOW.getTime() - 60 * 60_000), claim);
+    return journal;
+}
+
+/** The marker of a lock that is an hour old, so to everybody but its own host it is a live one. */
+const FRESH = "2026-08-10T021500Z";
+
+/** A journal of the host whose own run left the lock `FRESH` behind an hour ago. */
+async function leftBehind(): Promise<LockJournal> {
+    const journal = new LockJournal();
+    await journal.held(LOCK, FRESH);
+    await journal.orphaned(LOCK, new Date(NOW.getTime() - 60 * 60_000));
     return journal;
 }
 
 /** How often a contender looks at an abandoned lock before it touches it, after the first look. */
 const WATCH_LOOKS = 30;
 
+/** Time between two of those looks. */
+const LOOK_MS = 10_000;
+
+/** How long after it was sent the server may still run a command: what TCP goes on sending for a killed ssh. */
+const LATE_MS = 100_000;
+
 /** Take every wait out: whatever a contender waits for, it goes on in the next round of promise callbacks. */
 function skipWaits(): void {
     vi.stubGlobal("setTimeout", (go: () => void) => queueMicrotask(go));
+}
+
+/** What can go wrong in one race. */
+interface Trouble {
+    /** One command whose reply gets lost after the server did what it was told. */
+    lost?: boolean;
+    /** One command that gets no reply and that the server runs at any later moment, up to `LATE_MS`. */
+    late?: boolean;
+    /** How much later than the first contender the second one starts, in ms. */
+    head?: number;
 }
 
 /** What one ordering of two contenders led to. */
 interface Outcome {
     /** Most contenders ever inside the critical section at once. */
     peak: number;
-    /** How many got inside at all. */
-    entered: number;
-    /** Whether the lock was deleted by one contender while the other was inside. */
-    robbed: boolean;
+    /** Who got inside, in that order. */
+    entered: number[];
+    /** Who deleted a lock that carried the other's marker and not its own. */
+    robbers: number[];
     /** What the others failed with. */
     errors: unknown[];
     /** The choice made at every step that had one, 0 being the default: the ordering that was really run. */
@@ -80,38 +111,74 @@ interface Outcome {
 }
 
 /**
- * Run two contenders over one lock, delivering their commands to the server one
- * at a time. `order` holds the choice for each step that has one, 0 once it runs
- * out: whose command goes first when both wait, and, while `drops` lasts, whether
- * the reply gets lost after the server did what it was told.
+ * Run two contenders over one lock. A turn is what one of them does between two
+ * replies: it reads the last one, and sends a command that the server runs at
+ * once. `order` holds the choice for each step that has one, 0 once it runs out:
+ * whether the turn passes to the other contender, and what goes wrong.
+ *
+ * A contender that sleeps needs no choice of its own: it is one that gets its
+ * next turn late, and the clock knows it, because a watch takes five minutes.
  */
-async function race(world: LockWorld, journals: [LockJournal, LockJournal], order: number[], drops = 0): Promise<Outcome> {
+async function race(world: LockWorld, journals: LockJournal[], order: number[], trouble: Trouble = {}): Promise<Outcome> {
     const waiting: ((() => void) | null)[] = [null, null];
-    const out: Outcome = { peak: 0, entered: 0, robbed: false, errors: [], path: [] };
+    const out: Outcome = { peak: 0, entered: [], robbers: [], errors: [], path: [] };
     const inside = new Set<number>();
+    const marks: [string[], string[]] = [[], []];
     let running = 2;
+    let clock = 0;
+    let switches = trouble.lost === true || trouble.late === true ? 2 : 5;
+    let faults = 1;
+    let late: { run: () => void; sent: number } | null = null;
     const choose = (): number => {
         const choice = order[out.path.length] ?? 0;
         out.path.push(choice);
         return choice;
     };
+    const deliverLate = (): void => {
+        late?.run();
+        late = null;
+    };
     const contenders = journals.map(async (journal, me) => {
         let looks = 0;
+        const turn = (): Promise<void> => new Promise((resolve) => (waiting[me] = resolve));
+        const serve = (argv: readonly string[]): object => {
+            const name = argv.at(-1)?.slice(LOCK.length + 1) ?? "";
+            if (argv[0] === "mkdir" && name !== "" && name < "9") {
+                marks[me].push(name);
+            }
+            const shows = (who: number): boolean => marks[who].some((mark) => world.markers?.has(mark) === true);
+            if (argv[0] === "rm" && shows(1 - me) && !shows(me)) {
+                out.robbers.push(me);
+            }
+            return world.run(argv);
+        };
         const runner: RemoteRunner = async (argv, options) => {
             looks = argv[0] === "find" && argv[1] === LOCK ? looks + 1 : 0;
-            // Of the looks at an abandoned lock only the first and the last can
+            // Of the looks at an abandoned lock only the first and the last two can
             // meet the other contender in every order; 30 each would never end.
-            if (looks > 1 && looks <= WATCH_LOOKS) {
-                return reply(world.run(argv));
+            // Two, because what turns up right before the last one is brand new.
+            if (looks > 1) {
+                clock += LOOK_MS;
+                if (late !== null && clock - late.sent > LATE_MS) {
+                    deliverLate();
+                }
+                if (looks < WATCH_LOOKS) {
+                    return reply(world.run(argv));
+                }
             }
             for (let attempt = options?.retryPolicy?.attempts ?? 3; ; ) {
-                await new Promise<void>((resolve) => (waiting[me] = resolve));
-                out.robbed ||= argv[0] === "rm" && inside.has(1 - me);
-                const answer = reply(world.run(argv));
-                if (drops === 0 || choose() === 0) {
+                // A look that comes late changes nothing, so only the rest can.
+                const can = trouble.late === true ? argv[0] !== "find" && argv.at(-1)?.startsWith(LOCK) : trouble.lost;
+                const fails = faults > 0 && can === true && choose() === 1;
+                if (fails && trouble.late === true) {
+                    late = { run: () => void serve(argv), sent: clock };
+                }
+                const answer = reply(late === null || !fails ? serve(argv) : {});
+                await turn();
+                if (!fails) {
                     return answer;
                 }
-                drops -= 1;
+                faults -= 1;
                 attempt -= 1;
                 if (attempt === 0) {
                     throw new SshError("the connection dropped", { retriable: true });
@@ -119,12 +186,14 @@ async function race(world: LockWorld, journals: [LockJournal, LockJournal], orde
             }
         };
         // One second apart, like two real processes: their markers differ.
-        const now = (): Date => new Date(NOW.getTime() + me * 1000);
+        const now = (): Date => new Date(NOW.getTime() + clock + me * 1000);
         const store = new RemoteSnapshotStore(ROOT, runner, log, now, true, "", journal);
+        await turn();
+        clock += me * (trouble.head ?? 0);
         try {
             await store.withLock(async () => {
                 inside.add(me);
-                out.entered += 1;
+                out.entered.push(me);
                 out.peak = Math.max(out.peak, inside.size);
                 // The backup itself: a command that takes its turn as well.
                 await runner(["df", "-Pk", "--", ROOT]);
@@ -136,11 +205,11 @@ async function race(world: LockWorld, journals: [LockJournal, LockJournal], orde
             running -= 1;
         }
     });
-    for (let step = 0; running > 0; step += 1) {
+    for (let step = 0, next = 0; running > 0; step += 1) {
         // Nothing here does I/O: promise callbacks alone bring every contender
         // to its next command, or to its end.
-        for (let turn = 0; waiting.filter((go) => go !== null).length < running; turn += 1) {
-            if (turn > 100_000) {
+        for (let spin = 0; waiting.filter((go) => go !== null).length < running; spin += 1) {
+            if (spin > 100_000) {
                 throw new Error(`a contender waits for something else than the server: ${out.path.join("")}`);
             }
             await null;
@@ -148,27 +217,49 @@ async function race(world: LockWorld, journals: [LockJournal, LockJournal], orde
         if (running === 0) {
             break;
         }
-        let pick = waiting[0] === null ? 1 : 0;
-        if (waiting[0] !== null && waiting[1] !== null) {
-            pick = choose();
+        if (late !== null && choose() === 1) {
+            deliverLate();
         }
-        const go = waiting[pick];
-        waiting[pick] = null;
+        if (waiting[next] === null) {
+            next = 1 - next;
+        } else if (waiting[1 - next] !== null && switches > 0 && choose() === 1) {
+            next = 1 - next;
+            switches -= 1;
+        }
+        const go = waiting[next];
+        waiting[next] = null;
         go?.();
         if (step > 200) {
             throw new Error(`the contenders never finish: ${out.path.join("")}`);
         }
     }
+    deliverLate();
     await Promise.all(contenders);
     return out;
 }
 
-/** Run `check` over every ordering of `race`, depth first, and count them. */
-async function everyOrder(run: (order: number[]) => Promise<Outcome>, check: (outcome: Outcome) => void): Promise<number> {
+/** Run `check` over every ordering of a `race` from the lock `markers`, depth first, and count them. */
+async function everyOrder(
+    markers: string[] | null,
+    journals: () => Promise<LockJournal[]>,
+    trouble: Trouble,
+    check: (outcome: Outcome, world: LockWorld) => boolean,
+): Promise<number> {
     let runs = 0;
     for (let order: number[] | null = []; order !== null; runs += 1) {
-        const outcome = await run(order);
-        check(outcome);
+        const world = new LockWorld(ROOT, markers);
+        const outcome = await race(world, await journals(), order, trouble);
+        if (!check(outcome, world)) {
+            const { path, peak, entered, robbers, errors } = outcome;
+            expect.fail(
+                `order ${path.join("")}: ${peak} inside at once, entered: ${entered.join()}, deleted a live lock: ${robbers.join()}, ` +
+                    `left: ${world.markers === null ? "nothing" : [...world.markers].join()}, errors: ${errors.join("; ")}`,
+            );
+        }
+        if (runs % 500 === 0) {
+            // Let the test runner breathe: it gives up on a worker that is silent for a minute.
+            await new Promise((resolve) => setImmediate(resolve));
+        }
         // Take the last default back and choose the other thing there instead,
         // until there is none left.
         const last = outcome.path.lastIndexOf(0);
@@ -177,55 +268,73 @@ async function everyOrder(run: (order: number[]) => Promise<Outcome>, check: (ou
     return runs;
 }
 
+/** Two contenders with the same history. */
+const both = (journal: () => Promise<LockJournal>) => async (): Promise<LockJournal[]> => [await journal(), await journal()];
+
+/** Contenders that know nothing about the lock. */
+const strangers = both(async () => new LockJournal());
+
+/** Never two inside, and nobody deletes the other's live lock. */
+const safe = ({ peak, robbers }: Outcome): boolean => peak <= 1 && robbers.length === 0;
+
 describe("two contenders over ssh, in every order their commands can arrive", () => {
     beforeEach(skipWaits);
     afterEach(() => void vi.unstubAllGlobals());
 
-    it.each<[string, string[], () => Promise<LockJournal>]>([
-        ["a stale lock", [STALE], async () => new LockJournal()],
-        ["a lock dated in the future", ["2099-01-01T000000Z"], async () => new LockJournal()],
-        ["an abandoned lock without a marker", [], () => watched()],
-        ["an abandoned takeover of a stale lock", [STALE, `9${STALE.slice(1)}`], () => watched(`9${STALE.slice(1)}`)],
-        ["an abandoned takeover of a lock without a marker", ["9000-01-01T000000Z"], () => watched("9000-01-01T000000Z")],
-    ])("%s: never both inside, and never nobody", async (_label, markers, journal) => {
-        let world = new LockWorld(ROOT, markers);
-        const runs = await everyOrder(
-            async (order) => {
-                world = new LockWorld(ROOT, markers);
-                return race(world, [await journal(), await journal()], order);
-            },
-            ({ peak, entered, errors, path }) => {
-                if (peak !== 1 || entered === 0 || world.markers !== null || !errors.every((e) => e instanceof LockHeldError)) {
-                    expect.fail(`order ${path.join("")}: ${peak} inside at once, ${entered} in all, errors: ${errors.join("; ")}`);
-                }
-            },
-        );
-        expect(runs).toBeGreaterThan(100);
-    });
+    const CLAIMED = `9${STALE.slice(1)}`;
 
-    // `rm -rf` was sent again when its reply got lost, on a takeover and on an
-    // ordinary release. The first one had worked, so the second deleted the lock
-    // that somebody else had taken in between, and a third one could walk in.
-    it.each<[string, string[] | null, () => Promise<LockJournal>]>([
-        ["no lock", null, async () => new LockJournal()],
-        ["a stale lock", [STALE], async () => new LockJournal()],
-        ["an abandoned lock without a marker", [], () => watched()],
-    ])("%s, and one reply is lost: never both inside, and nobody's live lock is deleted", async (_label, markers, journal) => {
-        let world = new LockWorld(ROOT, markers);
+    /** The first contender has just come; the second one has watched the lock, or the takeover `claim` of it, since the first fell asleep. */
+    const asleep = (claim?: string) => async (): Promise<LockJournal[]> => [new LockJournal(), await watched(claim)];
+
+    /** Two runs of one process: the second knows what the first one recorded. */
+    const oneProcess = async (): Promise<LockJournal[]> => {
+        const journal = new LockJournal();
+        return [journal, journal];
+    };
+
+    it.each<[string, string[], () => Promise<LockJournal[]>]>([
+        ["a stale lock", [STALE], strangers],
+        ["a lock dated in the future", ["2099-01-01T000000Z"], strangers],
+        ["a lock that their own host left behind", [FRESH], both(leftBehind)],
+        ["an abandoned lock without a marker", [], both(() => watched())],
+        ["an abandoned takeover of a stale lock", [STALE, CLAIMED], both(() => watched(CLAIMED))],
+        ["an abandoned takeover of a lock without a marker", ["9000-01-01T000000Z"], both(() => watched("9000-01-01T000000Z"))],
+    ])("%s: never both inside, and never nobody", async (_label, markers, journals) => {
         const runs = await everyOrder(
-            async (order) => {
-                world = new LockWorld(ROOT, markers);
-                return race(world, [await journal(), await journal()], order, 1);
-            },
-            ({ peak, robbed, path }) => {
-                if (peak > 1 || robbed) {
-                    expect.fail(`order ${path.join("")}: ${peak} inside at once, a live lock deleted: ${robbed}`);
-                }
-            },
+            markers,
+            journals,
+            {},
+            (outcome, world) =>
+                safe(outcome) && outcome.entered.length > 0 && world.markers === null && outcome.errors.every((e) => e instanceof LockHeldError),
         );
-        expect(runs).toBeGreaterThan(500);
-        // Up to 100,000 orders: 5 s here, more on a small build machine.
-    }, 90_000);
+        expect(runs).toBeGreaterThan(1000);
+    }, 60_000);
+
+    // A laptop slept between two commands of taking a lock, for longer than the
+    // others watch one. It woke up in the next holder's lock, marked that too and
+    // went in, or deleted it.
+    it.each<[string, string[] | null, () => Promise<LockJournal[]>, Trouble]>([
+        ["no lock, and one falls asleep", null, asleep(), {}],
+        ["a stale lock, and one falls asleep", [STALE], asleep(CLAIMED), {}],
+        // `rm -rf` was sent again when its reply got lost, on a takeover and on an
+        // ordinary release. The first one had worked, so the second deleted the
+        // lock that somebody else had taken in between.
+        ["no lock, and one reply is lost", null, strangers, { lost: true }],
+        ["a stale lock, and one reply is lost", [STALE], strangers, { lost: true }],
+        ["a lock that their own host left behind, and one reply is lost", [FRESH], both(leftBehind), { lost: true }],
+        ["an abandoned lock without a marker, and one reply is lost", [], both(() => watched()), { lost: true }],
+        ["a stale lock, one falls asleep, and one reply is lost", [STALE], asleep(CLAIMED), { lost: true }],
+        // The first `rm -rf` got no answer in time, the second worked, and then the
+        // first one arrived after all and deleted the next holder's lock.
+        ["no lock, and one command comes late", null, strangers, { late: true }],
+        ["no lock, one command comes late, and the same process is back a minute later", null, oneProcess, { late: true, head: 60_000 }],
+        ["a stale lock, and one command comes late", [STALE], strangers, { late: true }],
+        ["an abandoned lock without a marker, and one command comes late", [], both(() => watched()), { late: true }],
+        ["no lock, one falls asleep, and one command comes late", null, asleep(), { late: true }],
+        ["a stale lock, one falls asleep, and one command comes late", [STALE], asleep(CLAIMED), { late: true }],
+    ])("%s: never both inside, and nobody's live lock is deleted", async (_label, markers, journals, trouble) => {
+        expect(await everyOrder(markers, journals, trouble, safe)).toBeGreaterThan(500);
+    }, 60_000);
 });
 
 describe("the claim on a remote lock", () => {
@@ -254,7 +363,8 @@ describe("the claim on a remote lock", () => {
             list,
             `rm -rf -- ${LOCK}`,
             `mkdir -- ${LOCK}`,
-            `mkdir -p -- ${LOCK}/2026-08-10T031502Z`,
+            `mkdir -- ${LOCK}/2026-08-10T031502Z`,
+            list,
             list,
             `rm -rf -- ${LOCK}`,
         ]);
@@ -304,11 +414,8 @@ describe("the claim on a remote lock", () => {
         const journal = new LockJournal();
         let now = NOW.getTime();
         const store = new RemoteSnapshotStore(ROOT, async (argv) => reply(world.run(argv)), log, () => new Date(now), true, "", journal);
-        // Seen five times over 16 minutes: four times held, then taken.
-        for (let look = 0; look < 4; look += 1) {
-            await expect(store.withLock(async () => "no")).rejects.toThrow("is taking over a stale lock");
-            now += 4 * 60_000;
-        }
+        await expect(store.withLock(async () => "no")).rejects.toThrow("another backupkit is taking it over; a run 15 minutes from now");
+        now += 15 * 60_000;
         await expect(store.withLock(async () => "ran")).resolves.toBe("ran");
         expect(world.markers).toBeNull();
     });
@@ -324,22 +431,37 @@ describe("the claim on a remote lock", () => {
                 world.markers?.add("2026-08-10T031400Z");
             }
         });
-        await expect(store.withLock(async () => "no")).rejects.toThrow("is taking over a stale lock");
+        await expect(store.withLock(async () => "no")).rejects.toThrow("no creation marker");
         expect(calls.filter((call) => /^rm|9000-01-01T000001Z/.test(call))).toEqual([]);
         await expect(open(world).store.withLock(async () => "no")).rejects.toThrow("created 2026-08-10T03:14:00Z");
     });
 
-    it("starts its own count: having watched the lock BEFORE it proves nothing about the winner", async () => {
+    // Two contenders watched the same lock, and the other one was a moment faster.
+    it("that turns up during the watch ends it", async () => {
+        const world = new LockWorld(ROOT, []);
+        let looks = 0;
+        const { calls, store } = open(world, await watched(), (argv) => {
+            looks += argv[0] === "find" ? 1 : 0;
+            if (looks === 31) {
+                world.markers?.add("9000-01-01T000000Z");
+            }
+        });
+        await expect(store.withLock(async () => "no")).rejects.toThrow("no creation marker");
+        expect(calls.filter((call) => call.startsWith(`mkdir -- ${LOCK}/`))).toEqual([]);
+        expect(world.markers).toEqual(new Set(["9000-01-01T000000Z"]));
+    });
+
+    it("starts its own time: having watched the lock BEFORE it proves nothing about the winner", async () => {
         const world = new LockWorld(ROOT, ["9000-01-01T000000Z"]);
         const { store } = open(world, await watched());
-        await expect(store.withLock(async () => "no")).rejects.toThrow("is taking over a stale lock");
+        await expect(store.withLock(async () => "no")).rejects.toThrow("no creation marker");
     });
 
     it("by somebody else is not mistaken for this process's own unmarked lock", async () => {
         const world = new LockWorld(ROOT, [STALE, "9026-08-01T000000Z"]);
         const journal = new LockJournal();
         await journal.held(LOCK, STALE);
-        await journal.orphaned(LOCK);
+        await journal.orphaned(LOCK, new Date(0));
         await expect(open(world, journal).store.withLock(async () => "no")).rejects.toBeInstanceOf(LockHeldError);
     });
 
@@ -402,47 +524,70 @@ describe("the release of a remote lock", () => {
         expect(lines.join("")).toContain("belongs to another backupkit by now");
     });
 
-    it("is not sent again either when the next holder has not written its marker yet", async () => {
-        const { world, calls, store } = open((argv, at) => {
-            if (argv[0] === "mkdir" && argv.at(-1) === `${LOCK}/${MINE}`) {
-                return { exitCode: 1, stderr: "mkdir: No space left on device" };
-            }
+    // It may be on its way still, and a lock that is taken after a second one
+    // worked would be deleted by it.
+    it("is sent once, and leaves the lock to a later run when that got no answer", async () => {
+        const { world, lines, calls, store } = open((argv) => {
             if (argv[0] === "rm") {
-                at.markers = new Set();
                 throw new SshError("the connection dropped", { retriable: true });
             }
             return undefined;
         });
-        await expect(store.withLock(async () => "no")).rejects.toThrow("No space left on device");
-        expect(world.markers).toEqual(new Set());
+        await expect(store.withLock(async () => "done")).resolves.toBe("done");
+        expect(world.markers).toEqual(new Set([MINE]));
         expect(calls.filter((call) => call === "rm -rf")).toHaveLength(1);
+        expect(lines.join("")).toContain("could not release the lock");
+        expect(lines.join("")).toContain("the next run after 3m from now retakes it");
     });
 
-    it("tries again when the link drops, and is quiet when there is nothing left to release", async () => {
-        for (const gone of [false, true]) {
-            let drops = 1;
+    it("looks again when the link drops, and is quiet when the lock turns out to be gone", async () => {
+        for (const lost of ["find", "rm"]) {
+            let armed = false;
             const { world, lines, store } = open((argv, at) => {
-                if (argv[0] === "rm" && drops > 0) {
-                    drops -= 1;
-                    at.markers = gone ? null : at.markers;
+                if (armed && argv[0] === lost) {
+                    armed = false;
+                    if (lost === "rm") {
+                        at.run(argv);
+                    }
                     throw new SshError("the connection dropped", { retriable: true });
                 }
                 return undefined;
             });
-            await store.withLock(async () => undefined);
+            await store.withLock(async () => void (armed = true));
             expect(world.markers).toBeNull();
             expect(lines.join("")).not.toMatch(/could not release|belongs to another/);
         }
     });
 
+    // The machine went to sleep between the look and the delete, and another host
+    // took the lock over a day later.
+    it("is not sent when this machine slept since the look", async () => {
+        let now = NOW.getTime();
+        const world = new LockWorld(ROOT, null);
+        let done = false;
+        const runner: RemoteRunner = async (argv) => {
+            const answer = reply(world.run(argv));
+            if (done && argv[0] === "find") {
+                done = false;
+                now += 25 * 60 * 60_000;
+                world.markers = new Set([THEIRS]);
+            }
+            return answer;
+        };
+        const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(now), true, "", new LockJournal());
+        await store.withLock(async () => void (done = true));
+        expect(world.markers).toEqual(new Set([THEIRS]));
+    });
+
     it("does not touch a lock it cannot read, and says so", async () => {
+        let locked = false;
         const { world, lines, store } = open((argv, at) => {
-            if (argv[0] !== "find" || at.markers === null) {
+            if (argv[0] !== "find" || at.markers === null || !locked) {
                 return undefined;
             }
             return argv[1] === LOCK ? { exitCode: 1, stderr: "find: Permission denied" } : { stdout: `${LOCK}\0` };
         });
-        await store.withLock(async () => undefined);
+        await store.withLock(async () => void (locked = true));
         expect(world.markers).toEqual(new Set([MINE]));
         expect(lines.join("")).toContain("could not release the lock");
     });
@@ -456,15 +601,73 @@ describe("the release of a remote lock", () => {
         expect(world.markers).toBeNull();
     });
 
-    it("removes a lock whose marker could not be written, new or taken over", async () => {
+    // Without a marker nothing tells it from the next holder's lock, a moment
+    // before that one's marker. So it is left, and the next run knows of it.
+    it("leaves a lock whose marker could not be written, and the next run clears it", async () => {
         for (const start of [null, []]) {
             const world = new LockWorld(ROOT, start);
+            let full = true;
+            let now = NOW.getTime();
             const runner: RemoteRunner = async (argv) =>
-                reply(argv.at(-1) === `${LOCK}/${MINE}` ? { exitCode: 1, stderr: "mkdir: No space left on device" } : world.run(argv));
-            const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", await watched());
+                reply(full && argv.at(-1) === `${LOCK}/${MINE}` ? { exitCode: 1, stderr: "mkdir: No space left on device" } : world.run(argv));
+            const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(now), true, "", await watched());
             await expect(store.withLock(async () => "no")).rejects.toThrow("No space left on device");
+            expect(world.markers).not.toBeNull();
+            full = false;
+            now += 24 * 60 * 60_000;
+            // A lock that was claimed first is a takeover nobody has seen before.
+            if (start !== null) {
+                await expect(store.withLock(async () => "no")).rejects.toThrow("no creation marker");
+                now += 24 * 60 * 60_000;
+            }
+            await expect(store.withLock(async () => "ran")).resolves.toBe("ran");
             expect(world.markers).toBeNull();
         }
+    });
+
+    // This machine slept between winning the lock and marking it, and another
+    // host took it over. Our marker sorts first, so the lock looks like ours.
+    it("a lock that was lost before it was marked is forgotten, and not marked when the clock tells", async () => {
+        for (const slept of [0, 60 * 60_000]) {
+            const world = new LockWorld(ROOT, null);
+            const journal = new LockJournal();
+            let now = NOW.getTime();
+            const runner: RemoteRunner = async (argv) => {
+                const answer = reply(world.run(argv));
+                if (argv.at(-1) === LOCK && argv[0] === "mkdir") {
+                    now += slept;
+                    world.markers = new Set(["9000-01-01T000000Z", THEIRS]);
+                }
+                return answer;
+            };
+            const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(now), true, "", journal);
+            await expect(store.withLock(async () => "no")).rejects.toThrow(slept === 0 ? "at the same moment" : "this machine slept");
+            expect(world.markers?.has(MINE)).toBe(slept === 0);
+            expect(world.markers?.has(THEIRS)).toBe(true);
+            await expect(journal.holder(LOCK, MINE, new Date(now))).resolves.toBeNull();
+        }
+    });
+
+    // The marker did get there, only its reply did not, and neither did the
+    // release. By its marker a lock is known again.
+    it("a marker that comes late is still ours", async () => {
+        const world = new LockWorld(ROOT, null);
+        const journal = new LockJournal();
+        let down = false;
+        let now = NOW.getTime();
+        const runner: RemoteRunner = async (argv) => {
+            down ||= argv.at(-1) === `${LOCK}/${MINE}`;
+            if (down) {
+                throw new SshError("the connection dropped", { retriable: true });
+            }
+            return reply(world.run(argv));
+        };
+        const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(now), true, "", journal);
+        await expect(store.withLock(async () => "no")).rejects.toThrow("the connection dropped");
+        world.markers?.add(MINE);
+        down = false;
+        now += 60 * 60_000;
+        await expect(store.withLock(async () => "ran")).resolves.toBe("ran");
     });
 });
 
@@ -590,6 +793,30 @@ describe("the claim on a local lock", () => {
             clock.mockRestore();
         }
         expect(await readdir(lock)).toEqual(["takeover-1"]);
+    });
+
+    // This process was suspended between its `mkdir` and its meta. After 30
+    // seconds the lock is anybody's, and here somebody took it.
+    it("a holder that wakes up in somebody else's lock stays out of it", async () => {
+        const meta = join(lock, "meta");
+        const theirs = JSON.stringify({ pid: 5, pidStartTime: "x", hostname: "another-host", createdAt: new Date().toISOString() });
+        for (const stale of [false, true]) {
+            if (stale) {
+                await plantStale();
+            }
+            let slept = false;
+            const store = new LocalSnapshotStore(root, log, () => {
+                if (!slept) {
+                    slept = true;
+                    writeFileSync(meta, theirs);
+                }
+                return new Date();
+            });
+            await expect(store.withLock(async () => "no")).rejects.toThrow(/took over the lock/);
+            expect(slept).toBe(true);
+            expect(await readFile(meta, "utf8")).toBe(theirs);
+            await rm(lock, { recursive: true });
+        }
     });
 
     // A laptop slept for a day in the middle of its run, and another host took

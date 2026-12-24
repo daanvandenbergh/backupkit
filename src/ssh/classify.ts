@@ -169,8 +169,9 @@ const REMOTE_STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
     {
         needle: ARCHIVE_BUSY,
         meaning:
-            "the server is still finishing a transfer whose connection was lost, and lets nobody else change this archive " +
-            "until it gives up - usually within 10 minutes",
+            "the server is still busy with an earlier transfer, and lets nobody else change this archive until that one " +
+            "ends - usually within 10 minutes when its connection was lost, but an rsync that a killed backupkit left " +
+            "running finishes its transfer first",
     },
     {
         needle: /(command not found|not found|No such file or directory).*\b(rsync|find|df)\b|\b(rsync|find|df)\b.*(command not found|not found)/,

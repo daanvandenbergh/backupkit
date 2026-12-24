@@ -1672,10 +1672,10 @@ export class Backupkit {
      * Clear a leaked destination lock, per target in config order.
      *
      * The escape hatch for the one lock state nothing else can resolve: a
-     * remote lock has no pid to probe, so a holder killed before its release
-     * blocks the target until the 24 h TTL - and one killed inside the
-     * acquire window blocks it forever. Before this verb the only cure was an
-     * ssh session and an `rm -rf` typed by hand against a live archive root.
+     * remote lock has no pid to probe, so a holder on another machine killed
+     * before its release blocks the target until the 24 h TTL. Before this verb
+     * the only cure was an ssh session and an `rm -rf` typed by hand against a
+     * live archive root.
      *
      * A LIVE lock is reported and left alone unless `force`: "held" means a
      * pipeline may be writing into that root right now, and two pipelines over

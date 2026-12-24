@@ -309,10 +309,10 @@ Each target's archive root is locked for the length of a run, and the release is
 
 Two things defeat that, and backupkit recovers from both by itself:
 
-- **The release could not run.** Releasing a remote lock is itself an ssh command, so a link that dies mid-run takes the release with it. backupkit remembers the lock it took, so its next run on that target retakes it - no wait, no command from you. The memory outlives a restart too: it is kept under the state dir, and a daemon that was killed while holding a lock retakes it when it comes back, once it can see that the process that held it is really gone.
+- **The release could not run.** Releasing a remote lock is itself an ssh command, so a link that dies mid-run takes the release with it. backupkit remembers the lock it took, so its next run on that target retakes it, with no command from you. Only in the first three minutes it does not: the release may still be on its way to the server, and would delete the new lock instead. The memory outlives a restart too: it is kept under the state dir, and a daemon that was killed while holding a lock retakes it when it comes back, once it can see that the process that held it is really gone.
 - **The holder died.** A **local** lock records its holder's pid, so the next run sees the process is gone and takes it over.
 
-What is left for this verb is a lock backupkit cannot prove is its own: one left by a run on **another machine**, or one whose state dir was wiped. A remote lock is cleared once it has not been refreshed for 24 hours; a running backup refreshes its own every hour. A remote lock interrupted between the lock and its timestamp marker carries no timestamp to expire by; backupkit clears that one itself once it has seen it unchanged for 15 minutes, over at least five looks.
+What is left for this verb is a lock backupkit cannot prove is its own: one left by a run on **another machine**, or one whose state dir was wiped. A remote lock is cleared once it has not been refreshed for 24 hours; a running backup refreshes its own every hour. A remote lock interrupted between the lock and its timestamp marker carries no timestamp to expire by, and the same goes for a takeover that was interrupted. The first run that finds such a lock skips the target. A run at least 15 minutes later watches it for five minutes, and clears it if nothing happens to it - so a daily `backupkit run` misses one backup at most.
 
 That is what this verb is for:
 
@@ -323,7 +323,7 @@ backupkit unlock persistance    # one of them
 
 Each target reports one line: `no lock held`, `lock cleared (...)`, or a refusal.
 
-**A live lock is refused, not removed.** If the holder still looks alive, `unlock` names it and exits 1 without touching anything - two backupkits writing one archive root is the exact thing the lock prevents, and only you can know whether that run is really gone. `--force` clears it anyway. A lock that is already stale (its holder is dead, or stopped refreshing it more than 24 hours ago) is cleared without `--force`, because that is what the next run would have done regardless.
+**A live lock is refused, not removed.** If the holder still looks alive, `unlock` names it and exits 1 without touching anything - two backupkits writing one archive root is the exact thing the lock prevents, and only you can know whether that run is really gone. `--force` clears it anyway. A lock that is already stale (its holder is a dead process of this machine, or stopped refreshing it more than 24 hours ago) is cleared without `--force`, because that is what the next run would have done regardless.
 
 Exit 1 if any target was left locked or could not be reached.
 

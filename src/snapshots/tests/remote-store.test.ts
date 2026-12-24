@@ -534,8 +534,10 @@ describe("RemoteSnapshotStore", () => {
             expect(calls).toEqual([
                 ["mkdir", "-p", "--", ROOT],
                 ["mkdir", "--", LOCK],
-                ["mkdir", "-p", "--", `${LOCK}/${NEW}`],
-                // Deleted only after a look that still shows our own marker.
+                ["mkdir", "--", `${LOCK}/${NEW}`],
+                // Ours only when no other marker is in there by now...
+                ["find", LOCK, "-maxdepth", "1", "-mindepth", "1", "-print0"],
+                // ...and deleted only after a look that still shows it.
                 ["find", LOCK, "-maxdepth", "1", "-mindepth", "1", "-print0"],
                 ["rm", "-rf", "--", LOCK],
             ]);
@@ -591,13 +593,14 @@ describe("RemoteSnapshotStore", () => {
             const { runner, calls } = lockRunner();
             const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW);
             await expect(store.unlock(false)).resolves.toEqual({ status: "none" });
-            // The probe wins the lock, writes the marker (so a crash here
-            // leaves a TTL-expiring lock, never an eternal markerless one) and
-            // removes it again.
-            expect(calls.slice(-4)).toEqual([
+            // The probe wins the lock, writes the marker (so a crash here leaves
+            // a lock this host knows again, not a markerless one) and removes it.
+            expect(calls.slice(-5)).toEqual([
                 ["mkdir", "--", LOCK],
-                ["mkdir", "-p", "--", `${LOCK}/${NEW}`],
-                // Deleted only after a look that still shows our own marker.
+                ["mkdir", "--", `${LOCK}/${NEW}`],
+                // Ours only when no other marker is in there by now...
+                ["find", LOCK, "-maxdepth", "1", "-mindepth", "1", "-print0"],
+                // ...and deleted only after a look that still shows it.
                 ["find", LOCK, "-maxdepth", "1", "-mindepth", "1", "-print0"],
                 ["rm", "-rf", "--", LOCK],
             ]);
@@ -656,7 +659,7 @@ describe("RemoteSnapshotStore", () => {
             expect(ran).toBe(false);
             expect(calls.filter((argv) => argv[0] === "rm")).toEqual([]);
             // ...and the message says what happens to it next.
-            expect((error as Error).message).toContain("cleared automatically once it has stayed that way for 15 minutes");
+            expect((error as Error).message).toContain("a run 15 minutes from now or later clears it if nothing changes");
         });
 
         // Who wins a contested one: lock-takeover.test.ts.
@@ -773,13 +776,16 @@ describe("RemoteSnapshotStore", () => {
         });
 
         it("a lock released between the mkdir and the look is simply taken", async () => {
-            let mkdirs = 0;
+            const world = new LockWorld(ROOT, ["2026-08-10T031000Z"]);
             const { runner } = fakeRunner((argv) => {
-                if (argv[0] === "mkdir" && argv[1] === "--") {
-                    mkdirs += 1;
-                    return { exitCode: mkdirs === 1 ? 1 : 0, stderr: "File exists" };
+                if (argv[0] === "find" && argv[1] === ROOT) {
+                    return rootListing([OLD])(argv);
                 }
-                return argv[1] === LOCK && argv[0] === "find" ? { exitCode: 1 } : rootListing([OLD])(argv);
+                const answer = world.run(argv);
+                if (argv.join(" ") === `mkdir -- ${LOCK}` && answer.exitCode === 1) {
+                    world.markers = null;
+                }
+                return answer;
             });
             const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", new LockJournal());
             await expect(store.withLock(async () => "ran")).resolves.toBe("ran");
@@ -851,7 +857,7 @@ describe("RemoteSnapshotStore", () => {
             it("adds a marker per hour without -p, and none after the run ended", async () => {
                 vi.useFakeTimers({ now: NOW });
                 try {
-                    const { runner, calls } = fakeRunner();
+                    const { runner, calls } = lockRunner();
                     const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(), true, "", new LockJournal());
                     await store.withLock(async () => {
                         await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000 + 1000);
@@ -860,7 +866,7 @@ describe("RemoteSnapshotStore", () => {
                     expect(calls.filter((argv) => argv[0] === "mkdir")).toEqual([
                         ["mkdir", "-p", "--", ROOT],
                         ["mkdir", "--", LOCK],
-                        ["mkdir", "-p", "--", `${LOCK}/2026-08-10T031502Z`],
+                        ["mkdir", "--", `${LOCK}/2026-08-10T031502Z`],
                         ["mkdir", "--", `${LOCK}/2026-08-10T041502Z`],
                         ["mkdir", "--", `${LOCK}/2026-08-10T051502Z`],
                     ]);
@@ -869,11 +875,30 @@ describe("RemoteSnapshotStore", () => {
                 }
             });
 
+            // This machine slept for a day and somebody else rightly has the lock.
+            // Signed every hour it would outlive its new holder.
+            it("does not sign a lock that belongs to somebody else by now", async () => {
+                vi.useFakeTimers({ now: NOW });
+                try {
+                    const world = new LockWorld(ROOT, null);
+                    const { runner } = fakeRunner((argv) => world.run(argv));
+                    const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(), true, "", new LockJournal());
+                    await store.withLock(async () => {
+                        world.markers = new Set(["2026-08-11T050000Z"]);
+                        await vi.advanceTimersByTimeAsync(61 * 60 * 1000);
+                    });
+                    expect(world.markers).toEqual(new Set(["2026-08-11T050000Z"]));
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
             it("a refresh that fails does not touch the run", async () => {
                 vi.useFakeTimers({ now: NOW });
                 try {
+                    const world = new LockWorld(ROOT, null);
                     const { runner } = fakeRunner((argv) =>
-                        argv[0] === "mkdir" && argv[1] === "--" && argv[2] !== LOCK ? { exitCode: 1, stderr: "gone" } : {},
+                        argv.at(-1) === `${LOCK}/2026-08-10T041502Z` ? { exitCode: 1, stderr: "gone" } : world.run(argv),
                     );
                     const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(), true, "", new LockJournal());
                     const run = store.withLock(async () => {
@@ -915,8 +940,9 @@ describe("RemoteSnapshotStore", () => {
                 await store.claimPartial(NEW);
                 await store.remove(OLD);
             });
-            // mkdir -p (root/marker), find and df are idempotent or read-only:
-            // they keep the control retry. mkdir -- and mv -- do not, a snapshot
+            // mkdir -p (root), find and df are idempotent or read-only: they keep
+            // the control retry. So does the marker, because the look right after
+            // it says what became of it. mkdir -- and mv -- do not, a snapshot
             // delete gets one long attempt instead of three short ones, and a
             // lock that is deleted twice can be somebody else's by then.
             const MUTATING = ["mkdir --", "mv --", "rm -rf"];
@@ -924,11 +950,13 @@ describe("RemoteSnapshotStore", () => {
             const unretried = calls.filter((_, index) => policies[index] === NO_RETRY_POLICY);
             const others = policies.filter((policy) => policy !== undefined && policy !== NO_RETRY_POLICY);
             expect(others).toEqual([]);
-            // The release is the one step whose READ is not retried by itself
-            // either: a new attempt has to start with a new look at the lock.
-            const look = ["find", LOCK, "-maxdepth", "1", "-mindepth", "1", "-print0"];
+            // The look of a release has a retry of its own, see RELEASE_RETRY.
+            const release = calls.length - 2;
+            expect(calls[release].slice(0, 2)).toEqual(["find", LOCK]);
             expect(unretried).toEqual(
-                calls.filter((argv, index) => MUTATING.includes(commands[index]) || argv.join() === look.join()),
+                calls.filter(
+                    (argv, index) => index === release || (MUTATING.includes(commands[index]) && argv.at(-1) !== `${LOCK}/${NEW}`),
+                ),
             );
             // Vacuity guard: the run really exercised all three mutations.
             expect(unretried.map((argv) => argv[0])).toEqual(["mkdir", "mv", "mv", "rm", "find", "rm"]);
@@ -999,7 +1027,7 @@ describe("RemoteSnapshotStore unjailed (jail: false)", () => {
     });
 
     it("never sends find - the appliance shell has none", async () => {
-        const { runner, calls } = fakeRunner(lsListing(ROOT, [OLD, NEW]));
+        const { runner, calls } = lockRunner(lsListing(ROOT, [OLD, NEW]));
         const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, false);
         await store.withLock(async () => {
             await store.listComplete();

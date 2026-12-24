@@ -12,7 +12,7 @@
 import { posix } from "node:path";
 
 import type { ExecResult } from "../../exec/exec.js";
-import { describeError, SnapshotStoreError } from "../../shared/errors.js";
+import { describeError, LockHeldError, SnapshotStoreError } from "../../shared/errors.js";
 import { describeRemoteStderr, isArchiveBusy } from "../../ssh/classify.js";
 import { formatUtc } from "../../shared/format.js";
 import type { Logger } from "../../shared/logger.js";
@@ -23,6 +23,7 @@ import type { SnapshotStore } from "../store.js";
 import { newestUndeletable } from "../types.js";
 import {
     forceUnlock,
+    lostLock,
     processLocks,
     withLockScope,
     type LockBackend,
@@ -34,8 +35,17 @@ import {
 /** Name of the lock directory inside a store root. */
 const LOCK_DIR_NAME = ".backupkit.lock";
 
-/** The first marker name that is a claim on a stale lock and not a time (see `RemoteLockBackend.takeOver`). */
+/** The first marker name that is a claim on a lock and not a time (see `RemoteLockBackend.takeOver`). */
 const CLAIM_FLOOR = "9000-01-01T000000Z";
+
+/**
+ * How long after winning a lock or a claim, or looking at our own lock, the next
+ * step may follow: marking it, or deleting it. Nobody else takes such a lock over
+ * in less than five minutes (`UNMARKED_WATCH_MS`), and that step itself can take
+ * almost two to arrive (`LATE_COMMAND_MS`). Only a machine that fell asleep, or a
+ * connection that hung for minutes, needs longer.
+ */
+const NEXT_STEP_MS = 3 * 60_000;
 
 /** Remote lock staleness TTL: 24 hours (spec section 6). */
 const LOCK_TTL_MS = 24 * 60 * 60 * 1000;
@@ -88,16 +98,14 @@ const LONG_DELETE = { timeoutMs: 6 * 60 * 60 * 1000, retryPolicy: NO_RETRY_POLIC
  * SIGKILL. The default control policy would have allowed 3 x 60 s = 186 s here,
  * which is its own way to be SIGKILLed while holding the lock.
  *
- * No command here is ever sent again by the runner. `rm -rf` is idempotent only
- * for a path nobody else can create: the first one can have worked while its
- * reply got lost, and then the second deletes the lock another backupkit took in
- * between. So a repeated release starts with a new look (see `release`); that
- * look is one more round trip, which only a link that answers one command and
- * hangs on the next makes expensive (~30 s, still within the budget).
+ * The delete is sent ONCE, whatever comes back. The first one can have worked
+ * while its reply got lost, or reach the server a minute after we stopped waiting
+ * for it, and a second one then deletes the lock another backupkit took in
+ * between. Only the look before it is repeated (`RELEASE_RETRY`).
  */
 const DETACHED = { detach: true, timeoutMs: 7000, retryPolicy: NO_RETRY_POLICY } as const;
 
-/** How often a release is tried in all; see {@link DETACHED}. */
+/** How often a release looks at the lock before it gives up; see {@link DETACHED}. */
 const RELEASE_RETRY: RetryPolicy = { attempts: 2, baseDelayMs: 1000, capMs: 1000 };
 
 /**
@@ -144,13 +152,29 @@ function assertSnapshotName(name: string): void {
     }
 }
 
+/** The entries of a lock that say when it was taken or last in use, without the claims on it. */
+function timesOf(markers: readonly string[]): string[] {
+    return markers.filter((name) => name < CLAIM_FLOOR);
+}
+
+/**
+ * The name that claims a lock holding `markers`: its newest time moved to the
+ * year 9xxx, so everybody who judged that same lock tries the same `mkdir`. It
+ * used to follow from the newest entry of any kind. A second contender saw the
+ * first one's claim, claimed the next name, and both had won.
+ */
+function claimOn(markers: readonly string[]): string {
+    const newest = timesOf(markers).at(-1);
+    return newest === undefined ? CLAIM_FLOOR : `9${newest.slice(1)}`;
+}
+
 /**
  * Remote lock primitives over the jailed command surface: plain `mkdir --`
  * (its non-zero exit is the EEXIST contention signal - issued with
  * {@link NO_RETRY_POLICY} so `runRemote`'s transport retry can never re-send a
  * mkdir that already succeeded on the remote), a timestamp-named
- * marker directory inside the lock (`mkdir -p -- <lock>/<snapshotName>`, the
- * only meta a mkdir/find-only surface can record), `find` to read it back,
+ * marker directory inside the lock (`mkdir -- <lock>/<snapshotName>`, the only
+ * meta a mkdir/find-only surface can record), `find` to read it back,
  * and a 24 h TTL staleness predicate.
  */
 class RemoteLockBackend implements LockBackend {
@@ -177,7 +201,7 @@ class RemoteLockBackend implements LockBackend {
     /**
      * The marker name this acquisition wrote - the token `LockJournal` matches
      * a later sighting of this same lock against. Set by `tryAcquire()` when it
-     * WINS, which is also the instant the marker is supposed to record.
+     * WINS, to the time it asked for the lock.
      */
     ownerToken?: string;
 
@@ -187,13 +211,7 @@ class RemoteLockBackend implements LockBackend {
     /** Why the last `tryAcquire()` did not win, in case it turns out there is no lock at all. */
     private refusal = "";
 
-    /**
-     * Whether the lock can be ours without showing our marker: from winning it
-     * until the marker is confirmed or a first attempt was made to delete it.
-     */
-    private unmarked = false;
-
-    /** Logger for a release that is repeated or finds somebody else's lock. */
+    /** Logger for a release that has to look twice or finds somebody else's lock. */
     private readonly log: Logger;
 
     /** Construct the backend for one remote store root. */
@@ -214,42 +232,63 @@ class RemoteLockBackend implements LockBackend {
      * forever (see `inspect`). One attempt; the next scheduler tick retries.
      */
     async tryAcquire(): Promise<boolean> {
+        // Stamped before it is sent, so that a machine that sleeps through the
+        // reply does not call the lock a new one (`assertSoon`). And known before
+        // the marker is sent, so that a marker that lands but whose reply is lost
+        // is still a marker this process can name.
+        const token = formatSnapshotName(this.now());
         const result = await this.runner(["mkdir", "--", this.lockPath], NO_RETRY);
         if (result.exitCode === 0) {
-            // Stamped HERE, not in writeMeta: this is the instant the lock was
-            // acquired, and the marker claims to record acquisition. It also
-            // has to be known before the marker round-trip is sent, so that a
-            // marker that lands but whose reply is lost is still a marker this
-            // process can name.
-            this.ownerToken = formatSnapshotName(this.now());
-            this.unmarked = true;
+            this.ownerToken = token;
         }
         this.refusal = remoteFailure("lock creation", result.exitCode, result.stderr);
         return result.exitCode === 0;
     }
 
-    /** Record the acquisition time as a snapshot-named marker directory inside the lock. */
+    /**
+     * Record the acquisition time as a snapshot-named marker directory inside the
+     * lock, then look whether it is the only one there. Whoever took the lock
+     * over while this machine slept wrote its own and looks as well, so at least
+     * one of the two sees the other and stays out.
+     *
+     * No `-p`: the marker of a run that is long over can still arrive, and must
+     * not put a lock back. The look also settles an attempt that was sent again.
+     */
     async writeMeta(): Promise<void> {
-        const marker = posix.join(this.lockPath, this.ownerToken ?? formatSnapshotName(this.now()));
-        const result = await this.runner(["mkdir", "-p", "--", marker]);
-        if (result.exitCode !== 0) {
-            throw new SnapshotStoreError(remoteFailure("lock meta write", result.exitCode, result.stderr));
+        const token = this.ownerToken ?? "";
+        this.assertSoon(parseSnapshotName(token));
+        const result = await this.runner(["mkdir", "--", posix.join(this.lockPath, token)]);
+        const markers = await this.markers();
+        const times = timesOf(markers ?? []);
+        if (times.join() === token) {
+            return;
         }
-        this.unmarked = false;
+        if (times.length > 0 || (markers === null && (await this.noLockThere()))) {
+            throw lostLock(this.displayPath);
+        }
+        throw new SnapshotStoreError(
+            result.exitCode === 0
+                ? "the lock that was just taken cannot be read back"
+                : remoteFailure("lock meta write", result.exitCode, result.stderr),
+        );
     }
 
     /**
-     * Add a marker for the current time next to the first one. No `-p`: when
-     * somebody cleared the lock, this must fail and not put one back.
+     * Add a marker for the current time next to the first one, unless the lock is
+     * somebody else's by now: signing that one keeps it alive after its holder
+     * died. No `-p`: when somebody cleared the lock, this must not put one back.
      */
     async refresh(): Promise<void> {
+        if (!(await this.markers())?.includes(this.ownerToken ?? "")) {
+            throw lostLock(this.displayPath);
+        }
         const result = await this.runner(["mkdir", "--", posix.join(this.lockPath, formatSnapshotName(this.now()))], NO_RETRY);
         if (result.exitCode !== 0) {
             throw new SnapshotStoreError(remoteFailure("lock refresh", result.exitCode, result.stderr));
         }
     }
 
-    /** The lock's time markers, oldest first, or null when the lock cannot be read. */
+    /** The lock's entries, times before claims and the oldest first, or null when the lock cannot be read. */
     private async markers(options?: typeof DETACHED): Promise<string[] | null> {
         const result = await this.runner(listArgv(this.lockPath, this.jailed), options);
         return result.exitCode === 0
@@ -281,28 +320,20 @@ class RemoteLockBackend implements LockBackend {
      * concurrently. This is the remote analogue of the local backend's
      * META_GRACE_MS window, but unbounded: the jail's `find` surface cannot
      * read the lock dir's mtime, so there is no time signal for a markerless
-     * lock. The missing time signal is supplied one level up, by watching:
-     * `LockJournal.abandoned` retires a lock seen markerless for longer than
-     * any live acquire can take. ponytail: a lock that stays UNREADABLE is
-     * still only cleared by an operator; every marker-present, readable lock
-     * auto-recovers via the 24 h TTL. Holder
-     * pid/hostname are unknowable through this command surface and stay null.
+     * lock. The missing time signal is supplied one level up, by watching for
+     * longer than any live acquire can take (`staysUnmarked`), and so it is for
+     * a lock that somebody has started to take over. ponytail: a lock that stays
+     * UNREADABLE is still only cleared by an operator; every marker-present,
+     * readable lock auto-recovers via the 24 h TTL. Holder pid/hostname are unknowable through this command surface and stay null.
      */
     async inspect(): Promise<LockInspection> {
-        const stale = (detail: string, token: string | null): LockInspection => ({
-            stale: true,
-            pid: null,
-            hostname: null,
-            detail,
-            token,
-        });
         const markers = await this.markers();
         if (markers === null) {
             this.inspected = undefined;
             // No lock to read is not an unreadable lock: the `mkdir` was
             // refused for a reason of its own (full disk, read-only archive).
             if (await this.noLockThere()) {
-                return { ...stale("no lock", null), absent: this.refusal };
+                return { stale: true, pid: null, hostname: null, detail: "no lock", token: null, absent: this.refusal };
             }
             // `token` stays UNDEFINED here, and that is load-bearing: it is the
             // difference between "the lock has no marker" (null) and "we could
@@ -311,51 +342,41 @@ class RemoteLockBackend implements LockBackend {
             return { stale: false, pid: null, hostname: null, detail: "lock unreadable (assuming held)" };
         }
         this.inspected = markers;
-        if (markers.length > 0) {
-            // Math.abs, not a bare age: a marker dated in the FUTURE yields a
-            // negative age, which no `> TTL` test can ever satisfy - the lock
-            // would be reported held forever. A jailed writer can plant exactly
-            // that with one `mkdir -p -- <lock>/2099-01-01T000000Z`, and so can
-            // an honest holder whose clock is wrong when it is SIGKILLed. A
-            // marker the client's clock could not have written is stale.
-            const fresh = markers.some(
-                (name) => Math.abs(this.now().getTime() - (parseSnapshotName(name) as Date).getTime()) <= LOCK_TTL_MS,
-            );
-            const last = markers[markers.length - 1];
-            if (!fresh && last >= CLAIM_FLOOR) {
-                return {
-                    stale: false,
-                    pid: null,
-                    hostname: null,
-                    detail: "another backupkit is taking over a stale lock; cleared automatically if it stays that way for 15 minutes",
-                    claim: last,
-                };
-            }
-            const created = `created ${formatUtc(parseSnapshotName(markers[0]) as Date)}`;
-            return fresh
-                ? { stale: false, pid: null, hostname: null, detail: created, token: markers[0] }
-                : stale(`${created}, past the 24h TTL`, markers[0]);
+        const last = markers.at(-1);
+        const claim = last !== undefined && last >= claimOn(markers) ? last : undefined;
+        const cleared = "a run 15 minutes from now or later clears it if nothing changes";
+        const times = timesOf(markers);
+        if (times.length === 0) {
+            const why = "either just acquired, or left behind by a dropped connection";
+            return { stale: false, pid: null, hostname: null, detail: `no creation marker - ${why}; ${cleared}`, token: null, claim };
         }
-        return {
-            stale: false,
-            pid: null,
-            hostname: null,
-            detail: "no creation marker - either just acquired, or left behind by a dropped connection; cleared automatically once it has stayed that way for 15 minutes",
-            token: null,
-        };
+        // Math.abs, not a bare age: a marker dated in the FUTURE yields a
+        // negative age, which no `> TTL` test can ever satisfy - the lock
+        // would be reported held forever. A jailed writer can plant exactly
+        // that with one `mkdir -p -- <lock>/2099-01-01T000000Z`, and so can
+        // an honest holder whose clock is wrong when it is SIGKILLed. A
+        // marker the client's clock could not have written is stale.
+        const fresh = times.some(
+            (name) => Math.abs(this.now().getTime() - (parseSnapshotName(name) as Date).getTime()) <= LOCK_TTL_MS,
+        );
+        const created = `created ${formatUtc(parseSnapshotName(times[0]) as Date)}${fresh ? "" : ", past the 24h TTL"}`;
+        const detail = claim === undefined ? created : `${created}, and another backupkit is taking it over; ${cleared}`;
+        return { stale: !fresh, pid: null, hostname: null, detail, token: times[0], claim };
     }
 
     /**
-     * Claim the lock with a marker whose name follows from what `inspect()` saw,
-     * so every contender over the same stale lock tries the same `mkdir` and one
-     * of them wins it. The name has to look like a time, the only thing a jail
-     * lets into the lock: it is the newest marker moved to the year 9xxx, which
-     * is never fresh and never the oldest marker, i.e. never the token.
+     * Claim the lock with a marker whose name follows from what `inspect()` saw
+     * (see {@link claimOn}), so every contender over the same lock tries the same
+     * `mkdir` and one of them wins it. The name has to look like a time, the only
+     * thing a jail lets into the lock. When that name is taken, its owner is
+     * taking the lock over right now or died doing it. `acquire` comes here only
+     * after watching that nothing happens any more, and then the next second is
+     * the name that everybody else who watched tries, too.
      *
      * The winner still compares the listing: if the lock was taken over AND
      * replaced since the look, the claim sits in somebody's live lock, where it
      * does no harm. Then it deletes the lock and takes a new one. A lock without
-     * any marker is kept instead: a fresh lock looks exactly like it for one
+     * any time marker is kept instead: a fresh lock looks exactly like it for one
      * round trip, so a contender that is late could not tell them apart.
      *
      * An unreadable listing gives up: with the lock's state unknown, not
@@ -368,20 +389,18 @@ class RemoteLockBackend implements LockBackend {
         if (seen === undefined) {
             return false;
         }
-        const last = seen.at(-1);
+        const last = seen.at(-1) ?? "";
+        const first = claimOn(seen);
         const claim =
-            last === undefined
-                ? CLAIM_FLOOR
-                : last < CLAIM_FLOOR
-                  ? `9${last.slice(1)}`
-                  : formatSnapshotName(new Date((parseSnapshotName(last) as Date).getTime() + 1000));
+            last < first ? first : formatSnapshotName(new Date((parseSnapshotName(last) as Date).getTime() + 1000));
+        const since = this.now();
         const won = await this.runner(["mkdir", "--", posix.join(this.lockPath, claim)], NO_RETRY);
         if (won.exitCode !== 0 || (await this.markers())?.join() !== [...seen, claim].join()) {
             return false;
         }
-        if (last === undefined) {
+        this.assertSoon(since);
+        if (timesOf(seen).length === 0) {
             this.ownerToken = formatSnapshotName(this.now());
-            this.unmarked = true;
             return true;
         }
         await this.remove();
@@ -389,33 +408,61 @@ class RemoteLockBackend implements LockBackend {
     }
 
     /**
-     * Delete the lock if it still carries our marker, looking again before every
-     * attempt. Detached from the shutdown signal and on its own bounded budget -
-     * see {@link DETACHED} for why the release has to outlive the stop that
-     * triggered it.
+     * Delete the lock if it still carries our marker. Detached from the shutdown
+     * signal and on its own bounded budget - see {@link DETACHED} for why the
+     * release has to outlive the stop that triggered it.
      */
-    release(): Promise<void> {
-        return withTransientRetry(() => this.removeOwn(), RELEASE_RETRY, this.log, "releasing the lock");
+    async release(): Promise<void> {
+        const since = this.now();
+        if (!(await this.holds())) {
+            return;
+        }
+        try {
+            this.assertSoon(since);
+            await this.remove();
+        } catch (error) {
+            // It may have worked all the same, or still be on its way.
+            if (await this.holds()) {
+                throw error;
+            }
+        }
     }
 
-    /** One attempt of `release`. */
-    private async removeOwn(): Promise<void> {
-        const markers = await this.markers(DETACHED);
-        if (markers === null) {
-            if (await this.noLockThere(DETACHED)) {
-                return;
-            }
-            throw new SnapshotStoreError("the lock cannot be read, so it was left alone");
+    /**
+     * Whether the lock is still ours, by our marker. Throws when nothing can tell:
+     * a lock without any time marker is one whose marker of ours got lost, or the
+     * next holder's, a moment before its own.
+     */
+    private async holds(): Promise<boolean> {
+        const markers = await withTransientRetry(() => this.markers(DETACHED), RELEASE_RETRY, this.log, "looking at the lock to release");
+        if (markers === null && (await this.noLockThere(DETACHED))) {
+            return false;
+        }
+        const times = timesOf(markers ?? []);
+        if (times.length === 0) {
+            throw new SnapshotStoreError(
+                markers === null
+                    ? "the lock cannot be read, so it was left alone"
+                    : "the lock carries no marker that says whose it is, so it was left alone",
+            );
         }
         // Any position: a clock that was set back during the run puts one of our
         // own hourly markers before it.
-        const ours = markers.includes(this.ownerToken ?? "") || (this.unmarked && markers.every((name) => name >= CLAIM_FLOOR));
-        if (!ours) {
-            this.log.warn(`the lock ${this.displayPath} belongs to another backupkit by now, so it was left alone`);
-            return;
+        if (times.includes(this.ownerToken ?? "")) {
+            return true;
         }
-        this.unmarked = false;
-        await this.remove();
+        this.log.warn(`the lock ${this.displayPath} belongs to another backupkit by now, so it was left alone`);
+        return false;
+    }
+
+    /** Throw unless `since`, when we had the lock or the claim for certain, was a moment ago (see {@link NEXT_STEP_MS}). */
+    private assertSoon(since: Date | null): void {
+        if (since === null || Math.abs(this.now().getTime() - since.getTime()) > NEXT_STEP_MS) {
+            throw new LockHeldError(
+                `the lock ${this.displayPath} was left alone, because this machine slept or the connection hung half way`,
+                { pid: null, hostname: null },
+            );
+        }
     }
 
     /** Delete the lock directory, whoever holds it. One attempt: see {@link DETACHED}. */

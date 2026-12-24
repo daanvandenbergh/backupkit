@@ -767,7 +767,7 @@ describe("Scheduler loop (fake timers)", () => {
         const escalations = lines.filter((line) => line.includes("NOT BACKED UP"));
         expect(escalations).toHaveLength(1);
         expect(escalations[0]).toContain("ERROR");
-        expect(escalations[0]).toContain("backupkit unlock web");
+        expect(escalations[0]).toContain("backupkit unlock --force web");
         expect(escalations[0]).toContain("there is NO successful backup on record");
     });
 

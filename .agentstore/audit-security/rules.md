@@ -139,7 +139,9 @@ even when nothing visibly fails.
     marker has no TTL, so the target stops backing up permanently while `status()` still reads
     green (the scheduler swallows `lock-held` without a report, and remote stores report
     `lockHeld: false`). Only reads (`find`, `df`) and commands that are idempotent on a path nobody else
-    can create (`mkdir -p`) may retry. The lock is not such a path: see 65. *graduated: `src/snapshots/tests/remote-store.test.ts` ("issues every mutating
+    can create (`mkdir -p`) may retry. The lock is not such a path: see 65. The marker inside a lock
+    just won is sent again all the same, because the look right after it says what became of it (77).
+    *graduated: `src/snapshots/tests/remote-store.test.ts` ("issues every mutating
     remote command with NO_RETRY_POLICY", "never re-sends the lock mkdir when the transport
     blips") - with a vacuity guard on the commands of one locked run.*
 18. Every path in a `ResolvedConfig` is in ONE normal form (duplicate slashes collapsed, trailing
@@ -407,7 +409,8 @@ the sink, not the file.
     The same rule now also governs `LockInspection.token`, which is a TRI-state precisely so this
     cannot be re-inverted: `string` = the lock was read and carries this token, `null` = the lock
     was read and carries NO token, `undefined` = the lock could not be read. Only the first is ever
-    reclaimable at once, `null` only after it was watched (see 45), and a refactor collapsing `null | undefined` into one falsy check re-opens the
+    reclaimable at once, `null` (and a lock that somebody has started to take over) only after it was
+    watched (see 45), and a refactor collapsing `null | undefined` into one falsy check re-opens the
     original bug silently.
     ✗ `if (!inspection.token) { /* treat as ours */ }`     // "unreadable" reads as "no marker"
     ✓ `if (observed === undefined) { return false; }`      // unknown refuses before anything else
@@ -588,33 +591,34 @@ the sink, not the file.
     archive root.
     A lock with NO marker is the one case with nothing to verify, and "held forever" was its answer
     until a `mkdir` that timed out after the server had run it blocked a real target for 25 days.
-    It is now retired, but only by ELAPSED OBSERVATION: `MARKERLESS_SIGHTINGS` looks at a lock that
-    never gained a marker, spanning `MARKERLESS_ABANDONED_MS` of this host's own clock. The marker
-    follows the `mkdir` within one command timeout, so a live acquirer cannot look like that. One
-    look, or one long gap between two looks, must never be enough - and five looks on five days are
-    just that: the lock was cleared and used in between, and the fifth look caught a live holder a
-    moment before its marker. So the count only starts `staysUnmarked`, which looks every 10 seconds
-    for longer than a live acquire can take.
-    The same holds for AGE. A TTL judges a holder nobody can ask, so the holder has to keep saying
-    it is alive (`refresh`, hourly) and a holder on THIS host is asked instead (`livePid`): a first
-    upload longer than 24 h used to lose its lock to the next `backupkit run`, which promoted the
-    partial the first rsync was still writing into. And a recorded process start time is compared
-    in UTC, or a laptop that changes time zone declares its own running backup dead.
+    It is now retired, but only by WATCHING it: `staysUnmarked` looks every 10 seconds for longer than
+    a live acquire can take, and one look that shows a marker ends it. Having seen such a lock before
+    proves nothing, however often: it was cleared and used in between, and the next look caught a live
+    holder a moment before its marker. So an earlier sighting (`MARKERLESS_ABANDONED_MS` ago) only
+    decides whether watching is worth five minutes, and one is enough: asking for five of them cost a
+    daily cron job five backups. A takeover that nobody finishes (`LockInspection.claim`) goes the
+    same way.
+    The same holds for AGE. A TTL judges a holder nobody can ask, so the holder has to keep saying it is
+    alive (`refresh`, hourly) and a holder on THIS host is asked instead (`LockJournal.holder`): a
+    first upload longer than 24 h used to lose its lock to the next `backupkit run`, which promoted
+    the partial the first rsync was still writing into. And a recorded process start time is
+    compared in UTC, or a laptop that changes time zone declares its own running backup dead. What
+    the host knows is looked up by the marker the lock SHOWS, in memory and in the record alike: a
+    daemon that went by its memory of an older lock took the current one from a live process.
     ✗ `signal: ssh.signal` on the release   /  ✗ reclaim on `record.pid` alone, or on hostname alone
     ✓ `signal: detach ? undefined : ssh.signal`  /  ✓ same host AND (!isPidAlive || start mismatch)
     ```hunt
-    rg -n "detach|DETACHED_RELEASE|ssh.signal|isPidAlive|isPidRecycled|livePid|refresh|hostname\(\)|ownerToken" src/snapshots src/engine/backupkit.ts
+    rg -n "detach|DETACHED_RELEASE|ssh.signal|isPidAlive|isPidRecycled|\.holder\(|refresh|hostname\(\)|ownerToken" src/snapshots src/engine/backupkit.ts
     expect: >= 20
     witness: src/snapshots/internal/lock.ts
     ```
     *graduated: `src/snapshots/tests/remote-store.test.ts` ("runs the lock release detached from the
-    shutdown signal, and nothing else"), `src/snapshots/tests/lock.test.ts` (the
-    "persisted across a restart" suite: never retakes a live pid, another host, an unparseable
-    record, or a markerless lock across a restart; "is retired after 15 minutes of nothing but
-    markerless sightings"; "a lock past the 24h TTL": "is not taken from a process that is still
-    running on this machine"; "does not change when
-    the machine moves to another time zone"), `src/cli/tests/units.test.ts`
-    (`TimeoutStopSec=45`, `ExitTimeOut` 45).*
+    shutdown signal, and nothing else"), `src/snapshots/tests/lock.test.ts` (the "persisted across
+    a restart" suite: never retakes a live pid, another host, an unparseable record, or a
+    markerless lock across a restart; "is retired by the first run 15 minutes after another one
+    saw it"; "a daemon that remembers an older lock"; "a lock past the 24h TTL": "is not taken
+    from a process that is still running on this machine"; "on a machine that moved to another
+    time zone"), `src/cli/tests/units.test.ts` (`TimeoutStopSec=45`, `ExitTimeOut` 45).*
 46. An rsync exit code is never enough to PROMOTE a snapshot; its stderr decides, by ALLOWLIST.
     Exit 23 is one code for "one file was unreadable", "the source was not there", "the disk was
     full" and "this file is damaged at the destination"; exit 24 is one code for "a temp file went
@@ -845,15 +849,18 @@ the sink, not the file.
     taken. Before anything is deleted or overwritten, `takeOver()` makes ONE fixed name inside the
     judged lock with a plain `mkdir` (no `-p`, no retry), then compares the lock with what was
     judged. Remotely the name must look like a time, because deployed jails accept nothing else, and
-    must be neither fresh nor the oldest marker, which is the owner's token: year 9xxx.
-    ✗ `if (sameAsInspected) await this.remove()`
+    must be neither fresh nor the oldest marker, which is the owner's token: year 9xxx. The name
+    follows from the newest TIME in the lock and from nothing else (`claimOn`): it followed from the
+    newest entry, so the second of two processes that both knew a dead run's lock as their own saw the
+    first one's claim, took the next name, and both had won.
+    ✗ `if (sameAsInspected) await this.remove()`, or a claim one second after the claim that is there
     ✓ `mkdir -- <lock>/9026-...` won, listing equals `[...seen, claim]`, and only then `remove()`
     ```hunt
-    rg -n "takeOver|CLAIM_FLOOR|CLAIM_PREFIX" src/snapshots/internal
-    expect: >= 14
+    rg -n "takeOver|claimOn|CLAIM_FLOOR|CLAIM_PREFIX" src/snapshots/internal
+    expect: >= 21
     witness: src/snapshots/internal/lock.ts
     ```
-    *graduated: `src/snapshots/tests/lock-takeover.test.ts` (every order in which the commands of two
+    *graduated: `src/snapshots/tests/lock-takeover.test.ts` (the orders in which the commands of two
     contenders can arrive).*
 64. After the rename in `promote` has worked, a run can only end in `success` or `warning`. The snapshot has its name,
     so a listing or a prune that fails afterwards is a warning ABOUT a saved backup. One unguarded
@@ -872,24 +879,28 @@ the sink, not the file.
 65. A lock is deleted only right after a look that still shows OUR marker, and that delete is sent
     once. The first `rm -rf` can have worked while its reply got lost, and a laptop that slept through
     a day wakes up holding nothing: both deleted the lock of the backupkit that had come after, and
-    let a third one in next to it. A repeat starts with a new look (`release`, `removeOwn`); the
-    delete in `takeOver` is not repeated at all. `remove` is for `unlock --force`.
+    let a third one in next to it. A new look before a second one is not enough either: the first one
+    can still be on its way, and arrive when the second has worked and somebody else is in. So after a
+    delete without an answer the release only looks, and leaves what is still there to a later run. A
+    lock that shows no marker at all is left alone too. `remove` is for `unlock --force`.
     ✗ `runner(["rm", "-rf", "--", lockPath], { retryPolicy: { attempts: 2 } })`
-    ✓ `withTransientRetry(() => this.removeOwn(), ...)`, and `removeOwn` lists before it deletes
+    ✓ `if (await this.holds()) await this.remove()`, and after a failure `holds()` alone
     ```hunt
-    rg -n "backend\.(release|remove)\(|removeOwn|changedHands|this\.remove\(\)" src/snapshots/internal
-    expect: >= 15
+    rg -n "backend\.(release|remove)\(|holds\(|assertSoon\(|removeOwn|changedHands|this\.remove\(\)" src/snapshots/internal
+    expect: >= 18
     witness: src/snapshots/internal/remote-store.ts
     ```
-    *graduated: `src/snapshots/tests/lock-takeover.test.ts` (two contenders in every order, with a
-    reply lost at every place; "the release of a remote lock").*
+    *graduated: `src/snapshots/tests/lock-takeover.test.ts` (two contenders, with a reply lost or a
+    command late at every place; "the release of a remote lock").*
 
 66. An older version can still be running, and its files are still there. Whatever it reads must keep
     its form, and whatever it wrote is input to be judged. `pidStartTime` was changed to UTC, and a
     2.5.0 daemon next to the new version took a live lock for a dead one and promoted a snapshot that
     was still being written. A 2.5.0 report of "warning, 0 files" (a forced run without its source)
     became the baseline of the collapse guard, and a mirror deleted 35 of 40 files. Add a field, never
-    change the meaning of one; and repair an old record where it is READ, not in every reader.
+    change the meaning of one; and repair an old record where it is READ, not in every reader. It works
+    the other way round as well: a 2.5.0 record has only the local `pidStartTime`, so one that is whole
+    quarter hours off is the same process seen from another time zone (`isPidRecycled`).
     ✗ `pidStartTime: <the same moment, written differently>`
     ✓ `{ pidStartTime, pidStartTimeUtc }`, and `savedNothing(report)` inside `readTargetReports`
     ```hunt
@@ -1050,6 +1061,24 @@ the sink, not the file.
     ```
     *graduated: `src/engine/tests/scheduler.test.ts` ("a backup made by hand meanwhile is looked up")
     and `src/engine/tests/run-history.test.ts` ("made by hand next to a running scheduler").*
+77. Time passes between two commands, and a command without an answer is not over. A laptop can sleep
+    for a day between winning a lock and marking it, and the server can run a command 100 s after its
+    sender was killed. Both ended with two backupkits in one archive. So whoever marks a lock looks
+    afterwards whether its marker is the only one (`writeMeta`; the local one looks right before its
+    rename), marking or deleting a lock follows within `NEXT_STEP_MS` on the step it rests on
+    (`assertSoon`), the release is recorded BEFORE it starts, and for `LATE_COMMAND_MS` after that
+    not even this host retakes the lock. The times hang together: `NEXT_STEP_MS` plus those 100 s
+    has to stay below `UNMARKED_WATCH_MS`. What is left is a machine that falls asleep while the
+    delete itself is on its way; no command a jail accepts can close that.
+    ✗ `await backend.writeMeta(); return fn();`   // whose lock is it by now?
+    ✓ `if (times.join() === token) { return; }`, else `lostLock`
+    ```hunt
+    rg -n "NEXT_STEP_MS|LATE_COMMAND_MS|UNMARKED_WATCH_MS|lostLock\(|assertSoon\(|orphaned\(" src/snapshots/internal
+    expect: >= 22
+    witness: src/snapshots/internal/remote-store.ts
+    ```
+    *graduated: `src/snapshots/tests/lock-takeover.test.ts` ("one falls asleep", "one command comes
+    late", "a holder that wakes up in somebody else's lock stays out of it").*
 79. A guard against an unmounted disk gives way to `override`, never to `force`. `--force` is what
     somebody types who does not want to wait, and every line about a failure advised it: after the
     guard had refused to empty a mirror, `status` said "retry now with --force", and that run emptied
