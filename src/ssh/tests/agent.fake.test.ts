@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -103,6 +103,42 @@ describe("ssh agent lifecycle (fake binaries)", () => {
             ["ssh-agent", "-a", sock],
         ]);
         await expect(stat(sock)).rejects.toThrow();
+    });
+
+    // Both found the stale socket of before a crash, both removed it, and the
+    // slower one failed its backup with "Address already in use".
+    it("shares the agent of another backupkit that removed the same stale socket first", async () => {
+        const sock = agentSocketPath(runtimeDir);
+        await writeFile(sock, "stale");
+        await expect(
+            ensureAgent(deps({ "ssh-add": [{ exit: 2 }, { exit: 2 }, { exit: 1 }], "ssh-agent": [{ exit: 1, stderr: "Address already in use" }] })),
+        ).resolves.toBe(sock);
+        expect((await fake.calls()).map((c) => c.bin)).toEqual(["ssh-add", "ssh-agent", "ssh-add", "ssh-agent", "ssh-add"]);
+    });
+
+    it("does not remove a socket that came in the place of the stale one", async () => {
+        const sock = agentSocketPath(runtimeDir);
+        await writeFile(sock, "stale");
+        // The second probe gets no answer from the old one, and right then the other agent starts.
+        await writeFile(join(fake.dir, "ssh-add"), `#!/bin/sh\n[ -e '${sock}.asked' ] && grep -q stale '${sock}' && { rm '${sock}'; echo theirs > '${sock}'; }\n: > '${sock}.asked'\nexit 2\n`);
+        await expect(ensureAgent(deps({ "ssh-agent": [{ exit: 1, stderr: "Address already in use" }] }))).rejects.toThrow("Address already in use");
+        expect(await readFile(sock, "utf8")).toBe("theirs\n");
+    });
+
+    // On Linux the last logout removes $XDG_RUNTIME_DIR with the socket in it.
+    it("makes the folder of the socket again, for its owner only", async () => {
+        await rm(runtimeDir, { recursive: true });
+        await ensureAgent(deps({ "ssh-add": [{ exit: 2 }] }));
+        expect((await stat(runtimeDir)).mode & 0o777).toBe(0o700);
+    });
+
+    it("says how to keep that folder when it cannot be made again", async () => {
+        await rm(runtimeDir, { recursive: true });
+        await writeFile(runtimeDir, "");
+        await expect(ensureAgent(deps({ "ssh-add": [{ exit: 2 }] }, { runtimeDir: join(runtimeDir, "backupkit") }))).rejects.toThrow(
+            /is gone and cannot be made again: .*Fix: run `loginctl enable-linger` once/,
+        );
+        expect((await fake.calls()).map((c) => c.bin)).toEqual(["ssh-add"]);
     });
 
     // Two `backupkit run` in one crontab line each, after a reboot: the second
@@ -509,6 +545,72 @@ describe("ssh agent lifecycle (fake binaries)", () => {
             expect((await pending).failures.size).toBe(0);
             expect((await fake.calls()).at(-1)?.argv).toEqual([keyPath]);
         }, 30_000);
+    });
+
+    describe("an agent that does not answer", () => {
+        const agent = { "ssh-add": [{ exit: 2 }], "ssh-agent": [{ exit: 1, stderr: "bind: boom" }] };
+
+        it("fails only the remotes whose key needs it", async () => {
+            const plain = { ...explicitRemote(`${keyPath}2`, null), name: "plain" } as ResolvedRemote;
+            const alias: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "nas", alias: "nas" };
+            const { sock, failures } = await loadKeys(
+                [explicitRemote(keyPath, { kind: "file", value: join(fake.dir, "p") }), plain, alias],
+                deps({ ...agent, "ssh-keygen": [LOCKED, { exit: 0 }] }),
+            );
+            expect(sock).toBeNull();
+            expect([...failures]).toEqual([["example", expect.stringMatching(/ssh-agent .*boom/)]]);
+        });
+
+        it("still leaves the refusal of a service to its caller", async () => {
+            await expect(
+                loadKeys([explicitRemote(keyPath, { kind: "file", value: join(fake.dir, "p") })], deps({ ...agent, "ssh-keygen": [LOCKED] }, { serviceMode: true })),
+            ).rejects.toThrow(/passphrase/);
+        });
+    });
+
+    describe("a key that the agent had, and lost", () => {
+        it.each([{ kind: "prompt" as const, value: "" }, null])("is asked for at no terminal in the middle of a schedule: %o", async (passphrase) => {
+            const { failures } = await loadKeys(
+                [explicitRemote(keyPath, passphrase)],
+                deps({ "ssh-add": [{ exit: 1 }], "ssh-keygen": [LOCKED] }, { hasTty: true, again: true }),
+            );
+            expect(failures.get("example")).toBe(`the ssh-agent no longer has the key ${keyPath}. Fix: run \`backupkit check\` in a terminal`);
+            expect((await fake.calls()).filter((c) => c.bin === "ssh-add" && c.argv[0] !== "-l")).toEqual([]);
+        });
+
+        it("is loaded again when its passphrase is in a file", async () => {
+            await writeFile(pubPath, "ssh-ed25519 WWWW c\n", { mode: 0o644 });
+            const { failures } = await loadKeys(
+                [explicitRemote(keyPath, { kind: "file", value: join(fake.dir, "p") })],
+                deps(
+                    { "ssh-add": [{ exit: 1 }, { exit: 1 }, { exit: 0 }], "ssh-keygen": [{ stdout: "256 SHA256:WWWW c (ED25519)\n" }, LOCKED] },
+                    { hasTty: true, again: true },
+                ),
+            );
+            expect(failures.size).toBe(0);
+            expect((await fake.calls()).at(-1)?.argv).toEqual([keyPath]);
+        });
+    });
+
+    // Ctrl-C reaches ssh-add as well, and it can be the first to end.
+    describe("a tool that ended by Ctrl-C", () => {
+        /** Load the key with an ssh-add, or an ssh-keygen, that ends by SIGINT where a person would type. */
+        const interrupted = async (tool: "ssh-add" | "ssh-keygen", signal?: AbortSignal): Promise<Map<string, string>> => {
+            await writeFile(join(fake.dir, tool), `#!/bin/sh\n[ "$1" = -l ] && exit 1\nkill -INT $$\n`);
+            await chmod(join(fake.dir, tool), 0o755);
+            const behaviors = { "ssh-add": [{ exit: 1 }], "ssh-keygen": [LOCKED] };
+            return (await loadKeys([explicitRemote(keyPath, null)], deps(behaviors, { hasTty: true, signal }))).failures;
+        };
+
+        it.each(["ssh-add", "ssh-keygen"] as const)("is a stop that we are about to hear of, not a failure: %s", async (tool) => {
+            const stop = new AbortController();
+            setTimeout(() => stop.abort(), 1200);
+            expect((await interrupted(tool, stop.signal)).size).toBe(0);
+        });
+
+        it("is a failure when nobody stops us", async () => {
+            expect((await interrupted("ssh-add", new AbortController().signal)).get("example")).toContain("failed (exit signal)");
+        });
     });
 
     it("dedupes remotes sharing one identityFile: the key is primed once", async () => {

@@ -97,7 +97,8 @@ describe.skipIf(process.getuid?.() === 0)("the files of one remote", () => {
         ]);
         expect(targets[0].error).toMatch(says);
         expect(servers.probed).toEqual(["backup@nas.test:22"]);
-        expect(servers.loads).toEqual([["nas"], []]);
+        // First both, then the one that each target needs.
+        expect(servers.loads).toEqual([["nas"], [], ["nas"]]);
         // And `status` knows of it.
         expect((await servers.kit.status())[0]).toMatchObject({ lastResult: "failed", lastError: targets[0].error });
     });
@@ -123,10 +124,96 @@ describe.skipIf(process.getuid?.() === 0)("the files of one remote", () => {
         expect((await servers.kit.run({ force: true })).targets).toMatchObject([{ target: "web", status: "success" }]);
         expect(looked).toContain(servers.srv.identityFile);
         expect(looked).not.toContain(servers.nas.identityFile);
-        expect(servers.loads).toEqual([["srv"]]);
+        expect(servers.loads).toEqual([["srv"], ["srv"]]);
         expect((await servers.kit.run({ targets: ["db"], force: true })).targets).toMatchObject([
             { target: "db", status: "failed", error: expect.stringContaining("does not exist") },
         ]);
+    });
+
+    // The agent was killed, or a logout took its socket: the key failed until the
+    // process was started again, with an error that blamed the server.
+    describe("a key that was loaded", () => {
+        /** The kit of `twoServers`, with an agent that has the keys while `has.keys`. */
+        async function withAgent(hasTty: boolean): Promise<TwoServers & { has: { keys: boolean }; asked: (boolean | undefined)[] }> {
+            const has = { keys: true };
+            const asked: (boolean | undefined)[] = [];
+            const servers = await twoServers(
+                {
+                    hasTty,
+                    loadKeysFn: async (remotes, { again }) => {
+                        asked.push(again);
+                        return { sock: "/agent.sock", failures: new Map(has.keys ? [] : remotes.map((remote) => [remote.name, "no longer has the key"])) };
+                    },
+                },
+                { enabled: false },
+            );
+            return { ...servers, has, asked };
+        }
+
+        it.each([true, false])("is made sure of before each run, and nobody is asked for it, at a terminal: %s", async (hasTty) => {
+            const { kit, has, asked, probed } = await withAgent(hasTty);
+            await kit.preflight();
+            has.keys = false;
+            expect((await kit.run({ force: true })).targets).toMatchObject([{ status: "failed", reason: "remote-unavailable", error: "no longer has the key" }]);
+            expect(probed).toEqual([]);
+            has.keys = true;
+            expect((await kit.run({ force: true })).targets).toMatchObject([{ status: "success" }]);
+            expect(asked).toEqual([false, true, true]);
+        });
+
+        it("is not looked at again when it never was, and a person has just been asked", async () => {
+            const { kit, has, asked } = await withAgent(true);
+            has.keys = false;
+            expect((await kit.run({ force: true })).targets).toMatchObject([{ status: "failed", error: "no longer has the key" }]);
+            expect(asked).toEqual([false]);
+        });
+
+        it("a stop while it is looked at is no failure", async () => {
+            const { kit, has } = await withAgent(false);
+            await kit.preflight();
+            has.keys = false;
+            const { deps } = kit as unknown as { deps: BackupkitDeps };
+            const load = deps.loadKeysFn!;
+            deps.loadKeysFn = async (...args) => (void kit.stop(), load(...args));
+            expect((await kit.run({ force: true })).targets).toMatchObject([{ status: "aborted", reason: "aborted" }]);
+            expect((await kit.status())[0]).toMatchObject({ lastResult: "aborted", consecutiveFailures: 0 });
+        });
+    });
+
+    it("ssh is not pointed at an agent that no longer answers", async () => {
+        let sock: string | null = "/agent.sock";
+        const fixture = await makeKit({
+            remote: "dst",
+            ssh: 'echo "${SSH_AUTH_SOCK-none}" >> socks; exit 0',
+            deps: { loadKeysFn: async () => ({ sock, failures: new Map() }), probeRemote: async () => "3.2.7" },
+        });
+        fixtures.push(fixture);
+        await fixture.kit.run({ force: true });
+        sock = null;
+        await fixture.kit.run({ force: true });
+        const used = (await readFile(join(fixture.root, "socks"), "utf8")).trim().split("\n");
+        expect([used[0], used.at(-1)]).toEqual(["/agent.sock", "none"]);
+    });
+
+    it("a remote whose files are not in order takes the agent from no other", async () => {
+        const servers = await twoServers();
+        await servers.kit.preflight();
+        await rm(servers.srv.identityFile);
+        await servers.kit.run({ targets: ["web"], force: true });
+        expect(servers.loads.at(-1)).toEqual([]);
+        expect((servers.kit as unknown as { agentSock: string | null }).agentSock).toBe("/agent.sock");
+    });
+
+    // They asked for the passphrase of the source, and failed without its key.
+    it("no verb that opens a local archive looks at the remote it came from", async () => {
+        const servers = await twoServers();
+        const { kit, destination, root, loads } = servers;
+        await mkdir(join(destination, "2026-08-01T120000Z"));
+        expect(await kit.listSnapshots({ targets: ["web"] })).toHaveLength(1);
+        await expect(kit.prune({ targets: ["web"], force: true })).resolves.toMatchObject({ targets: [{ target: "web" }] });
+        await expect(kit.unlock({ targets: ["web"] })).resolves.toMatchObject([{ status: "none" }]);
+        await expect(kit.restore({ target: "web", snapshot: "latest", output: join(root, "out") })).resolves.toMatchObject({ target: "web" });
+        expect(loads.flat()).toEqual([]);
     });
 
     // The one thing that is not that target's problem alone.
@@ -184,7 +271,7 @@ describe.skipIf(process.getuid?.() === 0)("the files of one remote", () => {
         it("asks for each key once, however many ask at the same time", async () => {
             const servers = await twoServers();
             await Promise.all([servers.kit.preflight(), servers.kit.preflight(), servers.kit.run({ dryRun: true })]);
-            expect(servers.loads).toEqual([["srv", "nas"]]);
+            expect(servers.loads).toEqual([["srv", "nas"], ["srv"], ["nas"]]);
         });
 
         it("a stop ends the prompt, starts nothing, and is no failure", async () => {

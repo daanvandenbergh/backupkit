@@ -225,8 +225,8 @@ describe("run history", () => {
             const loads = asked.length;
             fixture.clock.now = new Date("2026-08-11T12:00:00Z");
             expect((await fixture.kit.run()).targets).toMatchObject([{ status: "success" }]);
-            // A loaded key is not loaded again.
-            expect(asked).toHaveLength(loads);
+            // Looked at once more, because the agent can lose it. `loadKeys` adds no key that is still there.
+            expect(asked).toHaveLength(loads + 1);
         });
 
         // A push target lists its archive over SSH before the run itself starts.

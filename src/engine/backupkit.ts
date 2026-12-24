@@ -68,7 +68,7 @@ import {
     unattestedBelow,
     writeTargetReport,
 } from "./internal/reports.js";
-import { checkPlace, holds, placeOf } from "./internal/places.js";
+import { checkPlace, checkServerPlace, holds, placeOf, remoteIdentity } from "./internal/places.js";
 import { backoffUntil, BackoffTracker, isOverdue, nextDueAt, REMIND_MS, Scheduler } from "./internal/scheduler.js";
 import { planPruning, runMirror, runTarget, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
 import type {
@@ -243,11 +243,6 @@ function remoteOf(target: ResolvedTarget): ResolvedRemote | null {
     return null;
 }
 
-/** The remote-probe cache identity: `user@host:port` for explicit remotes, the alias string for aliases. */
-function remoteIdentity(remote: ResolvedRemote): string {
-    return remote.kind === "alias" ? remote.alias : `${remote.user}@${remote.host}:${remote.port}`;
-}
-
 /**
  * Build the `restrict,command="..."` authorized_keys prefix for a push target,
  * with the destination made safe to survive TWO nested contexts (security
@@ -369,6 +364,9 @@ export class Backupkit {
 
     /** Memoized `host:port` per remote name, so the per-tick reachability probe re-runs `ssh -G` only after it failed. */
     private readonly remoteEndpoints = new Map<string, Promise<RemoteEndpoint | null>>();
+
+    /** The remotes whose key was in the agent at some time in this process, by name: `retryKey` looks after those at a terminal too. */
+    private readonly hadKey = new Set<string>();
 
     /** Why a remote cannot be used - one of its files, or its key: remote name -> actionable message. Its targets fail individually. */
     private keyFailures = new Map<string, string>();
@@ -602,9 +600,9 @@ export class Backupkit {
     /**
      * Judge the files of `remotes` and load their keys into the agent, as far as
      * they are in order. What is wrong with one goes to `keyFailures`, never to
-     * the caller: it is the problem of that remote's targets.
+     * the caller: it is the problem of that remote's targets. `again`: see `AgentDeps.again`.
      */
-    private async loadKeys(remotes: ResolvedRemote[], signal?: AbortSignal): Promise<void> {
+    private async loadKeys(remotes: ResolvedRemote[], signal?: AbortSignal, again = false): Promise<void> {
         const failures = new Map<string, string>();
         for (const remote of remotes) {
             try {
@@ -618,15 +616,27 @@ export class Backupkit {
                 });
             }
         }
-        const keys = await this.deps.loadKeysFn(
-            remotes.filter((remote) => !failures.has(remote.name)),
-            { runtimeDir: this.runtimeDir, log: this.log, hasTty: this.deps.hasTty, serviceMode: this.serviceMode, signal },
-        );
-        this.agentSock = keys.sock ?? this.agentSock;
+        const sound = remotes.filter((remote) => !failures.has(remote.name));
+        const keys = await this.deps.loadKeysFn(sound, {
+            runtimeDir: this.runtimeDir,
+            log: this.log,
+            hasTty: this.deps.hasTty,
+            serviceMode: this.serviceMode,
+            signal,
+            again,
+        });
+        if (signal?.aborted === true) {
+            // It stopped halfway, so what it did not say means nothing.
+            return;
+        }
+        if (sound.some((remote) => remote.kind === "explicit")) {
+            this.agentSock = keys.sock;
+        }
         for (const { name } of remotes) {
             const message = failures.get(name) ?? keys.failures.get(name);
             if (message === undefined) {
                 this.keyFailures.delete(name);
+                this.hadKey.add(name);
             } else {
                 this.keyFailures.set(name, message);
             }
@@ -634,19 +644,25 @@ export class Backupkit {
     }
 
     /**
-     * Try a remote again that could not be used before, right before this target
-     * needs it. A single `ssh-add` that timed out while the machine was starting
-     * used to keep a target without backups until the daemon was restarted, and
-     * every "next try" only repeated the stored error. Not while a person is
+     * Look at the files and the key of a target's remote again, right before
+     * this target needs them. A single `ssh-add` that timed out while the machine
+     * was starting used to keep a target without backups until the daemon was
+     * restarted. An agent that was killed, or lost its socket at a logout, did
+     * the same, and the error blamed the server. A key that is still loaded costs
+     * three short commands. One that never loaded is left alone while a person is
      * there: they have just been asked for the passphrase.
      */
-    private async retryKey(target: ResolvedTarget): Promise<void> {
+    private async retryKey(target: ResolvedTarget, signal?: AbortSignal): Promise<void> {
         const remote = remoteOf(target);
-        if (remote === null || !this.keyFailures.has(remote.name) || this.isInteractive()) {
+        if (remote?.kind !== "explicit") {
+            return;
+        }
+        const again = this.hadKey.has(remote.name);
+        if (!again && this.isInteractive()) {
             return;
         }
         try {
-            await this.loadKeys([remote]);
+            await this.loadKeys([remote], signal, again);
         } catch (error) {
             this.keyFailures.set(remote.name, describeError(error));
         }
@@ -654,17 +670,41 @@ export class Backupkit {
 
     /**
      * Refuse a target whose LOCAL archive root is missing or not safe to use, or
-     * is the place of something else (rules 81 and 82); a remote one is the
-     * server's to judge. Deliberately not part of `preflight`: there one
-     * unplugged disk stopped every target. Whatever opens an archive calls this
-     * first (rule 75), and looks again each time, so a disk that is back is used
-     * without a restart.
+     * is the place of something else (rules 81 and 82). Of a remote one only the
+     * place is looked at, and only without the jail; the rest is the server's to
+     * judge. Deliberately not part of `preflight`: there one unplugged disk
+     * stopped every target. Whatever opens an archive calls this first (rule 75),
+     * a remote one after its key was seen to, and looks again each time, so a
+     * disk that is back is used without a restart.
      */
-    private async checkRoot(target: ResolvedTarget): Promise<void> {
-        if (target.dst.kind === "local") {
-            await checkDestinationRoot(target.dst.path, this.deps.permissionDeps);
+    private async checkRoot(target: ResolvedTarget, signal?: AbortSignal): Promise<void> {
+        const { dst } = target;
+        if (dst.kind === "local") {
+            await checkDestinationRoot(dst.path, this.deps.permissionDeps);
             await checkPlace(target, this.config, this.runtimeDir);
+        } else if (!target.jail) {
+            const log = this.log.with({ target: target.name });
+            const run = async (argv: readonly string[]): Promise<ExecResult> =>
+                runRemote(dst.remote, argv, {
+                    sshBin: this.sshBin(),
+                    context: "unattended",
+                    authSock: this.authSockFor(dst.remote),
+                    log,
+                    timeoutMs: 20_000,
+                    signal,
+                });
+            await checkServerPlace(target, this.config, run, log);
         }
+    }
+
+    /**
+     * `prepare` for a verb that only opens archives. The remote of a target whose
+     * archive is on this machine is its source, which `list` or `restore` does
+     * not need: they asked for its passphrase, and without its key or an agent a
+     * local archive could not be restored.
+     */
+    private prepareArchives(targets: ResolvedTarget[]): Promise<void> {
+        return this.prepare(this.remotesOf(targets.filter((target) => target.dst.kind === "remote")));
     }
 
     /**
@@ -861,10 +901,10 @@ export class Backupkit {
         let complete: string[];
         try {
             complete = await this.audibly(target, "the archive has still not answered", async () => {
-                await this.checkRoot(target);
                 if (target.dst.kind === "remote") {
-                    await this.retryKey(target);
+                    await this.retryKey(target, signal);
                 }
+                await this.checkRoot(target, signal);
                 const names = await this.storeFor(target, "unattended", signal).listComplete();
                 const empty = sourcelessSnapshots(await this.reportsOf(target).catch(() => []));
                 return names.filter((name) => !empty.has(name));
@@ -1157,7 +1197,7 @@ export class Backupkit {
         if (remote === null) {
             return null;
         }
-        await this.retryKey(target);
+        await this.retryKey(target, signal);
         const keyFailure = this.keyFailures.get(remote.name);
         if (keyFailure !== undefined) {
             this.log.error("cannot use this backup server", {
@@ -1197,9 +1237,9 @@ export class Backupkit {
     }
 
     /** `checkRoot` as a gate before the pipeline: null when the archive root is usable, else the failed report. */
-    private async rootGate(target: ResolvedTarget): Promise<TargetRunReport | null> {
+    private async rootGate(target: ResolvedTarget, signal?: AbortSignal): Promise<TargetRunReport | null> {
         try {
-            await this.checkRoot(target);
+            await this.checkRoot(target, signal);
             return null;
         } catch (error) {
             const message = describeError(error);
@@ -1295,7 +1335,11 @@ export class Backupkit {
         }
 
         const wasDiskLow = this.diskLowTargets.has(target.name);
-        let report = (await this.rootGate(target)) ?? (await this.remoteGate(target, options.signal));
+        // A local root costs nothing to look at. For one on the server, the
+        // server and its key have to be in order first.
+        const gates = [() => this.rootGate(target, options.signal), () => this.remoteGate(target, options.signal)];
+        const [first, second] = target.dst.kind === "local" ? gates : gates.reverse();
+        let report = (await first()) ?? (await second());
         if (report === null && target.mode === "mirror") {
             const { bin } = await this.localRsync();
             const mirrorDeps: MirrorRunnerDeps = {
@@ -1703,7 +1747,7 @@ export class Backupkit {
         // A mirror has no snapshots - it has one live copy at its
         // destination - so it contributes no rows.
         const targets = this.selectTargets(options.targets).filter((target) => target.mode !== "mirror");
-        await this.prepare(this.remotesOf(targets));
+        await this.prepareArchives(targets);
         const infos: SnapshotInfo[] = [];
         for (const target of targets) {
             await this.checkRoot(target);
@@ -1761,7 +1805,7 @@ export class Backupkit {
      */
     async unlock(options: { targets?: string[]; force?: boolean } = {}): Promise<TargetUnlockReport[]> {
         const targets = this.selectTargets(options.targets);
-        await this.prepare(this.remotesOf(targets.filter((target) => target.mode !== "mirror")));
+        await this.prepareArchives(targets.filter((target) => target.mode !== "mirror"));
         const rows: TargetUnlockReport[] = [];
         for (const target of targets) {
             // A mirror never takes the destination lock, so it can never leak
@@ -1823,7 +1867,7 @@ export class Backupkit {
                     `live copy and no history. Fix: copy from ${sanitize(target.destination)} directly.`,
             );
         }
-        await this.prepare(this.remotesOf([target]));
+        await this.prepareArchives([target]);
         await this.checkRoot(target);
         const store = this.storeFor(target, "unattended");
         // Invariant 11: restore's rsync talks to the remote as SENDER - the
@@ -2070,7 +2114,7 @@ export class Backupkit {
         // anywhere. See listSnapshots for the sibling-path history.
         // A mirror has no snapshots to plan over and nothing to prune.
         const targets = this.selectTargets(options.targets).filter((target) => target.mode !== "mirror");
-        await this.prepare(this.remotesOf(targets));
+        await this.prepareArchives(targets);
         const reports: TargetPruneReport[] = [];
         for (const target of targets) {
             try {
@@ -2392,13 +2436,19 @@ export class Backupkit {
             return { ok: false, localRsync: null, sshOk: false, untested: true, remotes: [], jailLines: [], encryptedKeys: [], errors };
         }
 
-        // One bad root is no reason to refuse to run the others, but it is one to
-        // fail the check.
-        for (const target of this.config.targets) {
-            await this.checkRoot(target).catch((error: unknown) => {
-                errors.push(`target ${target.name}: ${describeError(error)}`);
-            });
-        }
+        /** One bad root is no reason to refuse to run the others, but it is one to fail the check. Not for a disabled target: that one stops no backup. */
+        const checkRoots = async (targets: ResolvedTarget[]): Promise<void> => {
+            for (const target of targets) {
+                await this.checkRoot(target).catch((error: unknown) => {
+                    if (target.enabled) {
+                        errors.push(`target ${target.name}: ${describeError(error)}`);
+                    } else {
+                        this.log.warn("this disabled target could not be used now", { target: target.name, error: describeError(error) });
+                    }
+                });
+            }
+        };
+        await checkRoots(this.config.targets.filter((target) => target.dst.kind === "local"));
 
         // Only past the gate: this reads directories the config names.
         errors.push(...(await this.legacyLayoutErrors()));
@@ -2500,6 +2550,10 @@ export class Backupkit {
             remoteChecks.push(row);
             emit({ kind: "remote", remote: row });
         }
+        // Only now: a server's host key may just have been pinned, and one that
+        // did not answer need not be waited for again.
+        const answered = new Set(remoteChecks.filter((row) => row.reachable).map((row) => row.remote));
+        await checkRoots(this.config.targets.filter((target) => target.dst.kind === "remote" && answered.has(target.dst.remote.name)));
 
         const jailLines: JailLine[] = [];
         for (const target of this.config.targets) {

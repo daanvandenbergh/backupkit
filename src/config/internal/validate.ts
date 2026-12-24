@@ -759,7 +759,8 @@ class Validator {
      *
      * This compares how the paths are WRITTEN. One folder can be written in two
      * ways (a symlink, upper and lower case), which only the disk can tell:
-     * `checkPlace` in the engine does, whenever a destination is opened.
+     * `checkPlace` and, for a push, `checkServerPlace` in the engine ask it
+     * whenever a destination is opened.
      *
      * That makes SHARING one destination between two snapshot targets an error
      * rather than the normal arrangement it used to be, and this is the rule

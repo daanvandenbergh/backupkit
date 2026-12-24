@@ -471,6 +471,32 @@ describe("macOS lifecycle", () => {
         expect(h.out).toEqual(["Service installed. Start it with: sudo backupkit service start"]);
     });
 
+    // Who is told to run it with sudo runs just that, and it took another config.
+    it.each([
+        ["install", 501, 'needs root. Run: sudo backupkit service install --config x.jsonc'],
+        ["restart", 501, 'needs root. Run: sudo backupkit service restart --config x.jsonc'],
+        ["start", 0, "Register it with: sudo backupkit service install --config x.jsonc"],
+        ["stop", 0, "Register it with: sudo backupkit service install --config x.jsonc"],
+        ["restart", 0, "Register it with: sudo backupkit service install --config x.jsonc"],
+    ])("%s --config repeats it when it cannot go on (user %i)", async (verb, euid, says) => {
+        const h = fakeDeps({ platform: "darwin", euid });
+        expect(await main(["service", verb, "--config", "x.jsonc"], h.deps)).toBe(1);
+        expect(h.err.join("\n")).toContain(says);
+        const bare = fakeDeps({ platform: "darwin", euid });
+        await main(["service", verb], bare.deps);
+        expect(bare.err.join("\n")).toContain(says.replace(" --config x.jsonc", ""));
+    });
+
+    it("status --config repeats it in the command it names", async () => {
+        const none = fakeDeps({ platform: "darwin", execResults: [notLoaded()] });
+        await main(["service", "status", "--config", "x.jsonc"], none.deps);
+        expect(none.out[0]).toBe("Service: not installed (register it with: sudo backupkit service install --config x.jsonc)");
+        const stopped = fakeDeps({ platform: "darwin", euid: 501, files: { [LAUNCHD_PLIST_PATH]: "p" }, execResults: [notLoaded()] });
+        await main(["service", "status", "--config", "x.jsonc"], stopped.deps);
+        expect(stopped.out[0]).toBe("Service: installed, not running (start it with: sudo backupkit service start --config x.jsonc)");
+        expect(stopped.out[1]).toContain("run: sudo backupkit service status --config x.jsonc");
+    });
+
     // The bare verb looks for a config of its own, and can switch the service to it.
     it("install --config repeats it in the next command", async () => {
         const h = fakeDeps({ platform: "darwin", execResults: [notLoaded()] });

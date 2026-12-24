@@ -221,7 +221,7 @@ ERROR NOT BACKED UP, failed 3 times in a row, next try in 1h - last successful b
 
 The first two are **warnings**: a failure with a retry already scheduled needs nobody's attention. The **third** in a row is an **error**, and so is any failure of a target that has no successful backup on record at all. While the target stays overdue the error is repeated every 6 hours, so a log you only glance at still shows it. A backup that exists ends all of this, whoever made it: when the next look at the archive finds this window's snapshot there - from a `backupkit run` in another terminal, from another host, or from the "failed" run itself, whose connection dropped after the last step - the failures before it are forgotten and `status` stops reporting them. Clearing the backoff logs nothing: it happens after `backup finished` has already reported the success, so a line there would only make a healthy target's last log entry look like a problem.
 
-To try a target again without waiting, name it: `backupkit run web`. A scheduler that is waiting notices the backup and goes on with the next window. An SSH key that could not be loaded is tried again by every attempt too, and its file is looked at again, so neither a slow ssh-agent nor a key file you just repaired needs a restart.
+To try a target again without waiting, name it: `backupkit run web`. A scheduler that is waiting notices the backup and goes on with the next window. An SSH key that could not be loaded, or that the ssh-agent lost, is tried again by every attempt too, and its file is looked at again, so neither a slow ssh-agent nor a key file you just repaired needs a restart.
 
 Service-level restarts stay paced at 15 seconds independently of this.
 

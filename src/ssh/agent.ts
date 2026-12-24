@@ -10,8 +10,9 @@
  */
 
 import { createHash } from "node:crypto";
-import { rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { exec, minimalEnv, type ExecResult } from "../exec/exec.js";
 import { describeError, SshError } from "../shared/errors.js";
 import type { Logger } from "../shared/logger.js";
@@ -42,6 +43,13 @@ export interface AgentDeps {
     /** Ends key loading, also while a person is being asked for a passphrase: a stop, or Ctrl-C. */
     signal?: AbortSignal;
     /**
+     * True for keys that were loaded before, when a scheduler looks whether the
+     * agent still has them. Nobody is asked for a passphrase then, also not at a
+     * terminal: the prompt would wait in the middle of the night, and every
+     * other target with it. Default false.
+     */
+    again?: boolean;
+    /**
      * True when this process is the SERVICE (`backupkit daemon` under systemd
      * or launchd). Passphrase-protected keys are then refused up front - see
      * {@link findEncryptedKeys} for why a service cannot own one. Default false
@@ -60,14 +68,29 @@ function baseEnv(deps: AgentDeps): Record<string, string> {
     return deps.env ?? minimalEnv();
 }
 
-/** The resolved TTY availability. */
+/** Whether a person can be asked for a passphrase now. */
 function hasTty(deps: AgentDeps): boolean {
-    return deps.hasTty ?? process.stdin.isTTY === true;
+    return deps.again !== true && (deps.hasTty ?? process.stdin.isTTY === true);
 }
 
 /** Sanitized stderr tail for an actionable tool-failure message. */
 function toolTail(stderr: string): string {
     return sanitize(stderr).slice(-512);
+}
+
+/** How long to wait for our own stop after a tool ended by SIGINT. */
+const STOP_HEARD_MS = 2000;
+
+/**
+ * Ctrl-C reaches every program on the terminal, and ssh-add can end of it
+ * before this process has heard of it: that stop was recorded as a failed
+ * backup. So wait for the stop. When it does not come, only the tool was meant,
+ * and its key is not loaded.
+ */
+async function hearStop(result: ExecResult, signal: AbortSignal | undefined): Promise<void> {
+    if (result.signal === "SIGINT" && signal !== undefined) {
+        await setTimeout(STOP_HEARD_MS, undefined, { signal }).catch(() => undefined);
+    }
 }
 
 /**
@@ -95,7 +118,14 @@ async function runTool(
     if (result.timedOut) {
         throw new SshError(`${bin} did not answer within ${timeoutMs}ms`);
     }
+    await hearStop(result, deps.signal);
     return result;
+}
+
+/** Which file is at `path` now, or null. With the time it was made: a disk gives the inode of a deleted file to the next one. */
+async function fileAt(path: string): Promise<string | null> {
+    const info = await lstat(path, { bigint: true }).catch(() => null);
+    return info === null ? null : `${info.ino}:${info.ctimeNs}`;
 }
 
 /**
@@ -105,8 +135,9 @@ async function runTool(
  * - the socket path is already known). When that fails, the socket is either
  * stale, or another backupkit started its agent there a moment ago: two that
  * started together failed each other, so only a socket that a second probe
- * gets no answer from is removed. Keys are added without lifetime; the agent
- * survives process restarts and `stop()` never kills it.
+ * gets no answer from is removed, and only while it is still that one. Keys are
+ * added without lifetime; the agent survives process restarts and `stop()`
+ * never kills it.
  */
 export async function ensureAgent(deps: AgentDeps): Promise<string> {
     const sock = agentSocketPath(deps.runtimeDir);
@@ -123,13 +154,27 @@ export async function ensureAgent(deps: AgentDeps): Promise<string> {
     if (await adopt()) {
         return sock;
     }
+    // It was judged when this process started, and a logout can have removed it since.
+    await mkdir(deps.runtimeDir, { recursive: true, mode: 0o700 }).catch((error: unknown) => {
+        throw new SshError(
+            `the folder of backupkit's ssh-agent, ${deps.runtimeDir}, is gone and cannot be made again: ${describeError(error)}. ` +
+                "On Linux your last logout removes it. Fix: run `loginctl enable-linger` once, then `backupkit check`",
+        );
+    });
     let spawned = await runTool("ssh-agent", ["-a", sock], env, deps);
     if (spawned.exitCode !== 0) {
+        const silent = await fileAt(sock);
         if (await adopt()) {
             return sock;
         }
-        await rm(sock, { force: true });
+        if ((await fileAt(sock)) === silent) {
+            await rm(sock, { force: true });
+        }
         spawned = await runTool("ssh-agent", ["-a", sock], env, deps);
+        // Both had removed the stale one, and the other was first.
+        if (spawned.exitCode !== 0 && (await adopt())) {
+            return sock;
+        }
     }
     if (spawned.exitCode !== 0) {
         throw new SshError(`ssh-agent -a ${sock} failed (exit ${spawned.exitCode}): ${toolTail(spawned.stderr)}`);
@@ -243,6 +288,7 @@ async function sshAdd(key: string, env: Record<string, string>, deps: AgentDeps)
 /** Run `ssh-add <key>` on ssh-add's own TTY prompt: inherited stdio and no timeout, a person is typing. */
 async function sshAddAsking(key: string, env: Record<string, string>, deps: AgentDeps): Promise<void> {
     const result = await exec("ssh-add", [key], { env, stdio: "inherit", signal: deps.signal });
+    await hearStop(result, deps.signal);
     if (result.exitCode !== 0) {
         throw new SshError(`ssh-add ${key} failed (exit ${result.exitCode ?? "signal"})`);
     }
@@ -329,6 +375,9 @@ async function primeKey(
         throw new SshError(`key ${key} cannot be read: ${toolTail(probe.stderr)}`);
     }
     if (!hasTty(deps)) {
+        if (deps.again === true && remote.passphrase?.kind !== "file") {
+            throw new SshError(`the ssh-agent no longer has the key ${key}. Fix: run \`backupkit check\` in a terminal`);
+        }
         if (remote.passphrase === null) {
             throw new SshError(
                 `key ${key} is encrypted but remote "${remote.name}" configures no passphrase; ` +
@@ -405,7 +454,7 @@ export function encryptedKeysMessage(keys: readonly EncryptedKey[]): string {
 
 /** The outcome of `loadKeys`: the agent socket plus every per-remote priming failure. */
 export interface LoadKeysResult {
-    /** The agent socket path for explicit-remote spawns, or null when no explicit remote exists (no agent started). */
+    /** The agent socket path for explicit-remote spawns, or null without an agent: none is needed (no explicit remote), or none can be used. */
     sock: string | null;
     /** Remote name -> actionable priming-failure message; every remote sharing an un-primeable identityFile is listed. Empty when all keys primed. */
     failures: Map<string, string>;
@@ -419,7 +468,12 @@ export interface LoadKeysResult {
  * key that cannot be primed - e.g. an encrypted `prompt` key with no TTY -
  * lands in `failures` for every remote using it, so the caller fails only
  * that remote's targets while the daemon and every other remote keep running.
- * Only agent-level failures (agent cannot start or answer) still throw.
+ *
+ * An agent that cannot start or answer is the problem of the remotes that need
+ * it, too: it used to end the whole pass, also for targets that use no agent,
+ * and `status` had no failure to show. A key without a passphrase does not need
+ * it - ssh reads that one from its file (`-i`) - and `sock` is null then, or ssh
+ * would wait for the agent as well.
  *
  * `serviceMode` is the one exception to that fault isolation: a
  * passphrase-protected key THROWS instead, before any agent is started, so the
@@ -439,8 +493,17 @@ export async function loadKeys(remotes: readonly ResolvedRemote[], deps: AgentDe
             throw new SshError(encryptedKeysMessage(encrypted));
         }
     }
-    const sock = await ensureAgent(deps);
-    const loaded = await loadedFingerprints(sock, deps);
+    let sock: string | null = null;
+    let loaded = new Set<string>();
+    let noAgent: unknown = null;
+    try {
+        const alive = await ensureAgent(deps);
+        loaded = await loadedFingerprints(alive, deps);
+        sock = alive;
+    } catch (error) {
+        deps.log.debug("no ssh-agent", { error: describeError(error) });
+        noAgent = error;
+    }
     const failures = new Map<string, string>();
     /** Whether the caller has been told to stop. */
     const stopped = (): boolean => deps.signal?.aborted === true;
@@ -449,7 +512,11 @@ export async function loadKeys(remotes: readonly ResolvedRemote[], deps: AgentDe
             break;
         }
         try {
-            await primeKey(group[0], sock, loaded, deps);
+            if (sock !== null) {
+                await primeKey(group[0], sock, loaded, deps);
+            } else if ((await probeUnencrypted(group[0].identityFile, deps)).exitCode !== 0) {
+                throw noAgent;
+            }
         } catch (error) {
             if (stopped()) {
                 break;

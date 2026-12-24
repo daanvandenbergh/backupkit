@@ -3,14 +3,18 @@
  * one folder - a symlink, a bind mount, or upper and lower case on a disk that
  * does not tell them apart - and the config check compares only how they are
  * written. A mirror into another target's archive under a second name deleted
- * every snapshot in it and called that a success.
+ * every snapshot in it and called that a success. On this machine `checkPlace`
+ * asks the disk, for a push `checkServerPlace` asks the server.
  */
 
 import { realpath, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import type { ResolvedConfig, ResolvedTarget } from "../../config/types.js";
-import { ConfigError } from "../../shared/errors.js";
+import { exec, type ExecResult } from "../../exec/exec.js";
+import { ConfigError, describeError } from "../../shared/errors.js";
+import type { Logger } from "../../shared/logger.js";
+import type { ResolvedRemote } from "../../shared/types.js";
 
 /** A file or folder as the disk knows it: its own id (device and inode), then those of all the folders it lies in. */
 export type Place = readonly string[];
@@ -39,9 +43,63 @@ export async function placeOf(path: string): Promise<Place | null> {
     }
 }
 
+/** How long a disk that is not the target's own may take to answer: one that is asleep, or a busy machine, needs a few seconds. */
+const ANSWER_MS = 10_000;
+
+/** The questions to a disk that have no answer yet, by path. */
+const asked = new Map<string, Promise<boolean>>();
+
+/**
+ * Whether the disk at `path` answers. A share whose server is gone does not, and
+ * a look at it by this process holds one of Node's few file threads for as long
+ * as that lasts: after the backup the process could not even end. So another
+ * program goes first, one at a time per path. When that one cannot be killed
+ * either it is given up on, and until it ends the answer is no at once.
+ */
+async function answers(path: string): Promise<boolean> {
+    let answer = asked.get(path);
+    if (answer === undefined) {
+        answer = exec("ls", ["-d", `${path}/.`], { timeoutMs: ANSWER_MS })
+            .then((result) => !result.timedOut, () => true)
+            .finally(() => asked.delete(path));
+        asked.set(path, answer);
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const givenUp = new Promise<false>((resolve) => {
+        timer = setTimeout(() => {
+            asked.set(path, Promise.resolve(false));
+            resolve(false);
+        }, ANSWER_MS + 3000);
+        timer.unref();
+    });
+    return Promise.race([answer, givenUp]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * `placeOf` for a folder that is not the target's own. On a disk that does not
+ * answer it counts as not there, or the dead share of a target that was disabled
+ * for that very reason stopped every other target. That is safe: were it our own
+ * folder, which has just answered, it would answer too.
+ */
+async function placeOfOther(path: string): Promise<Place | null> {
+    return (await answers(path)) ? placeOf(path) : null;
+}
+
 /** Whether `inner` is `outer`, or lies anywhere in it. False when either is not there. */
 export function holds(outer: Place | null, inner: Place | null): boolean {
     return outer !== null && inner !== null && inner.includes(outer[0]);
+}
+
+/** Refuse `target`, whose destination is at `own`, when that is the folder of `other`, or one of them lies in the other. */
+function assertApart(target: ResolvedTarget, own: Place | null, other: ResolvedTarget, place: Place | null): void {
+    if (!holds(own, place) && !holds(place, own)) {
+        return;
+    }
+    const same = own?.[0] === place?.[0] ? "are the same folder" : "lie one inside the other";
+    throw new ConfigError(
+        `the destinations of target ${target.name} (${target.dst.path}) and target ${other.name} (${other.dst.path}) ${same} ` +
+            "on the disk, so one could delete the backups of the other. Fix: give each target a folder of its own",
+    );
 }
 
 /** Every file and folder of backupkit's own that this config names, with the word a person knows it by, or can move it by. */
@@ -80,30 +138,81 @@ function ownFiles(config: ResolvedConfig, runtimeDir: string): [what: string, pa
  */
 export async function checkPlace(target: ResolvedTarget, config: ResolvedConfig, runtimeDir: string): Promise<void> {
     const own = await placeOf(target.dst.path);
-    for (const other of config.targets) {
-        if (other.name === target.name || other.dst.kind !== "local") {
-            continue;
-        }
-        const place = await placeOf(other.dst.path);
-        if (holds(own, place) || holds(place, own)) {
-            const same = own?.[0] === place?.[0] ? "are the same folder" : "lie one inside the other";
-            throw new ConfigError(
-                `the destinations of target ${target.name} (${target.dst.path}) and target ${other.name} (${other.dst.path}) ${same} ` +
-                    "on the disk, so one could delete the backups of the other. Fix: give each target a folder of its own",
-            );
-        }
-    }
+    const others = config.targets.filter((other) => other.name !== target.name && other.dst.kind === "local");
+    const places = await Promise.all(others.map((other) => placeOfOther(other.dst.path)));
+    others.forEach((other, i) => assertApart(target, own, other, places[i]));
     if (target.mode !== "mirror") {
         return;
     }
-    for (const [what, path] of ownFiles(config, runtimeDir)) {
-        // The folder it is in as well: the path can be a symlink that leads out
-        // of the destination, or a log file that is not written yet.
-        if (holds(own, await placeOf(path)) || holds(own, await placeOf(dirname(path)))) {
-            throw new ConfigError(
-                `${what} of backupkit, ${path}, lies in the destination of this mirror, which would delete or replace it, also with ` +
-                    'an "exclude". Fix: move it somewhere else, or give the mirror another destination',
-            );
-        }
+    const files = ownFiles(config, runtimeDir);
+    // The folder it is in as well: the path can be a symlink that leads out of
+    // the destination, or a log file that is not written yet.
+    const inside = await Promise.all(files.map(async ([, path]) => holds(own, await placeOfOther(path)) || holds(own, await placeOfOther(dirname(path)))));
+    const found = files[inside.indexOf(true)];
+    if (found !== undefined) {
+        throw new ConfigError(
+            `${found[0]} of backupkit, ${found[1]}, lies in the destination of this mirror, which would delete or replace it, also with ` +
+                'an "exclude". Fix: move it somewhere else, or give the mirror another destination',
+        );
     }
+}
+
+/** The account a remote connects to: `user@host:port` for an explicit one, the alias for an alias. */
+export function remoteIdentity(remote: ResolvedRemote): string {
+    return remote.kind === "alias" ? remote.alias : `${remote.user}@${remote.host.toLowerCase()}:${remote.port}`;
+}
+
+/**
+ * Prints one line per folder: "=", then the ids of the folder and of all it lies
+ * in, as `placeOf` has them. The kernel follows `..` to where a folder really
+ * is, so a symlink in the path changes nothing. The root is its own parent, and
+ * that ends the loop. `-c` is GNU and busybox, `-f` BSD and macOS.
+ */
+const PLACES_SCRIPT =
+    'for root; do at=$root/. was= ids=; while now=$(stat -c %d:%i "$at" 2>/dev/null || stat -f %d:%i "$at" 2>/dev/null) && ' +
+    '[ "$now" != "$was" ]; do ids="$ids $now" was=$now at=$at/..; done; echo "=$ids"; done';
+
+/**
+ * `checkPlace` for a push: refuse a target whose destination is, on the server,
+ * the folder of another target that pushes to the same account, or one inside
+ * the other. `run` executes a command there.
+ *
+ * Only for a target without the jail (the caller's to see to): the jail allows
+ * no such command, and fixes the folder itself. A server that cannot answer - no
+ * `stat`, a shell that takes few commands, a folder that is not there yet - is
+ * no reason to refuse a backup.
+ */
+export async function checkServerPlace(
+    target: ResolvedTarget,
+    config: ResolvedConfig,
+    run: (argv: readonly string[]) => Promise<ExecResult>,
+    log: Logger,
+): Promise<void> {
+    const { dst } = target;
+    // The same account only: another one on that server can see another "/".
+    const others = config.targets.filter(
+        (other) =>
+            other.name !== target.name &&
+            dst.kind === "remote" &&
+            other.dst.kind === "remote" &&
+            remoteIdentity(other.dst.remote) === remoteIdentity(dst.remote),
+    );
+    if (others.length === 0) {
+        return;
+    }
+    let places: string[][];
+    try {
+        const { stdout } = await run(["sh", "-c", PLACES_SCRIPT, "sh", dst.path, ...others.map((other) => other.dst.path)]);
+        // A login shell may say something of its own first.
+        places = stdout.split("\n").filter((line) => line.startsWith("=")).map((line) => line.slice(1).split(" ").filter((id) => id !== ""));
+    } catch (error) {
+        log.debug("could not compare the destinations on the server", { target: target.name, error: describeError(error) });
+        return;
+    }
+    if (places.length !== others.length + 1 || places[0].length === 0) {
+        log.debug("the server does not say which folders the destinations are", { target: target.name });
+        return;
+    }
+    const [own, ...rest] = places;
+    others.forEach((other, i) => assertApart(target, own, other, rest[i].length === 0 ? null : rest[i]));
 }

@@ -13,7 +13,8 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { ResolvedConfig, ResolvedTarget } from "../../config/types.js";
-import { checkPlace, holds, placeOf } from "../internal/places.js";
+import { exec } from "../../exec/exec.js";
+import { checkPlace, checkServerPlace, holds, placeOf, remoteIdentity } from "../internal/places.js";
 import { captureLogger, makeConfig, makeKit, makeRemote, makeTarget, type KitFixture } from "./fakes.js";
 
 /** A mirror target into `path`. */
@@ -158,6 +159,187 @@ describe("a destination that is another target's folder under a second name", ()
         await fixture.kit.run({ targets: ["web"], force: true });
         expect(fixture.ran).toHaveLength(1);
     });
+});
+
+// The same on a server, which a push writes to. There "/backups/web" and
+// "/backups/link" went by their names only, and the mirror deleted the archive.
+describe("two push destinations on one server", () => {
+    const fixtures: KitFixture[] = [];
+
+    afterEach(async () => {
+        for (const { root } of fixtures.splice(0)) {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    /** Runs the command that ssh is given here, as a server does: this disk is the server. */
+    const SERVER = 'echo x >> asked; for last; do :; done; exec sh -c "$last"';
+
+    /**
+     * `web`, which pushes to `<root>/server/web`, where a snapshot is, and the
+     * mirror `clone`, which pushes to `<root>/server/link`, a symlink to it.
+     */
+    async function pair(over: Partial<ResolvedTarget> = {}, ssh = SERVER, remote: object = {}): Promise<KitFixture & { ran: string[]; asked: () => boolean }> {
+        const ran: string[] = [];
+        const fixture = await makeKit({
+            remote: "dst",
+            ssh,
+            target: { jail: false },
+            extraTargets: async (root) => {
+                await mkdir(join(root, "server", "web", "2026-08-01T120000Z"), { recursive: true });
+                await symlink(join(root, "server", "web"), join(root, "server", "link"));
+                const srv = { ...(await makeRemote(root)), ...remote };
+                return [mirror("clone", "", { direction: "push", jail: false, dst: { kind: "remote", remote: srv, path: join(root, "server", "link") }, ...over })];
+            },
+            deps: {
+                logger: captureLogger("error").log,
+                loadKeysFn: async () => ({ sock: null, failures: new Map() }),
+                probeRemote: async () => "3.2.7",
+                transfer: async (params) => {
+                    ran.push(params.spec.dst.path);
+                    throw new Error("no transfer may start");
+                },
+            },
+        });
+        fixtures.push(fixture);
+        fixture.target.dst.path = join(fixture.root, "server", "web");
+        return { ...fixture, ran, asked: () => existsSync(join(fixture.root, "asked")) };
+    }
+
+    it("are refused for both targets when they are one folder, by every verb, before anything is written", async () => {
+        const { kit, ran, root } = await pair();
+        const says = `the destinations of target web (${root}/server/web) and target clone (${root}/server/link) are the same folder on the disk`;
+        const { targets } = await kit.run({ force: true });
+        expect(targets).toMatchObject([
+            { target: "web", status: "failed", reason: "destination-unavailable", error: expect.stringContaining(says) },
+            { target: "clone", status: "failed", reason: "destination-unavailable", error: expect.stringContaining("are the same folder on the disk") },
+        ]);
+        await expect(kit.prune({ targets: ["web"], force: true })).rejects.toThrow(says);
+        await expect(kit.listSnapshots({ targets: ["web"] })).rejects.toThrow(says);
+        const { errors } = await kit.check();
+        expect(errors.map((error) => error.split(":")[0])).toEqual(["target web", "target clone"]);
+        expect(ran).toEqual([]);
+        expect(await readdir(join(root, "server", "web"))).toEqual(["2026-08-01T120000Z"]);
+    });
+
+    it.each([
+        ["disabled", { enabled: false }],
+        ["jailed", { jail: true }],
+    ])("counts one that is %s: its archive is there all the same", async (_label, over) => {
+        const { kit } = await pair(over);
+        expect((await kit.run({ targets: ["web"], force: true })).targets).toMatchObject([{ status: "failed", error: expect.stringContaining("are the same folder") }]);
+    });
+
+    // The jail lets no such command through, and an account of its own can have a "/" of its own.
+    it("are not asked about for a jailed target, nor when the other one uses another account", async () => {
+        const [jailed, other] = [await pair(), await pair({}, SERVER, { user: "other" })];
+        jailed.target.jail = true;
+        for (const { kit, target, asked, ran } of [jailed, other]) {
+            target.mode = "mirror";
+            await kit.run({ targets: ["web"], force: true });
+            expect({ asked: asked(), transfers: ran.length }).toEqual({ asked: false, transfers: 1 });
+        }
+    });
+
+    it.each([
+        ["has no stat", 'for last; do :; done; PATH=/nowhere; eval "$last"'],
+        ["takes no such command", 'echo "Command not found. Try: help"; exit 1'],
+        ["cannot be reached", "exit 255"],
+    ])("stop no backup on a server that %s", async (_label, ssh) => {
+        const { kit, target, ran } = await pair({}, ssh);
+        target.mode = "mirror";
+        target.retry = { ...target.retry, attempts: 1 };
+        await kit.run({ targets: ["web"], force: true });
+        expect(ran).toHaveLength(1);
+    }, 30_000);
+
+    it("a server that did not answer before is not asked", async () => {
+        const { kit, asked } = await pair();
+        const { deps } = kit as unknown as { deps: { probeRemote: unknown } };
+        deps.probeRemote = async () => {
+            throw new Error("no answer");
+        };
+        expect((await kit.check()).errors.filter((error) => error.startsWith("target"))).toEqual([]);
+        expect((await kit.run({ targets: ["web"], force: true })).targets).toMatchObject([{ status: "failed", reason: "remote-unavailable" }]);
+        expect(asked()).toBe(false);
+    });
+
+    describe("checkServerPlace", () => {
+        let root: string;
+
+        beforeEach(async () => {
+            root = await mkdtemp(join(tmpdir(), "backupkit-places-"));
+            await mkdir(join(root, "a dir", "in"), { recursive: true });
+            await mkdir(join(root, "b"));
+            await symlink(join(root, "a dir"), join(root, "link"));
+        });
+
+        afterEach(async () => {
+            await rm(root, { recursive: true, force: true });
+        });
+
+        /** Compare the destinations `one` and `two`, in `root`, on a server that answers with what `reply` makes of the real answer. */
+        async function compare(one: string, two: string, reply = (stdout: string) => stdout): Promise<string[]> {
+            const { log, lines } = captureLogger("debug");
+            const remote = await makeRemote(root);
+            const [first, second] = [one, two].map((path, i) => mirror(`t${i}`, "", { dst: { kind: "remote", remote, path: join(root, path) } }));
+            await checkServerPlace(
+                first,
+                makeConfig({ configPath: "", stateDir: "", targets: [first, second] }),
+                async ([bin, ...args]) => {
+                    const result = await exec(bin, args);
+                    return { ...result, stdout: reply(result.stdout) };
+                },
+                log,
+            );
+            return lines;
+        }
+
+        it.each([
+            ["a dir", "link", "are the same folder"],
+            ["link", "a dir/in", "lie one inside the other"],
+            ["link/in", "a dir", "lie one inside the other"],
+        ])("refuses %s beside %s", async (one, two, says) => {
+            await expect(compare(one, two)).rejects.toThrow(says);
+            await expect(compare(one, two, (stdout) => `Welcome!\n${stdout}`)).rejects.toThrow(says);
+        });
+
+        it("says nothing about two folders, and about one that is not there yet", async () => {
+            expect(await compare("a dir", "b")).toEqual([]);
+            expect(await compare("a dir", "gone")).toEqual([]);
+        });
+
+        it.each([
+            ["a destination that is not there", "gone", undefined],
+            ["no answer", "b", () => ""],
+            ["half an answer", "b", (stdout: string) => stdout.split("\n")[0]],
+        ])("goes on with a debug line at %s", async (_label, one, reply) => {
+            const lines = await compare(one, "a dir", reply);
+            expect(lines).toEqual([expect.stringMatching(/DEBUG the server does not say which folders the destinations are/)]);
+        });
+    });
+
+    it("the host counts in any case, the user and the alias as they are", async () => {
+        const remote = { kind: "explicit", user: "Backup", host: "NAS.Local", port: 22 } as Parameters<typeof remoteIdentity>[0];
+        expect(remoteIdentity(remote)).toBe("Backup@nas.local:22");
+        expect(remoteIdentity({ kind: "alias", restrictedShell: false, name: "n", alias: "Nas" })).toBe("Nas");
+    });
+});
+
+it("`check` shows what is wrong with a disabled target's folder, and passes", async () => {
+    const { log, lines } = captureLogger("warn");
+    const fixture = await makeKit({
+        extraTargets: (root) => [makeTarget({ name: "old", enabled: false, destination: join(root, "usb"), dst: { kind: "local", path: join(root, "usb") } })],
+        deps: { logger: log },
+    });
+    await rm(join(fixture.root, "usb"), { recursive: true });
+    const { ok, errors } = await fixture.kit.check();
+    await rm(fixture.destination, { recursive: true });
+    const broken = await fixture.kit.check();
+    await rm(fixture.root, { recursive: true });
+    expect({ ok, errors }).toEqual({ ok: true, errors: [] });
+    expect(lines[0]).toMatch(/WARN .*this disabled target could not be used now.*old.*does not exist/);
+    expect(broken).toMatchObject({ ok: false, errors: [expect.stringMatching(/^target web: .*does not exist/)] });
 });
 
 describe("a mirror over backupkit's own files", () => {

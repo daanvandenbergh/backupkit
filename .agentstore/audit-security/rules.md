@@ -1123,22 +1123,26 @@ the sink, not the file.
     *graduated: `src/ssh/tests/permissions.test.ts` ("included config files"),
     `src/cli/tests/service.test.ts` ("refuses the same for a file that the config includes") and
     `src/config/tests/include.test.ts` ("names every file it read").*
-81. The PLACE of a local destination is compared, not its spelling. The check in the config compares
+81. The PLACE of a destination is compared, not its spelling. The check in the config compares
     strings, and a symlink, a second mount or another case is another string for the same folder: a
     mirror wrote into the archive of another target, deleted every snapshot in it and reported a
     success, and the next pass did it again. `checkPlace` compares device and inode of the folder and
     all its parents with every other local destination, disabled ones included, because their archives
-    are there all the same. It belongs in `checkRoot` (75), never in the global preflight: a disk can
-    be plugged in later, and a folder that is not there cannot collide.
+    are there all the same. For a push without the jail `checkServerPlace` asks the server, with every
+    other target of the same account: there the names were all that counted for longer, and a mirror
+    deleted an archive through a symlink. Both belong in `checkRoot` (75), never in the global
+    preflight: a disk can be plugged in later, and a folder that is not there cannot collide. The inode
+    alone is not a place: the root of every ext4 disk has number 2.
     ✗ `outer === inner || inner.startsWith(`${outer}/`)`   // as the only check
     ✓ `holds(await placeOf(outer), await placeOf(inner))`
     ```hunt
-    rg -n "holds\(|placeOf\(|checkPlace\(|startsWith\(.*oot" src/engine src/config --glob '!**/tests/**'
-    expect: >= 11
+    rg -n "holds\(|placeOf\(|check(Server)?Place\(|startsWith\(.*oot" src/engine src/config --glob '!**/tests/**'
+    expect: >= 13
     witness: src/engine/internal/places.ts
     ```
     *graduated: `src/engine/tests/places.test.ts` ("a destination that is another target's folder under
-    a second name") - expect: both targets of a pair refused by run, --dry-run, prune and check.*
+    a second name", "two push destinations on one server") - expect: both targets of a pair refused by
+    run, --dry-run, prune and check.*
 82. A mirror never covers a file that backupkit itself needs. It deletes what its source does not have,
     so a mirror of a home directory deleted the config, the keys and the run reports of the backupkit
     that ran it. `exclude` is no way out: rsync gets `--delete-excluded`. Whatever backupkit starts to
@@ -1157,16 +1161,20 @@ the sink, not the file.
     `run`, `start` and the service, and `status` had no failure to show. Outside it the danger is the
     opposite one: a connection with a key that others can write, because a new verb forgot to look.
     So every connection to a remote takes its agent from `authSockFor`, which throws for a remote that
-    was not prepared or is not in order, and every verb calls `prepare` with the remotes of its targets.
+    was not prepared or is not in order, and every verb calls `prepare` with the remotes it connects to:
+    one that only opens archives uses `prepareArchives`, or a local archive cannot be restored on the
+    day that the key of its source is gone. An agent can also lose a key later, so whatever goes on for
+    longer calls `retryKey` before each run.
     ✗ `runRemote(remote, argv, { authSock: this.authSock })`
     ✓ `runRemote(remote, argv, { authSock: this.authSockFor(remote) })`
     ```hunt
-    rg -n "authSock|this\.prepare\(|checkRemoteFiles\(" src/engine/backupkit.ts
-    expect: >= 16
+    rg -n "authSock|this\.prepare(Archives)?\(|this\.retryKey\(|checkRemoteFiles\(" src/engine/backupkit.ts
+    expect: >= 20
     witness: src/engine/backupkit.ts
     ```
     *graduated: `src/engine/tests/remotes.test.ts` ("fails the targets of that remote, before any
-    connection, and no other", "no verb connects to a push server with a key that is not in order").*
+    connection, and no other", "no verb connects to a push server with a key that is not in order",
+    "no verb that opens a local archive looks at the remote it came from", "a key that was loaded").*
 85. A lock is ours only when EVERY time in it is one we know. Finding our own marker in it proves
     nothing: the server ran that `mkdir` a minute after we had given up on it, in the lock that another
     host had taken since. It sorted first there, so to us that lock was our own, left behind. We
@@ -1205,3 +1213,44 @@ the sink, not the file.
     *graduated: `src/engine/tests/run-history.test.ts` ("an empty snapshot of 2.5.0", "a snapshot of 2.5.0
     with files in it is kept") and
     `src/engine/tests/target-runner.test.ts` ("the empty snapshots of version 2.5.0").*
+87. A disk that is not the target's own is asked by another program, with a time limit, before this
+    process looks at it. A network share whose server is gone never answers. The share of a target that
+    was disabled for that very reason stopped every other target, and a time limit in this process is
+    not enough: Node cannot end while one of its file threads hangs, so `stop` and `run` hung as well.
+    The target's OWN folder is looked at directly: "not there" for that one would skip the comparison.
+    ✗ `await placeOf(other.dst.path)`
+    ✓ `await placeOfOther(other.dst.path)`
+    ```hunt
+    rg -n "placeOf(Other)?\(" src/engine --glob '!**/tests/**'
+    expect: >= 8
+    witness: src/engine/internal/places.ts
+    ```
+    *graduated: `src/engine/tests/places-hung.test.ts` - expect: no answer in time, and a program that
+    cannot be ended, both count as "not there".*
+88. A problem with backupkit's own ssh-agent is the problem of the remotes that need it. Thrown from
+    `loadKeys` it ended the whole pass: an agent that did not answer also stopped the targets with an
+    alias or with a plain key, and `status` had no failure to show. Only one thing is thrown there:
+    the refusal of a service to start with a key that needs a passphrase. And nothing asks a person for
+    a passphrase once the scheduler runs (`again`): the prompt waits until somebody comes, and every
+    target with it.
+    ✗ `const sock = await ensureAgent(deps);`   // in `loadKeys`, outside a try
+    ✓ `catch (error) { noAgent = error; }`, thrown again per key that needs the agent
+    ```hunt
+    rg -n "ensureAgent\(|noAgent|again|hasTty\(" src/ssh/agent.ts
+    expect: >= 12
+    witness: src/ssh/agent.ts
+    ```
+    *graduated: `src/ssh/tests/agent.fake.test.ts` ("an agent that does not answer", "a key that the
+    agent had, and lost").*
+89. A program that ended by SIGINT at a terminal says that somebody pressed Ctrl-C, and it can say so
+    before our own handler has run. Taken for a failure, a stop was recorded as a failed backup, and the
+    next runs waited "after a failure". Whoever starts a program that a person can interrupt waits for
+    our own stop first (`hearStop`).
+    ✗ `if (result.exitCode !== 0) { throw new SshError("ssh-add failed"); }`
+    ✓ `await hearStop(result, deps.signal);` before it, then `deps.signal.aborted` decides
+    ```hunt
+    rg -n "hearStop\(|await exec\(|stdio: \"inherit\"" src/ssh/agent.ts
+    expect: >= 5
+    witness: src/ssh/agent.ts
+    ```
+    *graduated: `src/ssh/tests/agent.fake.test.ts` ("a tool that ended by Ctrl-C").*
