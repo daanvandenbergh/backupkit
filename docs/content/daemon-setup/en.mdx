@@ -32,7 +32,7 @@ sudo backupkit init      # writes /etc/backupkit/config.jsonc
 sudo backupkit check     # verify keys, hosts, and versions
 sudo backupkit service install
 sudo backupkit service start
-backupkit service status # no root needed
+sudo backupkit service status
 ```
 
 `service install` writes the OS unit, enables it on systemd, writes a newsyslog rotation rule on macOS, and ends by naming the command that starts it.
@@ -95,11 +95,13 @@ sudo backupkit service status  --config /home/dan/.backupkit/config.jsonc
 
 A root service may read a config you own: installing as root, the only rule is that the file is not group- or other-writable, and `install` refuses it by name with the exact `chmod go-w` otherwise. Ownership is not checked when the installer is root, since root can read and chown anything regardless.
 
-**Set `stateDir` explicitly when you do this.** Its default depends on *who runs the command*, not on the config: root gets `/var/lib/backupkit` (`/var/db/backupkit` on macOS), you get `$XDG_STATE_HOME/backupkit`, or `~/.local/state/backupkit` when that is unset. Share one config between the root daemon and your own unprivileged `backupkit status` and the two read different report directories - the daemon backs up correctly while your `status` shows nothing at all. One line settles it, and both identities then agree:
+**Set `stateDir` explicitly when you do this.** Its default depends on *who runs the command*, not on the config: root gets `/var/lib/backupkit` (`/var/db/backupkit` on macOS), you get `$XDG_STATE_HOME/backupkit`, or `~/.local/state/backupkit` when that is unset. Name it, so the daemon keeps one run history whatever runs it:
 
 ```jsonc
 "stateDir": "/var/lib/backupkit",
 ```
+
+**And ask for the status as root: `sudo backupkit status`.** The run reports belong to the user that wrote them and nobody else can read them. Without `sudo` and without a `stateDir`, `status` reads your own - empty - history and calls every target `never` backed up; with one, it says that it cannot read the history and exits 1.
 
 ## One machine, one daemon
 
@@ -127,7 +129,7 @@ Run `start`, `stop`, or `restart` with no unit installed and it says the service
 
 On Linux the verbs drive `systemctl`; on macOS they drive `launchctl bootstrap` / `bootout` / `kickstart`.
 
-`service status` is the one verb that needs no root. It puts a one-line unit-state header above the ordinary `status` table and never errors just because the unit is missing: running with its pid, installed but not running, not installed, `loaded, no process running right now` on macOS, or whatever state systemd itself reports (`failed`, `activating`) passed through verbatim.
+`service status` is the one verb that does not insist on root: anyone may see the one-line unit-state header it puts above the ordinary `status` table. The table itself comes from root's run reports, so without `sudo` the command ends there with an error saying it cannot read them. It never errors just because the unit is missing: running with its pid, installed but not running, not installed, `loaded, no process running right now` on macOS, or whatever state systemd itself reports (`failed`, `activating`) passed through verbatim.
 
 `backupkit daemon` is the command the unit's `ExecStart` runs. You never need to type it yourself on a machine with the service installed; it is documented so the unit holds no mystery.
 
@@ -143,7 +145,7 @@ So adding a target is an edit plus:
 
 ```bash
 sudo backupkit service restart
-backupkit service status        # no root needed
+sudo backupkit service status
 ```
 
 ## Tail the logs
@@ -172,15 +174,15 @@ On **launchd**: `KeepAlive` set to `SuccessfulExit: false` with `ThrottleInterva
 
 After a crash or a reboot the daemon rebuilds its picture of the world from the run reports on disk. Recovery does five things:
 
-- resumes any in-progress `.partial` snapshot instead of starting over - checking every file in it against the source again;
+- resumes an in-progress `.partial` snapshot instead of starting over, where [that is safe](/retention/#what-a-failed-run-leaves-behind) - checking every file in it against the source again;
 - re-derives each target's failure counters from the run reports;
 - retakes any destination lock it can prove the killed run was holding;
 - re-adds every key to its agent;
 - runs **one** catch-up run no matter how many windows were missed.
 
-The lock records are the one thing not derived from the run reports: they sit in `<stateDir>/locks`, one small file per lock currently held, written when a run takes a lock and deleted when it gives it back. A file still there after a crash is how the daemon knows a lock is its own. It retakes it only once it can also see that the process that held it is gone - same machine, and a pid that is no longer running - so a lock held by a backupkit that is still alive is never touched.
+The lock records are the one thing not derived from the run reports: they sit in `<stateDir>/locks`, one small file per lock currently held, written when a run takes a lock and deleted when it gives it back. A file still there after a crash is how the daemon knows a lock is its own. It retakes it only once it can also see that the process that held it is gone - same machine, and a pid that is no longer running - so a lock held by a backupkit that is still alive is never touched, however long its backup takes. For other machines, which cannot look up that process, a running backup refreshes its lock every hour.
 
-So a host that was down overnight comes back and takes one snapshot per target, not one per missed hour.
+So a host that was down overnight comes back and takes one snapshot per target, not one per missed hour. The same goes for a laptop that was asleep at the scheduled time: a missed window [stays due until the next one begins](/configuration/#schedules), so the backup runs as soon as the machine is awake.
 
 Keys need no attention across a reboot: the service only ever holds unencrypted keys, so it re-adds them itself with nothing to type. That is the practical pay-off of the [passphrase rule above](#a-service-cannot-hold-an-encrypted-key) - unattended really means unattended.
 
@@ -195,15 +197,15 @@ WARN  not backed up this time, failed 2 times in a row, next try in 30m - last s
 ERROR NOT BACKED UP, failed 3 times in a row, next try in 1h - last successful backup was 1d 2h ago (2026-08-21T02:15:00Z) target=web failures=3 ...
 ```
 
-The first two are **warnings**: a failure with a retry already scheduled needs nobody's attention. The **third** in a row is an **error**, and so is any failure of a target that has no successful backup on record at all. While the target stays overdue the error is repeated every 6 hours, so a log you only glance at still shows it. Clearing the backoff logs nothing: it happens after `backup finished` has already reported the success, so a line there would only make a healthy target's last log entry look like a problem. Service-level restarts stay paced at 15 seconds independently of this.
+The first two are **warnings**: a failure with a retry already scheduled needs nobody's attention. The **third** in a row is an **error**, and so is any failure of a target that has no successful backup on record at all. While the target stays overdue the error is repeated every 6 hours, so a log you only glance at still shows it. A backup that exists ends all of this, whoever made it: when the next look at the archive finds this window's snapshot there - from a `backupkit run` in another terminal, from another host, or from the "failed" run itself, whose connection dropped after the last step - the failures before it are forgotten and `status` stops reporting them. Clearing the backoff logs nothing: it happens after `backup finished` has already reported the success, so a line there would only make a healthy target's last log entry look like a problem. Service-level restarts stay paced at 15 seconds independently of this.
 
 ## Reachability: the network is checked first
 
-Before a due target is dialled, the scheduler checks that its backup server is actually reachable - the local interfaces are up, its hostname resolves, and a TCP connection to its SSH port is answered. Only your configured backup server is probed; backupkit never contacts a third-party "are you online?" service.
+Before a due target is dialled, the scheduler checks that its backup server is actually reachable - the local interfaces are up, its hostname resolves, and a TCP connection to its SSH port is answered. Only your configured backup server is probed; backupkit never contacts a third-party "are you online?" service. The address is the one `ssh` itself would dial, your `~/.ssh/config` included. A server behind a `ProxyJump` or `ProxyCommand` cannot be reached directly, so it is not probed: those runs simply go ahead, and `ssh` reports what is wrong.
 
 If it is unreachable, the target is **skipped, not failed**: no run report, and the failure backoff is left untouched. A run that never happened because the Wi-Fi was down is not evidence about the target - and recording it as a failure is what used to turn one bad night into a wall of errors climbing to the 6-hour ceiling, so that the backup which could finally run when the link came back was still hours from being attempted. Because nothing is backed off, the very first tick after the network returns runs the missed window.
 
-A blip is not logged at all. An outage that has kept a due target waiting for 5 minutes gets one warning, and then an error every 6 hours for as long as it lasts - each with the date of the last successful backup, because a server that has been gone for a week is a week without backups.
+A blip is not logged at all. An outage that has kept a due target waiting for 5 minutes gets one warning - at once if the server has not answered since backupkit started, where silence would look like success - and then an error every 6 hours for as long as it lasts - each with the date of the last successful backup, because a server that has been gone for a week is a week without backups.
 
 The probe can only ever delay a backup, never stop one, and it never decides that a failure is permanent. A host that answers - even to refuse the port - passes it, as does any probe that cannot reach a verdict, so every real condition still reaches SSH and gets reported properly.
 
@@ -227,7 +229,7 @@ An exit code names a *class* of failure; the line that says *which* failure is i
 
 | What the tool said | What backupkit logs |
 | --- | --- |
-| `rsync error: ... (code 12) at io.c(228)` after `backupkit-remote: rejected` | the backup server's jail refused the command - reinstall it with `backupkit jail` (and it is **not** retried, because a refusal cannot succeed on a second try) |
+| `rsync error: ... (code 12) at io.c(228)` after `backupkit-remote: rejected` | the backup server's jail refused the command - reinstall it with `sudo backupkit jail install` on that server (and it is **not** retried, because a refusal cannot succeed on a second try) |
 | `rsync: [receiver] write failed on "...": No space left on device (28)` | the destination filesystem is FULL |
 | `rsync: change_dir "/srv/data" failed: No such file or directory (2)` | the SOURCE directory could not be entered - it does not exist, or this user may not read it |
 | `rsync: --link-dest arg does not exist` | the previous snapshot this run was going to hard-link against is gone; the next run makes a full copy |

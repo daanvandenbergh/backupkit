@@ -36,7 +36,7 @@ export async function pruneCommand(argv: string[], deps: CliDeps): Promise<numbe
             deps.stdout(`    prune  ${name}${dryRun ? "" : "  (deleted)"}`);
         }
         pruned += entry.plan.prune.length;
-        if (entry.plan.prune.length === 0) {
+        if (entry.plan.prune.length === 0 && entry.errors.length === 0) {
             deps.stdout("    Nothing to prune - every snapshot is still within retention.");
         }
         for (const error of entry.errors) {

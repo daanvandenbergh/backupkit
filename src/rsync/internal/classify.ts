@@ -7,6 +7,7 @@
  * (spec section 4).
  */
 
+import { sanitize } from "../../shared/sanitize.js";
 import {
     describeTransientSshStderr,
     matchPermanentSshPattern,
@@ -72,7 +73,7 @@ const STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
         needle: /backupkit-remote: rejected/,
         meaning:
             "the backup server's backupkit-remote jail REFUSED this command - the jail script there and this client " +
-            'disagree about the command shape; re-run "backupkit jail" on the server to reinstall it',
+            'disagree about the command shape; run "sudo backupkit jail install" on the server to update it',
     },
     { needle: /No space left on device/, meaning: "the destination filesystem is FULL" },
     { needle: /Read-only file system/, meaning: "the destination filesystem is mounted read-only" },
@@ -154,18 +155,34 @@ const METADATA_ONLY =
     /^rsync: (\[\w+\] )?(failed to (set|read xattr|re-read xattr|write xattr) |chown |chgrp |set_acl|get_acl|set_xattr_acl|copy_xattrs|rsync_xal_set|delete of stat xattr)/;
 
 /**
- * Lines of an exit 23 about ONE source file that is therefore simply absent:
- * unreadable (with `--xattrs`, the attribute read is what fails and the file is
- * left out with it), or something the destination filesystem cannot store - a
- * name, or a link on exFAT and most SMB shares.
+ * Lines of an exit 23 about ONE source file that could not be read and is
+ * therefore absent. With `--xattrs`, the attribute read is what fails and the
+ * file is left out with it. The path is matched up to the LAST quote it can
+ * be: a name may contain quotes itself, and cutting `docs/"Draft".pdf` at the
+ * first one left the whole of `docs` out of the backup.
  */
-const ONE_FILE_MISSING = new RegExp(
+const UNREADABLE =
+    /^rsync: (?:\[sender\] )?(?:send_files failed to open "(.*)"|opendir "(.*)" failed|readlink_stat\("(.*)"\) failed|readlink "(.*)" failed|get_xattr_names: llistxattr\("(.*)",|get_xattr_data: lgetxattr\("(.*)","[^"]*",)/;
+
+/**
+ * Lines of an exit 23 about one source file the DESTINATION cannot store - a
+ * name, or a link on exFAT and most SMB shares - or whose path is too long for
+ * rsync itself. Such a file never leaves a half-copied one behind.
+ */
+const CANNOT_STORE = new RegExp(
     [
-        "^rsync: (\\[sender\\] )?(send_files failed to open |opendir |readlink_stat\\(|readlink |read errors mapping |get_xattr_(names|data): )",
-        ": (File name too long|Illegal byte sequence|Invalid argument) \\(\\d+\\)$",
+        "^rsync: .*: (File name too long|Illegal byte sequence|Invalid argument) \\(\\d+\\)$",
         '^rsync: (\\[\\w+\\] )?(symlink|link) ".* failed: (Operation not permitted|Operation not supported|Function not implemented) \\(\\d+\\)$',
+        "^(filename overflows max-path len by \\d+|skipping overly long name): ",
     ].join("|"),
 );
+
+/**
+ * A file that changed or failed while it was read. Not a missing file by
+ * itself: rsync copies it once more, and says so on a line of its own when
+ * that fails too (see `damagedFiles`).
+ */
+const MISREAD = /^rsync: (?:\[sender\] )?read errors mapping "(.*)"/;
 
 /** Something at the DESTINATION that the source no longer has and rsync could not delete. */
 const NOT_DELETED = /^rsync: (\[generator\] (opendir "|delete_file: )|delete_file: )/;
@@ -194,6 +211,23 @@ export function sawVanished(stderr: string): boolean {
 }
 
 /**
+ * Whether a pass over a MIRROR ran into its `--max-delete` limit. The line has
+ * to be read: when files vanished as well - the source going away is exactly
+ * when both happen - rsync exits 24, not 25.
+ */
+export function deletionsStopped(stderr: string): boolean {
+    return stderrLines(stderr).some((line) => line.startsWith("Deletions stopped due to --max-delete limit"));
+}
+
+/**
+ * Whether rsync, in its own words on STDOUT, deleted nothing (more) because
+ * part of the source could not be read.
+ */
+export function deletionSwitchedOff(stdout: string): boolean {
+    return /^IO error encountered -- skipping file deletion$/m.test(stdout);
+}
+
+/**
  * The stderr line that makes an exit 23 UNFIT to save as a backup, or null when
  * the exit 23 is the harmless kind. `stderr` is the raw, multi-line capture.
  *
@@ -212,17 +246,22 @@ export function sawVanished(stderr: string): boolean {
  * rid of, so only the caller knows.
  */
 export function spoiledBy(stderr: string, extrasAreHarmless: boolean): string | null {
-    return (
-        stderrLines(stderr).find(
-            (line) =>
-                /^ERROR: .* failed verification/.test(line) ||
-                SOURCE_GONE.test(line) ||
-                (line.startsWith("rsync: ") &&
-                    !METADATA_ONLY.test(line) &&
-                    !ONE_FILE_MISSING.test(line) &&
-                    !(extrasAreHarmless && NOT_DELETED.test(line))),
-        ) ?? null
-    );
+    /** A line that explains the exit 23 as something a backup may be saved with. */
+    const harmless = (line: string): boolean =>
+        !SOURCE_GONE.test(line) &&
+        (METADATA_ONLY.test(line) ||
+            UNREADABLE.test(line) ||
+            CANNOT_STORE.test(line) ||
+            MISREAD.test(line) ||
+            (extrasAreHarmless && NOT_DELETED.test(line)));
+    const lines = stderrLines(stderr).filter((line) => line !== "" && !line.startsWith("rsync error: "));
+    const bad = lines.find((line) => /^ERROR: .* failed verification/.test(line) || (line.startsWith("rsync: ") && !harmless(line)));
+    if (bad !== undefined || lines.some(harmless)) {
+        return bad ?? null;
+    }
+    // Not one line says what is missing. Some messages have no "rsync: " in
+    // front, and one of those was once saved as a clean backup.
+    return lines.at(-1) ?? "rsync reported that something was not copied, but not what";
 }
 
 /**
@@ -245,7 +284,7 @@ export function damagedFiles(stderr: string, sourceRoot: string): string[] | nul
             damaged.add(unescapeName(failed[1]));
             continue;
         }
-        const misread = /read errors mapping "(.*)": /.exec(line);
+        const misread = MISREAD.exec(line);
         if (misread !== null) {
             unread.add(misread[1]);
             continue;
@@ -262,44 +301,120 @@ export function damagedFiles(stderr: string, sourceRoot: string): string[] | nul
     return [...damaged];
 }
 
+/** The source paths one pass did not copy, relative to the source, as byte strings (see `unescapeName`). */
+export interface UncopiedPaths {
+    /** Files and directories that could not be read. */
+    unreadable: string[];
+    /** Files that were gone by the time rsync got to them. */
+    vanished: string[];
+    /** Whether anything else went wrong, so that a half-copied file could be anywhere. */
+    unclear: boolean;
+}
+
 /**
- * The source paths an exit 23 could not read, relative to `sourceRoot` - or
- * null when its stderr reports anything else as well, or a path that cannot be
- * placed under the source. Metadata lines do not count: they leave no file out.
+ * Which source paths one pass did not copy, read from its stderr. Lines about
+ * metadata, about a file the destination cannot store and about a file rsync
+ * copied a second time do not count: none of them can leave a half-copied file
+ * behind.
  */
-export function unreadablePaths(stderr: string, sourceRoot: string): string[] | null {
-    const paths: string[] = [];
+export function uncopiedPaths(stderr: string, sourceRoot: string): UncopiedPaths {
+    const paths: UncopiedPaths = { unreadable: [], vanished: [], unclear: false };
     for (const line of stderrLines(stderr)) {
-        if (!line.startsWith("rsync: ") || METADATA_ONLY.test(line)) {
-            continue;
+        const gone = /^file has vanished: "(.*)"/.exec(line)?.[1] ?? null;
+        const printed = gone ?? unreadablePath(line);
+        const path = printed === null ? null : below(sourceRoot, printed);
+        if (path !== null) {
+            (gone === null ? paths.unreadable : paths.vanished).push(path);
+        } else if (
+            printed !== null ||
+            (line.startsWith("rsync: ") && !METADATA_ONLY.test(line) && !CANNOT_STORE.test(line) && !MISREAD.test(line))
+        ) {
+            paths.unclear = true;
         }
-        const unreadable =
-            /^rsync: (?:\[sender\] )?(?:send_files failed to open |opendir |readlink_stat\(|readlink |get_xattr_names: llistxattr\()"([^"]*)"/.exec(line);
-        const path = unreadable === null ? null : below(sourceRoot, unreadable[1]);
-        if (path === null) {
-            return null;
-        }
-        paths.push(path);
     }
     return paths;
 }
 
-/** A path as rsync printed it, relative to `sourceRoot`; null when it is not below it. */
+/**
+ * The stderr line of an exit 23 that means a checksum pass did not get to
+ * compare everything, or null. What the transfer had already left out is
+ * excluded from that pass, so a file it cannot read is one it did not check.
+ */
+export function uncheckedBy(stderr: string): string | null {
+    return spoiledBy(stderr, true) ?? stderrLines(stderr).find((line) => UNREADABLE.test(line) || MISREAD.test(line)) ?? null;
+}
+
+/** The path of a line about an unreadable source file, as rsync printed it, or null for any other line. */
+function unreadablePath(line: string): string | null {
+    return UNREADABLE.exec(line)?.slice(1).find((path) => path !== undefined) ?? null;
+}
+
+/** One source path that is not in the backup. */
+export interface SkippedPath {
+    /** The path as rsync printed it, sanitized. */
+    path: string;
+    /** rsync's own reason ("Permission denied"), or null when the line had none. */
+    reason: string | null;
+}
+
+/**
+ * Every file an exit 23 left out of the backup, for a person to read, each with
+ * rsync's own reason for it when the line carries one ("Permission denied",
+ * "No such file or directory").
+ */
+export function skippedPaths(stderr: string): SkippedPath[] {
+    const found: SkippedPath[] = [];
+    for (const line of stderrLines(stderr)) {
+        const unreadable = unreadablePath(line);
+        if (unreadable === null && (METADATA_ONLY.test(line) || MISREAD.test(line) || !CANNOT_STORE.test(line))) {
+            continue;
+        }
+        const tooLong = /^(?:filename overflows|skipping overly long name)[^:]*: (.*)/.exec(line)?.[1];
+        const path = unreadable ?? tooLong ?? /"(.*?)"(?: failed| -> | => |: )/.exec(line)?.[1] ?? line;
+        // rsync's tail is `...: <reason> (<errno>)`; keep the words, drop the number.
+        const reason = /:\s*([A-Za-z][^:()]*?)\s*\(\d+\)\s*$/.exec(line)?.[1] ?? null;
+        found.push({
+            path: sanitize(path.replaceAll("/./", "/")),
+            reason: tooLong === undefined ? reason : "the path is too long for rsync",
+        });
+    }
+    return found;
+}
+
+/**
+ * A path as rsync printed it, relative to `sourceRoot`; null when it is not
+ * below it. With `--xattrs`, rsync prints `/src/./file`.
+ */
 function below(sourceRoot: string, printed: string): string | null {
-    const path = unescapeName(printed);
-    const root = sourceRoot.endsWith("/") ? sourceRoot : `${sourceRoot}/`;
+    const path = unescapeName(printed).replaceAll("/./", "/");
+    const root = Buffer.from(sourceRoot.endsWith("/") ? sourceRoot : `${sourceRoot}/`, "utf8").toString("latin1");
     return path.startsWith(root) && path.length > root.length ? path.slice(root.length) : null;
 }
 
-/** Undo rsync's `\#ooo` (octal byte) escaping of the characters it does not print. */
+/**
+ * Undo rsync's `\#ooo` (octal byte) escaping of the characters it does not
+ * print. The result is a BYTE string (one character per byte): a file name
+ * need not be valid UTF-8, and an exclude pattern has to match its exact bytes.
+ * `readableName` makes it fit to print.
+ */
 function unescapeName(name: string): string {
-    const bytes: Buffer[] = [];
-    let last = 0;
-    for (const match of name.matchAll(/\\#([0-7]{3})/g)) {
-        bytes.push(Buffer.from(name.slice(last, match.index)), Buffer.from([parseInt(match[1], 8)]));
-        last = match.index + match[0].length;
-    }
-    return Buffer.concat([...bytes, Buffer.from(name.slice(last))]).toString("utf8");
+    return Buffer.from(name, "utf8")
+        .toString("latin1")
+        .replace(/\\#([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+}
+
+/**
+ * The path in an `--itemize-changes` line about something only the copy has, as
+ * a byte string without its trailing slash, or null for any other line.
+ */
+export function extraPath(line: string): string | null {
+    const name = /^\*deleting {3}(.*?)\/?$/.exec(line)?.[1];
+    return name === undefined ? null : unescapeName(name);
+}
+
+/** A byte string from this module as text. */
+export function readableName(bytes: string): string {
+    return Buffer.from(bytes, "latin1").toString("utf8");
 }
 
 /** The trimmed lines of a raw stderr capture. */
@@ -369,6 +484,10 @@ function transferMessage(generic: string, exitCode: number | null, stderrTail: s
     }
     return `${meaning} (rsync exit ${exitCode ?? "signal"})${quoted}`;
 }
+
+/** What a mirror run that hit its `--max-delete` limit says (see `deletionsStopped`). */
+export const DELETIONS_STOPPED =
+    "files are disappearing from the source while it is being mirrored - is its disk going away? Stopped deleting from the copy";
 
 /** Outcome class of one rsync exit, mirroring the spec's exit-code table rows. */
 export type ExitClass =
@@ -451,6 +570,12 @@ export function classifyExit(exitCode: number | null, stderrTail: string): ExitC
             false,
             transferMessage("rsync file I/O error (exit 11) - disk full or destination unwritable", exitCode, stderrTail),
         );
+    }
+    if (exitCode === 25) {
+        // Mirrors only. Retried, because the next attempt looks at the source
+        // again first: it is gone and the run fails, or it is fine and the
+        // files were really deleted.
+        return row("transient", true, false, DELETIONS_STOPPED);
     }
     if (HARD_FAIL_EXIT_CODES.has(exitCode)) {
         return row(

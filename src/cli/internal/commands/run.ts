@@ -1,8 +1,10 @@
 /**
  * The `backupkit run` command: one pass over due targets (or the named
  * subset), with --force and --dry-run per spec sections 6 and 7. Exit 1 when
- * any target failed. SIGINT/SIGTERM stop the engine gracefully; a second
- * signal exits 1 immediately.
+ * any target that was due is not backed up, 3 when another run held one of them
+ * (whatever else happened: a wrapper that alarms on 1 may retry on 3).
+ * SIGINT/SIGTERM stop the engine gracefully; a second signal exits 1
+ * immediately.
  */
 
 import type { CliDeps } from "../context.js";
@@ -35,5 +37,9 @@ export async function runCommand(argv: string[], deps: CliDeps): Promise<number>
         );
         return 0;
     }
-    return printRunReport(report, deps.stdout) === 0 ? 0 : 1;
+    const missed = printRunReport(report, deps.stdout);
+    if (report.targets.some((target) => target.reason === "lock-held")) {
+        return 3;
+    }
+    return missed === 0 ? 0 : 1;
 }

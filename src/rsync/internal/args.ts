@@ -50,6 +50,13 @@ export interface TransferSpec {
     /** Exclude patterns; each becomes one `--exclude=<p>` argv element, verbatim. */
     exclude: string[];
     /**
+     * A local file with more exclude patterns, NUL-separated, that win over
+     * `exclude`. For the paths one run leaves out: thousands of unreadable
+     * files do not fit on a command line. rsync reads it on this side only; a
+     * remote rsync never sees the option.
+     */
+    excludeFile?: string;
+    /**
      * Prebuilt ssh token array from ssh/'s `sshArgs` (explicit or alias form -
      * this module is kind-blind). Joined with spaces into one `-e` value
      * whenever either endpoint is remote; every token is pre-validated
@@ -64,6 +71,14 @@ export interface TransferSpec {
     linkDestBase: string | null;
     /** True when the receiving side runs as non-root (spec: `process.getuid() !== 0` on the receiver): adds --fake-super. */
     fakeSuper: boolean;
+    /**
+     * Set when the destination is a MIRROR: a live tree with nothing to fall
+     * back on, instead of the `.partial` of a snapshot.
+     */
+    mirror?: {
+        /** The most entries the transfer may delete from it; see `deletionLimit` in the engine. */
+        maxDelete: number;
+    };
 }
 
 /** Argv flavor: "estimate" = transfer + --dry-run; "verify" = transfer + --dry-run --checksum --itemize-changes. */
@@ -97,7 +112,12 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     if (!o.preserveDevices) {
         args.push("--no-devices", "--no-specials");
     }
-    args.push("--chmod=ug-s");
+    // Du+w: the account on a push server cannot `rm -rf` a directory it may not
+    // write to, so one read-only directory in the source (a Go module cache)
+    // made every snapshot undeletable, and retention freed nothing. A pull has
+    // no such problem: root can delete anything, and --fake-super keeps
+    // directories writable by itself.
+    args.push(spec.dst.kind === "remote" && spec.mirror === undefined ? "--chmod=ug-s,Du+w" : "--chmod=ug-s");
     if (o.compress) {
         args.push("-z");
     }
@@ -111,7 +131,16 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     // `<snap>.partial`, so it only sweeps a resumed partial - and in mirror mode
     // it is what "the destination IS the tree" already promises. rsync folds
     // --delete into it on the wire (see the jail parity fixtures).
-    args.push("--delete", "--delete-excluded", "--force", "--partial");
+    args.push("--delete", "--delete-excluded", "--force");
+    // --partial keeps a half-copied file under its real name when the transfer
+    // is interrupted. In a `.partial` that is what makes a resume cheap. In a
+    // mirror it REPLACES the good old copy, the only one there is, with half of
+    // the new one - and an ordinary stop of the service is an interruption.
+    if (spec.mirror === undefined) {
+        args.push("--partial");
+    } else if (mode === "transfer") {
+        args.push(`--max-delete=${spec.mirror.maxDelete}`);
+    }
     args.push(`--timeout=${o.ioTimeoutSec}`);
     args.push("--info=stats2");
     if (!o.preserveOwnership) {
@@ -125,6 +154,11 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     }
     if (o.bwlimit !== null) {
         args.push(`--bwlimit=${o.bwlimit}`);
+    }
+    // First, because rsync stops at the first pattern that matches; and --from0
+    // before the file, because rsync reads the file as soon as it sees the option.
+    if (spec.excludeFile !== undefined) {
+        args.push("--from0", `--exclude-from=${spec.excludeFile}`);
     }
     for (const pattern of spec.exclude) {
         args.push(`--exclude=${pattern}`);

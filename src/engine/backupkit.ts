@@ -15,25 +15,30 @@ import { dirname, join, posix, resolve, sep } from "node:path";
 import { loadConfig } from "../config/config.js";
 import type { ResolvedConfig, ResolvedTarget } from "../config/types.js";
 import { exec, minimalEnv, type ExecOptions, type ExecResult } from "../exec/exec.js";
-import { ConfigError, describeError, isBackupkitError, isTransientFailure, RestoreError, SshError } from "../shared/errors.js";
+import { ConfigError, describeError, isBackupkitError, isTransientFailure, RestoreError, SshError, TransferError } from "../shared/errors.js";
 import { formatEndpoint, formatUtc } from "../shared/format.js";
 import { Logger, type LoggerOptions } from "../shared/logger.js";
+import { transferRetryPolicy, withTransientRetry } from "../shared/retry.js";
 import { sanitize } from "../shared/sanitize.js";
-import { parseSnapshotName } from "../shared/snapshot-name.js";
+import { formatSnapshotName, parseSnapshotName } from "../shared/snapshot-name.js";
 import type { Endpoint, ResolvedRemote } from "../shared/types.js";
 import { findEncryptedKeys, loadKeys } from "../ssh/agent.js";
+import { sshStderrTail } from "../ssh/classify.js";
 import { quoteShellArg } from "../ssh/internal/quote.js";
 import { checkFilePermissions, defaultPermissionDeps, type PermissionDeps } from "../ssh/permissions.js";
 import { reachRemote, remoteEndpoint, type ReachResult, type RemoteEndpoint } from "../ssh/reach.js";
 import { resolveAlias, runRemote, sshArgs, type SshContext } from "../ssh/ssh.js";
-import { dryRunStats, parseStats2, probeLocalRsync, probeRemoteRsync, runTransfer } from "../rsync/rsync.js";
+import { classifyExit, dryRunStats, parseStats2, probeLocalRsync, probeRemoteRsync, runTransfer } from "../rsync/rsync.js";
 import { planRetention, type RetentionPlan } from "../retention/retention.js";
 import { LockJournal, openStore, type SnapshotStore } from "../snapshots/store.js";
-import { splitFutureSnapshots, type SnapshotInfo } from "../snapshots/types.js";
+import { newestUndeletable, splitFutureSnapshots, type SnapshotInfo } from "../snapshots/types.js";
 import { isDue } from "../shared/time.js";
 import {
+    baselineToCarry,
     deriveBackoff,
+    type DerivedBackoff,
     detectHistoryInsertion,
+    acceptHistory,
     newestHistoryMark,
     newestStats,
     readTargetReports,
@@ -42,7 +47,7 @@ import {
     unattestedBelow,
     writeTargetReport,
 } from "./internal/reports.js";
-import { backoffDelayMs, BackoffTracker, nextDueAt, Scheduler } from "./internal/scheduler.js";
+import { backoffUntil, BackoffTracker, isOverdue, nextDueAt, Scheduler } from "./internal/scheduler.js";
 import { runMirror, runTarget, type MirrorRunnerDeps, type TargetRunnerDeps } from "./internal/target-runner.js";
 import type {
     CheckOptions,
@@ -319,7 +324,7 @@ export class Backupkit {
     /** Memoized remote rsync probes per connection identity + probed binary (failures clear the memo so a fixed host re-probes next run). */
     private readonly remoteProbes = new Map<string, Promise<string>>();
 
-    /** Memoized `host:port` per remote name - fixed configuration, so the per-tick reachability probe never re-runs `ssh -G`. */
+    /** Memoized `host:port` per remote name, so the per-tick reachability probe re-runs `ssh -G` only after it failed. */
     private readonly remoteEndpoints = new Map<string, Promise<RemoteEndpoint | null>>();
 
     /** Per-remote key-priming failures from preflight: remote name -> actionable message. Targets on these remotes fail individually. */
@@ -328,8 +333,8 @@ export class Backupkit {
     /** Sticky disk-low state per target (one error log per transition). */
     private readonly diskLowTargets = new Set<string>();
 
-    /** When each disk-low target's guard last ran a full evaluation (epoch ms), for the DISK_LOW_RECHECK_MS damping. */
-    private readonly diskLowCheckedAt = new Map<string, number>();
+    /** When each disk-low target's guard last ran a full evaluation (epoch ms) and what it found, for the DISK_LOW_RECHECK_MS damping. */
+    private readonly diskLowCheckedAt = new Map<string, { at: number; error: string | null }>();
 
     /**
      * When each target's current lock-held episode started, or absent when it
@@ -344,6 +349,9 @@ export class Backupkit {
 
     /** Targets whose backoff state has been rehydrated from disk. */
     private readonly rehydrated = new Set<string>();
+
+    /** Targets whose last run report could not be written, so the reports on disk are behind what this process knows. */
+    private readonly unsaved = new Set<string>();
 
     /** The running scheduler while `start()` is active. */
     private scheduler: Scheduler | null = null;
@@ -390,7 +398,7 @@ export class Backupkit {
                 timestamps: deps.logStyle?.timestamps,
                 consoleMute: deps.logStyle?.consoleMute,
             });
-        this.backoff = new BackoffTracker(this.log);
+        this.backoff = new BackoffTracker(this.log, this.deps.now);
         this.runtimeDir =
             deps.runtimeDir ??
             defaultRuntimeDir(this.deps.env, this.deps.permissionDeps.euid, this.deps.env.HOME ?? homedir(), process.platform);
@@ -533,11 +541,16 @@ export class Backupkit {
         this.abortController ??= controller;
         try {
             const refused = new Map<string, string>();
+            const asked = new Set<string>();
             for (const target of this.config.targets.filter((t) => t.enabled)) {
                 const remote = remoteOf(target);
-                if (remote === null || refused.has(remote.name) || controller.signal.aborted) {
+                // Once per server and rsync binary: one that hangs would cost
+                // every target the full ssh timeouts again.
+                const probe = `${remote?.name}\0${target.rsync.remoteRsyncBin ?? ""}`;
+                if (remote === null || asked.has(probe) || refused.has(remote.name) || controller.signal.aborted) {
                     continue;
                 }
+                asked.add(probe);
                 if (!(await this.reachTarget(target)).ok) {
                     continue;
                 }
@@ -688,13 +701,41 @@ export class Backupkit {
      * host, an operator's `--force`) put there fulfils the window just as well
      * as one of ours. A mirror writes no snapshot and keeps no history, so its
      * only record that a window was fulfilled is its own run reports.
+     *
+     * `record: false` (a dry run) leaves the run reports alone.
      */
-    private async lastFulfilledAt(target: ResolvedTarget): Promise<Date | null> {
+    private async lastFulfilledAt(target: ResolvedTarget, record = true): Promise<Date | null> {
         if (target.mode === "mirror") {
-            return deriveBackoff(await readTargetReports(this.config.stateDir, target.name, this.log)).lastSuccessAt;
+            return (await this.historyOf(target)).lastSuccessAt;
         }
-        const newest = (await this.storeFor(target, "unattended").listComplete()).at(-1) ?? null;
-        return newest === null ? null : parseSnapshotName(newest);
+        const complete = await this.storeFor(target, "unattended").listComplete();
+        const newest = complete.at(-1);
+        // The archive also knows the backups this host's reports do not: made by
+        // another host, or older than a wiped state dir. A name dated in the
+        // future is a wrong clock or a plant, never a last backup.
+        const now = this.deps.now();
+        const seen = parseSnapshotName(splitFutureSnapshots(complete, now).genuine.at(-1) ?? "");
+        if (seen !== null) {
+            await this.ensureBackoffState(target);
+            const settled = this.backoff.sawBackup(target.name, seen, !isDue(target.schedule, seen, now));
+            if (settled && record) {
+                // `status` reads nothing but reports, and would go on showing
+                // the failure this backup has settled.
+                const skip = this.syntheticReport(target, "skipped", "window", null);
+                await this.persistReport(target, { ...skip, lastSuccessAt: seen.toISOString() });
+            }
+        }
+        return newest === undefined ? null : parseSnapshotName(newest);
+    }
+
+    /** A target's run reports, newest first by this instance's clock. */
+    private reportsOf(target: ResolvedTarget): Promise<TargetRunReport[]> {
+        return readTargetReports(this.config.stateDir, target.name, this.log, this.deps.now());
+    }
+
+    /** What a target's run reports say about its failures and its last backup. */
+    private async historyOf(target: ResolvedTarget): Promise<DerivedBackoff> {
+        return deriveBackoff(await this.reportsOf(target), this.deps.now());
     }
 
     /** Resolve target names to targets in CONFIG order; unknown names are a ConfigError listing the valid ones. */
@@ -717,15 +758,10 @@ export class Backupkit {
     /**
      * Persist a report for a run that produced none of its own and feed the
      * backoff tracker - the ONE owner of that write, called by the scheduler
-     * tick (its due-check and unexpected-throw paths) and by `runPass`'s due
-     * check. Every path that decides "this target did not run, and that is the
+     * tick and by `runPass`, each for a due check that threw and a run that
+     * did. Every path that decides "this target did not run, and that is the
      * target's fault" routes through here, because a target that silently never
      * runs is the failure mode `status()` exists to make impossible.
-     *
-     * A failing state dir is logged and swallowed rather than thrown: it must
-     * never end the daemon loop, and it must never turn one target's bad due
-     * check into an aborted one-shot pass. The backoff is left untouched when
-     * the write fails - the two must agree, and the report is the record.
      */
     private async recordOutcome(
         target: ResolvedTarget,
@@ -734,39 +770,60 @@ export class Backupkit {
         error: string,
     ): Promise<TargetRunReport> {
         const report = this.syntheticReport(target, status, reason, sanitize(error));
-        try {
-            await this.persistReport(target, report);
-        } catch (writeError) {
-            this.log.error(
-                "could not record this failure - backupkit status will not show it",
-                { target: target.name, error: describeError(writeError) },
-            );
-        }
+        await this.persistReport(target, report);
         return report;
     }
 
     /**
      * Write one report and feed the backoff from it - the one place both
      * happen, so a report can never be recorded in one and not the other.
-     * Rehydration runs BEFORE the write, so a first-touch run can never read
-     * its own report back from disk and count its failure twice.
+     * The history is read again BEFORE the write: a run can then never count
+     * its own failure twice, and a backup another backupkit on this host made
+     * meanwhile (a manual `run`, a cron job) ends the failure streak.
+     *
+     * A state directory that cannot be written is said once and never thrown.
+     * It says nothing about the backup, and used to turn a saved one into
+     * "FAILED on an unexpected error" every 30 s, with a mirror sent again each
+     * time, and to drop every later target of a one-shot run. The backoff then
+     * lives in memory only, which is why it is not read back meanwhile.
      */
     private async persistReport(target: ResolvedTarget, report: TargetRunReport): Promise<void> {
-        await this.ensureBackoffState(target);
+        if (!this.unsaved.has(target.name)) {
+            await this.loadBackoffState(target);
+        }
+        if (report.reason === "window" && typeof report.lastSuccessAt === "string") {
+            this.backoff.sawBackup(target.name, new Date(report.lastSuccessAt), true);
+        }
         this.stampLastSuccess(report);
-        await writeTargetReport(this.config.stateDir, report);
-        // A caller that mutes errors prints its own FAILED row with the same
-        // last-success date. This line is a warning at first, so muting errors
-        // alone would leave it standing right above that row.
-        const unmute = this.log.mutes("error") ? this.log.mute(["error", "warn"]) : null;
+        try {
+            if (report.lastSuccessAt !== undefined) {
+                report.baselineFiles = baselineToCarry(await this.reportsOf(target));
+            }
+            await writeTargetReport(this.config.stateDir, report);
+            this.unsaved.delete(target.name);
+        } catch (error) {
+            if (!this.unsaved.has(target.name)) {
+                this.unsaved.add(target.name);
+                // A warning, not an error: `backupkit run` mutes errors because
+                // its rows repeat them, and no row says this.
+                this.log.warn("could not save this run in the history, so `backupkit status` is out of date", {
+                    target: target.name,
+                    error: describeError(error),
+                });
+            }
+        }
         this.backoff.record(target.name, report.status, new Date(report.finishedAt), new Date(report.startedAt));
-        unmute?.();
     }
 
-    /** Put the target's last successful backup on a report that is not one itself. */
+    /**
+     * Put the target's last successful backup on a report that is not one
+     * itself. Left off when it is not known because the history cannot be read:
+     * null would claim that there never was one.
+     */
     private stampLastSuccess(report: TargetRunReport): void {
-        if (report.status !== "success" && report.status !== "warning") {
-            report.lastSuccessAt = this.backoff.lastSuccessFor(report.target)?.toISOString() ?? null;
+        const last = this.backoff.lastSuccessFor(report.target);
+        if (report.status !== "success" && report.status !== "warning" && (last !== null || this.rehydrated.has(report.target))) {
+            report.lastSuccessAt = last?.toISOString() ?? null;
         }
     }
 
@@ -783,7 +840,8 @@ export class Backupkit {
     private async recordDueCheckFailure(target: ResolvedTarget, error: unknown): Promise<TargetRunReport> {
         const message = describeError(error);
         const transient = isTransientFailure(error);
-        this.log[transient ? "warn" : "error"](
+        this.log.failure(
+            transient ? "warn" : "error",
             transient
                 ? "could not reach the backup server for the due check - recorded as failed, carrying on with the other targets"
                 : "could not list snapshots for the due check - target run recorded as failed",
@@ -792,14 +850,26 @@ export class Backupkit {
         return this.recordOutcome(target, "failed", "due-check-failed", message);
     }
 
-    /** Rehydrate one target's backoff state from its persisted reports (once per instance). */
+    /** Read one target's backoff state from its persisted reports unless this instance already has it. */
     private async ensureBackoffState(target: ResolvedTarget): Promise<void> {
-        if (this.rehydrated.has(target.name)) {
-            return;
+        if (!this.rehydrated.has(target.name)) {
+            await this.loadBackoffState(target);
         }
-        this.rehydrated.add(target.name);
-        const reports = await readTargetReports(this.config.stateDir, target.name, this.log);
-        this.backoff.rehydrate(target.name, deriveBackoff(reports));
+    }
+
+    /**
+     * Read one target's backoff state from its persisted reports. An unreadable
+     * history keeps what this process knows already. It is not said here: the
+     * run that needs it fails on it, and any other says it was not saved.
+     */
+    private async loadBackoffState(target: ResolvedTarget): Promise<void> {
+        try {
+            this.backoff.rehydrate(target.name, await this.historyOf(target));
+            this.rehydrated.add(target.name);
+        } catch (error) {
+            this.rehydrated.delete(target.name);
+            this.log.debug("cannot read the run history", { target: target.name, error: describeError(error) });
+        }
     }
 
     /**
@@ -813,7 +883,7 @@ export class Backupkit {
         target: ResolvedTarget,
         status: TargetRunReport["status"],
         reason: RunReason,
-        error: string,
+        error: string | null,
     ): TargetRunReport {
         const start = this.deps.now();
         return {
@@ -903,13 +973,19 @@ export class Backupkit {
             return null;
         } catch (error) {
             const message = describeError(error);
+            if (signal?.aborted === true) {
+                // Ctrl-C is no failure of the target's: counted as one, it made
+                // the next start wait 15 minutes before trying again.
+                return this.syntheticReport(target, "aborted", "aborted", message);
+            }
             // Level follows the CAUSE, same rule as the scheduler's due check:
             // an unreachable host is a warning the next attempt may well fix,
             // a refused key or a changed host key is an error that needs a
             // human. Logging both at error level is what made a night of flaky
             // Wi-Fi read exactly like a broken configuration.
             const transient = isTransientFailure(error);
-            this.log[transient ? "warn" : "error"](
+            this.log.failure(
+                transient ? "warn" : "error",
                 // The wrapper stays SHORT because the `error` field is the
                 // payload: on a human line it is appended to this sentence, and
                 // a wrapper that restates the cause turns one fact into two
@@ -940,7 +1016,13 @@ export class Backupkit {
                 this.remoteEndpoints.set(remote.name, endpoint);
                 endpoint.catch(() => this.remoteEndpoints.delete(remote.name));
             }
-            return await this.deps.reach(remote, { sshBin: this.sshBin(), endpoint: await endpoint });
+            const result = await this.deps.reach(remote, { sshBin: this.sshBin(), endpoint: await endpoint });
+            if (!result.ok) {
+                // Resolve it again next time: the user may be correcting the
+                // very ssh_config entry this address came from.
+                this.remoteEndpoints.delete(remote.name);
+            }
+            return result;
         } catch {
             return { ok: true, failure: null, detail: "" };
         }
@@ -956,17 +1038,13 @@ export class Backupkit {
         // DISK_LOW_RECHECK_MS instead of every scheduler tick. The synthetic
         // skip is never persisted and `force` bypasses the throttle.
         const lastLowCheck = this.diskLowCheckedAt.get(target.name);
+        // Absolute, so a clock that is set back cannot stop the re-checks.
         if (
             options.force !== true &&
             lastLowCheck !== undefined &&
-            this.deps.now().getTime() - lastLowCheck < DISK_LOW_RECHECK_MS
+            Math.abs(this.deps.now().getTime() - lastLowCheck.at) < DISK_LOW_RECHECK_MS
         ) {
-            return this.syntheticReport(
-                target,
-                "skipped",
-                "disk-low",
-                "archive disk low - next re-evaluation after the re-check interval",
-            );
+            return this.syntheticReport(target, "skipped", "disk-low", lastLowCheck.error);
         }
 
         const wasDiskLow = this.diskLowTargets.has(target.name);
@@ -983,7 +1061,7 @@ export class Backupkit {
                 estimate: this.deps.estimate,
                 execFn: this.deps.execFn,
                 previousStats: async () =>
-                    newestStats(await readTargetReports(this.config.stateDir, target.name, this.log)),
+                    newestStats(await this.reportsOf(target)),
                 lastRunAt: () => this.lastFulfilledAt(target),
             };
             // No lock to contend for, so nothing can throw LockHeldError here.
@@ -1002,9 +1080,11 @@ export class Backupkit {
                 execFn: this.deps.execFn,
                 diskLowTargets: this.diskLowTargets,
                 previousStats: async () =>
-                    newestStats(await readTargetReports(this.config.stateDir, target.name, this.log)),
+                    newestStats(await this.reportsOf(target)),
                 previousHistory: async () =>
-                    newestHistoryMark(await readTargetReports(this.config.stateDir, target.name, this.log)),
+                    newestHistoryMark(await this.reportsOf(target)),
+                lastSuccessAt: async () =>
+                    (await this.historyOf(target)).lastSuccessAt,
             };
             try {
                 report = await runTarget(target, deps, options);
@@ -1044,9 +1124,13 @@ export class Backupkit {
 
         // Disk-low bookkeeping for the damping above.
         if (report.status === "skipped" && report.reason === "disk-low") {
-            this.diskLowCheckedAt.set(target.name, this.deps.now().getTime());
+            this.diskLowCheckedAt.set(target.name, { at: this.deps.now().getTime(), error: report.error });
         } else {
             this.diskLowCheckedAt.delete(target.name);
+            // Any other outcome ends the episode, so the next one is announced
+            // again. Left set by a window somebody else fulfilled, it made the
+            // following one skip without a word.
+            this.diskLowTargets.delete(target.name);
         }
 
         // A repeat disk-low skip is not persisted: one report per episode keeps
@@ -1065,6 +1149,10 @@ export class Backupkit {
      * `stop()` aborts the in-flight target (its report lands as "aborted",
      * the rsync child gets SIGTERM) and no further target starts - the same
      * graceful-shutdown contract the daemon loop has (spec section 6).
+     *
+     * What goes wrong with a target is in its report, never thrown: a held
+     * lock too, which is `skipped` with reason `lock-held`. It throws for an
+     * unknown target name and when preflight refuses the setup.
      */
     async run(
         options: { targets?: string[]; force?: boolean; dryRun?: boolean; quietFailures?: boolean } = {},
@@ -1094,18 +1182,15 @@ export class Backupkit {
     /**
      * The run() pass over the selected targets, threaded with the abort signal.
      *
-     * A lock held on ONE target is contained to that target, exactly as the
-     * scheduler's tick has always contained it: the pipeline lets `LockHeldError`
-     * escape, `runOne` records the skipped report for the locked target, and the
-     * pass moves on to the next one. Letting it unwind the invocation meant every
-     * LATER target of a one-shot `backupkit run` silently never ran - no report,
-     * no log line naming it - so `status` showed them with their last successful
-     * snapshot, `success`, 0 failures, while a remote lock nobody releases kept
-     * them from backing up for weeks.
-     *
-     * The invocation's own outcome is unchanged: the first lock-held error is
-     * rethrown once the pass has finished, so `backupkit run` still exits 3 and a
-     * cron wrapper still alarms.
+     * Nothing that goes wrong with ONE target reaches another, exactly as the
+     * scheduler's tick has always contained it: a held lock becomes that target's
+     * skipped report, anything else it throws a failed one, and the pass moves
+     * on. Letting an error unwind the invocation meant every LATER target of a
+     * one-shot `backupkit run` silently never ran - no report, no log line naming
+     * it - so `status` showed them with their last successful snapshot,
+     * `success`, 0 failures, for weeks. Rethrowing it at the END was no better:
+     * it threw away the reports of the targets that had FAILED in the same pass,
+     * and nothing on the terminal named them.
      */
     private async runPass(
         startedAt: string,
@@ -1113,7 +1198,6 @@ export class Backupkit {
         options: { targets?: string[]; force?: boolean; dryRun?: boolean },
     ): Promise<RunReport> {
         const reports: TargetRunReport[] = [];
-        let lockHeld: unknown = null;
         for (const target of this.selectTargets(options.targets)) {
             // A stop() during the pass aborts the in-flight target and starts no further one.
             if (signal.aborted) {
@@ -1128,6 +1212,10 @@ export class Backupkit {
                 const until = this.backoff.untilFor(target.name);
                 const now = this.deps.now();
                 if (until !== null && now.getTime() < until.getTime()) {
+                    if (!isDue(target.schedule, this.backoff.lastSuccessFor(target.name), now)) {
+                        // An extra run by hand failed; this window has its backup.
+                        continue;
+                    }
                     // In the report, not only in the log: left out of it, a pass
                     // whose every target was waiting out a failure ended on
                     // "every target is already backed up".
@@ -1153,13 +1241,10 @@ export class Backupkit {
                 // failure the `lock-held` catch below was already fixed for.
                 let newest: Date | null;
                 try {
-                    newest = await this.lastFulfilledAt(target);
+                    newest = await this.lastFulfilledAt(target, options.dryRun !== true);
                 } catch (error) {
                     reports.push(await this.recordDueCheckFailure(target, error));
                     continue;
-                }
-                if (newest !== null) {
-                    this.backoff.sawBackup(target.name, newest);
                 }
                 if (!isDue(target.schedule, newest, now)) {
                     continue;
@@ -1168,21 +1253,29 @@ export class Backupkit {
             try {
                 reports.push(await this.runOne(target, { force: options.force, dryRun: options.dryRun, signal }));
             } catch (error) {
-                if (!isBackupkitError(error) || error.code !== "lock-held") {
-                    throw error;
+                const message = describeError(error);
+                if (signal.aborted) {
+                    reports.push(await this.recordOutcome(target, "aborted", "aborted", message));
+                    break;
                 }
-                // runOne has already persisted this target's skipped report, so
-                // `status` and the backoff history see it; nothing is pushed into
-                // `reports` because the rethrow below discards them anyway.
-                this.log.warn("skipped, another backupkit run has this target", {
-                    target: target.name,
-                    error: sanitize(error.message),
-                });
-                lockHeld ??= error;
+                const locked = isBackupkitError(error) && error.code === "lock-held";
+                this.log.failure(
+                    locked ? "warn" : "error",
+                    locked ? "skipped, another backupkit run has this target" : "backup FAILED before it could start",
+                    { target: target.name, error: message },
+                );
+                if (!locked && options.dryRun !== true) {
+                    reports.push(await this.recordOutcome(target, "failed", "run-threw", message));
+                    continue;
+                }
+                // `runOne` has already persisted a locked target's report.
+                await this.ensureBackoffState(target);
+                const row = locked
+                    ? this.syntheticReport(target, "skipped", "lock-held", message)
+                    : this.syntheticReport(target, "failed", "run-threw", message);
+                this.stampLastSuccess(row);
+                reports.push(row);
             }
-        }
-        if (lockHeld !== null) {
-            throw lockHeld;
         }
         return { startedAt, finishedAt: this.deps.now().toISOString(), targets: reports };
     }
@@ -1253,24 +1346,19 @@ export class Backupkit {
     async status(options: { targets?: string[] } = {}): Promise<TargetStatus[]> {
         const rows: TargetStatus[] = [];
         for (const target of this.selectTargets(options.targets)) {
-            const reports = await readTargetReports(this.config.stateDir, target.name, this.log);
-            const derived = deriveBackoff(reports);
+            const derived = await this.historyOf(target);
             const now = this.deps.now();
-            const backoffUntil =
-                derived.lastFailedAt === null || derived.consecutiveFailures === 0
-                    ? null
-                    : new Date(derived.lastFailedAt.getTime() + backoffDelayMs(derived.consecutiveFailures));
+            const until = backoffUntil(derived.consecutiveFailures, derived.lastFailedAt, now);
             // Deliberately NOT `lastFulfilledAt`: `status` is documented as
             // read-only and always instant, and that method lists the archive
             // (an ssh round-trip for a push target). Reports are what it reads,
             // so a snapshot another writer added shows up here only after this
             // host's next run - the same trade this row has always made.
-            const newestDate =
-                target.mode === "mirror"
-                    ? derived.lastSuccessAt
-                    : derived.lastSnapshot === null
-                      ? null
-                      : parseSnapshotName(derived.lastSnapshot);
+            const newest = derived.lastSuccessAt;
+            // Named after the last backup rather than taken from the last report
+            // that created one: another host may have made it, or a run that lost
+            // the reply to its last command. A snapshot's name IS its start time.
+            const lastSnapshot = target.mode === "mirror" || newest === null ? null : formatSnapshotName(newest);
             // ponytail: lockHeld is knowable instantly only for local stores; a
             // remote lock probe would be an ssh round-trip, so push targets
             // report false here (the run/prune verbs still see the real lock).
@@ -1284,8 +1372,9 @@ export class Backupkit {
             }
             rows.push({
                 target: target.name,
-                lastSnapshot: derived.lastSnapshot,
-                nextDueAt: target.enabled ? nextDueAt(target.schedule, newestDate, backoffUntil, now).toISOString() : null,
+                lastSnapshot,
+                nextDueAt: target.enabled ? nextDueAt(target.schedule, newest, until, now).toISOString() : null,
+                overdue: target.enabled && isOverdue(target.schedule, newest, now),
                 lastResult: derived.lastResult,
                 lastSuccessAt: derived.lastSuccessAt === null ? null : derived.lastSuccessAt.toISOString(),
                 consecutiveFailures: derived.consecutiveFailures,
@@ -1330,7 +1419,13 @@ export class Backupkit {
     /** What is wrong with each of a target's snapshots, by name, as far as its run reports still know. */
     private async caveatsFor(target: ResolvedTarget): Promise<Map<string, string>> {
         const caveats = new Map<string, string>();
-        for (const report of await readTargetReports(this.config.stateDir, target.name, this.log)) {
+        // The snapshots are what was asked for: another user's run history must
+        // not stand between them and a restore.
+        const reports = await this.reportsOf(target).catch((error: unknown) => {
+            this.log.warn("cannot tell which snapshots are incomplete", { target: target.name, error: describeError(error) });
+            return [];
+        });
+        for (const report of reports) {
             const caveat = snapshotCaveat(report);
             const saved = report.status === "success" || report.status === "warning";
             if (saved && report.snapshot !== null && caveat !== null) {
@@ -1438,7 +1533,10 @@ export class Backupkit {
         }
         const store = this.storeFor(target, "unattended");
         const complete = await store.listComplete();
-        const newest = complete.at(-1) ?? null;
+        // A name dated in the future is not the latest backup: anything that
+        // can write in the archive can plant one, and an empty one "restored"
+        // successfully with 0 files.
+        const newest = newestUndeletable(complete, this.deps.now());
         const snapshot = options.snapshot === "latest" ? newest : options.snapshot;
         if (snapshot === null || !complete.includes(snapshot)) {
             throw new RestoreError(
@@ -1504,18 +1602,47 @@ export class Backupkit {
         if (!target.rsync.preserveDevices) {
             hardening.push("--no-devices", "--no-specials");
         }
+        // A backupkit that is not root records in an attribute what it may not
+        // set in the archive itself (--fake-super on ingest): owners, modes such
+        // as 0400, and on Linux even symlinks, which are stored as text files.
+        // Read the archive with the same option, or the restore silently hands
+        // back the stand-ins. The -M half switches it off again for the output
+        // side, which has to get the real thing. An archive written by root has
+        // no such attributes and reads as it is.
+        const recorded =
+            target.dst.kind === "local" ? ["--fake-super", process.getuid?.() === 0 ? "-M--super" : "-M--no-super"] : [];
+        if (target.rsync.xattrs) {
+            recorded.push("--xattrs");
+        }
 
         // The copy: never --delete, symlinks copied as symlinks, awaited and exit-checked.
         const { bin } = await this.localRsync();
-        const preview = dryRun ? ["--dry-run", "--info=stats2"] : [];
-        const copy = await this.deps.execFn(
-            bin,
-            ["-a", "--sparse", "-H", ...hardening, ...preview, ...remoteArgs, src, output],
-            { env },
-        );
+        const preview = dryRun ? ["--dry-run", "--info=stats2"] : ["--partial"];
+        const unfinished = dryRun ? "" : ` - whatever was copied is in ${output}; delete that before you try again`;
+        const copy = await withTransientRetry(
+            async () => {
+                const result = await this.deps.execFn(
+                    bin,
+                    ["-a", "--sparse", "-H", ...hardening, ...recorded, ...preview, ...remoteArgs, src, output],
+                    { env },
+                );
+                // Only a dropped link is thrown here, and so retried: it goes on
+                // where it stopped, where a second `restore` has to start over.
+                const cls = classifyExit(result.exitCode, sshStderrTail(result.stderr));
+                if (cls.retriable) {
+                    throw new TransferError(cls.message, { exitCode: result.exitCode, retriable: true, stderrTail: "" });
+                }
+                return result;
+            },
+            transferRetryPolicy(target.retry.attempts),
+            this.log,
+            "restore",
+        ).catch((error: unknown) => {
+            throw new RestoreError(`restore ${dryRun ? "dry run" : "copy"} failed: ${describeError(error)}${unfinished}`);
+        });
         if (copy.exitCode !== 0) {
             throw new RestoreError(
-                `restore ${dryRun ? "dry run" : "copy"} failed (rsync exit ${copy.exitCode ?? "signal"}): ${sanitize(copy.stderr).slice(-500)}`,
+                `restore ${dryRun ? "dry run" : "copy"} failed (rsync exit ${copy.exitCode ?? "signal"}): ${sanitize(copy.stderr).slice(-500)}${unfinished}`,
             );
         }
         if (dryRun) {
@@ -1534,14 +1661,14 @@ export class Backupkit {
         if (options.verify === true) {
             const verify = await this.deps.execFn(
                 bin,
-                ["-a", "--checksum", "--dry-run", "--itemize-changes", ...hardening, ...remoteArgs, src, output],
+                ["-a", "--checksum", "--dry-run", "--itemize-changes", ...hardening, ...recorded, ...remoteArgs, src, output],
                 { env },
             );
             const changed = verify.stdout
                 .split("\n")
                 .map((line) => line.trim())
                 .filter((line) => line !== "" && /^[<>ch*]/.test(line));
-            if ((verify.exitCode !== 0 && verify.exitCode !== 24) || changed.length > 0) {
+            if ((verify.exitCode !== 0 && verify.exitCode !== 24) || verify.truncated || changed.length > 0) {
                 throw new RestoreError(
                     `restore verify found differences (exit ${verify.exitCode ?? "signal"})` +
                         (changed.length === 0 ? "" : `: ${changed.slice(0, 20).map(sanitize).join(", ")}`),
@@ -1571,7 +1698,7 @@ export class Backupkit {
             }
             const store = this.storeFor(target, "unattended");
             const errors: string[] = [];
-            const targetReports = await readTargetReports(this.config.stateDir, target.name, this.log);
+            const targetReports = await this.reportsOf(target);
 
             // --dry-run is READ-ONLY, so it takes no lock: it writes nothing
             // either way, and a listing that goes stale under it can only make
@@ -1580,7 +1707,7 @@ export class Backupkit {
             // advisory estimate made it fail against a real run in flight.)
             if (options.dryRun === true) {
                 const complete = await store.listComplete();
-                const refusal = options.force === true ? null : this.insertionRefusal(target, complete, targetReports);
+                const refusal = options.force === true ? null : this.pruneRefusal(target, complete, targetReports);
                 if (refusal !== null) {
                     // A refusal must still SHOW the plan: --dry-run is the review
                     // step the refusal message sends the operator to, and a
@@ -1608,7 +1735,7 @@ export class Backupkit {
             // repeated bug shape.
             const plan = await store.withLock(async () => {
                 const complete = await store.listComplete();
-                const refusal = options.force === true ? null : this.insertionRefusal(target, complete, targetReports);
+                const refusal = options.force === true ? null : this.pruneRefusal(target, complete, targetReports);
                 if (refusal !== null) {
                     errors.push(refusal);
                     return { keep: [], prune: [] };
@@ -1626,6 +1753,13 @@ export class Backupkit {
                         errors.push(`${name}: ${describeError(error)}`);
                     }
                 }
+                if (options.force === true) {
+                    const left = await store.listComplete();
+                    const newest = left.at(-1);
+                    if (newest !== undefined) {
+                        await acceptHistory(this.config.stateDir, targetReports, { newest, count: left.length });
+                    }
+                }
                 return inner;
             });
             reports.push({ target: target.name, plan, executed: plan.prune.length > 0, errors });
@@ -1634,8 +1768,15 @@ export class Backupkit {
     }
 
     /**
-     * The refusal text for a listing whose history GREW underneath us, or null
-     * when it did not - the past-dated-insertion guard on the operator's path.
+     * Why `prune` must not touch this listing without `--force`, or null.
+     *
+     * First the clock: a snapshot this host saved itself and now sees in the
+     * future proves its clock is behind, and every good snapshot newer than
+     * that clock would be deleted as "future-dated, not ours" - 10 of 12, on
+     * the very command the clock-skew error sends people to.
+     *
+     * Then a history that GREW underneath us - the past-dated-insertion guard
+     * on the operator's path.
      *
      * The run pipeline skips retention when names appear below the previous
      * run's newest, but `prune` is the documented way to clear that state - so
@@ -1657,11 +1798,23 @@ export class Backupkit {
      * on. `complete` is the listing the CALLER will plan over; passing a
      * different one is the bug this shape exists to prevent.
      */
-    private insertionRefusal(
+    private pruneRefusal(
         target: ResolvedTarget,
         complete: readonly string[],
         reports: readonly TargetRunReport[],
     ): string | null {
+        const now = this.deps.now();
+        const ours = splitFutureSnapshots(complete, now)
+            .future.filter((name) => reports.some((report) => report.snapshot === name))
+            .at(-1);
+        if (ours !== undefined) {
+            this.log.error("not pruning - this host's clock is behind its own snapshots", { target: target.name, newest: ours });
+            return (
+                `this host's clock reads ${formatUtc(now)}, but it made snapshot ${ours} itself, so the clock is ` +
+                "behind and pruning now would delete good backups as future-dated. Fix the clock and try again, or " +
+                "re-run with --force to delete every snapshot dated after the clock."
+            );
+        }
         const mark = newestHistoryMark(reports);
         const insertion = detectHistoryInsertion(complete, mark);
         if (insertion === null || mark === null) {

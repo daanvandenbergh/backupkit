@@ -2,13 +2,14 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { exec } from "../../exec/exec.js";
+import { exec, minimalEnv } from "../../exec/exec.js";
 import { LockHeldError } from "../../shared/errors.js";
 import { Logger } from "../../shared/logger.js";
 import {
     forceUnlock,
+    isPidRecycled,
     LockJournal,
     pidStartTime,
     withLockScope,
@@ -164,6 +165,37 @@ describe("local store lock (mkdir + meta)", () => {
             createdAt: new Date().toISOString(),
         });
         await expect(store.withLock(async () => "took over")).resolves.toBe("took over");
+    });
+
+    // `ps` timed out when the lock was taken. The holder is alive all the same.
+    it("a live holder whose start time was never recorded is judged on age, not robbed", async () => {
+        const meta = { pid: process.pid, pidStartTime: null, hostname: hostname() };
+        await plantLock({ ...meta, createdAt: new Date(Date.now() - 23 * 60 * 60 * 1000).toISOString() });
+        await expect(store.withLock(async () => "never")).rejects.toThrow("start time unknown");
+        await rm(lockPath, { recursive: true });
+        await plantLock({ ...meta, createdAt: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() });
+        await expect(store.withLock(async () => "took over")).resolves.toBe("took over");
+    });
+
+    // The only thing a contender on ANOTHER host has to go by is createdAt.
+    it("a run longer than a day keeps its createdAt fresh, and never brings a cleared lock back", async () => {
+        const createdAt = async () => (JSON.parse(await readFile(join(lockPath, "meta"), "utf8")) as LockMeta).createdAt;
+        vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+        try {
+            let clock = new Date("2026-08-10T00:00:00.000Z");
+            store = new LocalSnapshotStore(root, log, () => clock);
+            await store.withLock(async () => {
+                expect(await createdAt()).toBe("2026-08-10T00:00:00.000Z");
+                clock = new Date("2026-08-11T06:00:00.000Z");
+                vi.advanceTimersByTime(60 * 60 * 1000);
+                await vi.waitFor(async () => expect(await createdAt()).toBe("2026-08-11T06:00:00.000Z"));
+                await rm(lockPath, { recursive: true });
+                vi.advanceTimersByTime(60 * 60 * 1000);
+            });
+            expect(existsSync(lockPath)).toBe(false);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it("takes over a lock with unparseable meta once it is past the grace window", async () => {
@@ -427,6 +459,41 @@ describe("pidStartTime", () => {
         expect(first).not.toBe("");
         expect(second).toBe(first);
     });
+
+    // On macOS it was `ps`'s local time, so flying home during a long backup
+    // made that backup look like a dead process and gave its lock away.
+    it.skipIf(process.platform === "linux")("does not change when the machine moves to another time zone", async () => {
+        const here = await pidStartTime(process.pid);
+        const dir = await mkdtemp(join(tmpdir(), "backupkit-ps-"));
+        const path = process.env.PATH;
+        try {
+            // What the real `ps` prints there: the new zone, unless it is told one.
+            const ps = '#!/bin/sh\nTZ="${TZ:-Pacific/Kiritimati}" exec /bin/ps "$@"\n';
+            await writeFile(join(dir, "ps"), ps, { mode: 0o755 });
+            process.env.PATH = `${dir}:${path}`;
+            expect(await pidStartTime(process.pid)).toBe(here);
+        } finally {
+            process.env.PATH = path;
+            await rm(dir, { recursive: true, force: true });
+        }
+    });
+});
+
+describe("isPidRecycled", () => {
+    it("is false for the recorded start time and true for another one", async () => {
+        expect(await isPidRecycled(process.pid, await pidStartTime(process.pid))).toBe(false);
+        expect(await isPidRecycled(process.pid, "Mon Jan  1 00:00:00 2001")).toBe(true);
+    });
+
+    it.each([null, ""])("an unknown recorded start time (%j) proves nothing", async (recorded) => {
+        expect(await isPidRecycled(process.pid, recorded)).toBe(false);
+    });
+
+    // Otherwise the upgrade itself steals the lock of a run that is in progress.
+    it.skipIf(process.platform === "linux")("still knows the local-time form versions up to 2.5.0 recorded", async () => {
+        const local = await exec("ps", ["-p", String(process.pid), "-o", "lstart="], { env: minimalEnv() });
+        expect(await isPidRecycled(process.pid, local.stdout.trim())).toBe(false);
+    });
 });
 
 /**
@@ -662,6 +729,22 @@ describe("lock journal: reclaiming a lock this process could not release", () =>
             expect(await attempt(backend(), journal, 31)).toBe(true);
         });
 
+        // `unlock` removed it, so the next markerless lock is a different one -
+        // a run may be creating it at this moment.
+        it("`unlock` ends the count, held by force or found free", async () => {
+            for (const byForce of [true, false]) {
+                const { world, backend } = leaked();
+                const journal = new LockJournal();
+                for (const minutes of [0, 5, 10, 14]) {
+                    await attempt(backend(), journal, minutes);
+                }
+                world.lock = byForce ? world.lock : null;
+                expect((await forceUnlock(backend(), byForce, journal)).status).toBe(byForce ? "removed" : "none");
+                world.lock = { token: null };
+                expect(await attempt(backend(), journal, 15)).toBe(false);
+            }
+        });
+
         // Invariant 35 again: "could not read it" is not evidence of anything.
         it("a lock that cannot be READ is never retired, however long that lasts", async () => {
             const { world, backend } = makeTokenWorld({ unreadable: true });
@@ -861,9 +944,59 @@ describe("lock journal: persisted across a restart", () => {
 
     // The holder is still running. This is the case the whole lock exists for.
     it("never retakes a lock whose recorded pid is still alive", async () => {
-        await leakWith(() => undefined);
+        await leakWith((record) => {
+            delete record.orphaned;
+        });
         expect(await reacquire()).toBeInstanceOf(LockHeldError);
         expect(world.removes).toBe(1);
+    });
+
+    // A daemon whose release failed lives on, and comes back to this target in
+    // a week. A run by hand in between must not have to wait for that.
+    it("retakes a lock whose live holder recorded that it was done", async () => {
+        await leakWith((record) => expect(record.orphaned).toBe(true));
+        expect(await reacquire()).toBe("retaken");
+    });
+
+    describe("a lock past the 24h TTL", () => {
+        /** The same lock, seen by a backend that calls it stale. */
+        const expired = (): LockBackend => {
+            const self = backend();
+            const inspect = self.inspect.bind(self);
+            return Object.assign(self, { inspect: async () => ({ ...(await inspect()), stale: true }) });
+        };
+
+        it("is not taken from a process that is still running on this machine", async () => {
+            await leakWith((record) => {
+                delete record.orphaned;
+            });
+            const error = await withLockScope(expired(), log, async () => "never", new LockJournal(dir)).catch((e: unknown) => e);
+            expect(error).toBeInstanceOf(LockHeldError);
+            expect((error as Error).message).toContain(`pid ${process.pid} on this machine, still running`);
+            await expect(forceUnlock(expired(), false, new LockJournal(dir))).resolves.toMatchObject({ status: "held" });
+            expect(world.removes).toBe(1);
+            await expect(forceUnlock(expired(), true, new LockJournal(dir))).resolves.toMatchObject({ status: "removed" });
+        });
+
+        it("nor by this very process while it is inside", async () => {
+            const journal = new LockJournal();
+            await withLockScope(backend(), log, async () => {
+                await expect(withLockScope(expired(), log, async () => "never", journal)).rejects.toBeInstanceOf(LockHeldError);
+            }, journal);
+        });
+
+        it.each([
+            ["another host", { hostname: "elsewhere" }],
+            ["a dead process", { pid: 2 ** 22 + 1 }],
+            ["a recycled pid", { pidStartTime: "a start time this pid never had" }],
+            ["another acquisition", { marker: "2026-01-01T000000Z" }],
+        ])("is taken when the record is about %s", async (_, change) => {
+            await leakWith((record) => {
+                delete record.orphaned;
+                Object.assign(record, change);
+            });
+            await expect(withLockScope(expired(), log, async () => "taken", new LockJournal(dir))).resolves.toBe("taken");
+        });
     });
 
     // A pid probe proves nothing about ANOTHER machine's process table. On a

@@ -125,11 +125,12 @@ export function formatBytes(bytes: number): string {
 
 /**
  * Format a duration for humans: "743ms", "41s", "2m 5s", "1h 4m", "2d 3h".
- * Two largest applicable units, integer values.
+ * Two largest applicable units, integer values. A negative one (the clock moved
+ * back in between) reads as 0ms.
  */
 export function formatDuration(ms: number): string {
     if (ms < 1000) {
-        return `${Math.round(ms)}ms`;
+        return `${Math.max(0, Math.round(ms))}ms`;
     }
     const seconds = Math.floor(ms / 1000);
     if (seconds < 60) {
@@ -192,7 +193,7 @@ const TONE_COLOR: Record<Tone, string> = { success: "32", warning: "33", error: 
  * purpose - the same word later in a sentence is quoted text, often a remote
  * peer's, and must never colour the line.
  */
-const TONED_LINE = /^(?:\S+: |Check )?(Success:|Warning:|Error:|FAILED\b)/;
+const TONED_LINE = /^(?:\S+: |Check )?(Success:|Warning:|Error:|FAILED\b|NOT BACKED UP\b)/;
 
 /** Tone per label word of {@link TONED_LINE}. */
 const LABEL_TONE: Record<string, Tone> = {
@@ -200,6 +201,7 @@ const LABEL_TONE: Record<string, Tone> = {
     "Warning:": "warning",
     "Error:": "error",
     FAILED: "error",
+    "NOT BACKED UP": "error",
 };
 
 /**
@@ -224,15 +226,23 @@ export function paintDim(text: string): string {
     return `\x1b[2m${text}\x1b[0m`;
 }
 
+/** How far ahead of now a recorded time may lie before the clock is to blame: 5 minutes of ordinary correction. */
+export const CLOCK_SLACK_MS = 5 * 60_000;
+
 /**
  * The one sentence every "this did not back up" line ends on: when the data
  * was last safe, as an age (the question) and an instant (the evidence).
- * `null` means no completed backup is on record.
+ * `null` means no completed backup is on record. A date far AHEAD of now is a
+ * clock that was wrong when it was written, and says so: "just now (2029-...)"
+ * read as a fresh backup.
  */
 export function describeLastSuccess(at: Date | null, now: Date): string {
     if (at === null) {
         return "there is NO successful backup on record";
     }
     const age = now.getTime() - at.getTime();
+    if (age < -CLOCK_SLACK_MS) {
+        return `last successful backup is dated in the FUTURE (${formatUtc(at)}), so this host's clock is or was wrong`;
+    }
     return `last successful backup was ${age < 1000 ? "just now" : `${formatDuration(age)} ago`} (${formatUtc(at)})`;
 }

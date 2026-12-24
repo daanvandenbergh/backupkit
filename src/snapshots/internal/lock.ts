@@ -24,7 +24,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 
-import { exec } from "../../exec/exec.js";
+import { exec, minimalEnv } from "../../exec/exec.js";
 import { describeError, LockHeldError, SnapshotStoreError } from "../../shared/errors.js";
 import type { Logger } from "../../shared/logger.js";
 
@@ -71,6 +71,14 @@ export interface LockInspection {
      * store's pid meta) leaves this `undefined` and keeps deciding alone.
      */
     token?: string | null;
+    /**
+     * Set when there is no lock at all although creating one failed: the words
+     * for why it could not be created. A full disk, a read-only archive and a
+     * missing permission make the lock `mkdir` fail exactly like a held lock
+     * does, and were reported as "another backupkit holds" one - for ever, and
+     * without a single failed run in `status`.
+     */
+    absent?: string;
 }
 
 /**
@@ -115,7 +123,22 @@ export interface LockBackend {
      * that cannot compare instances omits it and keeps the blind steal.
      */
     removeIfUnchanged?(): Promise<boolean>;
+    /**
+     * Say again that the holder is alive, so the 24 h TTL counts from now. Must
+     * fail - never create anything - when the lock is gone.
+     */
+    refresh?(): Promise<void>;
 }
+
+/**
+ * How often a held lock is refreshed. A first upload over a home line easily
+ * runs longer than the 24 h TTL, and the lock used to say only when it was
+ * TAKEN: from hour 24 on, any other backupkit treated a live run as a dead one,
+ * took over its half-written snapshot and could save it while the first rsync
+ * was still writing into it. Hourly, so a missed one or a laptop that slept
+ * leaves plenty of room.
+ */
+const LOCK_REFRESH_MS = 60 * 60 * 1000;
 
 /**
  * One lock this process recorded winning and has not confirmed releasing.
@@ -136,6 +159,12 @@ interface LockRecord {
     hostname: string;
     /** ISO timestamp of acquisition. */
     acquiredAt: string;
+    /**
+     * Set when the holder is DONE and only its release failed. Its process may
+     * live on for weeks (a daemon), and "that pid is alive" must not keep every
+     * other backupkit on this machine out for that long.
+     */
+    orphaned?: boolean;
 }
 
 /**
@@ -245,18 +274,25 @@ export class LockJournal {
             return;
         }
         this.entries.set(key, { marker, live: true });
-        const file = this.fileFor(key);
-        if (file === null) {
+        if (this.dir === null) {
             return;
         }
-        const record: LockRecord = {
+        await this.write(key, {
             lockPath: key,
             marker,
             pid: process.pid,
             pidStartTime: await pidStartTime(process.pid),
             hostname: hostname(),
             acquiredAt: new Date().toISOString(),
-        };
+        });
+    }
+
+    /** Persist one record, best effort (see the class doc on persistence failures). */
+    private async write(key: string, record: LockRecord): Promise<void> {
+        const file = this.fileFor(key);
+        if (file === null) {
+            return;
+        }
         await mkdir(this.dir as string, { recursive: true, mode: 0o700 }).catch(() => undefined);
         // tmp + rename, so a crash mid-write can never leave a half-record that
         // reads as somebody's lock.
@@ -276,13 +312,18 @@ export class LockJournal {
 
     /**
      * The release FAILED: the lock is still out there and it is ours. The
-     * persisted record deliberately stays exactly as it is - its presence is
-     * what "we never confirmed releasing this" means on disk.
+     * persisted record stays - its presence is what "we never confirmed
+     * releasing this" means on disk - and now says that nobody is inside.
      */
-    orphaned(key: string): void {
+    async orphaned(key: string): Promise<void> {
         const entry = this.entries.get(key);
-        if (entry !== undefined) {
-            entry.live = false;
+        if (entry === undefined) {
+            return;
+        }
+        entry.live = false;
+        const record = await this.read(key);
+        if (record?.marker === entry.marker) {
+            await this.write(key, { ...record, orphaned: true });
         }
     }
 
@@ -294,7 +335,8 @@ export class LockJournal {
      * - `observed === undefined` - the lock could not be read. Never (inv. 35).
      * - a live in-process entry - we are inside that scope right now.
      * - a persisted record from another host, or one whose pid is still alive
-     *   with a matching start time - that is somebody's running backup.
+     *   with a matching start time and that did not say it was done - that is
+     *   somebody's running backup.
      */
     async owns(key: string, observed: string | null | undefined): Promise<boolean> {
         if (observed === undefined) {
@@ -325,14 +367,35 @@ export class LockJournal {
             // signal about another machine's process, and that path still runs.
             return false;
         }
-        if (!isPidAlive(record.pid)) {
-            return true;
-        }
         // The pid is alive but may have been RECYCLED onto a different process
         // since the record was written. A start time we cannot determine on
         // either side is not evidence of anything, so it refuses.
-        const started = await pidStartTime(record.pid);
-        return started !== null && record.pidStartTime !== null && started !== record.pidStartTime;
+        return record.orphaned === true || !isPidAlive(record.pid) || (await isPidRecycled(record.pid, record.pidStartTime));
+    }
+
+    /**
+     * The pid of the live process ON THIS HOST that holds the lock presenting
+     * `observed`, or null when this journal knows of none. The veto over the
+     * 24 h TTL: age says nothing about a holder whose process can simply be
+     * looked up, and stealing from one that is still copying corrupts the
+     * snapshot it is writing.
+     */
+    async livePid(key: string, observed: string | null | undefined): Promise<number | null> {
+        const entry = this.entries.get(key);
+        if (entry !== undefined) {
+            return entry.live ? process.pid : null;
+        }
+        const record = await this.read(key);
+        if (
+            record === null ||
+            record.orphaned === true ||
+            record.marker !== observed ||
+            record.hostname !== hostname() ||
+            !isPidAlive(record.pid)
+        ) {
+            return null;
+        }
+        return (await isPidRecycled(record.pid, record.pidStartTime)) ? null : record.pid;
     }
 
     /**
@@ -425,6 +488,16 @@ export class LockJournal {
 export const processLocks: LockJournal = new LockJournal();
 
 /**
+ * The backend's own judgement, overruled when it calls a lock stale whose
+ * holder is a process still running on this very host.
+ */
+async function inspectLock(backend: LockBackend, journal: LockJournal, where: string): Promise<LockInspection> {
+    const inspection = await backend.inspect();
+    const pid = inspection.stale ? await journal.livePid(where, inspection.token) : null;
+    return pid === null ? inspection : { ...inspection, stale: false, pid, detail: `pid ${pid} on this machine, still running` };
+}
+
+/**
  * Acquire the lock: mkdir, on EEXIST inspect; a stale lock (or one abandoned
  * without a marker - see `LockJournal.abandoned`) is removed with one
  * warn and the mkdir re-attempted exactly once; a live lock or a second EEXIST
@@ -479,7 +552,15 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, 
             }
             return;
         }
-        const inspection = await backend.inspect();
+        const inspection = await inspectLock(backend, journal, where);
+        if (inspection.absent !== undefined) {
+            // Released between the `mkdir` and the look, or never creatable:
+            // the second attempt tells the two apart.
+            if (attempt === 1) {
+                continue;
+            }
+            throw new SnapshotStoreError(inspection.absent);
+        }
         // One extra bit into the EXISTING staleness decision - deliberately not
         // a second steal path, so the compare-and-delete, the exactly-one
         // re-attempt bound and the warn all stay exactly where they are.
@@ -567,7 +648,7 @@ export async function forceUnlock(
         try {
             await backend.remove();
         } catch (error) {
-            journal.orphaned(where);
+            await journal.orphaned(where);
             throw new SnapshotStoreError(
                 `nothing was holding ${where}, but probing it left a NEW lock that could not be removed: ` +
                     `${describeError(error)}. Fix: run \`backupkit unlock --force\` once the destination is reachable`,
@@ -576,11 +657,20 @@ export async function forceUnlock(
         await journal.released(where);
         return { status: "none" };
     }
-    const inspection = await backend.inspect();
+    const inspection = await inspectLock(backend, journal, where);
+    if (inspection.absent !== undefined) {
+        return { status: "none" };
+    }
     if (!inspection.stale && !force) {
         return { status: "held", detail: inspection.detail };
     }
-    await backend.remove();
+    // Without `force` this may only remove the lock it judged: a run that took
+    // the stale one over a moment ago is alive.
+    if (force || backend.removeIfUnchanged === undefined) {
+        await backend.remove();
+    } else if (!(await backend.removeIfUnchanged())) {
+        return { status: "held", detail: "another backupkit took it over just now" };
+    }
     await journal.released(where);
     await journal.forgetMarkerless(where);
     return { status: "removed", detail: inspection.detail };
@@ -611,9 +701,20 @@ export async function withLockScope<T>(
 ): Promise<T> {
     const where = backend.displayPath ?? backend.lockPath;
     await acquire(backend, log, journal, now);
+    // Awaited before the release, so a refresh can never land after it. A lost
+    // one is no news: the next is an hour away and the TTL is a day.
+    let refreshing: Promise<void> = Promise.resolve();
+    const refresh = setInterval(() => {
+        refreshing = Promise.resolve(backend.refresh?.()).catch((error: unknown) =>
+            log.debug(`could not refresh the lock ${where}`, { error: describeError(error) }),
+        );
+    }, LOCK_REFRESH_MS);
+    refresh.unref();
     try {
         return await fn();
     } finally {
+        clearInterval(refresh);
+        await refreshing;
         let releaseError: unknown = null;
         try {
             await backend.remove();
@@ -623,7 +724,7 @@ export async function withLockScope<T>(
         if (releaseError === null) {
             await journal.released(where);
         } else {
-            journal.orphaned(where);
+            await journal.orphaned(where);
             // A warning: nothing is lost and nobody has to act. The next run
             // retakes it, and the record survives a restart.
             log.warn(`could not release the lock ${where} - this backupkit will retake it on its next run`, {
@@ -636,8 +737,8 @@ export async function withLockScope<T>(
 /**
  * The OS-reported start time of a local pid, used to detect a recycled pid:
  * Linux reads field 22 of `/proc/<pid>/stat` (parsed after the last ")" so a
- * hostile comm name cannot shift fields); everywhere else `ps -p <pid> -o
- * lstart=` is compared verbatim. Returns null when undeterminable.
+ * hostile comm name cannot shift fields); everywhere else it is `ps -p <pid> -o
+ * lstart=` in UTC. Returns null when undeterminable.
  */
 export async function pidStartTime(pid: number): Promise<string | null> {
     if (process.platform === "linux") {
@@ -654,13 +755,38 @@ export async function pidStartTime(pid: number): Promise<string | null> {
             return null;
         }
     }
+    return await psStartTime(pid, { ...minimalEnv(), TZ: "UTC" });
+}
+
+/** `ps`'s start time of a pid, in the time zone `env` asks for, or null. */
+async function psStartTime(pid: number, env: Record<string, string>): Promise<string | null> {
     try {
-        const result = await exec("ps", ["-p", String(pid), "-o", "lstart="], { timeoutMs: 5000 });
+        const result = await exec("ps", ["-p", String(pid), "-o", "lstart="], { timeoutMs: 5000, env });
         const out = result.stdout.trim();
         return result.exitCode === 0 && out !== "" ? out : null;
     } catch {
         return null;
     }
+}
+
+/**
+ * Whether a LIVE pid is provably another process than the one whose start time
+ * was recorded. A start time unknown on either side proves nothing.
+ *
+ * Versions up to 2.5.0 recorded `ps`'s LOCAL time, so a laptop that changed
+ * time zone during a backup made that backup look recycled and lost its lock.
+ * Their form is still accepted, or the upgrade itself would do the same to a
+ * run that is in progress.
+ */
+export async function isPidRecycled(pid: number, recorded: string | null): Promise<boolean> {
+    if (recorded === null || recorded === "") {
+        return false;
+    }
+    const live = await pidStartTime(pid);
+    if (live === null || live === recorded) {
+        return false;
+    }
+    return process.platform === "linux" || (await psStartTime(pid, minimalEnv())) !== recorded;
 }
 
 /**

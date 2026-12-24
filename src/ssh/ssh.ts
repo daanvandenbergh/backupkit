@@ -23,9 +23,6 @@ import {
 import { diagnoseAliasAuth } from "./internal/keydiag.js";
 import { bareShellArg, quoteShellArg } from "./internal/quote.js";
 
-/** An alias-kind resolved remote. */
-type AliasRemote = Extract<ResolvedRemote, { kind: "alias" }>;
-
 /**
  * Invocation context deciding the StrictHostKeyChecking policy: "unattended"
  * (run/daemon, any non-TTY invocation) pins strictly; "interactive" (`check`
@@ -255,20 +252,28 @@ export interface AliasResolution {
     user: string;
     /** The resolved port (validated all-digits), as printed. */
     port: string;
+    /** True when ssh gets there through a jump host or proxy command, so this machine never dials `hostname` itself. */
+    proxied: boolean;
 }
 
 /**
- * Resolve an alias's effective hostname/user/port via `ssh -G <alias>` -
- * purely local, ssh prints its resolved configuration without connecting.
- * Informational only (`check` displays it; nothing downstream consumes it).
+ * Resolve what ssh will really dial for a remote via `ssh -G` - purely local,
+ * ssh prints its resolved configuration without connecting. Explicit remotes
+ * too: ssh reads ~/.ssh/config for every kind (see `sshArgs`), so a `Host`
+ * block can put a jump host in front of one of those as well.
+ * `check` displays it and the reachability probe dials it.
  * Returns null on any failure - spawn error, non-zero exit, or unparseable
  * output - so a parse failure degrades to "could not resolve alias via
  * ssh -G" without failing the probe. Every value is sanitized before return.
  */
-export async function resolveAlias(remote: AliasRemote, options: ResolveAliasOptions): Promise<AliasResolution | null> {
+export async function resolveAlias(
+    remote: ResolvedRemote,
+    options: ResolveAliasOptions,
+): Promise<AliasResolution | null> {
     let result: ExecResult;
     try {
-        result = await exec(options.sshBin, ["-G", remote.alias], {
+        const port = remote.kind === "alias" ? [] : ["-p", String(remote.port)];
+        result = await exec(options.sshBin, ["-G", ...port, sshDestination(remote)], {
             env: options.env ?? minimalEnv(),
             timeoutMs: options.timeoutMs ?? 10_000,
         });
@@ -279,6 +284,7 @@ export async function resolveAlias(remote: AliasRemote, options: ResolveAliasOpt
         return null;
     }
     const values: Partial<Record<"hostname" | "user" | "port", string>> = {};
+    let proxied = false;
     for (const raw of result.stdout.split("\n")) {
         const line = sanitize(raw).trim();
         const space = line.indexOf(" ");
@@ -289,10 +295,11 @@ export async function resolveAlias(remote: AliasRemote, options: ResolveAliasOpt
         if ((key === "hostname" || key === "user" || key === "port") && values[key] === undefined) {
             values[key] = line.slice(space + 1).trim();
         }
+        proxied ||= (key === "proxyjump" || key === "proxycommand") && line.slice(space + 1).trim() !== "none";
     }
     const { hostname, user, port } = values;
     if (hostname === undefined || user === undefined || port === undefined || !/^[0-9]+$/.test(port)) {
         return null;
     }
-    return { hostname, user, port };
+    return { hostname, user, port, proxied };
 }

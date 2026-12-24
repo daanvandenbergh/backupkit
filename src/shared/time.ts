@@ -86,11 +86,32 @@ function atOffsetMs(at: string): number {
     return Number(hours) * HOUR_MS + Number(minutes) * MINUTE_MS;
 }
 
+/** How far after its calendar start a window's anchor lies: `at`, plus `dayOfMonth - 1` days for months. */
+function anchorOffsetMs(schedule: ScheduleSpec): number {
+    switch (schedule.interval) {
+        case "minute":
+        case "hour":
+            return 0;
+        case "day":
+        case "week":
+            return atOffsetMs(schedule.at);
+        case "month":
+            return (schedule.dayOfMonth - 1) * DAY_MS + atOffsetMs(schedule.at);
+    }
+}
+
 /**
  * The schedule window index containing `date`. Consecutive windows have
  * consecutive indices; two dates share a window iff their indices are equal.
+ *
+ * A window runs from its anchor to the NEXT anchor, never from midnight to
+ * midnight. When it did, a daily 22:00 backup that was missed - the laptop lid
+ * was shut, the server was down - was forgotten two hours later: at 00:00 a new
+ * window began whose anchor lay ahead, so the target was "not due" until 22:00,
+ * when the lid was shut again. That went on for ever, without one log line.
  */
-export function windowIndex(schedule: ScheduleSpec, date: Date): number {
+export function windowIndex(schedule: ScheduleSpec, moment: Date): number {
+    const date = new Date(moment.getTime() - anchorOffsetMs(schedule));
     const count = schedule.intervalCount;
     switch (schedule.interval) {
         case "minute":
@@ -107,9 +128,10 @@ export function windowIndex(schedule: ScheduleSpec, date: Date): number {
 }
 
 /**
- * The UTC start moment of the window with the given index: the first minute,
- * hour, or day of the window; the window's first `on` day at 00:00 for weeks;
- * 00:00 UTC on the 1st of the window's first month for months.
+ * The CALENDAR start of the window with the given index, before its anchor
+ * offset: the first minute, hour, or day of the window; the window's first `on`
+ * day at 00:00 for weeks; 00:00 UTC on the 1st of the window's first month for
+ * months.
  */
 export function windowStart(schedule: ScheduleSpec, index: number): Date {
     const count = schedule.intervalCount;
@@ -132,35 +154,21 @@ export function windowStart(schedule: ScheduleSpec, index: number): Date {
 }
 
 /**
- * The window's anchor moment - the earliest instant the window's run may
- * fire: the window start for minute/hour; the window's first day at `at` for
+ * The window's anchor moment - its first instant, from which its run is due:
+ * the window start for minute/hour; the window's first day at `at` for
  * day; the window's first `on` day at `at` for week; the window's first
  * month's `dayOfMonth` at `at` for month.
  */
 export function windowAnchor(schedule: ScheduleSpec, index: number): Date {
-    const start = windowStart(schedule, index);
-    switch (schedule.interval) {
-        case "minute":
-        case "hour":
-            return start;
-        case "day":
-        case "week":
-            return new Date(start.getTime() + atOffsetMs(schedule.at));
-        case "month":
-            return new Date(start.getTime() + (schedule.dayOfMonth - 1) * DAY_MS + atOffsetMs(schedule.at));
-    }
+    return new Date(windowStart(schedule, index).getTime() + anchorOffsetMs(schedule));
 }
 
 /**
- * Whether a run is due: true when (a) no snapshot exists in the current
- * window (`newest` is the parsed time of the newest complete snapshot, or
- * null when none exists) and (b) `now` has reached the current window's
- * anchor moment. Failure backoff (condition c) is the engine's, not ours.
+ * Whether a run is due: true when no snapshot exists in the current window
+ * (`newest` is the parsed time of the newest complete snapshot, or null when
+ * none exists). A window begins at its anchor, so one that was missed stays due
+ * until the next begins. Failure backoff is the engine's, not ours.
  */
 export function isDue(schedule: ScheduleSpec, newest: Date | null, now: Date): boolean {
-    const index = windowIndex(schedule, now);
-    if (newest !== null && windowIndex(schedule, newest) === index) {
-        return false;
-    }
-    return now.getTime() >= windowAnchor(schedule, index).getTime();
+    return newest === null || windowIndex(schedule, newest) !== windowIndex(schedule, now);
 }

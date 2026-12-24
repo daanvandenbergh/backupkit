@@ -71,7 +71,9 @@ In every chat text response address me by my name, Daan.
 Publishing happens on GitHub, not locally: pushing a `v*` tag runs `.github/workflows/publish.yml`,
 which publishes to npm via trusted publishing (no token, no 2FA). Never `npm publish` locally.
 - `npm run release` - commit all changes ("Updates"), bump the patch version, tag it, push `main` with the tag.
-- Minor/major: `npm version minor` (or `major`), then `git push -u origin main --follow-tags`.
+- Minor/major: `npm version minor` (or `major`), then `git push -u origin main "$(git describe --tags --exact-match)"`.
+- Push exactly ONE tag, never `--follow-tags`: GitHub starts no workflow at all when more than three
+  tags arrive in one push, so the old local tags would make a release silently publish nothing.
 - A pushed tag is a published version - never push one unasked.
 
 ## The public contract stays in lockstep

@@ -59,9 +59,9 @@ export interface ReachRemoteOptions extends ResolveAliasOptions {
     probeTimeoutMs?: number;
     /**
      * The already-resolved `host:port`, skipping this call's alias lookup.
-     * A remote's endpoint is fixed configuration, so the daemon resolves it
-     * ONCE and passes it here - without that, every scheduler tick spawned an
-     * `ssh -G` per alias target, thirty seconds apart, forever.
+     * The daemon resolves it once, passes it here, and resolves it again only
+     * after a probe failed - without that, every scheduler tick spawned an
+     * `ssh -G` per target, thirty seconds apart, forever.
      */
     endpoint?: RemoteEndpoint | null;
 }
@@ -75,20 +75,22 @@ export interface RemoteEndpoint {
 }
 
 /**
- * The `host:port` for a remote: taken straight from an explicit remote, or
- * read out of `ssh -G` for an alias. Null when an alias cannot be resolved -
- * the caller then has nothing to probe and must treat the remote as
- * reachable. Static per remote; resolve it once and cache it.
+ * The `host:port` ssh will dial for a remote, read out of `ssh -G`. Null when
+ * there is nothing this machine can probe - an alias that cannot be resolved,
+ * or a server behind a ProxyJump/ProxyCommand, whose address is unreachable
+ * from here BY DESIGN: probing it skipped such a target on every tick, so
+ * `backupkit start` never backed it up while `backupkit run` worked. The caller
+ * must treat null as reachable.
  */
 export async function remoteEndpoint(
     remote: ResolvedRemote,
     options: ResolveAliasOptions,
 ): Promise<RemoteEndpoint | null> {
-    if (remote.kind !== "alias") {
-        return { host: remote.host, port: remote.port };
-    }
     const resolved = await resolveAlias(remote, options);
-    return resolved === null ? null : { host: resolved.hostname, port: Number(resolved.port) };
+    if (resolved === null) {
+        return remote.kind === "alias" ? null : { host: remote.host, port: remote.port };
+    }
+    return resolved.proxied ? null : { host: resolved.hostname, port: Number(resolved.port) };
 }
 
 /**
@@ -107,7 +109,10 @@ function tcpProbe(host: string, port: number, timeoutMs: number): Promise<string
             socket.destroy();
             resolve(outcome);
         };
-        const socket = createConnection({ host, port });
+        // Half the budget per address. Node gives each one 250-500 ms by
+        // default, so a server with a dead IPv6 address next to a working IPv4
+        // one on a slow link was "unreachable" for ever.
+        const socket = createConnection({ host, port, autoSelectFamilyAttemptTimeout: Math.ceil(timeoutMs / 2) });
         socket.setTimeout(timeoutMs);
         socket.once("connect", () => finish(null));
         socket.once("timeout", () => finish("timeout"));

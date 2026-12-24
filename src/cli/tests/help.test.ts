@@ -5,6 +5,7 @@
  * `backupkit <command> --help` prints - including through the `ls` alias.
  */
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { COMMAND_HELP, ROOT_HELP } from "../internal/help.js";
@@ -149,6 +150,18 @@ describe("backupkit help <command>", () => {
             expect(h.out).toEqual([]);
         },
     );
+});
+
+// The two pages the CLI reference quotes had both gone stale unnoticed.
+describe("the help pages quoted in the docs", () => {
+    const docs = readFileSync(new URL("../../../docs/content/cli-reference/en.mdx", import.meta.url), "utf8");
+
+    it.each([
+        ["backupkit --help", ROOT_HELP],
+        ["backupkit restore --help", COMMAND_HELP.restore],
+    ])("%s is quoted word for word", (_command, page) => {
+        expect(docs).toContain(page.trim());
+    });
 });
 
 describe("--version", () => {

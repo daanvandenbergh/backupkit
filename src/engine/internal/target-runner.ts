@@ -23,11 +23,19 @@ import type { ExecOptions, ExecResult } from "../../exec/exec.js";
 import { describeError, isBackupkitError, isTransientFailure, TransferError } from "../../shared/errors.js";
 import type { Logger } from "../../shared/logger.js";
 import { sanitize } from "../../shared/sanitize.js";
-import { formatBytes, formatDuration, formatEndpoint } from "../../shared/format.js";
+import { formatBytes, formatDuration, formatEndpoint, formatUtc } from "../../shared/format.js";
 import { formatSnapshotName, parseSnapshotName } from "../../shared/snapshot-name.js";
 import { windowIndex } from "../../shared/time.js";
 import type { Endpoint } from "../../shared/types.js";
-import { buildArgs, type TransferSpec, type dryRunStats, type runTransfer, type TransferAttempt } from "../../rsync/rsync.js";
+import {
+    type dryRunStats,
+    type RsyncStats,
+    type runTransfer,
+    type TransferAttempt,
+    type TransferResult,
+    type TransferSpec,
+    verifyTransfer,
+} from "../../rsync/rsync.js";
 import { planRetention } from "../../retention/retention.js";
 import type { SnapshotStore } from "../../snapshots/store.js";
 import { splitFutureSnapshots } from "../../snapshots/types.js";
@@ -72,6 +80,11 @@ export interface TargetRunnerDeps {
      * check. Called at most once per run, after the transfer.
      */
     previousHistory: () => Promise<HistoryMark | null>;
+    /**
+     * When this target last completed a backup, or null when none is on record -
+     * what tells a brand-new archive from one whose disk is not mounted.
+     */
+    lastSuccessAt: () => Promise<Date | null>;
 }
 
 /** Per-run options. */
@@ -123,9 +136,23 @@ function specFor(
         // The receiver-uid decision: --fake-super when the receiving side is
         // THIS process and it is not root. ponytail: remote receivers (push)
         // get no --fake-super - the remote uid is unknowable here; the jail
-        // account's own privileges decide what it can preserve.
-        fakeSuper: target.dst.kind === "local" && (process.getuid?.() ?? 0) !== 0,
+        // account's own privileges decide what it can preserve. A mirror gets
+        // none either: it is there to be used as it is, and on Linux
+        // --fake-super stores every symlink as a small text file.
+        fakeSuper: target.mode === "snapshot" && target.dst.kind === "local" && (process.getuid?.() ?? 0) !== 0,
     };
+}
+
+/**
+ * The most entries a mirror run may delete from the live copy: what the look
+ * right before it said it would, plus room for files deleted in the meantime.
+ *
+ * Everything else about a mirror is checked before the transfer, but the disk
+ * can go away during it, and rsync reads a folder that has gone as an empty one
+ * and deletes its copy. Past this limit it stops deleting and says so.
+ */
+function deletionLimit(estimated: RsyncStats): number {
+    return estimated.deletedFiles + 10 + Math.floor(estimated.totalFiles / 100);
 }
 
 /**
@@ -209,15 +236,6 @@ function emptySource(files: number, newest: string | null, previous: RunStats | 
 }
 
 /**
- * A verify-pass itemize line that indicates a content or existence change:
- * transfers (`>`/`<`), creations/changes (`c`), hardlink changes (`h`), and
- * deletions (`*deleting`). Attribute-only lines start with `.` and pass.
- */
-function isContentChangeLine(line: string): boolean {
-    return /^[<>ch*]/.test(line);
-}
-
-/**
  * The line each pipeline logs when it actually starts moving data - after the
  * window dedup and the guards, so a target that had nothing to do never
  * announces a backup it is not making. It names both ends because that is the
@@ -284,7 +302,7 @@ export async function runMirror(
     const start = deps.now();
     const attempts: TransferAttempt[] = [];
     let stats: RunStats | null = null;
-    let skippedFiles: string[] = [];
+    let missing: MissingFiles = { skippedFiles: [] };
     let contentCollapse: TargetRunReport["contentCollapse"] = null;
 
     /** Assemble the final report. A mirror has no snapshot and no archive listing, so those fields stay null. */
@@ -299,7 +317,7 @@ export async function runMirror(
         finishedAt: deps.now().toISOString(),
         attempts,
         stats,
-        skippedFiles,
+        ...missing,
         error,
         contentCollapse,
         historyInsertion: null,
@@ -322,13 +340,14 @@ export async function runMirror(
 
         deps.log.info(startLine(target, sanitize(formatEndpoint(target.dst)), options));
 
-        const spec = specFor(target, target.dst, null, deps.sshTokens);
+        const spec = { ...specFor(target, target.dst, null, deps.sshTokens), mirror: { maxDelete: 0 } };
         const execWithSignal: ExecFn = (bin, args, execOptions) =>
             deps.execFn(bin, args, { ...execOptions, signal: options.signal });
 
         // The estimate is NOT optional here the way the disk guard's is: it is
         // the collapse guard's only view of the source, and it is the last point
-        // at which this run can still be refused.
+        // at which this run can still be refused. Every look also renews what
+        // the transfer after it may delete.
         const look = async (): Promise<RunStats> => {
             const estimated = await deps.estimate({
                 rsyncBin: deps.rsyncBin,
@@ -337,6 +356,7 @@ export async function runMirror(
                 env: deps.env,
                 execFn: execWithSignal,
             });
+            spec.mirror = { maxDelete: deletionLimit(estimated) };
             return {
                 filesTransferred: 0,
                 bytesTransferred: 0,
@@ -363,17 +383,25 @@ export async function runMirror(
                     "longer has, and cannot undo it), then run `backupkit run --force " +
                     `${target.name}\` to mirror it anyway`,
             });
-            // A dry run reports the refusal rather than becoming one: it wrote
-            // nothing either way, and "this is what a real run would do" is the
-            // whole point of asking.
-            return options.dryRun === true
-                ? report("success", "dry-run", null)
-                : report(
-                      "failed",
-                      "content-collapse",
-                      `source holds ${contentCollapse.files ?? "an unmeasurable number of"} files against ` +
-                          `${contentCollapse.previousFiles} at the last run - transfer refused`,
-                  );
+            // A dry run too: what a real run would do is the whole point of
+            // asking, and `backupkit run` prints a refusal only from the report.
+            return report(
+                "failed",
+                "content-collapse",
+                `source holds ${contentCollapse.files ?? "an unmeasurable number of"} files against ` +
+                    `${contentCollapse.previousFiles} at the last run - transfer refused; if that is right, run ` +
+                    `\`backupkit run --force ${target.name}\``,
+            );
+        }
+        // Not left to the comparison above: there may be nothing to compare
+        // with, and a source of one file does not even halve - rsync counts the
+        // directory too, so that one goes from 2 to 1.
+        if (options.force !== true && before.totalFiles <= 1) {
+            const empty =
+                "the source is EMPTY, and mirroring that deletes the whole copy - is its disk mounted? Nothing was changed; " +
+                `if it really is empty, run \`backupkit run --force ${target.name}\``;
+            logRunFailure(deps, new Error(empty), empty, start);
+            return report("failed", "content-collapse", empty);
         }
         if (options.dryRun === true) {
             return report("success", "dry-run", null);
@@ -400,7 +428,7 @@ export async function runMirror(
                 }
             },
         });
-        skippedFiles = result.skippedFiles.slice(0, 100);
+        missing = missingFiles(result);
         stats =
             result.stats === null
                 ? null
@@ -415,36 +443,28 @@ export async function runMirror(
         // cannot withhold anything - the destination is already updated - so it
         // is a loud failed report and nothing more.
         if (target.rsync.verify) {
-            const verifyResult = await execWithSignal(deps.rsyncBin, buildArgs(spec, "verify"), { env: deps.env });
-            if (options.signal?.aborted === true) {
-                deps.log.warn("stopped before finishing - shutdown requested");
-                return report("aborted", "aborted", "aborted during verify pass");
-            }
-            const changed = verifyResult.stdout
-                .split("\n")
-                .map((line) => line.trim())
-                .filter((line) => line !== "" && isContentChangeLine(line));
-            if ((verifyResult.exitCode !== 0 && verifyResult.exitCode !== 24) || changed.length > 0) {
-                const sample = changed.slice(0, 20).map(sanitize).join(", ");
-                deps.log.error(
-                    `verification failed - ${changed.length} file${changed.length === 1 ? "" : "s"} in the copy do not match the source`,
-                    { exitCode: verifyResult.exitCode ?? "signal", changedLines: changed.length },
-                );
-                return report(
-                    "failed",
-                    "verify-failed",
-                    `verify pass found differences (exit ${verifyResult.exitCode ?? "signal"})${sample === "" ? "" : `: ${sample}`}`,
-                );
+            const changed = await verifyTransfer({ ...deps, spec, transferred: result, signal: options.signal, execFn: execWithSignal });
+            if (changed.length > 0) {
+                deps.log.error(`verification failed - ${changed.length} file${changed.length === 1 ? "" : "s"} in the copy do not match the source`, {
+                    changedLines: changed.length,
+                });
+                return report("failed", "verify-failed", `verify pass found differences: ${changed.slice(0, 20).join(", ")}`);
             }
         }
 
         const done = report(result.status, null, null);
-        logFinished(deps.log, done, `${sanitize(target.destination)}${done.status === "warning" ? " updated" : " now mirrors the source"}`);
+        const deleted = result.stats?.deletedFiles ?? 0;
+        logFinished(
+            deps.log,
+            done,
+            `${sanitize(target.destination)}${done.status === "warning" ? " updated" : " now mirrors the source"}`,
+            `${NOTHING_COPIED}${deleted === 0 ? "" : `, ${deleted} deleted`}`,
+        );
         return done;
     } catch (error) {
         const message = describeError(error);
         if (options.signal?.aborted === true) {
-            deps.log.warn("stopped before finishing - shutdown requested");
+            deps.log.failure("warn", "stopped before finishing - shutdown requested");
             return report("aborted", "aborted", message);
         }
         logRunFailure(deps, error, message, start);
@@ -452,18 +472,35 @@ export async function runMirror(
     }
 }
 
+/** The report fields that say which source files are not in the copy. */
+type MissingFiles = Pick<TargetRunReport, "skippedFiles" | "skippedCount" | "mergedNames">;
+
+/** Those fields for one finished transfer. */
+function missingFiles(result: TransferResult): MissingFiles {
+    const skippedFiles = result.skippedFiles.slice(0, 100);
+    return {
+        skippedFiles,
+        ...(result.skippedCount > skippedFiles.length ? { skippedCount: result.skippedCount } : {}),
+        ...(result.mergedNames > 0 ? { mergedNames: result.mergedNames } : {}),
+    };
+}
+
+/** What the finish line says when a run had nothing to copy. */
+const NOTHING_COPIED = "no new or changed files";
+
 /**
  * The line that says a backup EXISTS: green when it is whole, yellow - naming
- * what is wrong with it - when it is not.
+ * what is wrong with it - when it is not. `idle` is what it says about a run
+ * that copied no file at all.
  */
-function logFinished(log: Logger, report: TargetRunReport, where: string): void {
+function logFinished(log: Logger, report: TargetRunReport, where: string, idle: string): void {
     const took = formatDuration(new Date(report.finishedAt).getTime() - new Date(report.startedAt).getTime());
     const stats = report.stats;
     const copied =
         stats === null
             ? ""
             : stats.filesTransferred === 0
-              ? ", nothing had changed"
+              ? `, ${idle}`
               : `, ${stats.filesTransferred} file${stats.filesTransferred === 1 ? "" : "s"} copied (${formatBytes(stats.bytesTransferred)})`;
     const caveat = snapshotCaveat(report);
     if (caveat === null) {
@@ -493,7 +530,8 @@ function logRunFailure(
     startedAt: Date,
 ): void {
     const transient = isTransientFailure(error);
-    deps.log[transient ? "warn" : "error"](
+    deps.log.failure(
+        transient ? "warn" : "error",
         transient
             ? "backup FAILED on a temporary problem, will retry"
             : "backup FAILED and will not fix itself",
@@ -517,7 +555,7 @@ export async function runTarget(
     const attempts: TransferAttempt[] = [];
     let snapshot: string | null = null;
     let stats: RunStats | null = null;
-    let skippedFiles: string[] = [];
+    let missing: MissingFiles = { skippedFiles: [] };
     let contentCollapse: TargetRunReport["contentCollapse"] = null;
     let historyInsertion: TargetRunReport["historyInsertion"] = null;
     let completeCount: number | null = null;
@@ -534,7 +572,7 @@ export async function runTarget(
         finishedAt: deps.now().toISOString(),
         attempts,
         stats,
-        skippedFiles,
+        ...missing,
         error,
         contentCollapse,
         historyInsertion,
@@ -564,12 +602,28 @@ export async function runTarget(
             const complete = await deps.store.listComplete();
             const newest = complete.at(-1) ?? null;
 
+            // The twin of `emptySource`, for the other end: retention never
+            // deletes the newest snapshot, so an archive that has been backed up
+            // to is never empty by itself. An unmounted archive disk is - and
+            // the run then made a new archive on the system disk, called it a
+            // success, and `list` showed one snapshot where there had been fifty.
+            const lastSuccess = newest === null && options.force !== true ? await deps.lastSuccessAt() : null;
+            if (lastSuccess !== null) {
+                const error =
+                    `the archive ${sanitize(formatEndpoint(target.dst))} is EMPTY, but this target was last backed up ` +
+                    `${formatUtc(lastSuccess)} - is its disk mounted? If you moved or emptied the archive yourself, start a ` +
+                    `new one with \`backupkit run ${target.name} --force\``;
+                logRunFailure(deps, new Error(error), error, start);
+                return report("failed", null, error);
+            }
+
             // Window dedup: a complete snapshot already in this schedule bucket = idempotent skip.
             if (options.force !== true && newest !== null) {
                 const newestDate = parseSnapshotName(newest);
                 if (newestDate !== null && windowIndex(target.schedule, newestDate) === windowIndex(target.schedule, start)) {
                     deps.log.debug("already backed up in this window - nothing to do", { newest });
-                    return report("skipped", "window", null);
+                    // Whose backup it is does not matter; that it exists does.
+                    return { ...report("skipped", "window", null), lastSuccessAt: newestDate.toISOString() };
                 }
             }
 
@@ -619,6 +673,11 @@ export async function runTarget(
                     totalFiles: estimated.totalFiles,
                     deltaBytes: estimated.totalTransferredSize,
                 };
+                const empty = emptySource(estimated.totalFiles, newest, await deps.previousStats());
+                if (empty !== null) {
+                    logRunFailure(deps, new Error(empty), empty, start);
+                    return report("failed", "content-collapse", empty);
+                }
                 if (target.retention !== null) {
                     const plan = planRetention(complete, target.retention, start);
                     deps.log.info(`dry run: retention would prune ${plan.prune.length} snapshot${plan.prune.length === 1 ? "" : "s"}`, {
@@ -688,8 +747,8 @@ export async function runTarget(
                         "skipped",
                         "disk-low",
                         inodeShortfall
-                            ? `need ${decision.requiredInodes} free inodes, only ${decision.freeInodes} available`
-                            : `need ${decision.requiredBytes} bytes plus a ${decision.floorBytes}-byte floor, only ${decision.freeBytes} free`,
+                            ? `needs ${decision.requiredInodes} free inodes, only ${decision.freeInodes} available`
+                            : `needs ${formatBytes(decision.requiredBytes)} plus a ${formatBytes(decision.floorBytes)} floor, only ${formatBytes(decision.freeBytes)} free`,
                     );
                 }
                 if (deps.diskLowTargets.delete(target.name)) {
@@ -711,7 +770,7 @@ export async function runTarget(
                 attemptLog: attempts,
                 staging: { resumed, discard: () => deps.store.discardPartial(snapName) },
             });
-            skippedFiles = result.skippedFiles.slice(0, 100);
+            missing = missingFiles(result);
             stats =
                 result.stats === null
                     ? null
@@ -729,31 +788,14 @@ export async function runTarget(
             }
 
             // Optional verify pass: --checksum dry-run against the partial; any content-change line fails loudly.
+            // A shutdown during it rejects, and lands in the catch below as an abort.
             if (target.rsync.verify) {
-                const verifyResult = await execWithSignal(deps.rsyncBin, buildArgs(spec, "verify"), { env: deps.env });
-                // Graceful shutdown during the verify pass is an abort, never a
-                // verify failure: "aborted" does not enter failure backoff and the
-                // partial stays for resume (spec section 6).
-                if (options.signal?.aborted === true) {
-                    deps.log.warn("stopped before finishing - shutdown requested", { snapshot: snapName });
-                    return report("aborted", "aborted", "aborted during verify pass");
-                }
-                const changed = verifyResult.stdout
-                    .split("\n")
-                    .map((line) => line.trim())
-                    .filter((line) => line !== "" && isContentChangeLine(line));
-                const verifyOk = (verifyResult.exitCode === 0 || verifyResult.exitCode === 24) && changed.length === 0;
-                if (!verifyOk) {
-                    const sample = changed.slice(0, 20).map(sanitize).join(", ");
+                const changed = await verifyTransfer({ ...deps, spec, transferred: result, signal: options.signal, execFn: execWithSignal });
+                if (changed.length > 0) {
                     deps.log.error("verification failed - the unfinished snapshot was kept, not saved as a backup", {
-                        exitCode: verifyResult.exitCode ?? "signal",
                         changedLines: changed.length,
                     });
-                    return report(
-                        "failed",
-                        "verify-failed",
-                        `verify pass found differences (exit ${verifyResult.exitCode ?? "signal"})${sample === "" ? "" : `: ${sample}`}`,
-                    );
+                    return report("failed", "verify-failed", `verify pass found differences: ${changed.slice(0, 20).join(", ")}`);
                 }
             }
 
@@ -765,7 +807,19 @@ export async function runTarget(
 
             // Promote: atomic rename <name>.partial -> <name>.
             await deps.store.promote(snapName);
-            logFinished(deps.log, report(status, null, null), `saved as snapshot ${snapName}`);
+            logFinished(
+                deps.log,
+                report(status, null, null),
+                `saved as snapshot ${snapName}`,
+                // The files are in the partial already, whoever copied them.
+                resumed ? "nothing left to copy after the unfinished run" : NOTHING_COPIED,
+            );
+
+            // Why a saved backup still ends in a warning. In the report as well
+            // as in the log: `backupkit run` mutes the error lines and prints
+            // the report, and showed "backed up with problems (see above)" with
+            // nothing above.
+            const problems: string[] = [];
 
             // Content-collapse tripwire (see COLLAPSE_FRACTION): a source that
             // presents an empty or selectively-emptied tree gets its snapshot
@@ -773,11 +827,14 @@ export async function runTarget(
             // would throw it away) but retention is NOT run, so the older
             // snapshots that still hold the real history cannot be aged out.
             if (contentCollapse !== null) {
-                deps.log.error(
+                const problem =
                     contentCollapse.files === null
                         ? "could not measure this run's file count - retention skipped"
                         : `this snapshot has ${contentCollapse.files} files where the previous run had ` +
-                          `${contentCollapse.previousFiles} - retention skipped`,
+                          `${contentCollapse.previousFiles} - retention skipped`;
+                problems.push(problem);
+                deps.log.error(
+                    problem,
                     {
                         previousFiles: contentCollapse.previousFiles,
                         files: contentCollapse.files ?? "unmeasured",
@@ -808,11 +865,16 @@ export async function runTarget(
             completeCount = completeNow.length;
             historyInsertion = detectHistoryInsertion(completeNow, await deps.previousHistory());
             if (historyInsertion !== null) {
-                deps.log.error("snapshots appeared below the previous run's newest - not ours; retention skipped", {
+                const added = historyInsertion.count - historyInsertion.previousCount;
+                const problem = `${added} older snapshot${added === 1 ? "" : "s"} appeared that this backupkit did not make - retention skipped`;
+                const hint =
+                    "the source may have planted them. Review with `backupkit prune --dry-run`, delete what is not yours, or accept them with `backupkit prune --force`";
+                problems.push(`${problem}; ${hint}`);
+                deps.log.error(problem, {
                     previousNewest: sanitize(historyInsertion.previousNewest),
                     previousCount: historyInsertion.previousCount,
                     count: historyInsertion.count,
-                    hint: "review with `backupkit prune --dry-run` - the source may have planted snapshot-shaped directories",
+                    hint,
                 });
             }
 
@@ -821,7 +883,6 @@ export async function runTarget(
             // guard (`newestUndeletable`) plus the tripwires above - planRetention
             // always claims a "newest", so a "keep is empty" check would be dead
             // code.
-            let retentionError: string | null = null;
             if (target.retention !== null && contentCollapse === null && historyInsertion === null) {
                 try {
                     // Future-dated names get exactly the treatment
@@ -839,30 +900,34 @@ export async function runTarget(
                     // snapshots up for deletion.
                     //
                     // Policy, mirroring planFor: plan over the genuine names, and
-                    // the planted ones lead the prune list - but only while
-                    // genuine history exists, so a listing that is future-dated
-                    // all the way down (a clock that stepped backwards mid-run
-                    // makes real snapshots look future-dated) is kept untouched
-                    // rather than auto-deleted (invariant 26).
+                    // the planted ones lead the prune list. The snapshot this run
+                    // just promoted is always among the genuine ones here, so
+                    // there is history to fall back on (invariant 26).
                     // The SAME listing the insertion check counted - re-listing
                     // here would reopen a window between the count and the plan
                     // for the very party the check exists to catch.
                     const at = deps.now();
                     const { genuine, future } = splitFutureSnapshots(completeNow, at);
+                    // The one future-dated name that IS ours. Every age below is
+                    // measured with the same clock, so nothing is pruned.
+                    if (future.includes(snapName)) {
+                        throw new Error(
+                            `this host's clock moved back during the backup (it now reads ${formatUtc(at)}), so snapshot ages cannot be trusted`,
+                        );
+                    }
                     const plan = planRetention(genuine, target.retention, at);
                     if (future.length > 0) {
-                        deps.log.error(`${future.length} future-dated snapshot name${future.length === 1 ? "" : "s"} appeared - not ours; pruning them`, {
+                        const problem = `${future.length} future-dated snapshot name${future.length === 1 ? "" : "s"} appeared - not ours; pruning them`;
+                        problems.push(problem);
+                        deps.log.error(problem, {
                             count: future.length,
                             futureDated: future.slice(0, 10).map(sanitize).join(", "),
-                            hint:
-                                genuine.length === 0
-                                    ? "check this host's clock - every name is future-dated, so all of them are being kept"
-                                    : "check this host's clock; if it is correct, the source planted these",
+                            hint: "check this host's clock; if it is correct, the source planted these",
                         });
                     }
                     // Newest first, like every RetentionPlan: the future-dated
                     // names sort after everything genuine, so reversed they lead.
-                    const prune = genuine.length === 0 ? [] : [...[...future].reverse(), ...plan.prune];
+                    const prune = [...[...future].reverse(), ...plan.prune];
                     const pruned: string[] = [];
                     try {
                         for (const name of [...prune].reverse()) {
@@ -877,13 +942,13 @@ export async function runTarget(
                         }
                     }
                 } catch (error) {
-                    retentionError = `retention failed: ${describeError(error)}`;
+                    problems.push(`retention failed: ${describeError(error)}`);
                     // A warning: the backup itself is saved. The next run prunes again.
                     deps.log.warn(`could not prune old snapshots - ${describeError(error)}`);
                 }
             }
 
-            return report(historyInsertion === null && retentionError === null ? status : "warning", null, retentionError);
+            return problems.length === 0 ? report(status, null, null) : report("warning", null, problems.join("; "));
         };
         // A dry run writes NOTHING to the destination - no claimPartial, no
         // transfer, retention only planned - so it does NOT take the
@@ -902,7 +967,7 @@ export async function runTarget(
         }
         const message = describeError(error);
         if (options.signal?.aborted === true) {
-            deps.log.warn("stopped before finishing - shutdown requested", { snapshot: snapName });
+            deps.log.failure("warn", "stopped before finishing - shutdown requested", { snapshot: snapName });
             return report("aborted", "aborted", message);
         }
         logRunFailure(deps, error, message, start);

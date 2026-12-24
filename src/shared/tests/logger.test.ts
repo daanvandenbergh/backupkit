@@ -388,6 +388,23 @@ describe("Logger consoleMute", () => {
         expect(stderr.chunks).toHaveLength(1);
         expect(stderr.chunks[0]).toContain("shown again");
     });
+
+    it("failure() is one line at its own level, and none where errors are muted - only on the console", () => {
+        const lines: string[] = [];
+        const { logger, stderr } = testLogger({ fileSink: (line) => lines.push(line) });
+        logger.failure("warn", "will retry", { target: "web1" });
+        logger.failure("error", "will not fix itself");
+        expect(stderr.chunks.map((line) => line.split(" ")[1])).toEqual(["WARN", "ERROR"]);
+        const restore = logger.mute(["error"]);
+        logger.failure("warn", "the row says it");
+        logger.failure("error", "the row says it");
+        expect(stderr.chunks).toHaveLength(2);
+        // The mute it found is the mute it leaves.
+        logger.warn("about a backup that was saved");
+        expect(stderr.chunks).toHaveLength(3);
+        restore();
+        expect(lines).toHaveLength(5);
+    });
 });
 
 describe("Logger human console colour", () => {

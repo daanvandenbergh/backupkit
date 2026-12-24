@@ -188,8 +188,66 @@ describe("runMirror pipeline", () => {
     });
 
     it("has nothing to compare against on a first run", async () => {
-        const report = await runMirror(mirrorTarget(), makeDeps({ estimate: fakeEstimate(0) }));
+        const report = await runMirror(mirrorTarget(), makeDeps({ estimate: fakeEstimate(10) }));
         expect(report.status).toBe("success");
+    });
+
+    // Nothing to compare with - a first run, reports that rotated away - or one
+    // file, which with its directory goes from 2 to 1 and so never even halves.
+    it.each([
+        { files: 1, before: null, dryRun: false },
+        { files: 0, before: null, dryRun: false },
+        { files: 1, before: previous(2), dryRun: false },
+        { files: 1, before: null, dryRun: true },
+    ])("refuses an empty source whatever it is compared with ($files, $before, dry run: $dryRun)", async ({ files, before, dryRun }) => {
+        const seen: unknown[] = [];
+        const { log, lines } = captureLogger();
+        const deps = makeDeps({ log, transfer: fakeTransfer(makeTransferResult(), seen), estimate: fakeEstimate(files), previousStats: async () => before });
+        const report = await runMirror(mirrorTarget(), deps, { dryRun });
+        expect(report).toMatchObject({ status: "failed", reason: "content-collapse" });
+        expect(report.error).toContain("the source is EMPTY");
+        expect(report.error).toContain("backupkit run --force persistance");
+        expect(lines.some((line) => line.includes("the source is EMPTY"))).toBe(true);
+        expect(seen).toHaveLength(0);
+        // The operator can say that it really is empty.
+        expect((await runMirror(mirrorTarget(), deps, { dryRun, force: true })).status).toBe("success");
+    });
+
+    // Every other guard looks before the transfer. This is what is left when the
+    // disk goes away during it.
+    it("limits what the transfer may delete to what the look before it said, plus a little", async () => {
+        const estimates = [makeStats({ totalFiles: 300, deletedFiles: 7 }), makeStats({ totalFiles: 290, deletedFiles: 40 })];
+        const limits: (number | undefined)[] = [];
+        await runMirror(
+            mirrorTarget(),
+            makeDeps({
+                estimate: async () => estimates.shift() as (typeof estimates)[number],
+                transfer: async (params) => {
+                    limits.push(params.spec.mirror?.maxDelete);
+                    await params.recheck?.();
+                    limits.push(params.spec.mirror?.maxDelete);
+                    return makeTransferResult();
+                },
+            }),
+        );
+        expect(limits).toEqual([7 + 10 + 3, 40 + 10 + 2]);
+    });
+
+    // On Linux --fake-super stores every symlink as a small text file, and a
+    // mirror is there to be used as it is.
+    it("never uses --fake-super, whoever runs it", async () => {
+        const seen: { spec: { fakeSuper: boolean } }[] = [];
+        await runMirror(mirrorTarget(), makeDeps({ transfer: fakeTransfer(makeTransferResult(), seen) }));
+        expect(seen[0].spec.fakeSuper).toBe(false);
+    });
+
+    it("says how many files it deleted from the copy", async () => {
+        const { log, lines } = captureLogger();
+        await runMirror(
+            mirrorTarget(),
+            makeDeps({ log, transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ filesTransferred: 0, deletedFiles: 12 }) })) }),
+        );
+        expect(lines.some((line) => line.includes("no new or changed files, 12 deleted - /Volumes/persistance now mirrors the source"))).toBe(true);
     });
 
     it("force is the operator's override for a real shrink", async () => {
@@ -222,15 +280,16 @@ describe("runMirror pipeline", () => {
         expect(seen).toHaveLength(0);
     });
 
-    // The refusal is exactly what an operator runs --dry-run to find out about.
-    it("a dry run REPORTS a collapse instead of failing on it", async () => {
+    // The refusal is exactly what an operator runs --dry-run to find out about,
+    // and `backupkit run` prints it only from a report that failed.
+    it("a dry run fails on a collapse, like the run it stands for", async () => {
         const report = await runMirror(
             mirrorTarget(),
             makeDeps({ estimate: fakeEstimate(1), previousStats: async () => previous(100) }),
             { dryRun: true },
         );
-        expect(report.status).toBe("success");
-        expect(report.reason).toBe("dry-run");
+        expect(report.status).toBe("failed");
+        expect(report.reason).toBe("content-collapse");
         expect(report.contentCollapse).toEqual({ previousFiles: 100, files: 1 });
     });
 
@@ -311,6 +370,16 @@ describe("runMirror pipeline", () => {
         expect(report.status).toBe("failed");
         expect(report.reason).toBe("verify-failed");
         expect(report.error).toContain("data/a");
+    });
+
+    it("verify: a pass that failed is not a pass, also without one change line", async () => {
+        const report = await runMirror(
+            mirrorTarget({ rsync: { ...mirrorTarget().rsync, verify: true } }),
+            makeDeps({ execFn: async () => makeExecResult({ exitCode: 11, stderr: "rsync: read error: Input/output error (5)" }) }),
+        );
+        expect(report.status).toBe("failed");
+        expect(report.reason).not.toBe("verify-failed");
+        expect(report.error).toContain("checking the copy against the source did not finish");
     });
 
     it("verify: attribute-only itemize lines pass", async () => {

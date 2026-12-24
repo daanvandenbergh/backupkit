@@ -44,14 +44,14 @@ Commands:
   list|ls [options] [TARGET...]          List complete snapshots (alias: ls)
   status [options] [TARGET...]           One row per target: last run, next due, lock
                                          state
-  target [options] <TARGET>              Show one target's settings, as backupkit resolved
+  target [options] [TARGET]              Show one target's settings, as backupkit resolved
                                          them
-  remote [options] <REMOTE>              Show one remote's settings, as backupkit resolved
+  remote [options] [REMOTE]              Show one remote's settings, as backupkit resolved
                                          them
   restore [options] <TARGET> <SNAPSHOT>  Copy a snapshot to a fresh path
   prune [options] [TARGET...]            Apply the retention policy now
-  unlock [options] [TARGET...]           Clear a destination lock left behind by a killed
-                                         run
+  unlock [options] [TARGET...]           Clear a destination lock backupkit cannot retake
+                                         by itself
   check [options]                        Readiness gate: config, binaries, keys, hosts
   init [options]                         Write the commented starter config
   jail [options] <verb>                  (On an archive server) install/verify the push
@@ -77,7 +77,9 @@ options.
 Usage: backupkit restore [options] <TARGET> <SNAPSHOT>
 
 Copy one snapshot out of the archive into a path that does not exist yet. Restoring never
-writes over an existing directory, and never touches the archive.
+writes over an existing directory, and never touches the archive. Only for a snapshot
+target: a mirror keeps one live copy and no history, so copy from its destination
+directly.
 
 Arguments:
   TARGET           The target the snapshot belongs to
@@ -89,7 +91,7 @@ Options:
                    (cannot be combined with --verify)
   --verify         Re-read the copy and verify checksums afterwards
   --config <path>  Config file to use (default: $BACKUPKIT_CONFIG, else
-                   /etc/backupkit/config.jsonc for root, else ~/.backupkit/config.jsonc)
+                   /etc/backupkit/config.jsonc, else ~/.backupkit/config.jsonc)
   -h, --help       Display help for command
 ```
 
@@ -123,9 +125,15 @@ backupkit jail      install|status [--path P]
 
 Back up every due target once, or only the targets you name.
 
-A target whose destination lock is held is skipped, its run still recorded, and the rest of the pass continues - but the pass then exits 3, so a locked target is never mistaken for a successful one.
+Nothing that goes wrong with one target stops the others, and every target that was due and is not backed up gets its own line saying why and when it last was:
 
-`--force` runs a target whether or not it is due, ignoring backoff and bucket dedup. `--dry-run` writes nothing and shows what a transfer would move; retention is planned but not applied. Because it writes nothing it also takes no destination lock, so an estimate works while a real run is in flight - and can never leave a lock behind. The number it reports is a snapshot of that moment, not a reservation.
+- **Failed** - exit 1. That includes a failure outside the transfer, such as no usable `rsync` on this machine.
+- **Not enough disk space**, **still waiting after an earlier failure**, or **stopped** with Ctrl-C - a warning, and exit 1 as well: the data is not in a backup. `--force` skips the waiting.
+- **Locked by another run** - a warning, and exit 3, whatever happened to the other targets.
+
+A target that is already backed up for its window gets no line and does not count.
+
+`--force` runs a target whether or not it is due, ignoring backoff and bucket dedup. `--dry-run` writes nothing and shows what a transfer would move; retention is planned but not applied. A source that a real run would refuse - missing, empty, or for a mirror less than half of what it was - fails the dry run as well, with the same message. Because it writes nothing it also takes no destination lock, so an estimate works while a real run is in flight - and can never leave a lock behind. The number it reports is a snapshot of that moment, not a reservation.
 
 ### start
 
@@ -141,7 +149,7 @@ Before entering the loop, both `start` and `daemon` print **when the next backup
 
 ```
 Scheduler started - 2 of 3 configured targets scheduled. Backups run while this process stays alive; Ctrl-C stops it.
-Next backup in 17h - all 2 targets.
+Next backup in 17h - both targets.
 ```
 
 It names a target only when it means one in particular - the soonest of several with different times, or the only one scheduled - and then says why that time sits further out than the schedule implies:
@@ -164,7 +172,7 @@ Run the scheduler in the foreground. This is exactly what the installed service 
 
 Manage the OS service unit: `install | uninstall | start | stop | restart | status`.
 
-Every verb is idempotent. All of them except `status` need root. Run `start`, `stop`, or `restart` with no unit installed and it tells you the service is not installed, names the command that registers it, and exits 1; `uninstall` with no unit is a success - it says there is nothing to remove and exits 0. See [Run It as a Service](/daemon-setup/) for the whole lifecycle.
+Every verb is idempotent. All of them except `status` need root, and so does the per-target table under `status`. Run `start`, `stop`, or `restart` with no unit installed and it tells you the service is not installed, names the command that registers it, and exits 1; `uninstall` with no unit is a success - it says there is nothing to remove and exits 0. See [Run It as a Service](/daemon-setup/) for the whole lifecycle.
 
 `install` bakes the resolved config's **absolute path** into the unit's `ExecStart`, so the daemon the OS launches keeps reading that same file. The lifecycle verbs do not inherit it: `start`, `restart`, and `status` re-resolve the config themselves, so repeat the same `--config` on each of them (or export `BACKUPKIT_CONFIG`), or they will rewrite the unit from whatever config they find instead.
 
@@ -198,7 +206,7 @@ Both time columns are **relative** - `20h ago`, `3d 4h ago`, `never`; `in 17h`, 
 
 `LAST SNAPSHOT` stays a snapshot **name**, not a time: it is the identifier you hand to `backupkit restore`.
 
-A stale `LAST SUCCESS` next to `0` failures is worth a look: it means runs are being *skipped* rather than failing - a window already fulfilled, a disk-low guard, or a target that is disabled.
+`LAST SNAPSHOT` and `LAST SUCCESS` follow the newest backup this host knows of, which includes one that another host or another `backupkit run` made. A date that lies in the future (`in the future`) was written while this host's clock was wrong; it never replaces a real one.
 
 The `LOCK` column covers **local** destinations only. A push target's lock lives on the archive server, and probing it would cost an ssh round-trip on a command that promises to be instant, so a push target always reports no lock here - `backupkit unlock` is what reads the real remote state.
 
@@ -210,9 +218,18 @@ persistance: FAILED - last successful backup was 3d 4h ago (2026-08-19T12:00:00Z
   Trying again in 5h 59m (2026-08-22T22:09:15Z); `backupkit run --force persistance` retries it now.
 ```
 
-It reads the newest **failed** report specifically, not the newest report of any kind, so a skip recorded afterwards cannot hide the failure that is still driving the backoff. A healthy target gets no block.
+It reads the newest **failed** report - or a newer skip that blocks the target, a held lock or a full disk - not the newest report of any kind, so an ordinary skip recorded afterwards cannot hide the failure that is still driving the backoff. A backup made after that failure does end it.
 
-It is derived from the run reports and the due calculation, so it is instant and needs no root. `service status` prints the same table with a unit-state header on top.
+A target can also go without backups while nothing fails: the server cannot be reached, or no scheduler is running. Once a window has been open for more than 6 hours without its backup, or the target has never been backed up at all, it gets a block too:
+
+```
+persistance: NOT BACKED UP - last successful backup was 19d ago (2026-08-03T12:00:00Z)
+  No failed run is on record: is `backupkit start` or the service running, and can it reach the server? `backupkit run persistance` backs it up now, or says what is wrong.
+```
+
+A healthy target gets no block.
+
+All of it is derived from the run reports and the due calculation, so it is instant. The reports belong to the user that runs the backups: for the service, that makes it `sudo backupkit status`. A history that is there but cannot be read is an error and exit 1, never an empty table. `service status` prints the same table with a unit-state header on top.
 
 ### target
 
@@ -276,7 +293,7 @@ Restoring a mirror target is an error naming its destination: a mirror keeps one
 
 Apply retention now. `--dry-run` prints the plan - what is kept and why, then what would be deleted - and stops without deleting anything. Mirror targets are skipped: they keep no history to prune.
 
-`prune` refuses if snapshots have appeared in the archive that no run created (see [the planted-snapshot guard](/retention/#the-planted-snapshot-guard)), because retention picks by name and a list with extra names in it would have it delete the real snapshots. Review with `--dry-run`, remove anything that is not yours, then `--force` to prune anyway.
+`prune` refuses if snapshots have appeared in the archive that no run created (see [the planted-snapshot guard](/retention/#the-planted-snapshot-guard)), because retention picks by name and a list with extra names in it would have it delete the real snapshots. Review with `--dry-run`, remove anything that is not yours, then `--force` to prune anyway and accept what is there. It also refuses when this machine's clock is behind snapshots it made itself, because it would then delete good ones as dated in the future.
 
 ### unlock
 
@@ -289,7 +306,7 @@ Two things defeat that, and backupkit recovers from both by itself:
 - **The release could not run.** Releasing a remote lock is itself an ssh command, so a link that dies mid-run takes the release with it. backupkit remembers the lock it took, so its next run on that target retakes it - no wait, no command from you. The memory outlives a restart too: it is kept under the state dir, and a daemon that was killed while holding a lock retakes it when it comes back, once it can see that the process that held it is really gone.
 - **The holder died.** A **local** lock records its holder's pid, so the next run sees the process is gone and takes it over.
 
-What is left for this verb is a lock backupkit cannot prove is its own: one left by a run on **another machine**, or one whose state dir was wiped. A remote lock is cleared by its 24-hour TTL regardless. A remote lock interrupted between the lock and its timestamp marker carries no timestamp to expire by; backupkit clears that one itself once it has seen it unchanged for 15 minutes, over at least five looks.
+What is left for this verb is a lock backupkit cannot prove is its own: one left by a run on **another machine**, or one whose state dir was wiped. A remote lock is cleared once it has not been refreshed for 24 hours; a running backup refreshes its own every hour. A remote lock interrupted between the lock and its timestamp marker carries no timestamp to expire by; backupkit clears that one itself once it has seen it unchanged for 15 minutes, over at least five looks.
 
 That is what this verb is for:
 
@@ -300,7 +317,7 @@ backupkit unlock persistance    # one of them
 
 Each target reports one line: `no lock held`, `lock cleared (...)`, or a refusal.
 
-**A live lock is refused, not removed.** If the holder still looks alive, `unlock` names it and exits 1 without touching anything - two backupkits writing one archive root is the exact thing the lock prevents, and only you can know whether that run is really gone. `--force` clears it anyway. A lock that is already stale (dead holder, or past the TTL) is cleared without `--force`, because that is what the next run would have done regardless.
+**A live lock is refused, not removed.** If the holder still looks alive, `unlock` names it and exits 1 without touching anything - two backupkits writing one archive root is the exact thing the lock prevents, and only you can know whether that run is really gone. `--force` clears it anyway. A lock that is already stale (its holder is dead, or stopped refreshing it more than 24 hours ago) is cleared without `--force`, because that is what the next run would have done regardless.
 
 Exit 1 if any target was left locked or could not be reached.
 
@@ -344,7 +361,7 @@ The `authorized_keys` lines that point at the script come from `backupkit check`
 
 `--json` exists on the read-only commands machines actually consume: `status`, `list`, `target`, and `remote`. Each prints one JSON document on stdout, with logs going to stderr only.
 
-`list --json` is an array of `{ target, name, createdAt, caveat }` - `createdAt` a full-precision ISO-8601 string, `caveat` what the snapshot is missing or `null`. `status --json` is an array of `{ target, lastSnapshot, lastSuccessAt, nextDueAt, lastResult, consecutiveFailures, lockHeld, lastError, lastErrorAt }`, where `lastSnapshot`, `nextDueAt`, and `lastResult` are `null` for a target that has never run (and `nextDueAt` is `null` for a disabled one), `lastSuccessAt` is the full-precision ISO start time of the newest run that backed the source up (`null` when there has never been one), `consecutiveFailures` is a number, `lockHeld` is a boolean that is always `false` for a push target, and `lastError`/`lastErrorAt` carry the explained message and ISO time of the newest **failed** run (both `null` when the target has no failure on record).
+`list --json` is an array of `{ target, name, createdAt, caveat }` - `createdAt` a full-precision ISO-8601 string, `caveat` what the snapshot is missing or `null`. `status --json` is an array of `{ target, lastSnapshot, lastSuccessAt, nextDueAt, overdue, lastResult, consecutiveFailures, lockHeld, lastError, lastErrorAt }`, where `lastSnapshot`, `nextDueAt`, and `lastResult` are `null` for a target that has never run (and `nextDueAt` is `null` for a disabled one), `lastSuccessAt` is the full-precision ISO start time of the newest run that backed the source up (`null` when there has never been one), `overdue` is `true` when a window has been open for more than 6 hours without its backup or there has never been one (always `false` for a disabled target) - the one field to alarm on - `consecutiveFailures` is a number, `lockHeld` is a boolean that is always `false` for a push target, and `lastError`/`lastErrorAt` carry the explained message and ISO time of the newest **failed** run, or of a newer skip on a held lock or a full disk (both `null` when there is none, or when a later backup settled it).
 
 `target --json` and `remote --json` each print one resolved object - the same shape the engine runs on, every default already filled in, and for `target` the derived remote and endpoints the table omits.
 
@@ -378,7 +395,7 @@ The **target leads**, so several targets running at once stay readable as a flus
 
 ```
 persistance@archive: FAILED - the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /keys/archive_ed25519 - last successful backup was 3d ago (2026-08-20T08:30:00Z)
-FAILED - 1 of 1 target not backed up, see above or run: backupkit logs
+FAILED - 1 of 1 target not backed up, see above or run: backupkit status
 ```
 
 The last line is the verdict on the whole pass: `Success:`, `Warning:` when something is missing or was not backed up, `FAILED`, or `Done.` when there was nothing to do.
@@ -388,7 +405,7 @@ The last line is the verdict on the whole pass: `Success:`, `Warning:` when some
 **In `logging.file` and in journald** the same event keeps the full machine format, unchanged and complete:
 
 ```
-2026-08-10T03:15:00.123Z ERROR [target=persistance@archive] cannot use this backup server remote=archive error="the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /keys/archive_ed25519"
+2026-08-10T03:15:00.123Z ERROR cannot use this backup server target=persistance@archive remote=archive error="the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /keys/archive_ed25519"
 ```
 
 Timestamped, leveled, greppable, with every field intact - `target=`, `remote=`, `snapshot=`, the raw byte counts, all of them, including on the lines the console suppressed. Nothing the terminal leaves out is lost; it is one event rendered for two readers. `backupkit logs` reads this shape, and so does anything you point at the log file. `backupkit daemon` (the installed service) writes the machine format to its console too, because its console *is* the journal.
@@ -409,7 +426,7 @@ Every timestamp you read is `YYYY-MM-DDTHH:mm:ssZ` in **UTC**, whole seconds - t
 
 Three deliberate exceptions:
 
-- **Log lines in the log file and the journal** add milliseconds - `2026-08-10T03:15:00.123Z`. Same format, same timezone, more precision: a busy run emits many lines inside one second, and at second precision their order would be unrecoverable from the log alone. (Terminal log lines carry no timestamp at all - see [Log lines: two audiences](#log-lines-two-audiences).)
+- **Log lines in the log file and the journal** add milliseconds - `2026-08-10T03:15:00.123Z`. Same format, same timezone, more precision: a busy run emits many lines inside one second, and at second precision their order would be unrecoverable from the log alone. (On a terminal only `start` puts a timestamp in front of its lines, in whole seconds - see [Log lines: two audiences](#log-lines-two-audiences).)
 - **`--json` output and the stored run reports** keep full-precision ISO-8601 (`2026-08-10T03:15:02.123Z`). They are a machine contract, and `jq` and `Date.parse` consumers depend on it.
 - **Snapshot directory names** are the same timestamp with the colons removed - `2026-08-10T031502Z`. A `:` is an illegal filename character on exFAT, NTFS and SMB, which is exactly what a USB backup drive or a NAS share is. Seconds are kept because the name is the uniqueness key: two runs in the same minute would otherwise collide.
 
@@ -418,9 +435,9 @@ Three deliberate exceptions:
 | Code | Meaning |
 | --- | --- |
 | `0` | Success - including bare `backupkit`, `--help`, and idempotent service no-ops |
-| `1` | Runtime failure - a target failed, a deletion failed, a check failed, a target was left locked, `start`/`stop`/`restart` ran with no unit installed, no logs were found, `init` found a config already in the way, a root-only verb ran without root, or `jail status` found the script missing or outdated |
+| `1` | Runtime failure - a target that was due is not backed up (it failed, its disk is too full, it is waiting after an earlier failure, or the run was stopped), the run history could not be read, a deletion failed, a check failed, a target was left locked, `start`/`stop`/`restart` ran with no unit installed, no logs were found, `init` found a config already in the way, a root-only verb ran without root, or `jail status` found the script missing or outdated |
 | `2` | Config error |
-| `3` | Lock held - try again later |
+| `3` | Lock held - another run is working on a target, so it was skipped. Try again later |
 | `64` | Bad usage - unknown flag, subcommand, or target |
 
 `logs` passes through the child's exit code when it managed to run.

@@ -165,7 +165,8 @@ even when nothing visibly fails.
     Independently, the `logging.file` sink is fail-safe: a log write must never throw out of the
     call site that logged. *graduated: `src/cli/tests/units.test.ts` ("includes the logging.file
     directory"), `src/cli/tests/service.test.ts` ("refreshes a unit that no longer matches"),
-    `src/engine/tests/backupkit.test.ts` ("an unwritable logging.file disables file logging").*
+    `src/engine/tests/backupkit.test.ts` ("logging.file never
+    follows a symlink, and a failed open disables file logging instead of throwing").*
 20. The rsync >= 3.2.5 floor (invariant 11) is probed per host AND per binary. `rsync.remoteRsyncBin`
     is a per-TARGET setting, so two targets can share one host while pointing `--rsync-path` at
     different binaries; a host-only cache key lets the first target's result stand in for the
@@ -235,8 +236,8 @@ even when nothing visibly fails.
     fed the `=` form it invented. This rule is METHODOLOGY and cannot be graduated to a grep -
     the test must capture a real `SSH_ORIGINAL_COMMAND` (an `-e` recorder against a fake host)
     and feed THAT to the shipped script, for the first-snapshot argv and the `--link-dest` argv
-    both. *partially graduated: `src/snapshots/tests/jail.fake.test.ts` ("permits the REAL
-    captured rsync argv, whose --link-dest is space-separated").*
+    both. *partially graduated: `src/snapshots/tests/jail.fake.test.ts` (the `CAPTURED_ARGV`
+    rows: "a real %s is not refused with a bare ...").*
 25. Every rsync `-e` value carries the ssh BINARY, not just ssh options. `sshArgs()` returns
     options only, by design - `runRemote` supplies the binary separately - so feeding its result
     straight into `-e` produces `-e "-o BatchMode=yes ..."`, and rsync tries to exec `-o`. Every
@@ -461,7 +462,8 @@ the sink, not the file.
     schedule. Measured end-to-end: run 3 deleted the last two genuine snapshots and by run 7 the
     archive was two empty snapshots - i.e. invariant 27's guarantee, and the README sentence
     promising retention stays off "until you confirm the shrink is real", were both worth one
-    schedule interval. `newestStats` skips any report carrying `contentCollapse`. The cost is
+    schedule interval. `newestStats` skips any report carrying `contentCollapse`, unless it carries
+    the trusted count itself (`baselineFiles`, invariant 48). The cost is
     bounded rather than permanent: reports rotate at `REPORTS_KEPT`, so once every pre-collapse
     report has aged out the wire stops tripping and scheduled retention resumes; `backupkit prune`
     stays the operator's immediate override. Note also the asymmetry inside the comparison - NO
@@ -482,7 +484,10 @@ the sink, not the file.
     fixed past point can shrink (retention) or hold, but never grow. Each run records
     `completeCount`, and the next run compares against it; growth means names appeared underneath us,
     and is treated exactly like a content collapse (promote, skip retention, log at error) because
-    the safe direction is identical. The listing counted and the listing retention plans over must be
+    the safe direction is identical. A run that TRIPPED hands on the mark it compared against, never
+    its own count: that count includes the plants, and recording it as the baseline disarmed the
+    guard after one run - the next one deleted 10 of 10 real snapshots. Only `prune --force`
+    (`historyAccepted`) moves the mark. The listing counted and the listing retention plans over must be
     the SAME listing - re-listing between them reopens the window for the very party the check exists
     to catch. `prune` runs the SAME check through the same owner (`detectHistoryInsertion`) - the run
     path and the prune path drifting apart is this codebase's most repeated bug shape, so the
@@ -509,7 +514,8 @@ the sink, not the file.
     insertion guard...", plus the shrink/own-snapshot/no-baseline controls) and
     `src/engine/tests/backupkit.test.ts` ("prune: the past-dated insertion guard", 6 rows incl.
     --force and --dry-run) - expect: at least one reject row and three accept rows in each, so
-    neither guard can be satisfied by tripping on everything.*
+    neither guard can be satisfied by tripping on everything. And across runs: "stays up run after
+    run, for `run` and `prune` alike, until --force accepts what is there".*
 42. The reachability probe (`src/ssh/reach.ts`) opens the ONLY TCP socket in this codebase that is
     not an ssh/rsync child, and it may dial exactly one destination: the host and port of the
     remote it was handed - `remote.host`/`remote.port` for an explicit remote, or the `ssh -G`
@@ -583,18 +589,25 @@ the sink, not the file.
     never gained a marker, spanning `MARKERLESS_ABANDONED_MS` of this host's own clock. The marker
     follows the `mkdir` within one command timeout, so a live acquirer cannot look like that. One
     look, or one long gap between two looks, must never be enough.
+    The same holds for AGE. A TTL judges a holder nobody can ask, so the holder has to keep saying
+    it is alive (`refresh`, hourly) and a holder on THIS host is asked instead (`livePid`): a first
+    upload longer than 24 h used to lose its lock to the next `backupkit run`, which promoted the
+    partial the first rsync was still writing into. And a recorded process start time is compared
+    in UTC, or a laptop that changes time zone declares its own running backup dead.
     ✗ `signal: ssh.signal` on the release   /  ✗ reclaim on `record.pid` alone, or on hostname alone
     ✓ `signal: detach ? undefined : ssh.signal`  /  ✓ same host AND (!isPidAlive || start mismatch)
     ```hunt
-    rg -n "detach|DETACHED_RELEASE|ssh.signal|isPidAlive|hostname\(\)|ownerToken" src/snapshots src/engine/backupkit.ts
-    expect: >= 12
+    rg -n "detach|DETACHED_RELEASE|ssh.signal|isPidAlive|isPidRecycled|livePid|refresh|hostname\(\)|ownerToken" src/snapshots src/engine/backupkit.ts
+    expect: >= 20
     witness: src/snapshots/internal/lock.ts
     ```
     *graduated: `src/snapshots/tests/remote-store.test.ts` ("runs the lock release detached from the
     shutdown signal, and nothing else"), `src/snapshots/tests/lock.test.ts` (the
     "persisted across a restart" suite: never retakes a live pid, another host, an unparseable
     record, or a markerless lock across a restart; "is retired after 15 minutes of nothing but
-    markerless sightings"), `src/cli/tests/units.test.ts`
+    markerless sightings"; "a lock past the 24h TTL": "is not taken from a process that is still
+    running on this machine"; "does not change when
+    the machine moves to another time zone"), `src/cli/tests/units.test.ts`
     (`TimeoutStopSec=45`, `ExitTimeOut` 45).*
 46. An rsync exit code is never enough to PROMOTE a snapshot; its stderr decides, by ALLOWLIST.
     Exit 23 is one code for "one file was unreadable", "the source was not there", "the disk was
@@ -632,6 +645,8 @@ the sink, not the file.
     day the archive is needed.
     ✗ `if (!this.lockNoted.has(name)) { log.warn("skipped, locked"); }`   // once, then silence
     ✓ `remind every REMIND_MS: "NOT BACKED UP - ${describeLastSuccess(at, now)}"`
+    ✗ `log.warn("locked"); alertedAt.set(name, now)`   // a warning put the next ERROR off by 6 h, each time
+    ✓ `said(name, false)`   // a warning starts the reminder clock, it never restarts it
     ```hunt
     rg -n "REMIND_MS|describeLastSuccess|NOT BACKED UP" src/engine src/cli/internal src/shared
     expect: >= 12
@@ -639,3 +654,191 @@ the sink, not the file.
     ```
     *graduated: `src/engine/tests/scheduler.test.ts` (one reminder row per blocking condition,
     incl. "a run that never ends is reported while it hangs").*
+48. A mirror's `--delete` is bounded by what was SEEN right before it, and never leaves a stand-in
+    for the only copy. Four ways it silently destroyed that copy, all measured on rsync 3.4.4:
+    `--partial` replaced the old file with half of the new one when the service was stopped; a
+    source of ONE file went from 2 entries to 1, which is not "less than half"; fifty failed runs
+    rotated the last good count away, and run 51 compared an unmounted disk with nothing; and a
+    source removed mid-run (exit 24, "files vanished") emptied the copy folder by folder and was
+    reported as a success. So: no `--partial`, `totalFiles <= 1` is refused without `--force`
+    whatever the baseline, `baselineFiles` is handed on by every report that saved nothing, and
+    `--max-delete` is set from the look before each pass. The limit shows as exit 25 only when
+    nothing vanished - `deletionsStopped` reads the line.
+    ✗ `args.push("--delete", "--partial")` for every spec   / ✗ `collapsed(now, previous) ? refuse : go`
+    ✓ `spec.mirror = { maxDelete: deletionLimit(estimated) }` in `look()`, renewed by `recheck`
+    ```hunt
+    rg -n "maxDelete|deletionLimit|deletionsStopped|DELETIONS_STOPPED|baselineFiles|baselineToCarry|recheck|totalFiles <= 1" src/rsync src/engine --glob '!**/tests/**'
+    expect: >= 20
+    witness: src/engine/internal/target-runner.ts
+    ```
+    *graduated: `src/engine/tests/snapshot-integrity.test.ts` (the five "a mirror ..." rows: real
+    rsync, a source that goes away before and during the copy, a stop mid-file),
+    `src/rsync/tests/args.test.ts` ("buildArgs: a mirror"), `src/engine/tests/reports.test.ts` ("is
+    handed on by runs that saved nothing").*
+49. A path read from rsync's stderr is a BYTE string that ends at the LAST quote, and it goes back to
+    rsync through a file. Cut at the first quote, `docs/"Draft".pdf` became an exclude for `docs/`:
+    the whole folder was left out, and `--delete-excluded` removed what was there. Decoded as UTF-8,
+    a latin1 name never matched and the run started over forever. As arguments, a few thousand
+    excludes failed with E2BIG before rsync started, on every run.
+    ✗ `/failed to open "(.*?)"/`   / ✗ `leftOut.map((p) => `--exclude=/${p}`)`
+    ✓ `/failed to open "(.*)"/` + `unescapeName` + `withExcludeFile(paths, ...)`
+    ```hunt
+    rg -n "unescapeName|readableName|withExcludeFile|excludeExactly|UNREADABLE|below\(" src/rsync --glob '!**/tests/**'
+    expect: >= 18
+    witness: src/rsync/internal/classify.ts
+    ```
+    *graduated: `src/rsync/tests/classify.test.ts` ("uncopiedPaths"),
+    `src/rsync/tests/local-files.test.ts` ("withExcludeFile").*
+50. An archive written with `--fake-super` is only readable with `--fake-super`. A receiver without
+    root stores modes and owners in an attribute, and on Linux a symlink as a 0600 text file; a
+    restore without the option hands those stand-ins back and exits 0. The option is for the
+    ARCHIVE side only - `-M--super` / `-M--no-super` turns it off for the output - and belongs in the
+    copy AND the verify argv, or the check compares stand-ins with stand-ins and passes. A mirror is
+    never read back through a restore, so it must not be written that way at all.
+    ✗ `rsync -a <archive>/ <output>`   / ✗ `fakeSuper: dst.kind === "local" && !root` for a mirror
+    ✓ `rsync -a --fake-super -M--no-super <archive>/ <output>`
+    ```hunt
+    rg -n "fake-super|fakeSuper|M--super|M--no-super" src --glob '!**/tests/**'
+    expect: >= 8
+    witness: src/engine/backupkit.ts
+    ```
+    *graduated: `src/engine/tests/restore.test.ts` ("gives back the real modes and symlinks",
+    "asks for the recorded owners and modes"), `src/engine/tests/mirror-runner.test.ts` ("never uses
+    --fake-super").*
+51. A verify pass that printed no differences has proven something only if it FINISHED. Its verdict
+    needs all four: a promotable exit code, output that was not truncated, no file it could not
+    read, and no difference. A pass whose link dropped prints no change lines either. What the
+    transfer already reported as missing is left out of it, or one unreadable file together with
+    `verify` means that no backup is ever saved.
+    ✗ `const ok = changedLines.length === 0;`
+    ✓ `verifyTransfer(...)`, which rejects when the comparison did not finish
+    ```hunt
+    rg -n "verifyTransfer|uncheckedBy|\"verify\"|verify-failed" src/rsync src/engine --glob '!**/tests/**'
+    expect: >= 9
+    witness: src/rsync/rsync.ts
+    ```
+    *graduated: `src/rsync/tests/run-transfer.test.ts` ("verifyTransfer", expect: >= 5 rows of an
+    unfinished pass without a change line), `src/engine/tests/snapshot-integrity.test.ts` ("verify
+    checks everything but what could not be read").*
+52. rsync exiting 0 does not mean that every file is on the disk. A destination that ignores case
+    keeps one of `README` and `readme`, and rsync counts both. The disk is the only witness, so a
+    finished LOCAL copy is counted against rsync's own `entries` - only on a disk that ignores case,
+    and any error there claims nothing rather than failing a good backup.
+    ✗ `status: exitCode === 0 ? "success" : ...`
+    ✓ `merged = await mergedNames(dst.path, stats.entries - absent)` and `merged > 0` is a warning
+    ```hunt
+    rg -n "mergedNames|ignoresCase|countEntries|entries" src/rsync src/engine --glob '!**/tests/**'
+    expect: >= 12
+    witness: src/rsync/internal/local-files.ts
+    ```
+    *graduated: `src/rsync/tests/local-files.test.ts` ("mergedNames"),
+    `src/engine/tests/snapshot-integrity.test.ts` ("a file the disk merged into another one").*
+60. "Empty" and "refused" at the ARCHIVE end are never read as "new" and "busy". Both failed green.
+    `mkdir -p` recreates the archive root on the system disk when the real disk is not mounted, so
+    the run made a second archive there and called it a success; and a lock `mkdir` that fails for
+    its own reason (full disk, read-only mount, permission) looked exactly like a held lock, so the
+    target was skipped for ever with 0 failures. An archive that has a `lastSuccessAt` and holds no
+    snapshot refuses without `--force`; a failed lock `mkdir` counts as contention only while the
+    root listing actually shows a lock.
+    ✗ `if (mkdir.exitCode !== 0) throw new LockHeldError(...)`   // ENOSPC is not contention
+    ✓ `if (await this.noLockThere()) return { ...stale("no lock", null), absent: this.refusal };`
+    ```hunt
+    rg -n "lastSuccessAt|noLockThere|absent|refusal" src/engine/internal/target-runner.ts src/snapshots/internal
+    expect: >= 10
+    witness: src/snapshots/internal/remote-store.ts
+    ```
+    *graduated: `src/snapshots/tests/remote-store.test.ts` ("a lock that cannot be created is a
+    failure that says why, not a held lock"), `src/engine/tests/target-runner.test.ts` ("an archive
+    that lost everything").*
+61. A snapshot this host made is never deleted as "future-dated, not ours". The split in
+    `splitFutureSnapshots` trusts the clock, and the clock is what is wrong in the ordinary case: a
+    laptop six minutes ahead that NTP corrects mid-run deleted the snapshot it had just promoted
+    while reporting success, and `prune` on a clock five days behind deleted 10 of 12 good ones. A
+    run that finds its OWN name in the future prunes nothing; `prune` refuses when any future name
+    is one its run reports made.
+    ✗ `prune = [...future, ...plan.prune]`   // before asking whose those names are
+    ✓ `if (future.includes(snapName)) throw new Error("this host's clock moved back ...")`
+    ```hunt
+    rg -n "splitFutureSnapshots|isFutureSnapshotName|newestUndeletable" src --glob '!**/tests/**'
+    expect: >= 12
+    witness: src/engine/internal/target-runner.ts
+    ```
+    *graduated: `src/engine/tests/target-runner.test.ts` ("never include the snapshot this run just
+    made"), `src/engine/tests/backupkit.test.ts` ("prune refuses on a clock that is behind this
+    host's own snapshots, and --force overrules").*
+70. A schedule window runs from its anchor to the NEXT anchor, and only `src/shared/time.ts` decides
+    which window a moment is in. Windows used to begin at midnight while the run was due from `at`:
+    a daily 22:00 backup that was missed - lid shut, server down - was forgotten at 00:00, when a
+    window began whose anchor still lay ahead. A laptop that is off at 22:00 every day was never
+    backed up again, without one line, because "not due" is not a failure. The due check, the next
+    due time, the overdue flag and both pipelines' dedup must therefore share `windowIndex`.
+    ✗ `return now >= windowAnchor(schedule, calendarIndex(now))`   // the missed window is gone at 00:00
+    ✓ `return newest === null || windowIndex(schedule, newest) !== windowIndex(schedule, now)`
+    ```hunt
+    rg -n "windowIndex|windowAnchor|isDue\(" src --glob '!**/tests/**'
+    expect: >= 14
+    witness: src/shared/time.ts
+    ```
+    *graduated: `src/shared/tests/time.test.ts` ("a window runs from its anchor to the next one",
+    over 9 schedules x 15 windows; "a window missed before midnight is still due the next
+    morning") and `src/engine/tests/scheduler.test.ts` ("a window missed while the machine
+    slept").*
+71. A run history that cannot be READ is not an empty one. `readTargetReports` answered every readdir
+    error with `[]`, so `backupkit status` beside a root service printed `never` with 0 failures, and
+    a broken state directory looked like a fresh install. Only ENOENT means "none yet".
+    ✗ `catch { return []; }`
+    ✓ `catch (error) { if (code === "ENOENT") { return []; } throw new SnapshotStoreError(...); }`
+    ```hunt
+    rg -n "readdir\(|return \[\]" src/engine src/snapshots --glob '!**/tests/**'
+    expect: >= 6
+    witness: src/engine/internal/reports.ts
+    ```
+    *graduated: `src/engine/tests/reports.test.ts` ("a report directory that cannot be read throws
+    instead of being an empty history") and `src/engine/tests/run-history.test.ts` ("a run history
+    that cannot be read").*
+72. A recorded time that lies ahead of the clock never decides anything. One run made while the clock
+    was wrong left a report dated 2029: as the newest report it hid every later one, as a failure it
+    stopped the target until 2029 across restarts, as a last success it read "just now", and as the
+    time of the last reminder it silenced the next. It must lose against every real date, sort last,
+    rotate first, and start no wait.
+    ✗ `if (now - last < REMIND_MS) { return; }`   // negative for years
+    ✓ `if (last <= now && now - last < REMIND_MS) { return; }`
+    ```hunt
+    rg -n "isAhead|latestBackup|backoffUntil|CLOCK_SLACK_MS|splitFutureSnapshots" src --glob '!**/tests/**'
+    expect: >= 20
+    witness: src/engine/internal/reports.ts
+    ```
+    *graduated: `src/engine/tests/reports.test.ts` ("reports written while the clock ran ahead"),
+    `src/engine/tests/scheduler.test.ts` ("a clock that is set back does not silence the reminders",
+    "ignores a failure dated in the future") and `src/engine/tests/run-history.test.ts` ("one failure
+    recorded in 2029").*
+73. What goes wrong with one target, or with the record of a run, stays there. A report that could not
+    be written used to turn a saved backup into a failed run (and a mirror was sent again every 30 s);
+    a missing rsync or a held lock threw out of `runPass`, so the later targets never ran, or the
+    rows of the ones that had FAILED were thrown away. `persistReport` does not throw, and `runPass`
+    turns every throw into that target's own row.
+    ✗ `await writeTargetReport(dir, report); return report;`   // ENOSPC = "backup failed"
+    ✓ `try { await writeTargetReport(dir, report); } catch (error) { warnOncePerEpisode(error); }`
+    ```hunt
+    rg -n "writeTargetReport\(|persistReport\(|recordOutcome\(" src/engine --glob '!**/tests/**'
+    expect: >= 9
+    witness: src/engine/backupkit.ts
+    ```
+    *graduated: `src/engine/tests/run-history.test.ts` ("a one-shot pass", "a state directory that
+    cannot be written") and `src/cli/tests/commands.test.ts` ("exits 3 when another run holds a
+    target, with every other row still printed").*
+74. The reachability probe dials what SSH will dial, or nothing (invariant 43's other half). It took an
+    explicit remote's `host:port` from the config, but ssh reads `~/.ssh/config` for those too: a
+    server behind a `ProxyJump` is unreachable from this machine BY DESIGN, so `start` skipped its
+    target for ever while `run` worked. Ask `ssh -G` for every kind of remote, treat a proxy as "no
+    verdict", and forget a resolved address the moment a probe of it fails.
+    ✗ `if (remote.kind === "explicit") { return { host: remote.host, port: remote.port }; }`
+    ✓ `return resolved.proxied ? null : { host: resolved.hostname, port: Number(resolved.port) };`
+    ```hunt
+    rg -n "remoteEndpoint|resolveAlias|proxied" src --glob '!**/tests/**'
+    expect: >= 12
+    witness: src/ssh/reach.ts
+    ```
+    *graduated: `src/ssh/tests/reach.test.ts` ("remoteEndpoint") and
+    `src/engine/tests/run-history.test.ts` ("is looked up again after a probe failed, and only
+    then").*

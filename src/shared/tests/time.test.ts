@@ -202,22 +202,69 @@ describe("month windows (months-since-epoch indexing)", () => {
     });
 });
 
+describe("a window runs from its anchor to the next one", () => {
+    it.each([
+        schedule({ interval: "minute", intervalCount: 5 }),
+        schedule({ interval: "hour", intervalCount: 6 }),
+        schedule({ interval: "day", at: "22:00" }),
+        schedule({ interval: "day", intervalCount: 3, at: "12:30" }),
+        schedule({ interval: "week", on: "sun", at: "23:59" }),
+        schedule({ interval: "week", intervalCount: 2, on: "wed", at: "03:00" }),
+        schedule({ interval: "month", dayOfMonth: 1, at: "04:00" }),
+        schedule({ interval: "month", dayOfMonth: 28, at: "23:59" }),
+        schedule({ interval: "month", intervalCount: 2, dayOfMonth: 15, at: "12:00" }),
+    ])("$interval x$intervalCount at $at on $on/$dayOfMonth: no moment belongs to a window that has not begun", (s) => {
+        const first = windowIndex(s, utc(2026, 1, 20, 12));
+        // Over a February and a year boundary.
+        for (let index = first; index < first + 15; index += 1) {
+            const anchor = windowAnchor(s, index).getTime();
+            const next = windowAnchor(s, index + 1).getTime();
+            expect(next).toBeGreaterThan(anchor);
+            expect(windowIndex(s, new Date(anchor))).toBe(index);
+            expect(windowIndex(s, new Date(next - 1))).toBe(index);
+        }
+    });
+});
+
 describe("isDue", () => {
-    it("not due on the 1st when dayOfMonth is 15", () => {
+    // The field failure this is about: a daily 22:00 backup on a laptop that is
+    // shut at 22:00 and opened at 09:00. Midnight began a new window, so the
+    // missed one was forgotten and the target was never due while it was awake.
+    it("a window missed before midnight is still due the next morning", () => {
+        const s = schedule({ interval: "day", at: "22:00" });
+        const last = utc(2026, 8, 8, 22, 0, 5);
+        expect(isDue(s, last, utc(2026, 8, 9, 21, 59, 59))).toBe(false);
+        for (const now of [utc(2026, 8, 9, 22), utc(2026, 8, 10, 0, 0), utc(2026, 8, 10, 9, 0), utc(2026, 8, 10, 21, 59)]) {
+            expect(isDue(s, last, now)).toBe(true);
+        }
+    });
+
+    it("a late catch-up does not cancel the same day's own run", () => {
+        const s = schedule({ interval: "day", at: "22:00" });
+        const catchUp = utc(2026, 8, 10, 9, 0);
+        expect(isDue(s, catchUp, utc(2026, 8, 10, 21, 59))).toBe(false);
+        expect(isDue(s, catchUp, utc(2026, 8, 10, 22, 0))).toBe(true);
+    });
+
+    it("with dayOfMonth 15 the 1st begins nothing", () => {
         const s = schedule({ interval: "month", dayOfMonth: 15 });
-        expect(isDue(s, null, utc(2026, 8, 1))).toBe(false);
-        expect(isDue(s, null, utc(2026, 8, 14, 23, 59))).toBe(false);
-        expect(isDue(s, null, utc(2026, 8, 15))).toBe(true);
+        const last = utc(2026, 7, 15, 0, 1);
+        expect(isDue(s, last, utc(2026, 8, 1))).toBe(false);
+        expect(isDue(s, last, utc(2026, 8, 14, 23, 59))).toBe(false);
+        expect(isDue(s, last, utc(2026, 8, 15))).toBe(true);
+        // Missed in August: still due in September, before the next anchor.
+        expect(isDue(s, last, utc(2026, 9, 3))).toBe(true);
     });
 
     it("gates on 'at' even with intervalCount > 1", () => {
         const s = schedule({ interval: "day", intervalCount: 3, at: "12:00" });
         const index = windowIndex(s, utc(2026, 8, 10));
         const start = windowStart(s, index);
-        expect(isDue(s, null, new Date(start.getTime() + 11 * 3_600_000))).toBe(false);
-        expect(isDue(s, null, new Date(start.getTime() + 12 * 3_600_000))).toBe(true);
+        const last = windowAnchor(s, index - 1);
+        expect(isDue(s, last, new Date(start.getTime() + 11 * 3_600_000))).toBe(false);
+        expect(isDue(s, last, new Date(start.getTime() + 12 * 3_600_000))).toBe(true);
         // The window's later days are past the anchor - still due when uncovered.
-        expect(isDue(s, null, new Date(start.getTime() + 2 * 86_400_000))).toBe(true);
+        expect(isDue(s, last, new Date(start.getTime() + 2 * 86_400_000))).toBe(true);
     });
 
     it("a snapshot in the current window suppresses due-ness", () => {
@@ -263,10 +310,16 @@ describe("isDue", () => {
         expect(isDue(s, last, utc(2026, 8, 10, 3, 16, 0))).toBe(true);
     });
 
-    it("a null newest is due as soon as the anchor passes", () => {
+    it("a target that was never backed up is due at once, whatever the time", () => {
         const s = schedule({ interval: "day", at: "03:00" });
-        expect(isDue(s, null, utc(2026, 8, 10, 2, 59))).toBe(false);
+        expect(isDue(s, null, utc(2026, 8, 10, 2, 59))).toBe(true);
         expect(isDue(s, null, utc(2026, 8, 10, 3, 0))).toBe(true);
+    });
+
+    // A clock that ran ahead: the run must reach the clock-skew guard, which
+    // says what is wrong, instead of never being due.
+    it("a newest snapshot dated in the future does not count as this window's", () => {
+        expect(isDue(schedule({ interval: "day" }), utc(2029, 1, 1), utc(2026, 8, 10))).toBe(true);
     });
 });
 

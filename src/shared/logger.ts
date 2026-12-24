@@ -274,6 +274,18 @@ export class Logger {
         return this.options.consoleMute.includes(level);
     }
 
+    /**
+     * Say that a target was NOT backed up: a warning when it may fix itself, an
+     * error when it needs a person. A caller that mutes errors prints its own row
+     * for that target, so then neither level reaches the console - the warning
+     * would stand right above the row that says the same.
+     */
+    failure(level: "warn" | "error", message: string, fields?: LogFields): void {
+        const unmute = this.mutes("error") ? this.mute(["error", "warn"]) : null;
+        this.log(level, message, fields);
+        unmute?.();
+    }
+
     /** Log at error level (stderr). */
     error(message: string, fields?: LogFields): void {
         this.log("error", message, fields);

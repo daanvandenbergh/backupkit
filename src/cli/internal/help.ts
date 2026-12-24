@@ -51,7 +51,7 @@ const HELP_OPTION: HelpItem = { term: "-h, --help", text: "Display help for comm
 /** `--config <path>`, taken by every command that loads a config. */
 const CONFIG_OPTION: HelpItem = {
     term: "--config <path>",
-    text: "Config file to use (default: $BACKUPKIT_CONFIG, else /etc/backupkit/config.jsonc for root, else ~/.backupkit/config.jsonc)",
+    text: "Config file to use (default: $BACKUPKIT_CONFIG, else /etc/backupkit/config.jsonc, else ~/.backupkit/config.jsonc)",
 };
 
 /** Greedy word-wrap of one paragraph to `width`, each line prefixed by `indent`. */
@@ -142,7 +142,7 @@ const PAGES: Record<string, HelpPage> = {
         usage: "backupkit run [options] [TARGET...]",
         summary: "Back up due targets now, once",
         description:
-            "Back up every target that is due (or only the ones named), then exit. This is one pass, not a scheduler - use `backupkit start` or the service for that.\nExits 1 if any target failed, and says when its last successful backup was.",
+            "Back up every target that is due (or only the ones named), then exit. This is one pass, not a scheduler - use `backupkit start` or the service for that.\nExits 1 if any target that was due is not backed up, or 3 if another run holds it, and says when its last successful backup was.",
         args: [targetsArg("Targets to back up (default: every due target)")],
         options: [
             { term: "--force", text: "Back up regardless of due-ness, failure backoff, and bucket dedup" },
@@ -208,7 +208,7 @@ const PAGES: Record<string, HelpPage> = {
         usage: "backupkit status [options] [TARGET...]",
         summary: "One row per target: last run, next due, lock state",
         description:
-            "One row per target: its last snapshot, when it is next due, its last result, consecutive failures, and whether a destination lock is held. A failing target also says why, and when its last successful backup was. A mirror target has no snapshot to name and takes no lock, so both columns stay empty.",
+            "One row per target: its last snapshot, when it is next due, its last result, consecutive failures, and whether a destination lock is held. A target that is failing, or has gone without a backup for too long, also says why and when its last successful backup was. A mirror target has no snapshot to name and takes no lock, so both columns stay empty.",
         args: [targetsArg("Targets to report on (default: all of them)")],
         options: [
             { term: "--json", text: "Print one JSON document on stdout instead of a table" },
@@ -280,7 +280,7 @@ const PAGES: Record<string, HelpPage> = {
             { term: "--force", text: "Clear the lock even while a LIVE backupkit holds it" },
             CONFIG_OPTION,
         ],
-        footer: "Without --force a live lock is reported, never removed: two backupkits in one archive root is exactly what the lock exists to prevent. A stale lock (its holder dead, or past the 24h TTL) is cleared either way.",
+        footer: "Without --force a live lock is reported, never removed: two backupkits in one archive root is exactly what the lock exists to prevent. A stale lock (its holder dead, or not refreshed for 24h) is cleared either way.",
     },
     check: {
         usage: "backupkit check [options]",

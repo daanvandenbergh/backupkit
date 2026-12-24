@@ -11,7 +11,16 @@ import { LockHeldError, SshError } from "../../shared/errors.js";
 import { parseSnapshotName } from "../../shared/snapshot-name.js";
 import type { ScheduleSpec } from "../../shared/time.js";
 import { deriveBackoff } from "../internal/reports.js";
-import { BACKOFF_CAP_MS, backoffDelayMs, BackoffTracker, nextDueAt, REMIND_MS, Scheduler } from "../internal/scheduler.js";
+import {
+    BACKOFF_CAP_MS,
+    backoffDelayMs,
+    BackoffTracker,
+    backoffUntil,
+    isOverdue,
+    nextDueAt,
+    REMIND_MS,
+    Scheduler,
+} from "../internal/scheduler.js";
 import type { ReachResult } from "../../ssh/reach.js";
 import type { TargetRunReport } from "../types.js";
 import { captureLogger, makeTarget } from "./fakes.js";
@@ -69,9 +78,11 @@ describe("nextDueAt", () => {
         expect(nextDueAt(DAILY, newest, null, now).toISOString()).toBe("2026-08-11T00:00:00.000Z");
     });
 
-    it("is the current window's anchor when it lies in the future", () => {
-        const at0300: ScheduleSpec = { ...DAILY, at: "15:00" };
-        expect(nextDueAt(at0300, null, null, now).toISOString()).toBe("2026-08-10T15:00:00.000Z");
+    it("is today's anchor while yesterday's window is fulfilled, and now when it was missed", () => {
+        const at1500: ScheduleSpec = { ...DAILY, at: "15:00" };
+        expect(nextDueAt(at1500, new Date("2026-08-09T15:00:00Z"), null, now).toISOString()).toBe("2026-08-10T15:00:00.000Z");
+        expect(nextDueAt(at1500, new Date("2026-08-09T14:59:59Z"), null, now)).toEqual(now);
+        expect(nextDueAt(at1500, null, null, now)).toEqual(now);
     });
 
     it("an active backoff pushes the due time out", () => {
@@ -85,8 +96,53 @@ describe("nextDueAt", () => {
     });
 });
 
+describe("backoffUntil", () => {
+    const now = new Date("2026-08-10T12:00:00Z");
+
+    it("is the failure's time plus its delay, and nothing without a failure", () => {
+        expect(backoffUntil(2, now, now)?.toISOString()).toBe("2026-08-10T12:30:00.000Z");
+        expect(backoffUntil(0, now, now)).toBeNull();
+        expect(backoffUntil(3, null, now)).toBeNull();
+    });
+
+    // One failure recorded while the clock ran ahead used to stop the target
+    // until that date came round, across restarts.
+    it("ignores a failure dated in the future", () => {
+        expect(backoffUntil(3, new Date("2029-01-01T00:00:00Z"), now)).toBeNull();
+    });
+});
+
+describe("isOverdue", () => {
+    const now = new Date("2026-08-10T12:00:00Z");
+
+    it.each([
+        ["never backed up", null, true],
+        ["this window's backup is there", "2026-08-10T00:00:10Z", false],
+        ["the server was last reached 19 days ago", "2026-07-22T00:00:10Z", true],
+        ["dated by a clock that was wrong", "2029-01-01T00:00:00Z", true],
+        ["a second ahead of this host's clock", "2026-08-10T12:00:01Z", false],
+    ])("%s", (_label, newest, overdue) => {
+        expect(isOverdue(DAILY, newest === null ? null : new Date(newest), now)).toBe(overdue);
+    });
+
+    it("allows the first six hours of a window, in which a retry may still fix it", () => {
+        const yesterday = new Date("2026-08-09T00:00:10Z");
+        expect(isOverdue(DAILY, yesterday, new Date("2026-08-10T06:00:00Z"))).toBe(false);
+        expect(isOverdue(DAILY, yesterday, new Date("2026-08-10T06:00:01Z"))).toBe(true);
+    });
+});
+
 describe("BackoffTracker transitions", () => {
     const finished = new Date("2026-08-10T12:00:00Z");
+
+    // Pinned: a failure dated after the tracker's own clock starts no backoff.
+    beforeEach(() => {
+        vi.useFakeTimers({ now: new Date("2026-08-10T13:00:00Z") });
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+    });
 
     /** The one line a recorded failure logs, or "" when it logged nothing. */
     function failureLine(history: { lastSuccessAt: Date | null; failures: number }): string {
@@ -150,6 +206,37 @@ describe("BackoffTracker transitions", () => {
         tracker.sawBackup("web", newer);
         tracker.sawBackup("web", new Date("2026-08-01T00:00:00Z"));
         expect(tracker.lastSuccessFor("web")).toEqual(newer);
+    });
+
+    it("this window's backup in the archive settles the failures before it, whoever made it", () => {
+        const tracker = new BackoffTracker(captureLogger("error").log);
+        tracker.rehydrate("web", { ...deriveBackoff([]), consecutiveFailures: 7, lastFailedAt: finished, lastError: "no answer" });
+        const older = new Date("2026-08-09T00:00:00Z");
+        // An older window's backup proves nothing about the failures since.
+        expect(tracker.sawBackup("web", older)).toBe(false);
+        expect(tracker.failuresFor("web")).toBe(7);
+        expect(tracker.sawBackup("web", finished, true)).toBe(true);
+        expect([tracker.failuresFor("web"), tracker.untilFor("web"), tracker.lastErrorFor("web")]).toEqual([0, null, null]);
+        expect(tracker.lastSuccessFor("web")).toEqual(finished);
+        // Nothing left to settle: nothing to put on record a second time.
+        expect(tracker.sawBackup("web", finished, true)).toBe(false);
+    });
+
+    it("a backup dated in the future never replaces a real one, and a real one always replaces it", () => {
+        const tracker = new BackoffTracker(captureLogger("error").log);
+        const ahead = new Date("2029-01-01T00:00:00Z");
+        tracker.sawBackup("web", ahead);
+        tracker.sawBackup("web", finished);
+        expect(tracker.lastSuccessFor("web")).toEqual(finished);
+        tracker.sawBackup("web", ahead);
+        expect(tracker.lastSuccessFor("web")).toEqual(finished);
+    });
+
+    it("reading the history again keeps a last success only the archive knew of", () => {
+        const tracker = new BackoffTracker(captureLogger("error").log);
+        tracker.sawBackup("web", finished);
+        tracker.rehydrate("web", deriveBackoff([]));
+        expect(tracker.lastSuccessFor("web")).toEqual(finished);
     });
 
     it("aborted and skipped never change the failure count", () => {
@@ -289,6 +376,22 @@ describe("Scheduler loop (fake timers)", () => {
         await loop;
     });
 
+    // The laptop that is shut every evening at 22:00: from midnight on, the
+    // window it missed was forgotten and nothing said so.
+    it("a window missed while the machine slept runs as soon as it is awake, past midnight too", async () => {
+        const target = makeTarget({ name: "web", schedule: { ...DAILY, at: "22:00" } });
+        const { scheduler, runs } = makeLoop({ targets: [target], newest: { web: "2026-08-09T220000Z" } });
+        const loop = scheduler.start();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(runs).toEqual([]);
+        // Asleep from 12:00 to 09:00 the next day: no timer fires, the clock moves.
+        vi.setSystemTime(new Date("2026-08-11T09:00:00Z"));
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(runs).toEqual(["web"]);
+        scheduler.stop();
+        await loop;
+    });
+
     it("backoff delays a failing target but never stops it", async () => {
         const target = makeTarget({ name: "web", schedule: HOURLY });
         const { scheduler, runs } = makeLoop({
@@ -305,6 +408,23 @@ describe("Scheduler loop (fake timers)", () => {
         await vi.advanceTimersByTimeAsync(6 * 60_000);
         expect(runs).toEqual(["web", "web"]);
         scheduler.stop();
+        await loop;
+    });
+
+    it.each([
+        ["an extra run by hand failed after this window's backup", "2026-08-10T12:00:00Z", 0],
+        ["this window has no backup", "2026-08-10T11:00:00Z", 1],
+    ])("an inherited backoff is only news while the target is due: %s", async (_, lastSuccessAt, lines) => {
+        const made = makeLoop({
+            targets: [makeTarget({ name: "web", schedule: HOURLY })],
+            lastSuccessAt: new Date(lastSuccessAt),
+            failures: { count: 1, at: new Date(), error: "key refused" },
+        });
+        const loop = made.scheduler.start();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(made.runs).toEqual([]);
+        expect(made.lines.filter((line) => line.includes("key refused"))).toHaveLength(lines);
+        made.scheduler.stop();
         await loop;
     });
 
@@ -682,10 +802,78 @@ describe("Scheduler loop (fake timers)", () => {
             expect(slow()[1]).toContain("still running after 12h");
             expect(slow()[1]).toContain("there is NO successful backup on record");
             finish();
-            await vi.advanceTimersByTimeAsync(REMIND_MS - 120_000);
+            // Well past the reminder that would have been next.
+            await vi.advanceTimersByTimeAsync(2 * REMIND_MS - 120_000);
             expect(slow()).toHaveLength(2);
             scheduler.stop();
             await loop;
+        });
+
+        // `logging.level: "error"` never showed a run that had hung for days.
+        it("a run that has hung for a day is an error", async () => {
+            const { log, lines } = captureLogger("debug");
+            let finish: () => void = () => undefined;
+            const scheduler = new Scheduler({
+                targets: [makeTarget({ name: "web", schedule: DAILY })],
+                log,
+                now: () => new Date(),
+                tickMs: 30_000,
+                backoff: new BackoffTracker(log),
+                lastFulfilledAt: async () => null,
+                runTarget: async () => {
+                    await new Promise<void>((resolve) => {
+                        finish = resolve;
+                    });
+                    return report("web", "success", null);
+                },
+                recordOutcome: async () => undefined,
+            });
+            const loop = scheduler.start();
+            await vi.advanceTimersByTimeAsync(4 * REMIND_MS);
+            const levels = lines.filter((line) => line.includes("still running after")).map((line) => line.split(" ")[1]);
+            expect(levels).toEqual(["WARN", "WARN", "WARN", "ERROR"]);
+            scheduler.stop();
+            finish();
+            await loop;
+        });
+
+        // NTP corrects a clock that ran ahead: the last line is then dated in
+        // the future, and "at most every 6 hours" meant silence until that date.
+        it("a clock that is set back does not silence the reminders", async () => {
+            const { scheduler, lines } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: HOURLY })],
+                lastSuccessAt: LAST,
+                reachable: async () => ({ ok: false, failure: "unreachable", detail: "no answer" }),
+            });
+            const loop = scheduler.start();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(errors(lines)).toHaveLength(0);
+            vi.setSystemTime(new Date("2026-08-10T02:00:00Z"));
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(errors(lines)).toHaveLength(1);
+            await vi.advanceTimersByTimeAsync(3_600_000);
+            expect(errors(lines)).toHaveLength(1);
+            scheduler.stop();
+            await loop;
+        });
+
+        // Each new reason is a warning of its own, and each one used to put the
+        // next error off by another 6 h: 13 h without one, measured.
+        it("a target whose reason keeps changing still gets its error every REMIND_MS", async () => {
+            const start = Date.now();
+            /** Offline and locked by turns, every two hours. */
+            const offline = (): boolean => Math.floor((Date.now() - start) / 7_200_000) % 2 === 1;
+            const { scheduler, lines } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: DAILY })],
+                lastSuccessAt: LAST,
+                reachable: async () =>
+                    offline() ? { ok: false, failure: "unreachable", detail: "no answer" } : { ok: true, failure: null, detail: "" },
+                outcome: () => {
+                    throw new LockHeldError(`held since ${Math.floor((Date.now() - start) / 480_000)}`);
+                },
+            });
+            await runFor(scheduler, 4 * REMIND_MS + 60_000);
+            expect(errors(lines).length).toBeGreaterThanOrEqual(4);
         });
 
         // `start` after a reboot inherits up to 6 h of backoff. Without this
@@ -745,6 +933,28 @@ describe("Scheduler loop (fake timers)", () => {
             scheduler.stop();
             await loop;
         });
+    });
+
+    it("a lock that cleared because the other run made the backup says that, not 'backing up again'", async () => {
+        let held = true;
+        const { scheduler, lines } = makeLoop({
+            targets: [makeTarget({ name: "web", schedule: HOURLY })],
+            outcome: (name) => {
+                if (held) {
+                    throw new LockHeldError("another backupkit holds it");
+                }
+                return { ...report(name, "skipped", null), reason: "window" };
+            },
+        });
+        const loop = scheduler.start();
+        await vi.advanceTimersByTimeAsync(0);
+        held = false;
+        await vi.advanceTimersByTimeAsync(30_000);
+        scheduler.stop();
+        await loop;
+        const cleared = lines.filter((line) => line.includes("destination lock cleared"));
+        expect(cleared).toHaveLength(1);
+        expect(cleared[0]).toContain("the other run made this backup");
     });
 
     it("the lock clearing is reported, and a later episode logs again", async () => {

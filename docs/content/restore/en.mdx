@@ -28,14 +28,20 @@ backupkit restore var-www 2026-08-10T031500Z --output /tmp/restored-www
 
 On success it prints one line naming the target, the snapshot, and where it landed.
 
-The copy runs `rsync -a --sparse -H --numeric-ids --chmod=ug-s`, plus `--no-devices --no-specials` unless the target sets `rsync.preserveDevices`, and `-e <ssh>` when the archive lives on a remote. So modes, ownership (by numeric id), sparse files, and hard links inside the snapshot come back intact - with two deliberate exceptions:
+The copy runs `rsync -a --sparse -H --numeric-ids --chmod=ug-s --partial`, plus `--no-devices --no-specials` unless the target sets `rsync.preserveDevices`, `--xattrs` when it sets `rsync.xattrs`, and `-e <ssh>` when the archive lives on a remote. So modes, ownership (by numeric id, when you restore as root), sparse files, and hard links inside the snapshot come back intact - with these deliberate exceptions:
 
 - **setuid and setgid bits are stripped.** `--chmod=ug-s` is unconditional: a snapshot holding a setuid-root binary must not be faithfully recreated by a root `backupkit restore`, because the output path is forced outside every archive root and therefore outside any `nosuid` mount. Re-`chmod` such a file by hand if you really need it back.
 - **device nodes, fifos, and sockets are skipped**, exactly as they were on the way in, unless that target sets `"preserveDevices": true` in its [rsync options](/configuration/).
 
+- **directories from a push target are writable by their owner**, also when they were read-only at the source. Without that, the account on the archive server could never delete the snapshot again.
+
+**Use `restore` rather than `cp` on an archive that was written without root.** Backupkit then cannot give files their real owner, or a mode such as `0400`, so it records them in an extended attribute next to the file - and on Linux it stores a symlink as a small text file. `restore` reads those records (`--fake-super`) and gives back the real thing; a plain copy gives you the stand-ins.
+
 Symlinks are copied as symlinks and never followed. `--delete` is never passed - restore only ever writes into a fresh path.
 
 Restoring a **push** target works the same way: the snapshot is pulled back from the remote archive over ssh onto the machine you run the command on. Restore probes the remote rsync first and refuses with `remote rsync check failed for <remote> - refusing to restore` if it is missing or below 3.2.5, because a restore is the one path where the server is the sender.
+
+A dropped connection is retried like a backup is, as often as the target's `retry.attempts` says, and goes on where it stopped. If the restore still fails, it says where the unfinished copy is. Backupkit does not delete it: remove it yourself, or pick another `--output`, before you try again.
 
 ## Restore the latest snapshot
 
@@ -82,7 +88,7 @@ Its parent directory does have to exist, and that parent must not resolve inside
 
 ## Verify the copy
 
-Add `--verify` for an integrity check after the copy. It runs a second `rsync --checksum --dry-run --itemize-changes` pass over the snapshot and the restored tree; if anything differs, the restore fails and lists up to 20 of the differing entries as rsync itemize lines. (Files that vanished from the source mid-pass are tolerated, not treated as a mismatch.)
+Add `--verify` for an integrity check after the copy. It runs a second `rsync --checksum --dry-run --itemize-changes` pass over the snapshot and the restored tree; if anything differs, the restore fails and lists up to 20 of the differing entries as rsync itemize lines. (Files that vanished from the source mid-pass are tolerated, not treated as a mismatch. A pass whose output is too long to read in full is not: that fails too.)
 
 The verify pass runs **after** the copy is on disk, and a failure cleans nothing up: the restored tree stays where it is, so delete it or pick a new `--output` before retrying - restore refuses an existing path.
 

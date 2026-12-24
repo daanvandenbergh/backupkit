@@ -1,12 +1,15 @@
+import { existsSync, readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExecResult } from "../../exec/exec.js";
+import type { ExecOptions, ExecResult } from "../../exec/exec.js";
 import { Logger, type LogStream } from "../../shared/logger.js";
 import type { Endpoint } from "../../shared/types.js";
 import {
     dryRunStats,
     runTransfer,
+    verifyTransfer,
     type ExecFn,
     type TransferAttempt,
+    type TransferResult,
     type TransferSpec,
 } from "../rsync.js";
 import { TransferError } from "../../shared/errors.js";
@@ -32,14 +35,30 @@ function res(overrides?: Partial<ExecResult>): ExecResult {
     };
 }
 
+/** One recorded rsync call. */
+interface Call {
+    /** The binary. */
+    bin: string;
+    /** Its arguments. */
+    args: readonly string[];
+    /** The exec options. */
+    options?: ExecOptions;
+    /** Every pattern it leaves out, in the order rsync sees them, those in the `--exclude-from` file included. */
+    excludes: string[];
+}
+
 /** A queued fake exec: call n gets results[n] (last repeats); records every call. */
-function queuedExec(results: ExecResult[]): {
-    fn: ExecFn;
-    calls: { bin: string; args: readonly string[] }[];
-} {
-    const calls: { bin: string; args: readonly string[] }[] = [];
-    const fn: ExecFn = async (bin, args) => {
-        calls.push({ bin, args });
+function queuedExec(results: ExecResult[]): { fn: ExecFn; calls: Call[] } {
+    const calls: Call[] = [];
+    const fn: ExecFn = async (bin, args, options) => {
+        const excludes = args.flatMap((arg) =>
+            arg.startsWith("--exclude-from=")
+                ? readFileSync(arg.slice("--exclude-from=".length), "latin1").split("\0")
+                : arg.startsWith("--exclude=")
+                  ? [arg.slice("--exclude=".length)]
+                  : [],
+        );
+        calls.push({ bin, args, options, excludes });
         return results[Math.min(calls.length - 1, results.length - 1)];
     };
     return { fn, calls };
@@ -83,10 +102,19 @@ async function settle<T>(promise: Promise<T>): Promise<{ ok?: T; err?: unknown }
         (ok) => ({ ok }),
         (err) => ({ err }),
     );
-    // 5 transfer delays cap at 300 s * 1.2 jitter each; 2,000,000 ms clears them all.
-    await vi.advanceTimersByTimeAsync(2_000_000);
+    // In a loop: a pass that leaves files out writes a real file, and a retry
+    // delay only starts after that.
+    let done = false;
+    void settled.then(() => (done = true));
+    while (!done) {
+        await vi.advanceTimersByTimeAsync(2_000_000);
+        await new Promise((resolve) => realSetImmediate(resolve));
+    }
     return settled;
 }
+
+/** The real one: `settle` runs under fake timers. */
+const realSetImmediate = setImmediate;
 
 beforeEach(() => {
     vi.useFakeTimers();
@@ -241,6 +269,7 @@ describe("runTransfer: retry wiring", () => {
             runTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), retryAttempts: 5, log, execFn: fn }),
         );
         expect(outcome.ok?.skippedFiles).toHaveLength(100);
+        expect(outcome.ok?.skippedCount).toBe(150);
     });
 
     it("exit 24 -> a success: the only files missing are ones the source no longer has", async () => {
@@ -259,7 +288,9 @@ describe("runTransfer: retry wiring", () => {
     // snapshot that called itself complete.
     describe("leftovers of an interrupted pass never end up in a snapshot", () => {
         const UNREADABLE = 'rsync: [sender] send_files failed to open "/src/a": Permission denied (13)';
-        /** About the destination, so it names nothing a pass could leave out. */
+        /** Not below the source, so it names nothing a pass could leave out. */
+        const ELSEWHERE = 'rsync: [sender] opendir "/elsewhere" failed: Permission denied (13)';
+        /** Names the destination's temp file: it never got its real name, so there is no half of it either. */
         const TOO_LONG = 'rsync: [receiver] mkstemp "/d/.x.AbCdEf" failed: File name too long (63)';
 
         /** Run a staged transfer over scripted exit codes; reports every pass and discard in order. */
@@ -322,9 +353,112 @@ describe("runTransfer: retry wiring", () => {
             { name: "resumed", resumed: true, exits: [23, 23], order: ["23", "discard", "23"] },
             { name: "again after starting over", resumed: true, exits: [23, 12, 23, 23], order: ["23", "discard", "12", "23", "discard", "23"] },
         ])("a problem that names no source file: $name", async ({ resumed, exits, order }) => {
-            const result = await staged(resumed, exits, false, TOO_LONG);
+            const result = await staged(resumed, exits, false, ELSEWHERE);
             expect(result.outcome.ok?.status).toBe("warning");
             expect(result.order).toEqual(order);
+        });
+
+        // Starting over for this one never ended: the name is as long next time.
+        it("resumed, a file the destination cannot store: named, and nothing is repeated", async () => {
+            const result = await staged(true, [23], false, TOO_LONG);
+            expect(result.outcome.ok).toMatchObject({ status: "warning", skippedCount: 1 });
+            expect(result.order).toEqual(["23"]);
+        });
+
+        it("an exit 23 can hide vanished files, which get their second pass all the same", async () => {
+            const result = await staged(false, [23, 0], false, `${UNREADABLE}\nfile has vanished: "/src/tmp"`);
+            expect(result.order).toEqual(["23", "0"]);
+        });
+
+        // An extra file is harmless in a mirror. In a snapshot it can be the
+        // half-copied file this run is trying to get rid of.
+        it("a leftover that still cannot be deleted after starting over: nothing is saved", async () => {
+            const undeletable = "rsync: [generator] delete_file: unlink(ro/x) failed: Permission denied (13)";
+            for (const { resumed, order } of [
+                { resumed: true, order: ["23", "discard", "23"] },
+                { resumed: false, order: ["23"] },
+            ]) {
+                const result = await staged(resumed, [23], false, undeletable);
+                expect(result.outcome.ok).toBeUndefined();
+                expect(String((result.outcome.err as Error).message)).toContain("delete_file");
+                expect(result.order).toEqual(order);
+            }
+        });
+
+        // The first line of defence of the whole tool: "partial transfer" is
+        // also what a full disk exits with.
+        it.each(["staged", "resumed", "mirror"])("exit 23 with a full disk saves nothing (%s)", async (kind) => {
+            const full = 'rsync: [receiver] mkstemp "/d/.t.NQ1mId" failed: No space left on device (28)';
+            const { fn } = queuedExec([res({ exitCode: 23, stderr: `${UNREADABLE}\n${full}` })]);
+            const outcome = await settle(
+                runTransfer({
+                    rsyncBin: "/bin/rsync",
+                    spec: localSpec(),
+                    retryAttempts: 5,
+                    log: captureLogger().log,
+                    execFn: fn,
+                    staging: kind === "mirror" ? undefined : { resumed: kind === "resumed", discard: async () => undefined },
+                }),
+            );
+            expect(outcome.ok).toBeUndefined();
+            expect(outcome.err).toMatchObject({ code: "transfer", exitCode: 23, retriable: false });
+            expect(String((outcome.err as Error).message)).toContain("No space left on device");
+        });
+
+        it("one more unreadable file in every pass: starts over instead of repeating forever", async () => {
+            const { fn, calls } = queuedExec(
+                [...["a", "b", "c", "d"].map((name) => res({ exitCode: 23, stderr: UNREADABLE.replace("/src/a", `/src/${name}`) })), res()],
+            );
+            let discards = 0;
+            const outcome = await settle(
+                runTransfer({
+                    rsyncBin: "/bin/rsync",
+                    spec: localSpec(),
+                    retryAttempts: 5,
+                    log: captureLogger().log,
+                    execFn: fn,
+                    staging: { resumed: true, discard: async () => void (discards += 1) },
+                }),
+            );
+            expect(calls.map((call) => call.excludes)).toEqual([[], ["/a"], ["/a", "/b"], ["/a", "/b", "/c"], ["/a", "/b", "/c"]]);
+            expect(discards).toBe(1);
+            expect(outcome.ok).toMatchObject({ status: "warning", skippedFiles: ["/src/a", "/src/b", "/src/c"] });
+        });
+
+        // Listed and gone again in every pass, so no pass ever replaced what an
+        // interrupted one had left of it.
+        it("a vanished file with a leftover is left out of the next pass, and nothing is missing without it", async () => {
+            const gone = 'file has vanished: "/src/render.tmp"';
+            const { fn, calls } = queuedExec([res({ exitCode: 24, stderr: gone }), res()]);
+            const outcome = await settle(
+                runTransfer({
+                    rsyncBin: "/bin/rsync",
+                    spec: localSpec(),
+                    retryAttempts: 5,
+                    log: captureLogger().log,
+                    execFn: fn,
+                    staging: { resumed: true, discard: async () => undefined },
+                }),
+            );
+            expect(calls.map((call) => call.excludes)).toEqual([[], ["/render.tmp"]]);
+            expect(outcome.ok).toMatchObject({ status: "success", skippedFiles: [], leftOut: ["render.tmp"] });
+        });
+
+        it("the file that lists what is left out is private to one pass", async () => {
+            const { fn, calls } = queuedExec([res({ exitCode: 23, stderr: UNREADABLE }), res()]);
+            await settle(
+                runTransfer({
+                    rsyncBin: "/bin/rsync",
+                    spec: localSpec(),
+                    retryAttempts: 5,
+                    log: captureLogger().log,
+                    execFn: fn,
+                    staging: { resumed: true, discard: async () => undefined },
+                }),
+            );
+            const [file] = calls[1].args.filter((arg) => arg.startsWith("--exclude-from=")).map((arg) => arg.slice(15));
+            expect(calls[1].args.indexOf("--from0")).toBe(calls[1].args.indexOf(`--exclude-from=${file}`) - 1);
+            expect(existsSync(file)).toBe(false);
         });
 
         it("resumed, metadata only: nothing is in doubt, so nothing is repeated", async () => {
@@ -373,8 +507,7 @@ describe("runTransfer: retry wiring", () => {
                     staging: staged ? { resumed: false, discard: async () => void (discards += 1) } : undefined,
                 }),
             );
-            const excludes = calls.map((call) => call.args.filter((arg) => arg.startsWith("--exclude=")).map((arg) => arg.slice(10)));
-            return { outcome, excludes, discards, lines };
+            return { outcome, excludes: calls.map((call) => call.excludes), discards, lines };
         }
         const damage = (...names: string[]): string => names.map((name) => `ERROR: ${name} failed verification -- update discarded.`).join("\n");
 
@@ -391,7 +524,7 @@ describe("runTransfer: retry wiring", () => {
                     staging: { resumed: true, discard: async () => undefined },
                 }),
             );
-            expect(calls[1].args).toContain("--exclude=/a");
+            expect(calls[1].excludes).toEqual(["/a"]);
             expect(outcome.ok?.skippedFiles).toEqual(["/src/a"]);
             expect(lines.some((l) => l.includes("could not read /src/a (Permission denied)"))).toBe(true);
         });
@@ -446,6 +579,66 @@ describe("runTransfer: retry wiring", () => {
             expect(String((outcome.err as Error).message)).toBe("source collapsed");
         });
 
+        /** A mirror run over scripted results: its outcome, and every pass and look in order. */
+        async function mirrored(results: ExecResult[], onLook: (look: number) => void = () => undefined) {
+            const { fn } = queuedExec(results);
+            const order: string[] = [];
+            const { log, lines } = captureLogger();
+            const outcome = await settle(
+                runTransfer({
+                    rsyncBin: "/bin/rsync",
+                    spec: { ...localSpec(), mirror: { maxDelete: 10 } },
+                    retryAttempts: 3,
+                    log,
+                    execFn: async (...call) => {
+                        const result = await fn(...call);
+                        order.push(String(result.exitCode));
+                        return result;
+                    },
+                    recheck: async () => {
+                        order.push("look");
+                        onLook(order.filter((step) => step === "look").length);
+                    },
+                }),
+            );
+            return { outcome, order, lines };
+        }
+        /** The source, seen by a look that finds it gone. */
+        const collapsed = (): void => {
+            throw new TransferError("source collapsed", { exitCode: null, retriable: false, stderrTail: "" });
+        };
+
+        it.each([24, 23])("a mirror that lost files (exit %i) looks at the source again, and does not run a second pass", async (exitCode) => {
+            const stderr = `directory has vanished: "/src/old"${exitCode === 23 ? `\n${UNREADABLE}` : ""}`;
+            const fine = await mirrored([res({ exitCode, stderr })]);
+            expect(fine.outcome.ok?.status).toBe(exitCode === 24 ? "success" : "warning");
+            expect(fine.order).toEqual([String(exitCode), "look"]);
+
+            const gone = await mirrored([res({ exitCode, stderr })], collapsed);
+            expect(String((gone.outcome.err as Error).message)).toBe("source collapsed");
+            expect(gone.order).toEqual([String(exitCode), "look"]);
+        });
+
+        // rsync exits 25 for it, or 24 or 23 when those apply as well.
+        it.each([25, 24, 23])("a mirror that ran into its deletion limit (exit %i) is never a success", async (exitCode) => {
+            const stopped = res({ exitCode, stderr: `${exitCode === 23 ? `${UNREADABLE}\n` : ""}Deletions stopped due to --max-delete limit (456 skipped)` });
+            const failed = await mirrored([stopped]);
+            expect(failed.outcome.ok).toBeUndefined();
+            expect(String((failed.outcome.err as Error).message)).toContain("Stopped deleting from the copy");
+            expect(failed.order).toEqual([String(exitCode), "look", String(exitCode), "look", String(exitCode)]);
+
+            const recovered = await mirrored([stopped, res()]);
+            expect(recovered.outcome.ok?.status).toBe("success");
+        });
+
+        it("a mirror says so when rsync switched off its deletions", async () => {
+            const { outcome, lines } = await mirrored([
+                res({ exitCode: 23, stderr: UNREADABLE, stdout: `IO error encountered -- skipping file deletion\n${STATS_OUT}` }),
+            ]);
+            expect(outcome.ok).toMatchObject({ status: "warning", extrasLeft: true });
+            expect(lines.some((l) => l.includes("were NOT deleted from the copy"))).toBe(true);
+        });
+
         it("stderr too long to read in full is never judged harmless", async () => {
             const { outcome } = await damagedRun([res({ exitCode: 23, stderr: UNREADABLE, truncated: true })]);
             expect(outcome.ok).toBeUndefined();
@@ -465,6 +658,19 @@ describe("runTransfer: retry wiring", () => {
             expect(outcome.ok).toMatchObject({ status: "warning", skippedFiles: ["db", "x[1]"] });
             expect(excludes).toEqual([["*.tmp"], ["/db", "/x\\[1]", "*.tmp"]]);
             expect(lines.some((l) => l.includes("could not copy db, x[1] intact"))).toBe(true);
+        });
+
+        it("an exit 23 about a file rsync copied a second time, and got right, is an ordinary success", async () => {
+            const { outcome, lines } = await damagedRun([
+                res({ exitCode: 23, stderr: 'rsync: [sender] read errors mapping "/src/log": No message available on STREAM (96)' }),
+            ]);
+            expect(outcome.ok).toMatchObject({ status: "success", skippedCount: 0 });
+            expect(lines.filter((l) => l.includes("WARN"))).toEqual([]);
+        });
+
+        it("a file that could not be opened does not count as copied", async () => {
+            const { outcome } = await damagedRun([res({ exitCode: 23, stderr: `${UNREADABLE}\n${UNREADABLE.replace("/src/a", "/src/b")}` })]);
+            expect(outcome.ok?.stats?.filesTransferred).toBe(10);
         });
 
         it("the stats add up over the repeated passes", async () => {
@@ -496,7 +702,7 @@ describe("runTransfer: retry wiring", () => {
         });
 
         it("a leftover that cannot be discarded fails the run instead of being saved", async () => {
-            const { outcome, order } = await staged(true, [23, 23], true, TOO_LONG);
+            const { outcome, order } = await staged(true, [23, 23], true, ELSEWHERE);
             expect(outcome.ok).toBeUndefined();
             expect(String(outcome.err)).toContain("rm refused");
             expect(order).toEqual(["23", "discard"]);
@@ -581,7 +787,9 @@ describe("dryRunStats", () => {
         const { fn, calls } = queuedExec([res()]);
         const { log } = captureLogger();
         const outcome = await settle(dryRunStats({ rsyncBin: "/bin/rsync", spec: localSpec(), log, execFn: fn }));
-        expect(outcome.ok).toEqual({ filesTransferred: 12, totalFiles: 100, totalTransferredSize: 4096 });
+        expect(outcome.ok).toEqual({ filesTransferred: 12, totalFiles: 100, totalTransferredSize: 4096, deletedFiles: 0, entries: 100 });
+        // The stats are the last thing rsync prints, after a line for every socket.
+        expect(calls[0].options?.maxCapturedChars).toBe(16 * 1024 * 1024);
         expect(calls[0].args).toContain("--dry-run");
         expect(calls[0].args).not.toContain("--checksum");
     });
@@ -609,6 +817,15 @@ describe("dryRunStats", () => {
         expect(outcome.ok?.totalTransferredSize).toBe(4096);
     });
 
+    // rsync still prints stats for it: "Number of files: 0", which every guard
+    // downstream reads as an empty source, and a dry run reported as fine.
+    it("a source that is not there fails, and is not retried", async () => {
+        const { fn, calls } = queuedExec([res({ exitCode: 23, stderr: 'rsync: [sender] change_dir "/s" failed: No such file or directory (2)' })]);
+        const outcome = await settle(dryRunStats({ rsyncBin: "/bin/rsync", spec: localSpec(), log: captureLogger().log, execFn: fn }));
+        expect(calls).toHaveLength(1);
+        expect(String((outcome.err as Error).message)).toContain("the SOURCE directory could not be entered");
+    });
+
     it("a hard failure is not retried", async () => {
         const { fn, calls } = queuedExec([res({ exitCode: 2, stderr: "protocol incompatibility" })]);
         const { log } = captureLogger();
@@ -622,5 +839,80 @@ describe("dryRunStats", () => {
         const { log } = captureLogger();
         const outcome = await settle(dryRunStats({ rsyncBin: "/bin/rsync", spec: localSpec(), log, execFn: fn }));
         expect(String((outcome.err as Error).message)).toMatch(/no parsable/);
+    });
+});
+
+describe("verifyTransfer", () => {
+    /** A finished transfer that left `leftOut` out. */
+    const done = (overrides: Partial<TransferResult> = {}): TransferResult => ({
+        status: "success",
+        attempts: [],
+        stats: null,
+        skippedFiles: [],
+        skippedCount: 0,
+        mergedNames: 0,
+        leftOut: [],
+        extrasLeft: false,
+        ...overrides,
+    });
+
+    /** One verify pass over scripted results. */
+    async function verify(results: ExecResult[], transferred = done()) {
+        const { fn, calls } = queuedExec(results);
+        const outcome = await settle(
+            verifyTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), transferred, log: captureLogger().log, execFn: fn }),
+        );
+        return { ...outcome, calls };
+    }
+
+    it("reads every file again and returns the lines about content, not those about attributes", async () => {
+        const { ok, calls } = await verify([res({ stdout: ".d..t...... ./\n>fc........ a\ncL+++++++++ l -> x\n*deleting   b\n" })]);
+        expect(ok).toEqual([">fc........ a", "cL+++++++++ l -> x", "*deleting   b"]);
+        expect(calls[0].args).toContain("--checksum");
+        expect(calls[0].args).toContain("--dry-run");
+        expect(calls[0].options?.maxCapturedChars).toBe(16 * 1024 * 1024);
+    });
+
+    // Without a single change line there is nothing to count, so only the exit
+    // code tells "everything matches" from "nothing was compared".
+    it.each([
+        { exitCode: 12, stderr: "rsync: connection unexpectedly closed (0 bytes received so far) [sender]", passes: 3 },
+        { exitCode: 11, stderr: "rsync: read error: Input/output error (5)", passes: 1 },
+        { exitCode: 23, stderr: 'rsync: [sender] send_files failed to open "/src/new": Permission denied (13)', passes: 1 },
+        { exitCode: 23, stderr: 'rsync: [sender] change_dir "/src" failed: No such file or directory (2)', passes: 1 },
+        { exitCode: 23, stderr: "", passes: 1 },
+    ])("exit $exitCode ($stderr) and no change lines: not verified, and not 'differences' either", async ({ exitCode, stderr, passes }) => {
+        const { ok, err, calls } = await verify([res({ exitCode, stderr, stdout: "" })]);
+        expect(ok).toBeUndefined();
+        expect(String((err as Error).message)).toContain("checking the copy against the source did not finish");
+        expect(calls).toHaveLength(passes);
+    });
+
+    it("a dropped link is tried again", async () => {
+        const { ok, calls } = await verify([res({ exitCode: 12, stdout: "" }), res({ stdout: "" })]);
+        expect(ok).toEqual([]);
+        expect(calls).toHaveLength(2);
+    });
+
+    it("output that was cut off is not a pass", async () => {
+        expect(String(((await verify([res({ stdout: "", truncated: true })])).err as Error).message)).toContain("more than backupkit can read");
+    });
+
+    it("files that vanished since, or attributes that cannot be read, do not matter", async () => {
+        expect((await verify([res({ exitCode: 24, stdout: "", stderr: 'file has vanished: "/src/t"' })])).ok).toEqual([]);
+        const metadata = 'rsync: [sender] failed to read xattr rsync.%stat for "/src/a": Permission denied (13)';
+        expect((await verify([res({ exitCode: 23, stdout: "", stderr: metadata })])).ok).toEqual([]);
+    });
+
+    it("does not look at what the transfer left out, nor counts what is there of it as extra", async () => {
+        const stdout = "*deleting   closed/x\n*deleting   closed/\n*deleting   closed-too\n";
+        const { ok, calls } = await verify([res({ stdout })], done({ leftOut: ["closed", "a b"] }));
+        expect(calls[0].excludes).toEqual(["/closed", "/a b"]);
+        expect(ok).toEqual(["*deleting   closed-too"]);
+    });
+
+    it("a mirror that could not delete still finds a changed file", async () => {
+        const { ok } = await verify([res({ stdout: "*deleting   old\n>fc........ a\n" })], done({ extrasLeft: true }));
+        expect(ok).toEqual([">fc........ a"]);
     });
 });

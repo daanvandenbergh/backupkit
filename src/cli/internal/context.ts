@@ -22,7 +22,7 @@ import type {
 } from "../../engine/types.js";
 import { describeError } from "../../shared/errors.js";
 import type { LoggerOptions } from "../../shared/logger.js";
-import { describeLastSuccess, formatBytes, formatDuration } from "../../shared/format.js";
+import { CLOCK_SLACK_MS, describeLastSuccess, formatBytes, formatDuration } from "../../shared/format.js";
 import type { SnapshotInfo } from "../../snapshots/types.js";
 
 /** The exec/ spawn function shape used by the service/logs passthroughs. */
@@ -254,10 +254,9 @@ export function count(n: number, singular: string, plural: string = `${singular}
  * "when does this run next", and an absolute timestamp makes the reader do the
  * arithmetic that IS the question. The exact instants stay in `--json`.
  *
- * A timestamp in the FUTURE reads "just now" rather than a negative age - a
- * clock that moved backwards, or a report from a host whose clock is ahead,
- * is a condition the clock-skew guard reports properly, and this column must
- * not invent a second, worse account of it.
+ * A timestamp in the FUTURE never gives a negative age: within an ordinary
+ * clock correction it is "just now", further ahead a clock was wrong and the
+ * column says so - "just now" there read as a backup made today.
  */
 export function timeAgo(iso: string | null, now: Date, never = "never"): string {
     if (iso === null) {
@@ -268,6 +267,9 @@ export function timeAgo(iso: string | null, now: Date, never = "never"): string 
         return "-";
     }
     const elapsed = now.getTime() - at.getTime();
+    if (elapsed < -CLOCK_SLACK_MS) {
+        return "in the future";
+    }
     return elapsed <= 0 ? "just now" : `${formatDuration(elapsed)} ago`;
 }
 
@@ -348,7 +350,7 @@ export async function schedulePreview(engine: CliContext["engine"], now: Date = 
         ? scheduled.length === 1
             ? ""
             : ` - ${soonest.target}, the soonest of ${count(scheduled.length, "target")}`
-        : ` - all ${count(scheduled.length, "target")}`;
+        : ` - ${scheduled.length === 2 ? "both targets" : `all ${scheduled.length} targets`}`;
     // Only on a line that names ONE target: hung off "all 3 targets" it would
     // claim every one of them is failing.
     const failing = named && soonest.consecutiveFailures > 0 ? ` (after ${count(soonest.consecutiveFailures, "failure")} in a row)` : "";
@@ -379,18 +381,22 @@ const REASON_TEXT: Record<RunReason, string> = {
     "remote-unavailable": "could not reach the backup server",
     "content-collapse": "the source holds far fewer files than last time",
     "lock-held": "another backupkit run is already working on this target",
-    backoff: "waiting after the last failure, retry now with --force",
+    backoff: "retry now with --force",
     "due-check-failed": "could not read the archive to see whether a backup was due",
     "run-threw": "an unexpected error inside backupkit",
 };
 
-/** The unreadable-paths clause, or "" when nothing was skipped. */
-function skippedClause(paths: string[]): string {
-    if (paths.length === 0) {
-        return "";
-    }
-    const more = paths.length > 1 ? ` and ${paths.length - 1} more` : "";
-    return ` - but ${count(paths.length, "path")} could not be read, so ${paths.length === 1 ? "it is" : "they are"} not in the backup: ${paths[0]}${more}`;
+/** What a saved backup is missing, or "" when that is nothing. */
+function skippedClause(target: RunReport["targets"][number]): string {
+    const paths = target.skippedCount ?? target.skippedFiles.length;
+    const merged = target.mergedNames ?? 0;
+    const more = paths > 1 ? ` and ${paths - 1} more` : "";
+    return (
+        (paths === 0
+            ? ""
+            : ` - but ${count(paths, "path")} could not be read, so ${paths === 1 ? "it is" : "they are"} not in the backup: ${target.skippedFiles[0]}${more}`) +
+        (merged === 0 ? "" : ` - but ${count(merged, "name")} that ${merged === 1 ? "differs" : "differ"} from another only in upper and lower case ${merged === 1 ? "is" : "are"} not in the backup`)
+    );
 }
 
 /**
@@ -424,17 +430,23 @@ function runLine(target: RunReport["targets"][number]): string {
     if (target.status === "skipped") {
         return target.reason === "window"
             ? `${name}: skipped, ${reason}`
-            : `${name}: Warning: NOT backed up, ${reason ?? "no reason recorded"}${lastSuccess}`;
+            : `${name}: Warning: NOT backed up, ${reason ?? "no reason recorded"}${target.error === null ? "" : ` (${target.error})`}${lastSuccess}`;
     }
     const into = target.snapshot === null ? "" : ` into snapshot ${target.snapshot}`;
     const label = target.status === "warning" ? "Warning:" : "Success:";
-    return `${name}: ${label} backed up${into}${skippedClause(target.skippedFiles)}`;
+    // `run` mutes the engine's error lines, so what is wrong with a backup that
+    // was saved anyway has to be on this one.
+    const problem = target.error === null ? "" : ` - ${target.error}`;
+    return `${name}: ${label} backed up${into}${skippedClause(target)}${problem}`;
 }
 
 /**
  * Print one line per target that needs reading and a closing summary; returns the
- * number of failed targets. Shared by `run` (whose exit code is that count) and
- * by `start --force` (whose immediate pass reports the same way before the
+ * number of targets that should have been backed up and were not: failed,
+ * stopped, or held back by a full disk or the wait after a failure. That last
+ * group used to count as fine, so a cron wrapper got one exit 1 and then 0 on
+ * every later run while nothing was saved. Shared by `run` (which exits 1 when
+ * it is not 0) and by `start --force` (whose immediate pass reports the same way before the
  * scheduler takes over).
  *
  * The closing line counts WARNINGS as well as failures. "none failed" on its
@@ -449,7 +461,7 @@ export function printRunReport(report: RunReport, stdout: (line: string) => void
     let skipped = 0;
     let dryRun = 0;
     let ok = 0;
-    let blocked = false;
+    let blocked = 0;
     for (const target of report.targets) {
         // A success was already logged the moment it finished. Repeating it
         // here only pads the rows that do need reading.
@@ -462,7 +474,7 @@ export function printRunReport(report: RunReport, stdout: (line: string) => void
             warned += 1;
         } else if (target.status === "skipped" || target.status === "aborted") {
             skipped += 1;
-            blocked ||= target.reason !== "window";
+            blocked += target.reason === "window" ? 0 : 1;
         } else if (target.reason === "dry-run") {
             dryRun += 1;
         } else {
@@ -474,8 +486,8 @@ export function printRunReport(report: RunReport, stdout: (line: string) => void
     // answers but a terminal full of rows does not.
     const total = report.targets.length;
     if (failed > 0) {
-        stdout(`FAILED - ${failed} of ${count(total, "target")} not backed up, see above or run: backupkit logs`);
-        return failed;
+        stdout(`FAILED - ${failed} of ${count(total, "target")} not backed up, see above or run: backupkit status`);
+        return failed + blocked;
     }
     const clauses = [
         ok === 0 ? null : `${count(ok, "target")} backed up`,
@@ -485,9 +497,9 @@ export function printRunReport(report: RunReport, stdout: (line: string) => void
     ].filter((clause) => clause !== null);
     // "Done." when there is nothing to be happy or worried about: a dry run, or
     // a pass in which every target was already covered.
-    const label = warned > 0 || blocked ? "Warning:" : ok > 0 ? "Success:" : "Done.";
+    const label = warned > 0 || blocked > 0 ? "Warning:" : ok > 0 ? "Success:" : "Done.";
     stdout(`${label} ${clauses.join(", ")}.`);
-    return failed;
+    return blocked;
 }
 
 /**

@@ -11,7 +11,7 @@ import { LockHeldError, TransferError } from "../../shared/errors.js";
 import type { dryRunStats, runTransfer } from "../../rsync/rsync.js";
 import type { TransferResult } from "../../rsync/rsync.js";
 import { runTarget, type TargetRunnerDeps } from "../internal/target-runner.js";
-import { captureLogger, FakeStore, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
+import { captureLogger, FakeStore, makeExecResult, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
 
 /** Fixed run instant: snapshot name "2026-08-10T120000Z". */
 const NOW = new Date("2026-08-10T12:00:00.000Z");
@@ -60,6 +60,7 @@ function makeDeps(store: FakeStore, overrides: Partial<TargetRunnerDeps> = {}): 
         diskLowTargets: new Set(),
         previousStats: async () => null,
         previousHistory: async () => null,
+        lastSuccessAt: async () => null,
         ...overrides,
     };
 }
@@ -284,6 +285,7 @@ describe("runTarget pipeline", () => {
         );
         expect(report.status).toBe("warning");
         expect(report.skippedFiles).toHaveLength(100);
+        expect(report.skippedCount).toBe(150);
         expect(store.names).toContain(SNAP);
     });
 
@@ -324,6 +326,18 @@ describe("runTarget pipeline", () => {
         expect(store.names).not.toContain(SNAP);
     });
 
+    it("a verify pass that failed is not a pass, also without one change line", async () => {
+        const store = new FakeStore();
+        const deps = makeDeps(store, {
+            execFn: async () => makeExecResult({ exitCode: 11, stderr: "rsync: read error: Input/output error (5)" }),
+        });
+        const report = await runTarget(makeTarget({ rsync: { ...makeTarget().rsync, verify: true } }), deps);
+        expect(report.status).toBe("failed");
+        expect(report.reason).not.toBe("verify-failed");
+        expect(report.error).toContain("checking the copy against the source did not finish");
+        expect(store.names).not.toContain(SNAP);
+    });
+
     it("runs retention after promote: prunes oldest-first, never the newest", async () => {
         const store = new FakeStore();
         store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
@@ -360,7 +374,9 @@ describe("runTarget pipeline", () => {
                 makeTarget({ retention: { keepLast: 3 } }),
                 makeDeps(store, { transfer: plantingTransfer(store) }),
             );
-            expect(report.status).toBe("success");
+            // Saved and whole, but somebody else writes in this archive.
+            expect(report.status).toBe("warning");
+            expect(report.error).toContain("3 future-dated snapshot names appeared - not ours");
             // keepLast:3 over the genuine names keeps SNAP + the two newest;
             // only the genuinely-oldest one is pruned.
             expect(store.names.sort()).toEqual(["2026-08-02T000000Z", "2026-08-03T000000Z", SNAP]);
@@ -400,8 +416,68 @@ describe("runTarget pipeline", () => {
                     },
                 }),
             );
-            expect(report.status).toBe("success");
+            expect(report.status).toBe("warning");
+            expect(report.error).toContain("clock moved back during the backup (it now reads 2020-01-01T00:00:00Z)");
             expect(store.calls.filter((call) => call.startsWith("remove:"))).toEqual([]);
+        });
+
+        // Six minutes ahead at the start, corrected during the transfer: only
+        // this run's own name is "future-dated", and it was deleted as a plant
+        // while the report said success.
+        it("never include the snapshot this run just made", async () => {
+            const store = new FakeStore();
+            store.names = [...GENUINE];
+            let clockReads = 0;
+            const report = await runTarget(
+                makeTarget({ retention: { keepLast: 1 } }),
+                makeDeps(store, {
+                    now: () => {
+                        clockReads += 1;
+                        return clockReads === 1 ? NOW : new Date(NOW.getTime() - 6 * 60_000);
+                    },
+                }),
+            );
+            expect(report).toMatchObject({ status: "warning", snapshot: SNAP });
+            expect(store.names).toContain(SNAP);
+            expect(store.calls.filter((call) => call.startsWith("remove:"))).toEqual([]);
+        });
+    });
+
+    // `mkdir -p` recreates the archive directory on the system disk when the
+    // real one is not mounted, and that run was a green success.
+    describe("an archive that lost everything", () => {
+        const lastSuccessAt = async () => new Date("2026-08-09T12:00:00.000Z");
+
+        it("is refused before anything is copied, naming the disk and the way out", async () => {
+            const store = new FakeStore();
+            const seen: unknown[] = [];
+            const { log, lines } = captureLogger("error");
+            const deps = makeDeps(store, { log, lastSuccessAt, transfer: fakeTransfer(makeTransferResult(), seen) });
+            const report = await runTarget(makeTarget(), deps);
+            expect(report.status).toBe("failed");
+            expect(report.error).toContain("is EMPTY, but this target was last backed up 2026-08-09T12:00:00Z - is its disk mounted?");
+            expect(report.error).toContain("backupkit run web --force");
+            expect(seen).toEqual([]);
+            expect(store.names).toEqual([]);
+            expect(lines).toHaveLength(1);
+        });
+
+        it("a dry run says so too", async () => {
+            const report = await runTarget(makeTarget(), makeDeps(new FakeStore(), { lastSuccessAt }), { dryRun: true });
+            expect(report.status).toBe("failed");
+        });
+
+        it("--force starts a new archive", async () => {
+            const store = new FakeStore();
+            const report = await runTarget(makeTarget(), makeDeps(store, { lastSuccessAt }), { force: true });
+            expect(report.status).toBe("success");
+            expect(store.names).toEqual([SNAP]);
+        });
+
+        it("one surviving snapshot is an archive like any other", async () => {
+            const store = new FakeStore();
+            store.names = ["2026-08-01T000000Z"];
+            expect((await runTarget(makeTarget(), makeDeps(store, { lastSuccessAt }))).status).toBe("success");
         });
     });
 
@@ -434,6 +510,7 @@ describe("runTarget pipeline", () => {
             expect(store.names).toContain(SNAP);
             expect(store.calls.filter((call) => call.startsWith("remove:"))).toEqual([]);
             expect(lines.some((line) => line.includes("ERROR") && line.includes("where the previous run had"))).toBe(true);
+            expect(report.error).toContain("where the previous run had");
         });
 
         it("a shrink inside the threshold prunes normally and reports no collapse", async () => {
@@ -515,7 +592,10 @@ describe("runTarget pipeline", () => {
             // Promoted, but nothing pruned - the real history survives.
             expect(store.names).toContain(SNAP);
             expect(store.calls.filter((call) => call.startsWith("remove:"))).toEqual([]);
-            expect(lines.some((line) => line.includes("ERROR") && line.includes("appeared below"))).toBe(true);
+            expect(lines.some((line) => line.includes("ERROR") && line.includes("2 older snapshots appeared"))).toBe(true);
+            // `backupkit run` mutes the error lines: the report has to say it.
+            expect(report.error).toContain("2 older snapshots appeared that this backupkit did not make - retention skipped");
+            expect(report.error).toContain("backupkit prune --force");
         });
 
         it("records how much history existed, so the next run has a baseline to count against", async () => {
@@ -781,6 +861,17 @@ describe("runTarget pipeline", () => {
         expect(store.calls).not.toContain("lock");
     });
 
+    it("dry run: an empty source with backups of it fails, like the run it stands for", async () => {
+        const store = new FakeStore();
+        store.names = ["2026-08-09T000000Z"];
+        const deps = makeDeps(store, { estimate: async () => makeStats({ totalFiles: 1 }) });
+        const report = await runTarget(makeTarget(), deps, { dryRun: true });
+        expect(report).toMatchObject({ status: "failed", reason: "content-collapse", snapshot: null });
+        expect(report.error).toContain("the source is EMPTY");
+        store.names = [];
+        expect((await runTarget(makeTarget(), deps, { dryRun: true })).status).toBe("success");
+    });
+
     it("dry run: runs even while another backupkit holds the destination lock", async () => {
         const store = new FakeStore();
         store.failLock = new LockHeldError("another backupkit holds it", { pid: 42 });
@@ -793,8 +884,11 @@ describe("runTarget pipeline", () => {
         const store = new FakeStore();
         store.partials = ["2026-08-09T110000Z.partial"];
         const { log, lines } = captureLogger();
-        const report = await runTarget(makeTarget(), makeDeps(store, { log }));
+        const transfer = fakeTransfer(makeTransferResult({ stats: makeStats({ filesTransferred: 0 }) }));
+        const report = await runTarget(makeTarget(), makeDeps(store, { log, transfer }));
         expect(report.status).toBe("success");
         expect(lines.some((line) => line.includes("resuming the last unfinished run"))).toBe(true);
+        // Its files came with the unfinished run: "nothing had changed" was simply not true.
+        expect(lines.some((line) => line.includes("nothing left to copy after the unfinished run"))).toBe(true);
     });
 });

@@ -174,7 +174,7 @@ sudo backupkit status     # last run and next due, per target
 sudo backupkit logs       # the service's log (a session scheduler logs to its own terminal)
 ```
 
-Run `status` as the **same user** that runs the scheduler, or set an explicit `stateDir` in the config so both identities read the same directory - the report directory it reads follows the identity, not the config file, so a plain `backupkit status` against a root service prints `-` in every column rather than an error. `backupkit logs` reads the service's log and needs root on macOS, where those files are root-owned.
+Run `status` as the **same user** that runs the scheduler - `sudo backupkit status` for the service. The run reports it reads belong to that user, and their directory follows the identity rather than the config file: a plain `backupkit status` against a root service reads your own, empty history and says `never` for every target, or, when the config sets a `stateDir`, stops with an error saying it cannot read it. `backupkit logs` reads the service's log and needs root on macOS, where those files are root-owned.
 
 ## Related
 

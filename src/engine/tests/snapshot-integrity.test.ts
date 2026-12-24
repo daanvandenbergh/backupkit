@@ -7,6 +7,7 @@
  * the bugs behind it were all in what rsync leaves on disk, not in its codes.
  */
 
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +16,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { exec, type ExecOptions, type ExecResult } from "../../exec/exec.js";
 import { dryRunStats, probeLocalRsync, runTransfer } from "../../rsync/rsync.js";
 import { LocalSnapshotStore } from "../../snapshots/internal/local-store.js";
-import { runMirror, runTarget } from "../internal/target-runner.js";
+import type { ResolvedTarget } from "../../config/types.js";
+import { runMirror, runTarget, type TargetRunOptions } from "../internal/target-runner.js";
 import type { TargetRunReport } from "../types.js";
 import { captureLogger, makeTarget } from "./fakes.js";
 
@@ -49,7 +51,11 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
     });
 
     /** One run of the whole pipeline, a day after the previous one. */
-    async function backup(interfere: Interference = (_call, run) => run()): Promise<TargetRunReport> {
+    async function backup(
+        interfere: Interference = (_call, run) => run(),
+        rsyncOptions: Partial<ResolvedTarget["rsync"]> = {},
+        options: TargetRunOptions = {},
+    ): Promise<TargetRunReport> {
         clock += 86_400_000;
         const { log } = captureLogger("error");
         let calls = 0;
@@ -63,6 +69,7 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
             src: { kind: "local", path: src },
             dst: { kind: "local", path: archive },
             retry: { attempts: 1 },
+            rsync: { ...makeTarget().rsync, ...rsyncOptions },
         });
         return runTarget(target, {
             store: new LocalSnapshotStore(archive, log, () => new Date(clock)),
@@ -77,7 +84,49 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
             diskLowTargets: new Set(),
             previousStats: async () => null,
             previousHistory: async () => null,
+            lastSuccessAt: async () => null,
+        }, options);
+    }
+
+    /** One run of the mirror pipeline into the same archive; `interfere` sees the passes that write, not the dry runs. */
+    async function mirror(
+        interfere: Interference = (_call, run) => run(),
+        rsyncOptions: Partial<ResolvedTarget["rsync"]> = {},
+        options: TargetRunOptions = {},
+    ): Promise<TargetRunReport> {
+        const { log } = captureLogger("error");
+        const target = makeTarget({
+            mode: "mirror",
+            source: src,
+            destination: archive,
+            src: { kind: "local", path: src },
+            dst: { kind: "local", path: archive },
+            retry: { attempts: 1 },
+            rsync: { ...makeTarget().rsync, ...rsyncOptions },
         });
+        let transfers = 0;
+        return runMirror(
+            target,
+            {
+                log,
+                now: () => new Date(clock),
+                rsyncBin: (rsync as { bin: string }).bin,
+                sshTokens: [],
+                env: undefined,
+                transfer: runTransfer,
+                estimate: dryRunStats,
+                execFn: async (bin, args, execOptions) => {
+                    if (args.includes("--dry-run")) {
+                        return exec(bin, args, execOptions);
+                    }
+                    transfers += 1;
+                    return interfere(transfers, () => exec(bin, args, execOptions));
+                },
+                previousStats: async () => null,
+                lastRunAt: async () => null,
+            },
+            options,
+        );
     }
 
     /** Complete snapshot names in the archive. */
@@ -205,38 +254,171 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
     });
 
     it("a mirror whose source disk goes away mid-copy keeps every file it had", async () => {
-        const { log } = captureLogger("error");
-        const live = { kind: "local", path: archive } as const;
-        const target = makeTarget({ mode: "mirror", source: src, destination: archive, src: { kind: "local", path: src }, dst: live });
         let transfers = 0;
-        const report = await runMirror(target, {
-            log,
-            now: () => new Date(clock),
-            rsyncBin: (rsync as { bin: string }).bin,
-            sshTokens: [],
-            env: undefined,
-            transfer: runTransfer,
-            estimate: dryRunStats,
-            execFn: async (bin, args, options) => {
-                const result = await exec(bin, args, options);
-                if (args.includes("--dry-run")) {
-                    return result;
-                }
-                transfers += 1;
-                await rename(src, `${src}-unplugged`);
-                await mkdir(src);
-                return {
-                    ...result,
-                    exitCode: 23,
-                    stderr: `rsync: [sender] read errors mapping "${src}/a": Input/output error (5)\nfile has vanished: "${src}/a"`,
-                };
-            },
-            previousStats: async () => null,
-            lastRunAt: async () => null,
+        const report = await mirror(async (call, run) => {
+            transfers = call;
+            const result = await run();
+            await rename(src, `${src}-unplugged`);
+            await mkdir(src);
+            return {
+                ...result,
+                exitCode: 23,
+                stderr: `rsync: [sender] read errors mapping "${src}/a": Input/output error (5)\nfile has vanished: "${src}/a"`,
+            };
         });
         expect(report.status).toBe("failed");
         expect(transfers).toBe(1);
         expect((await readdir(archive)).sort()).toEqual(["a", "b", "c", "sub"]);
+    });
+
+    // The limit on deletions comes from a dry run, so that has to count what the
+    // real run will: whole folders, and copies of what is excluded since.
+    it("a mirror still deletes everything the source deleted, however much that is", async () => {
+        await mkdir(join(src, "old", "deep"), { recursive: true });
+        for (let i = 0; i < 60; i += 1) {
+            await writeFile(join(src, i % 2 === 0 ? "old" : "old/deep", `f${i}`), "x");
+            await writeFile(join(src, `keep${i}`), "x");
+        }
+        expect((await mirror()).status).toBe("success");
+        await rm(join(src, "old"), { recursive: true });
+        expect((await mirror()).status).toBe("success");
+        expect((await readdir(archive)).sort()).toEqual((await readdir(src)).sort());
+    });
+
+    // The look before the transfer saw every file; rsync itself then reads a
+    // folder that has gone as an empty one, and deletes its copy.
+    it("a mirror whose source disk goes away right before the copy loses a handful of files, not all", async () => {
+        for (let i = 0; i < 200; i += 1) {
+            await writeFile(join(src, `f${i}`), "x");
+        }
+        expect((await mirror()).status).toBe("success");
+        const report = await mirror(async (_call, run) => {
+            await rename(src, `${src}-unplugged`);
+            await mkdir(src);
+            return run();
+        });
+        expect(report.status).toBe("failed");
+        expect(report.error).toContain("Stopped deleting from the copy");
+        // 204 entries and "sub": 10 plus 1% of them may go.
+        expect((await readdir(archive)).length).toBeGreaterThanOrEqual(204 - 12);
+    });
+
+    it("the same while the copy is running, with folders vanishing one after another", async () => {
+        const folders = 1500;
+        for (let i = 0; i < folders; i += 1) {
+            const folder = join(src, `d${String(i).padStart(4, "0")}`);
+            await mkdir(folder);
+            await writeFile(join(folder, "f"), "x");
+        }
+        expect((await mirror()).status).toBe("success");
+        // Long enough to pull the disk out: rsync reads folders as it goes.
+        await writeFile(join(src, "d0003", "big"), Buffer.alloc(3 * 1024 * 1024, "B"));
+        const report = await mirror(
+            async (_call, run) => {
+                const running = run();
+                await new Promise((resolve) => setTimeout(resolve, 700));
+                await rm(src, { recursive: true });
+                await mkdir(src);
+                return running;
+            },
+            { bwlimit: "2M", compress: false },
+        );
+        expect(report.status).toBe("failed");
+        const kept = (await readdir(archive)).filter((name) => existsSync(join(archive, name, "f")));
+        expect(kept.length).toBeGreaterThan(folders - 60);
+    }, 60_000);
+
+    // One file and its directory: 2 entries became 1, which is not "less than half".
+    it("a mirror of a single file whose disk is not mounted keeps the file", async () => {
+        await rm(src, { recursive: true });
+        await mkdir(src);
+        await writeFile(join(src, "vault.img"), "precious");
+        expect((await mirror()).status).toBe("success");
+        await rm(join(src, "vault.img"));
+        expect(await mirror()).toMatchObject({ status: "failed", reason: "content-collapse" });
+        expect(await readFile(join(archive, "vault.img"), "utf8")).toBe("precious");
+    });
+
+    // An ordinary stop of the service is enough. --partial then put the half
+    // that had arrived in the place of the old file, the only good copy.
+    it("a mirror stopped in the middle of a file keeps the old copy of it", async () => {
+        const old = "o".repeat(2 * 1024 * 1024);
+        await writeFile(join(src, "db"), old);
+        expect((await mirror()).status).toBe("success");
+        await writeFile(join(src, "db"), "n".repeat(3 * 1024 * 1024));
+        const stop = new AbortController();
+        const report = await mirror(
+            (_call, run) => {
+                setTimeout(() => stop.abort(), 600);
+                return run();
+            },
+            { bwlimit: "1M", compress: false },
+            { signal: stop.signal },
+        );
+        expect(report.status).toBe("aborted");
+        expect((await readFile(join(archive, "db"), "utf8")) === old).toBe(true);
+    }, 30_000);
+
+    it.each(["snapshot", "mirror"])("a dry run of a source that is not there fails (%s)", async (mode) => {
+        await rm(src, { recursive: true });
+        const report = await (mode === "mirror" ? mirror : backup)(undefined, {}, { dryRun: true });
+        expect(report.status).toBe("failed");
+        expect(report.error).toContain("the SOURCE directory could not be entered");
+    });
+
+    // The checksum pass counted them as differences, so one unreadable file
+    // together with `verify` meant that no backup was ever saved again.
+    it.each(["snapshot", "mirror"])("verify checks everything but what could not be read (%s)", async (mode) => {
+        const run = mode === "mirror" ? mirror : backup;
+        await run();
+        await mkdir(join(src, "closed"));
+        await writeFile(join(src, "closed", "x"), "x");
+        await chmod(join(src, "closed"), 0o000);
+        await writeFile(join(src, "b"), "newer b");
+        await chmod(join(src, "b"), 0o000);
+        const report = await run(undefined, { verify: true });
+        expect(report.status).toBe("warning");
+        expect(report.skippedFiles.map((path) => path.slice(src.length)).sort()).toEqual(["/b", "/closed"]);
+        // And it still finds a difference.
+        const differs = await run(
+            async (_call, copy) => {
+                const result = await copy();
+                const [partial] = (await readdir(archive)).filter((name) => name.endsWith(".partial"));
+                await writeFile(join(archive, mode === "mirror" ? "" : partial, "c"), "bad  c");
+                return result;
+            },
+            { verify: true },
+        );
+        expect(differs).toMatchObject({ status: "failed", reason: "verify-failed" });
+        expect(differs.error).toMatch(/ c$/);
+    });
+
+    // Cut off at its first quote, the name left the whole of `docs` out.
+    it("an unreadable file with quotes in its name costs only itself when an interrupted run resumes", async () => {
+        await mkdir(join(src, "docs"));
+        await writeFile(join(src, "docs", "report"), "report");
+        await writeFile(join(src, "docs", '"Quoted".pdf'), "x");
+        await chmod(join(src, "docs", '"Quoted".pdf'), 0o000);
+        await dieHalfway();
+        const report = await backup();
+        expect(report.status).toBe("warning");
+        expect(report.skippedFiles).toEqual([join(src, "docs", '"Quoted".pdf')]);
+        expect(await contents((await complete())[0])).toEqual({ ...GOOD, "docs/report": "report" });
+    });
+
+    // What a Mac volume does with README and readme: rsync writes the second
+    // over the first, counts two files and exits 0.
+    it("a file the disk merged into another one makes the snapshot incomplete", async () => {
+        const ignoresCase = existsSync(join(root, "SRC"));
+        const report = await backup(async (_call, run) => {
+            const result = await run();
+            const [partial] = (await readdir(archive)).filter((name) => name.endsWith(".partial"));
+            await rm(join(archive, partial, "b"));
+            return result;
+        });
+        // A disk that keeps them apart is not walked at all.
+        expect(report.status).toBe(ignoresCase ? "warning" : "success");
+        expect(report.mergedNames).toBe(ignoresCase ? 1 : undefined);
     });
 
     it("a half-copied file goes away even when the pass that should delete it hits an unreadable directory", async () => {

@@ -12,6 +12,8 @@
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { describeError, SnapshotStoreError } from "../../shared/errors.js";
+import { CLOCK_SLACK_MS } from "../../shared/format.js";
 import type { Logger } from "../../shared/logger.js";
 import { sanitize } from "../../shared/sanitize.js";
 import { formatSnapshotName } from "../../shared/snapshot-name.js";
@@ -36,7 +38,9 @@ export function reportDir(stateDir: string, target: string): string {
 /**
  * Persist one target run report atomically: write `<runId>.json.tmp` (0600),
  * rename over the final name, then rotate the directory down to the newest
- * 50 reports (lexical order on the runId filename = chronological).
+ * 50 reports (lexical order on the runId filename = chronological). Reports
+ * dated after this one ENDED were written while the clock ran ahead; they go
+ * first, or they would push out every real one from here on.
  */
 export async function writeTargetReport(stateDir: string, report: TargetRunReport): Promise<void> {
     const dir = reportDir(stateDir, report.target);
@@ -50,8 +54,13 @@ export async function writeTargetReport(stateDir: string, report: TargetRunRepor
     // removes them, so without their own pass a directory that keeps producing
     // unparseable reports grows without bound.
     const names = await readdir(dir);
+    const ended = formatSnapshotName(new Date(report.finishedAt));
+    const ahead = (name: string): number => (name.slice(0, ended.length) > ended ? 0 : 1);
     for (const suffix of [".json", ".json.corrupt"]) {
-        const kept = names.filter((name) => name.endsWith(suffix)).sort();
+        const kept = names
+            .filter((name) => name.endsWith(suffix))
+            .sort()
+            .sort((a, b) => ahead(a) - ahead(b));
         for (const stale of kept.slice(0, Math.max(0, kept.length - REPORTS_KEPT))) {
             await rm(join(dir, stale), { force: true });
         }
@@ -74,18 +83,38 @@ function isReportShaped(value: unknown): value is TargetRunReport {
 }
 
 /**
- * Read a target's persisted reports, NEWEST FIRST (lexical on the runId
- * filename = chronological). An unparseable or wrong-shaped file is renamed
+ * Read a target's persisted reports, NEWEST FIRST by when each run ENDED. By
+ * start time, a second `backupkit run` refused by the lock of a long one sorted
+ * above it, and `status` called the target FAILED until the next window although
+ * the long run had saved its backup. An unparseable or wrong-shaped file is renamed
  * aside to `<file>.corrupt` with one warn and skipped - it degrades to
- * "treat as absent", never blocks. A missing directory is an empty history.
+ * "treat as absent", never blocks. A missing directory is an empty history; one
+ * that cannot be READ throws, because "no history" is an answer - it made
+ * `status`, run as another user, say `never` with 0 failures.
+ *
+ * Reports dated ahead of `now` were written while this host's clock was wrong.
+ * They sort LAST: as the newest, one of them hid every later run for as long as
+ * the clock had been wrong.
  */
-export async function readTargetReports(stateDir: string, target: string, log: Logger): Promise<TargetRunReport[]> {
+export async function readTargetReports(
+    stateDir: string,
+    target: string,
+    log: Logger,
+    now: Date = new Date(),
+): Promise<TargetRunReport[]> {
     const dir = reportDir(stateDir, target);
     let names: string[];
     try {
         names = await readdir(dir);
-    } catch {
-        return [];
+    } catch (error) {
+        const { code } = error as NodeJS.ErrnoException;
+        if (code === "ENOENT") {
+            return [];
+        }
+        throw new SnapshotStoreError(
+            `cannot read the run history of ${target}: ${describeError(error)}` +
+                (code === "EACCES" ? ". Fix: run it as the user the backups run as, usually with sudo" : ""),
+        );
     }
     const reports: TargetRunReport[] = [];
     for (const name of names.filter((entry) => entry.endsWith(".json")).sort().reverse()) {
@@ -119,7 +148,29 @@ export async function readTargetReports(stateDir: string, target: string, log: L
         }
         reports.push(parsed);
     }
-    return reports;
+    // Stable, so runs that ended in the same instant keep their start order.
+    return reports.sort(
+        (a, b) =>
+            Number(isAhead(new Date(a.finishedAt), now)) - Number(isAhead(new Date(b.finishedAt), now)) ||
+            Date.parse(b.finishedAt) - Date.parse(a.finishedAt) ||
+            0,
+    );
+}
+
+/** Whether a recorded time lies further ahead of `now` than an ordinary clock correction explains. */
+function isAhead(time: Date, now: Date): boolean {
+    return time.getTime() - now.getTime() > CLOCK_SLACK_MS;
+}
+
+/** The later of two backup times. One from a clock that ran ahead never wins over a real one. */
+export function latestBackup(a: Date | null, b: Date | null, now: Date): Date | null {
+    if (a === null || b === null) {
+        return a ?? b;
+    }
+    if (isAhead(a, now) !== isAhead(b, now)) {
+        return isAhead(a, now) ? b : a;
+    }
+    return a > b ? a : b;
 }
 
 /**
@@ -147,6 +198,9 @@ export async function readTargetReports(stateDir: string, target: string, log: L
  */
 export function newestStats(reports: readonly TargetRunReport[]): RunStats | null {
     for (const report of reports) {
+        if (typeof report.baselineFiles === "number") {
+            return { filesTransferred: 0, bytesTransferred: 0, totalFiles: report.baselineFiles, deltaBytes: 0 };
+        }
         if (report.contentCollapse !== null && report.contentCollapse !== undefined) {
             continue;
         }
@@ -164,6 +218,21 @@ export function newestStats(reports: readonly TargetRunReport[]): RunStats | nul
     return null;
 }
 
+/**
+ * The file count a run that saved nothing hands on, newest report first
+ * (`TargetRunReport.baselineFiles`).
+ *
+ * A target that fails for two weeks fills all REPORTS_KEPT reports with
+ * failures. The last good count was gone with its report, and run 51 of a mirror
+ * whose disk was not mounted had nothing to compare with: it deleted the whole
+ * copy. Not handed on once a shrunken snapshot HAS been saved: then rotation is
+ * what lets retention resume (see `newestStats`).
+ */
+export function baselineToCarry(reports: readonly TargetRunReport[]): number | undefined {
+    const saved = reports.find((report) => report.status === "success" || report.status === "warning");
+    return (saved?.contentCollapse ?? null) === null ? newestStats(reports)?.totalFiles : undefined;
+}
+
 /** A known point in a target's history: how much of it existed, and up to which name. */
 export interface HistoryMark {
     /** Newest complete snapshot name at that point. */
@@ -178,18 +247,43 @@ export interface HistoryMark {
  * finished - or null when no such run is on record (a first run, a fresh state
  * dir, or reports written before the field existed).
  *
- * Unlike `newestStats` this does NOT skip tripped runs: the count is a factual
- * observation of the archive, not a judgement about it, and a run that tripped a
- * tripwire still counted the snapshots correctly. Skipping them would let a
- * second plant hide behind the first.
+ * A run that found snapshots it did not make hands on the mark it compared
+ * against, never its own count: that count includes the foreign names, and
+ * taking it as the new normal switched the guard off after exactly one run -
+ * the next one pruned every real snapshot and kept the planted ones. The guard
+ * stays up until the extra names are gone or `backupkit prune --force` accepts
+ * them (`historyAccepted`).
  */
 export function newestHistoryMark(reports: readonly TargetRunReport[]): HistoryMark | null {
     for (const report of reports) {
         if (typeof report.snapshot === "string" && typeof report.completeCount === "number") {
-            return { newest: report.snapshot, count: report.completeCount };
+            const { historyAccepted: accepted, historyInsertion: tripped } = report;
+            if (accepted !== null && accepted !== undefined) {
+                return accepted;
+            }
+            return tripped === null || tripped === undefined
+                ? { newest: report.snapshot, count: report.completeCount }
+                : { newest: tripped.previousNewest, count: tripped.previousCount };
         }
     }
     return null;
+}
+
+/**
+ * `backupkit prune --force` has looked at the archive and accepted what is in
+ * it: put `mark` on the report whose finding keeps the insertion guard up.
+ * Without this one old snapshot copied back by hand would switch retention off
+ * for ever. Does nothing when the guard is not up.
+ */
+export async function acceptHistory(
+    stateDir: string,
+    reports: readonly TargetRunReport[],
+    mark: HistoryMark,
+): Promise<void> {
+    const report = reports.find((r) => typeof r.snapshot === "string" && typeof r.completeCount === "number");
+    if (report?.historyInsertion !== null && report?.historyInsertion !== undefined) {
+        await writeTargetReport(stateDir, { ...report, historyAccepted: mark });
+    }
 }
 
 /**
@@ -252,9 +346,13 @@ export function snapshotCaveat(report: TargetRunReport): string | null {
     if (collapse !== null) {
         return `possibly NOT complete - it has ${collapse.files ?? "an unknown number of"} files, an earlier one had ${collapse.previousFiles}`;
     }
+    const merged = report.mergedNames ?? 0;
     if (report.skippedFiles.length > 0) {
-        const more = report.skippedFiles.length - 1;
+        const more = (report.skippedCount ?? report.skippedFiles.length) - 1 + merged;
         return `NOT complete - missing ${sanitize(report.skippedFiles[0])}${more === 0 ? "" : ` and ${more} more`}`;
+    }
+    if (merged > 0) {
+        return `NOT complete - missing ${merged} file${merged === 1 ? "" : "s"} or folders whose names differ from another one only in upper and lower case`;
     }
     // rsync counts the source directory itself.
     if (typeof report.stats?.totalFiles === "number" && report.stats.totalFiles <= 1) {
@@ -277,8 +375,6 @@ export interface DerivedBackoff {
     lastFailedAt: Date | null;
     /** Status of the newest report of any kind, or null when the target never ran. */
     lastResult: RunStatus | null;
-    /** Newest snapshot recorded by a success/warning report, or null (always null for a mirror target). */
-    lastSnapshot: string | null;
     /**
      * `startedAt` of the newest success/warning report, or null when the target
      * never completed a run. A warning counts: a run that finished with skipped
@@ -302,9 +398,11 @@ export interface DerivedBackoff {
      * report, or of a newer BLOCKING skip (`lock-held`, `disk-low`); null when
      * there is neither.
      *
-     * Not the newest report of any kind: an ordinary `window` skip recorded
-     * after a failure must not hide the failure that is still driving the
-     * backoff and still the reason nothing is being backed up. The two blocking
+     * Null too once a backup made AFTER that failure is on record - by a
+     * completed run, by a `window` skip (the run found this window's backup in
+     * the archive), or by the last success a later report carries. `status`
+     * went on calling a target FAILED for a week over a good backup that
+     * another process, or the "failed" run itself, had saved. The two blocking
      * skips are here because they are not "nothing to do" either - they read as
      * `skipped / no error / 0 failures`, indistinguishable from a healthy tick,
      * which is how a target blocked behind a leaked lock stayed green in
@@ -318,18 +416,29 @@ export interface DerivedBackoff {
 /**
  * Derive the backoff counters from a target's reports (newest first, as
  * `readTargetReports` returns them) - the disk-derived replacement for a
- * state file.
+ * state file. Reports dated ahead of `now` count only when there are no others.
  */
-export function deriveBackoff(reports: readonly TargetRunReport[]): DerivedBackoff {
+export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new Date()): DerivedBackoff {
+    const past = all.filter((report) => !isAhead(new Date(report.startedAt), now));
+    const reports = past.length > 0 ? past : all;
+    let backedUp = false;
     let consecutiveFailures = 0;
     let lastFailedAt: Date | null = null;
     let lastError: string | null = null;
     let lastErrorAt: Date | null = null;
-    let lastSnapshot: string | null = null;
     let lastSuccessAt: Date | null = null;
     for (const report of reports) {
-        if (lastSuccessAt === null && typeof report.lastSuccessAt === "string") {
-            lastSuccessAt = validDate(report.lastSuccessAt);
+        if (typeof report.lastSuccessAt === "string") {
+            lastSuccessAt = latestBackup(lastSuccessAt, validDate(report.lastSuccessAt), now);
+        }
+        backedUp ||= report.status === "skipped" && report.reason === "window";
+        // To the second, like the snapshot name a backup's time may come from:
+        // the failed run itself can be the one that saved it.
+        const startedAt = Math.floor(Date.parse(report.startedAt) / 1000) * 1000;
+        const settled =
+            backedUp || (lastSuccessAt !== null && !isAhead(lastSuccessAt, now) && startedAt <= lastSuccessAt.getTime());
+        if (settled && report.status !== "success" && report.status !== "warning") {
+            continue;
         }
         if (report.status === "failed") {
             consecutiveFailures += 1;
@@ -370,26 +479,17 @@ export function deriveBackoff(reports: readonly TargetRunReport[]): DerivedBacko
             continue;
         }
         // The newest COMPLETED run ends the scan: it stops the failure count and
-        // answers both "last" fields, and nothing older can change either. A
-        // mirror's reports carry no snapshot at all, so scanning on until one
-        // turns up would walk the whole history on every call - and would answer
-        // with a snapshot older than the newest completed run, which is exactly
-        // the wrong record of where the archive stands.
-        lastSnapshot = typeof report.snapshot === "string" ? report.snapshot : null;
+        // dates the last success, and nothing older can change either.
         // The later of the two: a carried date comes from the memory of the
         // process that wrote it, and a daemon does not know about a backup
         // someone made by hand next to it.
-        const completedAt = validDate(report.startedAt);
-        if (completedAt !== null && (lastSuccessAt === null || lastSuccessAt < completedAt)) {
-            lastSuccessAt = completedAt;
-        }
+        lastSuccessAt = latestBackup(lastSuccessAt, validDate(report.startedAt), now);
         break;
     }
     return {
         consecutiveFailures,
         lastFailedAt,
         lastResult: reports[0]?.status ?? null,
-        lastSnapshot,
         lastSuccessAt,
         lastError,
         lastErrorAt,

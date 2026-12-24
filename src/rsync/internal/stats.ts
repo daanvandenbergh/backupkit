@@ -17,6 +17,15 @@ export interface RsyncStats {
      * the transfer pass it is the report's `bytesTransferred`.
      */
     totalTransferredSize: number;
+    /** "Number of deleted files": what this pass removed from the destination, or would remove on a dry run. 0 when not printed. */
+    deletedFiles: number;
+    /**
+     * How many of `totalFiles` are regular files, directories or symlinks (the
+     * source directory itself included) - what must exist at the destination
+     * after a complete pass. Devices, sockets and pipes are counted by rsync
+     * even when they are not copied. 0 when not printed.
+     */
+    entries: number;
 }
 
 /**
@@ -58,5 +67,17 @@ export function parseStats2(output: string): RsyncStats | null {
     if (filesTransferred === null || totalFiles === null || totalTransferredSize === null) {
         return null;
     }
-    return { filesTransferred, totalFiles, totalTransferredSize };
+    // "Number of files: 9 (reg: 6, dir: 2, link: 1)", from the last block for the same reason as above.
+    const kinds = [...output.matchAll(/^Number of files: [0-9,]+ \((.*)\)/gm)].at(-1)?.[1] ?? "";
+    const entries = [...kinds.matchAll(/(?:reg|dir|link): ([0-9,]+)/g)].reduce(
+        (sum, kind) => sum + Number(kind[1].replaceAll(",", "")),
+        0,
+    );
+    return {
+        filesTransferred,
+        totalFiles,
+        totalTransferredSize,
+        deletedFiles: statValue(output, "Number of deleted files") ?? 0,
+        entries,
+    };
 }

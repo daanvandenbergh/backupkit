@@ -20,21 +20,33 @@ const ERROR_MAX_CHARS = 300;
  * `backupkit status` to ask. `failed 9` and a next-due six hours out told them
  * something was wrong, how badly, and nothing whatever about what - so the
  * only way to find out was to go and read the log. A column cannot hold a
- * sentence, so this goes underneath, once per failing target.
+ * sentence, so this goes underneath, once per failing target - and once per
+ * target that is simply not being backed up: no failure is recorded when the
+ * server cannot be reached or nothing is running, and the table then read
+ * `success` and 0 failures for as long as that lasted.
  */
 function failureNotes(rows: TargetStatus[], now: Date): string[] {
     const lines: string[] = [];
-    for (const row of rows.filter((r) => r.lastError !== null)) {
-        const error = row.lastError as string;
+    for (const row of rows.filter((r) => r.lastError !== null || r.overdue)) {
+        const error = row.lastError;
         const when = row.lastErrorAt === null ? "" : `${formatUtc(new Date(row.lastErrorAt))}: `;
         const times = row.consecutiveFailures > 1 ? `, failed ${row.consecutiveFailures} times in a row` : "";
         const lastSuccess = describeLastSuccess(row.lastSuccessAt === null ? null : new Date(row.lastSuccessAt), now);
         lines.push("");
+        if (error === null) {
+            lines.push(`${row.target}: NOT BACKED UP - ${lastSuccess}`);
+            lines.push(
+                "  No failed run is on record: is `backupkit start` or the service running, and can it reach the " +
+                    `server? \`backupkit run ${row.target}\` backs it up now, or says what is wrong.`,
+            );
+            continue;
+        }
         lines.push(`${row.target}: FAILED - ${lastSuccess}${times}`);
         lines.push(`  ${when}${error.length > ERROR_MAX_CHARS ? `${error.slice(0, ERROR_MAX_CHARS)}...` : error}`);
         if (row.consecutiveFailures > 0 && row.nextDueAt !== null) {
+            const when = timeUntil(row.nextDueAt, now);
             lines.push(
-                `  Trying again ${timeUntil(row.nextDueAt, now)} (${formatUtc(new Date(row.nextDueAt))}); ` +
+                `  ${when === "due now" ? "Another try is due now" : `Trying again ${when} (${formatUtc(new Date(row.nextDueAt))})`}; ` +
                     `\`backupkit run --force ${row.target}\` retries it now.`,
             );
         }
@@ -44,7 +56,7 @@ function failureNotes(rows: TargetStatus[], now: Date): string[] {
 
 /**
  * Render status rows as aligned plain-text lines: the table, then a short
- * explanation under it for every target with a failure on record. `now` is
+ * explanation under it for every target that is failing or overdue. `now` is
  * injectable so the relative LAST SUCCESS column is testable.
  */
 export function formatStatusRows(rows: TargetStatus[], now: Date = new Date()): string[] {

@@ -6,12 +6,15 @@
  */
 
 import { existsSync } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { exec } from "../../exec/exec.js";
+import { probeLocalRsync } from "../../rsync/rsync.js";
 import { ConfigError, RestoreError } from "../../shared/errors.js";
-import { makeExecResult, makeKit, makeTarget, type KitFixture } from "./fakes.js";
+import { Backupkit } from "../backupkit.js";
+import { captureLogger, makeConfig, makeExecResult, makeKit, makeTarget, type KitFixture } from "./fakes.js";
 
 /** Snapshot fixture names, oldest to newest. */
 const OLD_SNAP = "2026-08-01T000000Z";
@@ -127,6 +130,9 @@ describe("restore", () => {
             "--chmod=ug-s",
             "--no-devices",
             "--no-specials",
+            "--fake-super",
+            process.getuid?.() === 0 ? "-M--super" : "-M--no-super",
+            "--partial",
             join(fixture.destination, NEW_SNAP) + "/",
             out,
         ]);
@@ -256,6 +262,103 @@ describe("restore", () => {
         expect(report.snapshot).toBe(OLD_SNAP);
     });
 
+    it.each([false, true])("asks for the recorded owners and modes, in the copy and in the check (xattrs: %s)", async (xattrs) => {
+        fixture = await makeKit({ target: { rsync: { ...makeTarget().rsync, xattrs } } });
+        await seedSnapshots(fixture);
+        await fixture.kit.restore({ target: "web", snapshot: NEW_SNAP, output: join(fixture.root, "out"), verify: true });
+        expect(fixture.execCalls).toHaveLength(2);
+        for (const { args } of fixture.execCalls) {
+            expect(args).toContain("--fake-super");
+            // For the archive only: the output has to get the real thing.
+            expect(args).toContain(process.getuid?.() === 0 ? "-M--super" : "-M--no-super");
+            expect(args.includes("--xattrs")).toBe(xattrs);
+        }
+    });
+
+    // The archive of a push target was written by an ordinary account on the
+    // server, without --fake-super: there is nothing to undo, and an installed
+    // jail script does not know the option.
+    it("a push target asks its server for attributes only", async () => {
+        fixture = await makeKit();
+        const ssh = join(fixture.root, "ssh");
+        await writeFile(ssh, `#!/bin/sh\necho ${NEW_SNAP}\n`, { mode: 0o755 });
+        const target = makeTarget({
+            direction: "push",
+            jail: false,
+            dst: { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: "/srv/backups" },
+            rsync: { ...makeTarget().rsync, xattrs: true },
+        });
+        const calls: string[][] = [];
+        const kit = new Backupkit(
+            { ...makeConfig({ configPath: join(fixture.root, "config.jsonc"), stateDir: fixture.stateDir, targets: [target] }), sshBin: ssh },
+            {
+                now: () => new Date("2026-08-10T12:00:00Z"),
+                runtimeDir: join(fixture.root, "run"),
+                env: {},
+                hasTty: false,
+                logger: captureLogger("error").log,
+                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }),
+                probeRemote: async () => undefined as never,
+                execFn: async (_bin, args) => {
+                    calls.push([...args]);
+                    return makeExecResult();
+                },
+            },
+        );
+        await kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out"), verify: true });
+        const passes = calls.filter((args) => args.includes("--numeric-ids"));
+        expect(passes).toHaveLength(2);
+        for (const args of passes) {
+            expect(args).toContain("--xattrs");
+            expect(args.some((arg) => arg === "--fake-super" || arg.startsWith("-M"))).toBe(false);
+        }
+    });
+
+    it("a dropped link is retried into the same output, and a restore that gives up says what to do", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout"] });
+        try {
+            let drops = 1;
+            const seen: string[][] = [];
+            fixture = await makeKit({
+                target: { retry: { attempts: 2 } },
+                deps: {
+                    execFn: async (_bin, args) => {
+                        seen.push([...args]);
+                        drops -= 1;
+                        return makeExecResult(drops >= 0 ? { exitCode: 12, stderr: "rsync: connection unexpectedly closed" } : {});
+                    },
+                },
+            });
+            await seedSnapshots(fixture);
+            const out = join(fixture.root, "out");
+            const { kit } = fixture;
+            /** Restore with every retry delay skipped. */
+            const restore = async (): Promise<unknown> => {
+                let done = false;
+                const running = kit
+                    .restore({ target: "web", snapshot: "latest", output: out })
+                    .catch((error: unknown) => error)
+                    .finally(() => (done = true));
+                while (!done) {
+                    await vi.advanceTimersByTimeAsync(400_000);
+                    await new Promise((resolve) => setImmediate(resolve));
+                }
+                return running;
+            };
+            expect(await restore()).toMatchObject({ output: out });
+            expect(seen).toHaveLength(2);
+            expect(seen[1]).toEqual(seen[0]);
+            expect(seen[0]).toContain("--partial");
+
+            drops = 9;
+            const failed = await restore();
+            expect(failed).toBeInstanceOf(RestoreError);
+            expect(String(failed)).toContain(`whatever was copied is in ${out}; delete that before you try again`);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it("a failing copy is a RestoreError, never a silent success", async () => {
         fixture = await makeKit({
             deps: { execFn: async () => makeExecResult({ exitCode: 11, stderr: "disk full" }) },
@@ -278,6 +381,15 @@ describe("restore", () => {
         expect(verify?.args.some((arg) => arg.includes("--delete"))).toBe(false);
     });
 
+    it("verify: output that was cut off is not a clean pass", async () => {
+        let call = 0;
+        fixture = await makeKit({ deps: { execFn: async () => makeExecResult({ truncated: (call += 1) === 2 }) } });
+        await seedSnapshots(fixture);
+        await expect(
+            fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out"), verify: true }),
+        ).rejects.toThrow(RestoreError);
+    });
+
     it("verify: a content-change itemize line is a RestoreError listing the path", async () => {
         let call = 0;
         fixture = await makeKit({
@@ -293,5 +405,37 @@ describe("restore", () => {
         await expect(
             fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out"), verify: true }),
         ).rejects.toThrow(/a\.txt/);
+    });
+});
+
+const rsync = await probeLocalRsync(null).catch(() => null);
+
+// Root needs no stand-ins: it can set everything itself.
+describe.skipIf(rsync === null || process.getuid?.() === 0)("restore of an archive written without root (real rsync)", () => {
+    // On Linux the symlink came back as a small file holding its target, and
+    // everywhere a private key came back with other permissions than it had.
+    it("gives back the real modes and symlinks, not what the archive holds for them", async (context) => {
+        const bin = (rsync as { bin: string }).bin;
+        const fixture = await makeKit({ deps: { execFn: exec, probeRsync: async () => ({ bin, version: "3.2.7" }) } });
+        try {
+            const { source, destination, root } = fixture;
+            await writeFile(join(source, "key"), "secret");
+            await chmod(join(source, "key"), 0o400);
+            await symlink("a.txt", join(source, "link"));
+            const snapshot = join(destination, NEW_SNAP);
+            const saved = await exec(bin, ["-a", "--fake-super", "--chmod=ug-s", `${source}/`, snapshot]);
+            // A temp dir on a filesystem without extended attributes.
+            context.skip(saved.exitCode !== 0);
+            expect((await lstat(join(snapshot, "key"))).mode & 0o777).toBe(0o600);
+
+            const out = join(root, "out");
+            const report = await fixture.kit.restore({ target: "web", snapshot: "latest", output: out, verify: true });
+            expect(report.verified).toBe(true);
+            expect((await lstat(join(out, "key"))).mode & 0o777).toBe(0o400);
+            expect(await readlink(join(out, "link"))).toBe("a.txt");
+            expect(await readFile(join(out, "link"), "utf8")).toBe("alpha\n");
+        } finally {
+            await rm(fixture.root, { recursive: true, force: true });
+        }
     });
 });

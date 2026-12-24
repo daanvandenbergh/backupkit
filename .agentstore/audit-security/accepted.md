@@ -66,9 +66,9 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
   product shape, not a patch. It is the structural reason **pull is the recommended direction**, and
   it is the honest limit of what a forced command can enforce.
 - **Compensating controls.** The blast radius is bounded to one snapshot per command pair rather
-  than a whole history (invariants 29, 30), and the newest complete snapshot is refused by the
-  server-side delete-component policy plus the client-side floor. `backupkit prune` is the only
-  bulk path and it is operator-invoked. Pull removes the authority entirely.
+  than a whole history (invariants 29, 30). The newest-snapshot floor is CLIENT code and binds only
+  the honest client: the jail lets a stolen key delete the last snapshot too. `backupkit prune` is
+  the only bulk path and it is operator-invoked. Pull removes the authority entirely.
 - **wrong_if:** the README or the security-model page ever claims a compromised push client cannot
   remove a completed snapshot. The docs must describe the bounded property, not an absolute one.
 

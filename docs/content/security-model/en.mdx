@@ -37,7 +37,7 @@ Backupkit watches for that. If a promoted snapshot holds fewer than **half** the
 
 A [mirror target](/configuration/#snapshot-or-mirror) gets the same check ahead of its transfer instead of after it, where it **refuses the run** rather than skipping a prune - a mirror deletes in place, so it has no earlier version to fall back on. `backupkit run --force <target>` is the override there.
 
-A second tripwire on the same path catches the opposite trick: complete snapshots appearing *below* the previous run's newest mean names were planted rather than taken, and that also promotes, skips retention, and logs at error level - see [the planted-snapshot guard](/retention/#the-planted-snapshot-guard).
+A second tripwire on the same path catches the opposite trick: complete snapshots appearing *below* the previous run's newest mean names were planted rather than taken, and that also promotes, skips retention, and logs at error level, on every run until you have looked - see [the planted-snapshot guard](/retention/#the-planted-snapshot-guard).
 
 This fails safe in one direction on purpose: a false alarm costs disk, a missed one costs the archive.
 

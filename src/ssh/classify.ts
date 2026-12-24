@@ -159,7 +159,7 @@ const REMOTE_STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
         needle: /backupkit-remote: rejected/,
         meaning:
             "the backup server's backupkit-remote jail REFUSED this command - the jail script there and this client " +
-            'disagree about the command shape; re-run "backupkit jail" on the server to reinstall it',
+            'disagree about the command shape; run "sudo backupkit jail install" on the server to reinstall it',
     },
     {
         needle: /(command not found|not found|No such file or directory).*\b(rsync|find|df)\b|\b(rsync|find|df)\b.*(command not found|not found)/,

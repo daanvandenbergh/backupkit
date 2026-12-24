@@ -3,13 +3,17 @@
  * the newest 50, corrupt-file quarantine, and the backoff derivation tables.
  */
 
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
+    acceptHistory,
+    baselineToCarry,
     deriveBackoff,
+    latestBackup,
+    newestHistoryMark,
     newestStats,
     readTargetReports,
     reportDir,
@@ -48,6 +52,31 @@ function seq(status: RunStatus, finishedAt = "2026-08-10T12:00:41.000Z", snapsho
 describe("runIdFor", () => {
     it("reuses the snapshot codec: <name>_<target>", () => {
         expect(runIdFor(new Date("2026-08-10T03:15:00.500Z"), "web1-var-www")).toBe("2026-08-10T031500Z_web1-var-www");
+    });
+});
+
+describe("newestHistoryMark", () => {
+    const mark = { newest: "2026-08-03T000000Z", count: 3 };
+    const tripped = makeReport({
+        completeCount: 9,
+        historyInsertion: { previousNewest: mark.newest, previousCount: mark.count, count: 5 },
+    });
+
+    it("is the newest run that counted the archive; one that never got that far is passed over", () => {
+        expect(newestHistoryMark([makeReport({ status: "failed" }), makeReport({ completeCount: 7 })])).toEqual({
+            newest: "2026-08-10T120000Z",
+            count: 7,
+        });
+        expect(newestHistoryMark([makeReport({ snapshot: null, completeCount: 7 })])).toBeNull();
+    });
+
+    it("a run that found foreign snapshots hands on what it compared against, not its own count", () => {
+        expect(newestHistoryMark([tripped, makeReport({ completeCount: 8 })])).toEqual(mark);
+    });
+
+    it("what `prune --force` accepted counts from then on", () => {
+        const accepted = { newest: "2026-08-09T000000Z", count: 4 };
+        expect(newestHistoryMark([{ ...tripped, historyAccepted: accepted }])).toEqual(accepted);
     });
 });
 
@@ -94,6 +123,38 @@ describe("report persistence", () => {
         expect(read.map((r) => r.runId)).toEqual(["2026-08-10T000000Z_web", "2026-08-09T000000Z_web"]);
     });
 
+    // A second run refused by the lock starts later and ends sooner than the
+    // long run holding it. `status` read that refusal as the newest word and
+    // said FAILED, until the next window, about a target with a fresh backup.
+    it("newest is the run that ENDED last, not the one that started last", async () => {
+        const long = makeReport({ startedAt: "2026-08-10T12:00:00.000Z", finishedAt: "2026-08-10T13:00:00.000Z" });
+        const refused = makeReport({
+            runId: "2026-08-10T123000Z_web",
+            snapshot: null,
+            status: "skipped",
+            reason: "lock-held",
+            error: "another backupkit holds it",
+            startedAt: "2026-08-10T12:30:00.000Z",
+            finishedAt: "2026-08-10T12:30:00.000Z",
+        });
+        await writeTargetReport(stateDir, long);
+        await writeTargetReport(stateDir, refused);
+        const read = await readTargetReports(stateDir, "web", log);
+        expect(read).toEqual([long, refused]);
+        expect(deriveBackoff(read)).toMatchObject({ lastResult: "success", lastError: null });
+    });
+
+    it("acceptHistory marks the run that raised the alarm, and writes nothing when there is none", async () => {
+        const mark = { newest: "2026-08-10T120000Z", count: 2 };
+        const clean = makeReport({ completeCount: 5 });
+        await acceptHistory(stateDir, [clean], mark);
+        await acceptHistory(stateDir, [], mark);
+        expect(await readTargetReports(stateDir, "web", log)).toEqual([]);
+        const tripped = { ...clean, historyInsertion: { previousNewest: "2026-08-01T000000Z", previousCount: 1, count: 4 } };
+        await acceptHistory(stateDir, [makeReport({ status: "failed" }), tripped], mark);
+        expect(await readTargetReports(stateDir, "web", log)).toEqual([{ ...tripped, historyAccepted: mark }]);
+    });
+
     it("renames a corrupt report aside and skips it with a warn", async () => {
         const { log: warnLog, lines } = captureLogger("warn");
         await writeTargetReport(stateDir, makeReport());
@@ -138,6 +199,74 @@ describe("report persistence", () => {
     it("a missing report directory is an empty history", async () => {
         expect(await readTargetReports(stateDir, "nope", log)).toEqual([]);
     });
+
+    // Not the same as an empty one: `status`, run as another user than the
+    // daemon, said `never` with 0 failures about a target backed up daily.
+    it("a report directory that cannot be read throws instead of being an empty history", async () => {
+        await writeFile(join(stateDir, "runs"), "a file where the directory should be");
+        await expect(readTargetReports(stateDir, "web", log)).rejects.toThrow(/cannot read the run history of web: .*ENOTDIR/);
+    });
+
+    it.skipIf(process.getuid?.() === 0)("names the way out when the history belongs to another user", async () => {
+        await writeTargetReport(stateDir, makeReport());
+        await chmod(reportDir(stateDir, "web"), 0o000);
+        try {
+            await expect(readTargetReports(stateDir, "web", log)).rejects.toThrow(/permission denied.*Fix: run it as the user .* sudo/);
+        } finally {
+            await chmod(reportDir(stateDir, "web"), 0o700);
+        }
+    });
+
+    describe("reports written while the clock ran ahead", () => {
+        const now = new Date("2026-08-10T13:00:00Z");
+        /** A report of a run at `iso`. */
+        const at = (iso: string, over: Partial<TargetRunReport> = {}): TargetRunReport =>
+            makeReport({ runId: runIdFor(new Date(iso), "web"), startedAt: iso, finishedAt: iso, ...over });
+
+        it("sort last, so the newest report is a real one", async () => {
+            for (const iso of ["2029-01-01T00:00:00.000Z", "2026-08-09T00:00:00.000Z", "2026-08-10T00:00:00.000Z"]) {
+                await writeTargetReport(stateDir, at(iso));
+            }
+            const read = await readTargetReports(stateDir, "web", log, now);
+            expect(read.map((r) => r.startedAt.slice(0, 10))).toEqual(["2026-08-10", "2026-08-09", "2029-01-01"]);
+        });
+
+        it("are the first to rotate away, never the reports being written now", async () => {
+            for (let i = 0; i < REPORTS_KEPT; i += 1) {
+                await writeTargetReport(stateDir, at(new Date(Date.UTC(2029, 0, 1, i)).toISOString()));
+            }
+            for (let i = 0; i < 3; i += 1) {
+                await writeTargetReport(stateDir, at(new Date(Date.UTC(2026, 7, 10, i)).toISOString()));
+            }
+            const names = (await readdir(reportDir(stateDir, "web"))).sort();
+            expect(names).toHaveLength(REPORTS_KEPT);
+            expect(names.slice(0, 3).map((name) => name.slice(0, 13))).toEqual(["2026-08-10T00", "2026-08-10T01", "2026-08-10T02"]);
+            expect(names[3].slice(0, 4)).toBe("2029");
+        });
+
+        it("decide nothing while there are real ones: no failure, no last success", () => {
+            const ahead = at("2029-01-01T00:00:00.000Z", { status: "failed", error: "from the future" });
+            const real = at("2026-08-10T00:00:00.000Z");
+            expect(deriveBackoff([ahead, real], now)).toMatchObject({ consecutiveFailures: 0, lastError: null, lastResult: "success" });
+            const success = at("2029-01-01T00:00:00.000Z");
+            expect(deriveBackoff([success, real], now).lastSuccessAt?.toISOString()).toBe("2026-08-10T00:00:00.000Z");
+            // Nor may a real report hand on a date it was given by one.
+            const carrier = at("2026-08-10T01:00:00.000Z", { status: "failed", lastSuccessAt: "2029-01-01T00:00:00.000Z" });
+            const derived = deriveBackoff([carrier, real], now);
+            expect(derived.lastSuccessAt?.toISOString()).toBe("2026-08-10T00:00:00.000Z");
+            expect(derived.consecutiveFailures).toBe(1);
+        });
+
+        it("are better than nothing when there are no others", () => {
+            const derived = deriveBackoff([at("2029-01-01T00:00:00.000Z")], now);
+            expect(derived.lastSuccessAt?.toISOString()).toBe("2029-01-01T00:00:00.000Z");
+        });
+
+        it("a few minutes ahead is an ordinary correction, not a wrong clock", () => {
+            const derived = deriveBackoff([at("2026-08-10T13:04:00.000Z"), at("2026-08-09T00:00:00.000Z")], now);
+            expect(derived.lastSuccessAt?.toISOString()).toBe("2026-08-10T13:04:00.000Z");
+        });
+    });
 });
 
 describe("deriveBackoff", () => {
@@ -162,7 +291,7 @@ describe("deriveBackoff", () => {
     // not hide the failure that is still driving the backoff.
     it("carries the newest FAILED report's error, past newer skips and aborts", () => {
         const derived = deriveBackoff([
-            makeReport({ status: "skipped", reason: "window", error: null, finishedAt: "2026-08-10T15:00:00.000Z" }),
+            makeReport({ status: "skipped", reason: "clock-skew", error: null, finishedAt: "2026-08-10T15:00:00.000Z" }),
             makeReport({ status: "aborted", reason: "aborted", error: "stopped", finishedAt: "2026-08-10T14:00:00.000Z" }),
             makeReport({ status: "failed", error: "the destination filesystem is FULL", finishedAt: "2026-08-10T13:00:00.000Z" }),
             makeReport({ status: "failed", error: "an older, less relevant failure", finishedAt: "2026-08-10T12:00:00.000Z" }),
@@ -198,15 +327,6 @@ describe("deriveBackoff", () => {
         expect(derived.lastFailedAt?.toISOString()).toBe("2026-08-10T12:00:00.000Z");
     });
 
-    it("surfaces the newest snapshot recorded by a success/warning report", () => {
-        const derived = deriveBackoff([
-            seq("failed", "2026-08-10T12:00:00.000Z"),
-            seq("success", "2026-08-10T11:00:00.000Z", "2026-08-10T110000Z"),
-            seq("success", "2026-08-09T11:00:00.000Z", "2026-08-09T110000Z"),
-        ]);
-        expect(derived.lastSnapshot).toBe("2026-08-10T110000Z");
-    });
-
     // A mirror target writes no snapshot, so this is the only record it has
     // that a schedule window was fulfilled - without it, every tick would find
     // the target due and re-run it.
@@ -217,7 +337,6 @@ describe("deriveBackoff", () => {
             makeReport({ status: "success", startedAt: "2026-08-09T12:00:00.000Z", snapshot: null }),
         ]);
         expect(derived.lastSuccessAt?.toISOString()).toBe("2026-08-10T12:00:00.000Z");
-        expect(derived.lastSnapshot).toBeNull();
         expect(derived.consecutiveFailures).toBe(1);
     });
 
@@ -229,6 +348,68 @@ describe("deriveBackoff", () => {
     it("an unparseable startedAt degrades to null rather than to an Invalid Date", () => {
         const derived = deriveBackoff([makeReport({ status: "success", startedAt: "not a date" })]);
         expect(derived.lastSuccessAt).toBeNull();
+    });
+});
+
+describe("deriveBackoff - a backup that exists settles the failures before it", () => {
+    const failed = makeReport({
+        status: "failed",
+        error: "lost the connection",
+        snapshot: null,
+        startedAt: "2026-08-10T12:00:00.600Z",
+        finishedAt: "2026-08-10T12:30:00.000Z",
+    });
+    const settled = { consecutiveFailures: 0, lastFailedAt: null, lastError: null, lastErrorAt: null };
+
+    // `status` said FAILED for a week over a good backup, because no run of
+    // THIS host's had completed since: another one had made it.
+    it("a window skip proves this window's backup is there", () => {
+        const skip = makeReport({ status: "skipped", reason: "window", snapshot: null, lastSuccessAt: "2026-08-10T12:45:00.000Z" });
+        const derived = deriveBackoff([skip, failed, failed]);
+        expect(derived).toMatchObject(settled);
+        expect(derived.lastSuccessAt?.toISOString()).toBe("2026-08-10T12:45:00.000Z");
+        // Reports of an earlier version carry no date with it; the skip still says so.
+        expect(deriveBackoff([{ ...skip, lastSuccessAt: undefined }, failed])).toMatchObject(settled);
+    });
+
+    // The reply to the final rename was lost: the run "failed" and its snapshot,
+    // named for the second it started, is there.
+    it("the failed run's own snapshot settles it, to the second", () => {
+        const later = makeReport({ status: "skipped", reason: "disk-low", error: "full", lastSuccessAt: "2026-08-10T12:00:00.000Z", startedAt: "2026-08-10T14:00:00.000Z", finishedAt: "2026-08-10T14:00:00.000Z" });
+        const derived = deriveBackoff([later, failed]);
+        expect(derived.consecutiveFailures).toBe(0);
+        expect(derived.lastError).toBe("full");
+    });
+
+    it("a backup made before the failure settles nothing", () => {
+        const derived = deriveBackoff([{ ...failed, lastSuccessAt: "2026-08-10T11:59:59.000Z" }]);
+        expect(derived).toMatchObject({ consecutiveFailures: 1, lastError: "lost the connection" });
+    });
+
+    it("the scan still reaches the last completed run behind a settled failure", () => {
+        const skip = makeReport({ status: "skipped", reason: "window", snapshot: null, lastSuccessAt: null });
+        const derived = deriveBackoff([skip, failed, makeReport({ snapshot: "2026-08-09T000000Z", startedAt: "2026-08-09T00:00:00.000Z" })]);
+        expect(derived).toMatchObject({ ...settled, lastResult: "skipped" });
+        expect(derived.lastSuccessAt?.toISOString()).toBe("2026-08-09T00:00:00.000Z");
+    });
+});
+
+describe("latestBackup", () => {
+    const now = new Date("2026-08-10T12:00:00Z");
+    const old = new Date("2026-08-01T00:00:00Z");
+    const recent = new Date("2026-08-10T00:00:00Z");
+    const ahead = new Date("2029-01-01T00:00:00Z");
+    const further = new Date("2030-01-01T00:00:00Z");
+
+    it.each([
+        ["nothing and nothing", null, null, null],
+        ["one of them", null, old, old],
+        ["the later", old, recent, recent],
+        ["the real one", ahead, old, old],
+        ["the later of two wrong ones", ahead, further, further],
+    ])("%s, in either order", (_label, a, b, expected) => {
+        expect(latestBackup(a, b, now)).toEqual(expected);
+        expect(latestBackup(b, a, now)).toEqual(expected);
     });
 });
 
@@ -282,6 +463,9 @@ describe("snapshotCaveat", () => {
         [{ stats: { filesTransferred: 1, bytesTransferred: 1, totalFiles: 2, deltaBytes: 1 } }, null],
         // The collapse is the bigger news of the two.
         [{ contentCollapse: { previousFiles: 9, files: 1 }, skippedFiles: ["/a"] }, "possibly NOT complete - it has 1 files, an earlier one had 9"],
+        [{ skippedFiles: ["/a", "/b"], skippedCount: 3000 }, "NOT complete - missing /a and 2999 more"],
+        [{ mergedNames: 1 }, "NOT complete - missing 1 file or folders whose names differ from another one only in upper and lower case"],
+        [{ skippedFiles: ["/a"], mergedNames: 2 }, "NOT complete - missing /a and 2 more"],
         [{ skippedFiles: ["/a\x1b[31m"] }, "NOT complete - missing /a[31m"],
     ])("%j -> %s", (over, expected) => {
         expect(snapshotCaveat(makeReport(over as Partial<TargetRunReport>))).toBe(expected);
@@ -337,6 +521,30 @@ describe("newestStats - the content-collapse baseline", () => {
         ]);
 
         expect(stats?.totalFiles).toBe(120_433);
+    });
+
+    // Fifty failures in a row fill every report that is kept. The mirror run
+    // after them had nothing to compare an unmounted disk with.
+    it("is handed on by runs that saved nothing, so rotation cannot lose it", () => {
+        let kept = [withFiles(120_433)];
+        for (let run = 0; run < 60; run += 1) {
+            const failed = makeReport({ status: "failed", stats: null, baselineFiles: baselineToCarry(kept) });
+            kept = [failed, ...kept].slice(0, 50);
+        }
+        expect(kept.some((report) => report.status !== "failed")).toBe(false);
+        expect(newestStats(kept)?.totalFiles).toBe(120_433);
+    });
+
+    it("a run that was refused for a collapse hands on what it was compared with, not what it found", () => {
+        const refused = withFiles(1, { status: "failed", contentCollapse: { previousFiles: 120_433, files: 1 }, baselineFiles: 120_433 });
+        expect(newestStats([refused])?.totalFiles).toBe(120_433);
+        expect(baselineToCarry([refused, withFiles(5)])).toBe(120_433);
+    });
+
+    it("is not handed on once a shrunken snapshot was saved, nor when there is none", () => {
+        expect(baselineToCarry([withFiles(3, { contentCollapse: { previousFiles: 120_433, files: 3 } }), withFiles(120_433)])).toBeUndefined();
+        expect(baselineToCarry([makeReport({ status: "failed", stats: null })])).toBeUndefined();
+        expect(baselineToCarry([])).toBeUndefined();
     });
 
     it("returns null once every pre-collapse report has rotated away, so retention can resume", () => {

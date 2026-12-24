@@ -24,7 +24,16 @@ describe("parseStats2", () => {
             filesTransferred: 812,
             totalFiles: 120433,
             totalTransferredSize: 10485760,
+            deletedFiles: 2,
+            entries: 120433,
         });
+    });
+
+    // Devices and sockets are listed but not copied, so they are not entries
+    // that have to be on the disk afterwards.
+    it("counts as entries only what a copy can hold", () => {
+        const output = FULL_STATS.replace("(reg: 100,001, dir: 20,432)", "(reg: 100,001, dir: 20,400, link: 30, dev: 1, special: 1)");
+        expect(parseStats2(output)).toMatchObject({ totalFiles: 120433, entries: 120431 });
     });
 
     it("parses small ungrouped values", () => {
@@ -33,7 +42,7 @@ describe("parseStats2", () => {
             "Number of regular files transferred: 2",
             "Total transferred file size: 999 bytes",
         ].join("\n");
-        expect(parseStats2(output)).toEqual({ filesTransferred: 2, totalFiles: 3, totalTransferredSize: 999 });
+        expect(parseStats2(output)).toEqual({ filesTransferred: 2, totalFiles: 3, totalTransferredSize: 999, deletedFiles: 0, entries: 3 });
     });
 
     it("parses an all-zero dry-run (nothing to transfer)", () => {
@@ -42,7 +51,7 @@ describe("parseStats2", () => {
             "Number of regular files transferred: 0",
             "Total transferred file size: 0 bytes",
         ].join("\n");
-        expect(parseStats2(output)).toEqual({ filesTransferred: 0, totalFiles: 10, totalTransferredSize: 0 });
+        expect(parseStats2(output)).toEqual({ filesTransferred: 0, totalFiles: 10, totalTransferredSize: 0, deletedFiles: 0, entries: 10 });
     });
 
     it("survives transfer noise before the stats block", () => {
@@ -70,6 +79,8 @@ describe("parseStats2", () => {
             filesTransferred: 812,
             totalFiles: 120433,
             totalTransferredSize: 10485760,
+            deletedFiles: 2,
+            entries: 120433,
         });
     });
 

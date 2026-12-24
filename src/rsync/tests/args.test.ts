@@ -116,7 +116,7 @@ describe("buildArgs: exact full-argv equality across all three modes", () => {
             "-H",
             "--numeric-ids",
             "--sparse",
-            "--chmod=ug-s",
+            "--chmod=ug-s,Du+w",
             "--delete",
             "--delete-excluded",
             "--force",
@@ -147,6 +147,40 @@ describe("buildArgs: exact full-argv equality across all three modes", () => {
         for (const pattern of hostileExcludes) {
             expect(args).toContain(`--exclude=${pattern}`);
         }
+    });
+});
+
+describe("buildArgs: a mirror", () => {
+    const mirror: TransferSpec = {
+        src: local("/var/www"),
+        dst: explicitRemote("/srv/www"),
+        options: defaultOptions(),
+        exclude: ["cache/"],
+        sshTokens: ["ssh"],
+        linkDestBase: null,
+        fakeSuper: false,
+        mirror: { maxDelete: 17 },
+    };
+
+    // --partial puts half of a new file in the place of the only good copy.
+    it("never gets --partial, and a limit on deletions only where it deletes", () => {
+        for (const mode of ["transfer", "estimate", "verify"] as const) {
+            const args = buildArgs(mirror, mode);
+            expect(args).not.toContain("--partial");
+            expect(args.filter((arg) => arg.startsWith("--max-delete"))).toEqual(mode === "transfer" ? ["--max-delete=17"] : []);
+        }
+        expect(buildArgs({ ...mirror, mirror: undefined }, "transfer")).toContain("--partial");
+    });
+
+    it("keeps directory modes as they are, also on another machine", () => {
+        expect(buildArgs(mirror, "transfer")).toContain("--chmod=ug-s");
+        expect(buildArgs({ ...mirror, mirror: undefined }, "transfer")).toContain("--chmod=ug-s,Du+w");
+    });
+
+    it("reads the paths to leave out from a file, before every pattern of the user", () => {
+        const args = buildArgs({ ...mirror, excludeFile: "/tmp/x/left-out" }, "transfer");
+        const at = args.indexOf("--from0");
+        expect(args.slice(at, at + 3)).toEqual(["--from0", "--exclude-from=/tmp/x/left-out", "--exclude=cache/"]);
     });
 });
 

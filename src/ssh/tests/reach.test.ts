@@ -6,10 +6,14 @@
  */
 
 import { createServer, type Server } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { reachRemote } from "../reach.js";
+import { reachRemote, remoteEndpoint } from "../reach.js";
 import type { ResolvedRemote } from "../../shared/types.js";
+import { FakeBinDir } from "./fake-bin.js";
+
+/** An ssh that cannot run: an explicit remote then keeps its configured address, whatever this machine's ssh_config says. */
+const NO_SSH = "/nonexistent/ssh";
 
 /** An explicit remote pointing at loopback on `port`. */
 function remoteAt(port: number): ResolvedRemote {
@@ -47,7 +51,7 @@ describe("reachRemote", () => {
     it("passes when the ssh port accepts a connection", async () => {
         server = createServer();
         const port = await listen(server);
-        const result = await reachRemote(remoteAt(port), { sshBin: "/usr/bin/ssh" });
+        const result = await reachRemote(remoteAt(port), { sshBin: NO_SSH });
         expect(result).toEqual({ ok: true, failure: null, detail: "" });
     });
 
@@ -60,13 +64,13 @@ describe("reachRemote", () => {
         const port = await listen(server);
         await new Promise<void>((resolve) => server?.close(() => resolve()));
         server = null;
-        const result = await reachRemote(remoteAt(port), { sshBin: "/usr/bin/ssh" });
+        const result = await reachRemote(remoteAt(port), { sshBin: NO_SSH });
         expect(result.ok).toBe(true);
     });
 
     it("fails with the dns cause when the hostname does not resolve", async () => {
         const remote = { ...remoteAt(22), host: "no-such-host.invalid" } as ResolvedRemote;
-        const result = await reachRemote(remote, { sshBin: "/usr/bin/ssh" });
+        const result = await reachRemote(remote, { sshBin: NO_SSH });
         expect(result.ok).toBe(false);
         expect(result.failure).toBe("dns");
         expect(result.detail).toContain("no-such-host.invalid");
@@ -79,7 +83,7 @@ describe("reachRemote", () => {
         // TEST-NET-1 (RFC 5737): documentation space, guaranteed to be routed
         // nowhere, so the connect can only time out or be told there is no route.
         const remote = { ...remoteAt(22), host: "192.0.2.1" } as ResolvedRemote;
-        const result = await reachRemote(remote, { sshBin: "/usr/bin/ssh", probeTimeoutMs: 300 });
+        const result = await reachRemote(remote, { sshBin: NO_SSH, probeTimeoutMs: 300 });
         expect(result.ok).toBe(false);
         expect(result.failure).toBe("unreachable");
         expect(result.detail).toContain("192.0.2.1:22");
@@ -112,5 +116,49 @@ describe("reachRemote", () => {
         };
         const result = await reachRemote(alias, { sshBin: "/nonexistent/ssh" });
         expect(result.ok).toBe(true);
+    });
+});
+
+describe("remoteEndpoint", () => {
+    let fake: FakeBinDir;
+    let sshBin: string;
+
+    beforeEach(async () => {
+        fake = await FakeBinDir.create();
+        sshBin = await fake.install("ssh");
+    });
+
+    afterEach(async () => {
+        await fake.dispose();
+    });
+
+    /** An alias remote, resolvable only through ssh. */
+    const alias: ResolvedRemote = { kind: "alias", name: "box", alias: "box", restrictedShell: false };
+
+    it.each([
+        ["an alias", alias],
+        ["an explicit remote, which the user's ssh_config covers too", remoteAt(22)],
+    ])("is what ssh will dial for %s", async (_label, remote) => {
+        const stdout = "user u\nhostname 10.0.0.5\nport 2222\nproxyjump none\n";
+        const env = fake.env({ ssh: [{ exit: 0, stdout }] });
+        expect(await remoteEndpoint(remote, { sshBin, env })).toEqual({ host: "10.0.0.5", port: 2222 });
+    });
+
+    // The server behind a jump host is unreachable from here BY DESIGN. Probing
+    // it anyway skipped the target on every tick, for ever: `backupkit run`
+    // worked and `backupkit start` never made one backup.
+    it.each([
+        ["an alias", alias],
+        ["an explicit remote", remoteAt(22)],
+    ])("has nothing to probe for %s behind a jump host, so the run goes ahead", async (_label, remote) => {
+        const stdout = "user u\nhostname 192.0.2.1\nport 22\nproxyjump bastion\n";
+        const env = fake.env({ ssh: [{ exit: 0, stdout }] });
+        expect(await remoteEndpoint(remote, { sshBin, env })).toBeNull();
+        expect((await reachRemote(alias, { sshBin, endpoint: null })).ok).toBe(true);
+    });
+
+    it("falls back to the configured address when ssh cannot answer", async () => {
+        expect(await remoteEndpoint(remoteAt(2200), { sshBin: NO_SSH })).toEqual({ host: "127.0.0.1", port: 2200 });
+        expect(await remoteEndpoint(alias, { sshBin: NO_SSH })).toBeNull();
     });
 });

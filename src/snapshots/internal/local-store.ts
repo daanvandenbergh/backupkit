@@ -21,6 +21,7 @@ import { newestUndeletable } from "../types.js";
 import {
     forceUnlock,
     isPidAlive,
+    isPidRecycled,
     pidStartTime,
     withLockScope,
     type LockBackend,
@@ -159,16 +160,24 @@ class LocalLockBackend implements LockBackend {
             hostname: hostname(),
             createdAt: this.now().toISOString(),
         };
-        await writeFile(join(this.lockPath, "meta"), JSON.stringify(meta), { mode: 0o600 });
+        // tmp + rename: `refresh` rewrites it under a contender that may be reading.
+        const path = join(this.lockPath, "meta");
+        await writeFile(`${path}.tmp`, JSON.stringify(meta), { mode: 0o600 });
+        await rename(`${path}.tmp`, path);
+    }
+
+    /** Move `createdAt` to now, for a contender on another host that has only the TTL to go by. */
+    refresh(): Promise<void> {
+        return this.writeMeta();
     }
 
     /**
      * Staleness judgement: a non-directory lock path (planted symlink), an
      * unreadable/unparseable meta, a dead pid, or a live pid whose start time
      * mismatches the recorded one (recycled pid) are all stale. A live pid
-     * with a matching (or unverifiable) start time is live contention. A lock
-     * whose meta names a DIFFERENT host never reaches the pid checks at all -
-     * see the foreign-holder branch.
+     * with a matching (or currently unverifiable) start time is live
+     * contention. A lock whose meta names a DIFFERENT host, or records no start
+     * time to verify, is judged on its age - see `byAge`.
      */
     async inspect(): Promise<LockInspection> {
         const stale = (detail: string): LockInspection => ({ stale: true, pid: null, hostname: null, detail });
@@ -201,6 +210,15 @@ class LocalLockBackend implements LockBackend {
             return unparseable(stats.mtimeMs, "unparseable lock meta");
         }
         const holderHost = typeof meta.hostname === "string" ? sanitize(meta.hostname) : null;
+        const byAge = (detail: string): LockInspection => {
+            const created = Date.parse(typeof meta.createdAt === "string" ? meta.createdAt : "");
+            const ageMs = Date.now() - (Number.isNaN(created) ? stats.mtimeMs : created);
+            // Math.abs: a future-dated meta (the holder's clock is wrong) must
+            // not make the TTL unreachable and the lock permanent.
+            return Math.abs(ageMs) > FOREIGN_LOCK_TTL_MS
+                ? stale(`${detail}, past the 24h TTL`)
+                : { stale: false, pid: meta.pid, hostname: holderHost, detail };
+        };
         // A pid probe only proves something about the LOCAL process table. On a
         // shared archive (NFS/SMB, or two containers sharing a volume with
         // separate pid namespaces) another host's LIVE pid is very likely dead
@@ -209,23 +227,17 @@ class LocalLockBackend implements LockBackend {
         // unpromoted) snapshot. A foreign holder is therefore judged on time
         // alone, with the same 24 h TTL the remote backend uses.
         if (holderHost !== null && holderHost !== hostname()) {
-            const created = Date.parse(typeof meta.createdAt === "string" ? meta.createdAt : "");
-            const ageMs = Date.now() - (Number.isNaN(created) ? stats.mtimeMs : created);
-            const detail = `held by pid ${meta.pid} on another host (${holderHost})`;
-            // Math.abs: a future-dated meta (the holder's clock is wrong) must
-            // not make the TTL unreachable and the lock permanent.
-            return Math.abs(ageMs) > FOREIGN_LOCK_TTL_MS
-                ? stale(`${detail}, past the 24h TTL`)
-                : { stale: false, pid: meta.pid, hostname: holderHost, detail };
+            return byAge(`held by pid ${meta.pid} on another host (${holderHost})`);
         }
         if (!isPidAlive(meta.pid)) {
             return stale(`holder pid ${meta.pid} is dead`);
         }
         if (typeof meta.pidStartTime !== "string" || meta.pidStartTime === "") {
-            return stale("lock meta records no pid start time");
+            // `ps` did not answer the holder in time. Its pid is alive, so this
+            // is a running backup until its refreshes stop.
+            return byAge(`pid ${meta.pid}, start time unknown`);
         }
-        const live = await pidStartTime(meta.pid);
-        if (live !== null && live !== meta.pidStartTime) {
+        if (await isPidRecycled(meta.pid, meta.pidStartTime)) {
             return stale(`pid ${meta.pid} was recycled`);
         }
         return {

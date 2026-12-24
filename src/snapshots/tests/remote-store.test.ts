@@ -2,15 +2,16 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ExecResult } from "../../exec/exec.js";
-import { LockHeldError, SnapshotStoreError } from "../../shared/errors.js";
+import { LockHeldError, SnapshotStoreError, SshError } from "../../shared/errors.js";
 import { Logger } from "../../shared/logger.js";
 import { NO_RETRY_POLICY, type RetryPolicy } from "../../shared/retry.js";
 import type { ResolvedRemote } from "../../shared/types.js";
 import { FakeBinDir } from "../../ssh/tests/fake-bin.js";
 import { LocalSnapshotStore } from "../internal/local-store.js";
+import { LockJournal } from "../internal/lock.js";
 import { RemoteSnapshotStore, type RemoteRunner } from "../internal/remote-store.js";
 import { openStore } from "../store.js";
 
@@ -45,14 +46,17 @@ function fakeRunner(handler: (argv: readonly string[], call: number) => Partial<
     const policies: (RetryPolicy | undefined)[] = [];
     /** Whether each invocation asked to run detached from the store's shutdown signal. */
     const detached: boolean[] = [];
+    /** The per-call timeout each invocation carried (undefined = the runner's default). */
+    const timeouts: (number | undefined)[] = [];
     const runner: RemoteRunner = async (argv, options) => {
         const over = handler(argv, calls.length);
         calls.push([...argv]);
         policies.push(options?.retryPolicy);
         detached.push(options?.detach === true);
+        timeouts.push(options?.timeoutMs);
         return result(over);
     };
-    return { runner, calls, policies, detached };
+    return { runner, calls, policies, detached, timeouts };
 }
 
 /** Handler answering `find` on the store root with the given entry names, everything else success. */
@@ -198,7 +202,7 @@ describe("RemoteSnapshotStore", () => {
             expect(calls.at(-1)).toEqual(["mv", "--", `${ROOT}/${MID}.partial`, `${ROOT}/${NEW}.partial`]);
             expect(lines).toHaveLength(2);
             expect(lines[0]).toContain(`Warning: could not delete the leftover ${OLD}.deleting`);
-            expect(lines[0]).toContain(`Fix: delete ${ROOT}/${OLD}.deleting on the backup server by hand`);
+            expect(lines[0]).toContain(`delete ${ROOT}/${OLD}.deleting on the backup server by hand (chmod -R u+w it first)`);
         });
 
         it("discardPartial deletes exactly this run's partial, and only for a real snapshot name", async () => {
@@ -273,6 +277,38 @@ describe("RemoteSnapshotStore", () => {
             });
             const store = new RemoteSnapshotStore(ROOT, runner, log);
             await expect(store.promote(NEW)).rejects.toThrow(/nested instead of renaming/);
+        });
+
+        describe("when the reply to the rename is lost", () => {
+            /** A server whose answer to the `mv` never arrives, holding `after` from then on. */
+            const dropping = (after: string[], listable = true) => {
+                let sent = false;
+                return fakeRunner((argv) => {
+                    if (argv[0] === "mv") {
+                        sent = true;
+                        throw new SshError("host: no answer", { retriable: true });
+                    }
+                    if (sent && !listable) {
+                        throw new SshError("host: no answer", { retriable: true });
+                    }
+                    return rootListing([OLD, ...(sent ? after : [`${NEW}.partial`])])(argv);
+                });
+            };
+
+            it("the snapshot counts as saved when the server has it under its final name", async () => {
+                const { runner, calls } = dropping([NEW]);
+                await expect(new RemoteSnapshotStore(ROOT, runner, log).promote(NEW)).resolves.toBeUndefined();
+                expect(calls.at(-1)).toEqual(["find", `${ROOT}/${NEW}`, "-maxdepth", "1", "-mindepth", "1", "-print0"]);
+            });
+
+            it.each([
+                ["the partial is still there", [`${NEW}.partial`], true],
+                ["somebody else's snapshot has that name", [NEW, `${NEW}.partial`], true],
+                ["the server cannot be asked", [NEW], false],
+            ])("it stays a failure when %s", async (_, after, listable) => {
+                const { runner } = dropping(after, listable);
+                await expect(new RemoteSnapshotStore(ROOT, runner, log).promote(NEW)).rejects.toThrow("no answer");
+            });
         });
 
         it("refuses when the complete name already exists (no mv issued)", async () => {
@@ -674,7 +710,7 @@ describe("RemoteSnapshotStore", () => {
                 if (argv[0] === "find" && argv[1] === LOCK) {
                     return { exitCode: 1, stderr: "find: Permission denied" };
                 }
-                return {};
+                return rootListing([OLD, ".backupkit.lock"])(argv);
             });
             const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW);
             let ran = false;
@@ -685,6 +721,140 @@ describe("RemoteSnapshotStore", () => {
             ).rejects.toBeInstanceOf(LockHeldError);
             expect(ran).toBe(false);
             expect(calls.filter((argv) => argv[0] === "rm")).toEqual([]);
+        });
+
+        // A full disk, a read-only archive: the `mkdir` fails, and every failed
+        // one was read as "held". The target was skipped for ever without one
+        // failed run, and `unlock --force` "removed" a lock that never existed.
+        it("a lock that cannot be created is a failure that says why, not a held lock", async () => {
+            const { runner, calls } = fakeRunner((argv) => {
+                if (argv[0] === "mkdir" && argv[1] === "--") {
+                    return { exitCode: 1, stderr: "mkdir: cannot create directory: No space left on device" };
+                }
+                return argv[1] === LOCK ? { exitCode: 1, stderr: "No such file" } : rootListing([OLD])(argv);
+            });
+            const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", new LockJournal());
+            const error: unknown = await store.withLock(async () => "never").catch((e: unknown) => e);
+            expect(error).toBeInstanceOf(SnapshotStoreError);
+            expect((error as Error).message).toContain("lock creation failed (exit 1)");
+            expect((error as Error).message).toContain("No space left on device");
+            expect(calls.filter((argv) => argv[0] === "rm")).toEqual([]);
+            await expect(store.unlock(true)).resolves.toEqual({ status: "none" });
+            expect(calls.filter((argv) => argv[0] === "rm")).toEqual([]);
+        });
+
+        it("a lock released between the mkdir and the look is simply taken", async () => {
+            let mkdirs = 0;
+            const { runner } = fakeRunner((argv) => {
+                if (argv[0] === "mkdir" && argv[1] === "--") {
+                    mkdirs += 1;
+                    return { exitCode: mkdirs === 1 ? 1 : 0, stderr: "File exists" };
+                }
+                return argv[1] === LOCK && argv[0] === "find" ? { exitCode: 1 } : rootListing([OLD])(argv);
+            });
+            const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", new LockJournal());
+            await expect(store.withLock(async () => "ran")).resolves.toBe("ran");
+        });
+
+        it.each([
+            ["cannot be listed", { exitCode: 255 }],
+            ["was cut short", { stdout: findOutput(ROOT, [OLD]), truncated: true }],
+        ])("a root that %s proves nothing: the lock stays held", async (_, root) => {
+            const { runner } = fakeRunner((argv) => {
+                if ((argv[0] === "mkdir" && argv[1] === "--") || argv[1] === LOCK) {
+                    return { exitCode: 1 };
+                }
+                return argv[0] === "find" ? root : {};
+            });
+            const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", new LockJournal());
+            await expect(store.withLock(async () => "never")).rejects.toBeInstanceOf(LockHeldError);
+        });
+
+        describe("a run longer than the 24h TTL", () => {
+            /** One marker 25 h old: what a run that long looked like from outside. */
+            const FIRST = "2026-08-09T021502Z";
+
+            /** A runner whose lock is held and holds `markers`, which the steal does not get to change. */
+            const heldWith = (markers: string[]) =>
+                fakeRunner((argv) => {
+                    if (argv[0] === "mkdir" && argv[1] === "--") {
+                        return { exitCode: 1 };
+                    }
+                    return argv[1] === LOCK ? { stdout: findOutput(LOCK, markers) } : rootListing([OLD, ".backupkit.lock"])(argv);
+                });
+
+            it("keeps its lock while it says every hour that it is alive", async () => {
+                const { runner, calls } = heldWith(["2026-08-10T031000Z", FIRST]);
+                const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", new LockJournal());
+                await expect(store.withLock(async () => "never")).rejects.toThrow("created 2026-08-09T02:15:02Z");
+                await expect(store.unlock(false)).resolves.toMatchObject({ status: "held" });
+                expect(calls.filter((argv) => argv[0] === "rm")).toEqual([]);
+            });
+
+            it("loses it once every sign of life is older than the TTL", async () => {
+                const { runner, calls } = heldWith([FIRST, "2026-08-08T021502Z"]);
+                const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", new LockJournal());
+                await expect(store.unlock(false)).resolves.toMatchObject({ status: "removed" });
+                expect(calls.filter((argv) => argv[0] === "rm")).toEqual([["rm", "-rf", "--", LOCK]]);
+            });
+
+            it("is not robbed when its sign of life arrives between the look and the removal", async () => {
+                let looks = 0;
+                const { runner, calls } = fakeRunner((argv) => {
+                    if (argv[0] === "mkdir" && argv[1] === "--") {
+                        return { exitCode: 1 };
+                    }
+                    if (argv[1] === LOCK) {
+                        looks += 1;
+                        return { stdout: findOutput(LOCK, looks === 1 ? [FIRST] : [FIRST, "2026-08-10T031500Z"]) };
+                    }
+                    return rootListing([OLD, ".backupkit.lock"])(argv);
+                });
+                const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", new LockJournal());
+                await expect(store.unlock(false)).resolves.toEqual({
+                    status: "held",
+                    detail: "another backupkit took it over just now",
+                });
+                expect(calls.filter((argv) => argv[0] === "rm")).toEqual([]);
+            });
+
+            it("adds a marker per hour without -p, and none after the run ended", async () => {
+                vi.useFakeTimers({ now: NOW });
+                try {
+                    const { runner, calls } = fakeRunner();
+                    const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(), true, "", new LockJournal());
+                    await store.withLock(async () => {
+                        await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000 + 1000);
+                    });
+                    await vi.advanceTimersByTimeAsync(5 * 60 * 60 * 1000);
+                    expect(calls.filter((argv) => argv[0] === "mkdir")).toEqual([
+                        ["mkdir", "-p", "--", ROOT],
+                        ["mkdir", "--", LOCK],
+                        ["mkdir", "-p", "--", `${LOCK}/2026-08-10T031502Z`],
+                        ["mkdir", "--", `${LOCK}/2026-08-10T041502Z`],
+                        ["mkdir", "--", `${LOCK}/2026-08-10T051502Z`],
+                    ]);
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
+            it("a refresh that fails does not touch the run", async () => {
+                vi.useFakeTimers({ now: NOW });
+                try {
+                    const { runner } = fakeRunner((argv) =>
+                        argv[0] === "mkdir" && argv[1] === "--" && argv[2] !== LOCK ? { exitCode: 1, stderr: "gone" } : {},
+                    );
+                    const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(), true, "", new LockJournal());
+                    const run = store.withLock(async () => {
+                        await vi.advanceTimersByTimeAsync(61 * 60 * 1000);
+                        return "done";
+                    });
+                    await expect(run).resolves.toBe("done");
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
         });
 
         it("second EEXIST after a stale removal is live contention", async () => {
@@ -715,9 +885,10 @@ describe("RemoteSnapshotStore", () => {
                 await store.claimPartial(NEW);
                 await store.remove(OLD);
             });
-            // mkdir -p (root/marker), find, df and rm -rf are idempotent or
-            // read-only: they keep the control retry. mkdir -- and mv -- do not.
-            const MUTATING = ["mkdir --", "mv --"];
+            // mkdir -p (root/marker), find and df are idempotent or read-only:
+            // they keep the control retry. mkdir -- and mv -- do not, and a
+            // snapshot delete gets one long attempt instead of three short ones.
+            const MUTATING = ["mkdir --", "mv --", "rm -rf"];
             const commands = calls.map((argv) => argv.slice(0, 2).join(" "));
             const isRelease = (index: number) => calls[index].join(" ") === `rm -rf -- ${LOCK}`;
             const unretried = commands.filter((_, index) => policies[index] === NO_RETRY_POLICY);
@@ -734,12 +905,28 @@ describe("RemoteSnapshotStore", () => {
             expect(special.map(([index]) => calls[index])).toEqual([["rm", "-rf", "--", LOCK]]);
             expect(special.map(([, policy]) => policy?.attempts)).toEqual([2]);
 
-            expect(unretried).toEqual(commands.filter((command) => MUTATING.includes(command)));
+            expect(unretried).toEqual(commands.filter((command, index) => MUTATING.includes(command) && !isRelease(index)));
             expect(retried).toEqual(
                 commands.filter((command, index) => !MUTATING.includes(command) && !isRelease(index)),
             );
             // Vacuity guard: the run really exercised all three mutations.
-            expect(unretried).toEqual(["mkdir --", "mv --", "mv --"]);
+            expect(unretried).toEqual(["mkdir --", "mv --", "mv --", "rm -rf"]);
+        });
+
+        // 60 s is a control command's budget. A big snapshot takes longer, so
+        // the `rm` was killed, sent twice more next to the first one still
+        // running, and the healthy server was reported as offline on every run.
+        it("gives a snapshot delete hours, and every other command the control timeout", async () => {
+            const { runner, calls, timeouts } = fakeRunner(rootListing([OLD, MID, "2026-08-01T000000Z.deleting"]));
+            const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", new LockJournal());
+            await store.claimPartial(NEW);
+            await store.remove(OLD);
+            const long = calls.filter((_, index) => (timeouts[index] ?? 0) >= 60 * 60 * 1000);
+            expect(long).toEqual([
+                ["rm", "-rf", "--", `${ROOT}/2026-08-01T000000Z.deleting`],
+                ["rm", "-rf", "--", `${ROOT}/${OLD}.deleting`],
+            ]);
+            expect(timeouts.filter((value) => value !== undefined)).toHaveLength(2);
         });
 
         // The release is the one command whose entire job is to run DURING a

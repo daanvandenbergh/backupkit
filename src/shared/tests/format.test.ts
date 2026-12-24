@@ -140,6 +140,7 @@ describe("formatBytes", () => {
 describe("formatDuration", () => {
     it.each([
         [0, "0ms"],
+        [-7_200_000, "0ms"],
         [743, "743ms"],
         [1000, "1s"],
         [41_000, "41s"],
@@ -212,6 +213,7 @@ describe("paintLine", () => {
         ["Error: config not found", 31, "Error:"],
         ["web1@srv: FAILED - key refused", 31, "web1@srv: FAILED"],
         ["Check FAILED - 2 problems above", 31, "Check FAILED"],
+        ["web1: NOT BACKED UP - there is NO successful backup on record", 31, "web1: NOT BACKED UP"],
     ])("colours the whole line by its label: %s", (line, sgr, head) => {
         expect(paintLine(line)).toBe(painted(sgr, head, line.slice(head.length)));
     });
@@ -238,8 +240,13 @@ describe("describeLastSuccess", () => {
     it.each([
         ["2026-11-27T00:00:00Z", "last successful backup was 27d 9h ago (2026-11-27T00:00:00Z)"],
         ["2026-12-24T08:59:59.500Z", "last successful backup was just now (2026-12-24T08:59:59Z)"],
-        // A clock that stepped back must not print a negative age.
-        ["2026-12-24T10:00:00Z", "last successful backup was just now (2026-12-24T10:00:00Z)"],
+        // An ordinary clock correction must not print a negative age...
+        ["2026-12-24T09:05:00Z", "last successful backup was just now (2026-12-24T09:05:00Z)"],
+        // ...and a clock that was wrong must not pass for a fresh backup.
+        [
+            "2026-12-24T09:05:01Z",
+            "last successful backup is dated in the FUTURE (2026-12-24T09:05:01Z), so this host's clock is or was wrong",
+        ],
     ])("states the age and the instant: %s", (at, expected) => {
         expect(describeLastSuccess(new Date(at), now)).toBe(expected);
     });

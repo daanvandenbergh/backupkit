@@ -18,9 +18,9 @@ import type { ResolvedTarget } from "../../config/types.js";
 import type { ReachResult } from "../../ssh/reach.js";
 import type { Logger } from "../../shared/logger.js";
 import { describeError, isBackupkitError, isTransientFailure } from "../../shared/errors.js";
-import { describeLastSuccess, formatDuration, formatUtc } from "../../shared/format.js";
+import { CLOCK_SLACK_MS, describeLastSuccess, formatDuration, formatUtc } from "../../shared/format.js";
 import { isDue, windowAnchor, windowIndex, type ScheduleSpec } from "../../shared/time.js";
-import type { DerivedBackoff } from "./reports.js";
+import { latestBackup, type DerivedBackoff } from "./reports.js";
 import type { RunReason, RunStatus, TargetRunReport } from "../types.js";
 
 /** Milliseconds between scheduler ticks. */
@@ -64,25 +64,44 @@ export function backoffDelayMs(consecutiveFailures: number): number {
 }
 
 /**
- * When a target is next due: the current window's anchor if unfulfilled, else
+ * When the wait after `failures` failures in a row ends, the last of them at
+ * `lastFailedAt` - or null when none is active. A failure dated after `now` was
+ * recorded while the clock ran ahead: waiting for that date to come round
+ * stopped a target for as long as the clock had been wrong.
+ */
+export function backoffUntil(failures: number, lastFailedAt: Date | null, now: Date): Date | null {
+    return failures <= 0 || lastFailedAt === null || lastFailedAt > now
+        ? null
+        : new Date(lastFailedAt.getTime() + backoffDelayMs(failures));
+}
+
+/**
+ * When a target is next due: now if the current window is unfulfilled, else
  * the next window's anchor - pushed out to `backoffUntil` when a failure
  * backoff is active. Pure; `newest` is when the target last fulfilled a window
  * (the newest complete snapshot's time, or - for a mirror, which writes none -
  * the start of its newest completed run), or null when it never has.
  */
 export function nextDueAt(schedule: ScheduleSpec, newest: Date | null, backoffUntil: Date | null, now: Date): Date {
-    const index = windowIndex(schedule, now);
-    let due: Date;
-    if (newest !== null && windowIndex(schedule, newest) === index) {
-        due = windowAnchor(schedule, index + 1);
-    } else {
-        const anchor = windowAnchor(schedule, index);
-        due = now.getTime() >= anchor.getTime() ? now : anchor;
-    }
+    const due = isDue(schedule, newest, now) ? now : windowAnchor(schedule, windowIndex(schedule, now) + 1);
     if (backoffUntil !== null && backoffUntil.getTime() > due.getTime()) {
         return backoffUntil;
     }
     return due;
+}
+
+/**
+ * Whether a target has been due for longer than the scheduler ever takes to
+ * say so (REMIND_MS) without a backup, or never had one. `newest` as in
+ * {@link nextDueAt}; dated ahead of `now` it is a wrong clock's word and counts
+ * as none.
+ */
+export function isOverdue(schedule: ScheduleSpec, newest: Date | null, now: Date): boolean {
+    return (
+        newest === null ||
+        newest.getTime() - now.getTime() > CLOCK_SLACK_MS ||
+        now.getTime() - windowAnchor(schedule, windowIndex(schedule, newest) + 1).getTime() > REMIND_MS
+    );
 }
 
 /** One target's in-memory backoff state. */
@@ -118,17 +137,24 @@ export class BackoffTracker {
     /** Logger for the failure lines. */
     private readonly log: Logger;
 
+    /** Clock. */
+    private readonly now: () => Date;
+
     /** Construct a tracker logging through `log`. */
-    constructor(log: Logger) {
+    constructor(log: Logger, now: () => Date = () => new Date()) {
         this.log = log;
+        this.now = now;
     }
 
-    /** Seed one target's state from its derived report history (no log lines - nothing changed). */
+    /**
+     * Take one target's state from its report history (no log lines - nothing
+     * happened). A last success only the archive knew of is kept.
+     */
     rehydrate(target: string, derived: DerivedBackoff): void {
         this.state.set(target, {
             failures: derived.consecutiveFailures,
             anchor: derived.lastFailedAt,
-            lastSuccessAt: derived.lastSuccessAt,
+            lastSuccessAt: latestBackup(this.lastSuccessFor(target), derived.lastSuccessAt, this.now()),
             lastError: derived.lastError,
         });
     }
@@ -150,8 +176,9 @@ export class BackoffTracker {
             const failures = current.failures + 1;
             this.state.set(target, { ...current, failures, anchor: finishedAt });
             const delayMs = backoffDelayMs(failures);
-            const alarm = failures >= ALARM_FAILURES || current.lastSuccessAt === null;
-            this.log[alarm ? "error" : "warn"](
+            const alarm = this.alarming(target);
+            this.log.failure(
+                alarm ? "error" : "warn",
                 `${alarm ? "NOT BACKED UP" : "not backed up this time"}` +
                     `${failures === 1 ? "" : `, failed ${failures} times in a row`}, next try in ${formatDuration(delayMs)}` +
                     ` - ${describeLastSuccess(current.lastSuccessAt, finishedAt)}`,
@@ -173,12 +200,23 @@ export class BackoffTracker {
      * Note a backup found in the ARCHIVE itself. Reports are this host's own
      * memory, so a snapshot another writer made - or one older than a wiped
      * state dir - is only visible here. Never moves the time backwards.
+     *
+     * `fulfils` says it is the backup of the window that is open now. Then
+     * nothing on record is still wrong, whoever made it: the failures are
+     * forgotten, or the next dropped link would be reported as "failed 8 times
+     * in a row, next try in 6h". Returns whether there was anything to forget.
      */
-    sawBackup(target: string, at: Date): void {
+    sawBackup(target: string, at: Date, fulfils = false): boolean {
         const current = this.state.get(target) ?? NO_HISTORY;
-        if (current.lastSuccessAt === null || current.lastSuccessAt.getTime() < at.getTime()) {
-            this.state.set(target, { ...current, lastSuccessAt: at });
-        }
+        const lastSuccessAt = latestBackup(current.lastSuccessAt, at, this.now());
+        this.state.set(target, { ...(fulfils ? NO_HISTORY : current), lastSuccessAt });
+        return fulfils && (current.failures > 0 || current.lastError !== null);
+    }
+
+    /** Whether the target's failures are past the point where a retry was going to fix it: an error, no longer a warning. */
+    alarming(target: string): boolean {
+        const { failures, lastSuccessAt } = this.state.get(target) ?? NO_HISTORY;
+        return failures >= ALARM_FAILURES || (failures > 0 && lastSuccessAt === null);
     }
 
     /** When a target last completed a backup, or null when none is on record. */
@@ -198,11 +236,8 @@ export class BackoffTracker {
 
     /** The instant before which the target must not be retried, or null when no backoff is active. */
     untilFor(target: string): Date | null {
-        const current = this.state.get(target);
-        if (current === undefined || current.failures === 0 || current.anchor === null) {
-            return null;
-        }
-        return new Date(current.anchor.getTime() + backoffDelayMs(current.failures));
+        const current = this.state.get(target) ?? NO_HISTORY;
+        return backoffUntil(current.failures, current.anchor, this.now());
     }
 }
 
@@ -338,8 +373,11 @@ export class Scheduler {
         const until = backoff.untilFor(target.name);
         if (until !== null && now.getTime() < until.getTime()) {
             // Said at once by a freshly started process, which would otherwise
-            // sit out an inherited backoff of up to 6 h in silence.
-            this.behind(target.name, backoff.lastErrorFor(target.name) ?? "waiting after the last failure");
+            // sit out an inherited backoff of up to 6 h in silence. Not when an
+            // extra run by hand is what failed: this window has its backup.
+            if (isDue(target.schedule, backoff.lastSuccessFor(target.name), now)) {
+                this.behind(target.name, backoff.lastErrorFor(target.name) ?? "waiting after the last failure");
+            }
             return;
         }
         let newest = this.newestCache.get(target.name);
@@ -378,9 +416,6 @@ export class Scheduler {
                 return;
             }
             this.newestCache.set(target.name, newest);
-            if (newest !== null) {
-                backoff.sawBackup(target.name, newest);
-            }
         }
         if (!isDue(target.schedule, newest, now)) {
             this.alertedAt.delete(target.name);
@@ -391,7 +426,9 @@ export class Scheduler {
         const startedAt = now.getTime();
         const slow = setInterval(() => {
             const at = this.deps.now();
-            this.deps.log.warn(
+            // From a day on it is an error: no first upload is worth every other
+            // target's backups, and `logging.level: "error"` must hear of it.
+            this.deps.log[at.getTime() - startedAt >= 4 * REMIND_MS ? "error" : "warn"](
                 `this backup is still running after ${formatDuration(at.getTime() - startedAt)}, and no other target runs until it ends` +
                     ` - ${describeLastSuccess(backoff.lastSuccessFor(target.name), at)}`,
                 { target: target.name },
@@ -399,7 +436,7 @@ export class Scheduler {
         }, REMIND_MS);
         try {
             const report = await this.deps.runTarget(target);
-            this.clearLockHeld(target.name);
+            this.clearLockHeld(target.name, report);
             if (report.status === "success" || report.status === "warning") {
                 this.alertedAt.delete(target.name);
                 // The run's own start time, not its snapshot name: a snapshot
@@ -421,14 +458,14 @@ export class Scheduler {
                 // the pipeline every 30 s for the rest of the window.
                 this.newestCache.delete(target.name);
             } else if (report.status === "failed") {
-                this.alertedAt.set(target.name, this.deps.now().getTime());
+                this.said(target.name, backoff.alarming(target.name));
             } else if (report.status === "skipped") {
                 // The disk guard: the pipeline logs the transition once and
                 // then skips silently on every re-check.
                 if (this.alertedAt.has(target.name)) {
                     this.behind(target.name, report.error ?? "skipped");
                 } else {
-                    this.alertedAt.set(target.name, this.deps.now().getTime());
+                    this.said(target.name, true);
                 }
             }
         } catch (error) {
@@ -477,7 +514,6 @@ export class Scheduler {
             target: target.name,
             error: message,
         });
-        this.alertedAt.set(target.name, this.deps.now().getTime());
         // A failing state dir must never end the daemon loop.
         await this.deps.recordOutcome(target, "failed", reason, message).catch((writeError) => {
             log.error("could not record this failure - backupkit status will not show it", {
@@ -485,13 +521,28 @@ export class Scheduler {
                 error: describeError(writeError),
             });
         });
+        this.said(target.name, this.deps.backoff.alarming(target.name));
+    }
+
+    /**
+     * Start the reminder clock at a line just logged about a target that is
+     * behind. A warning never RESTARTS it: a target whose reason keeps changing -
+     * failed, then locked, then offline - would put its next error off by
+     * REMIND_MS each time, and `logging.level: "error"` shows only those.
+     */
+    private said(target: string, error: boolean): void {
+        if (error || !this.alertedAt.has(target)) {
+            this.alertedAt.set(target, this.deps.now().getTime());
+        }
     }
 
     /** Say that a target is due and not backed up, at most once per REMIND_MS. */
     private behind(target: string, why: string): void {
         const now = this.deps.now();
         const last = this.alertedAt.get(target);
-        if (last !== undefined && now.getTime() - last < REMIND_MS) {
+        // Dated ahead of now, the last line was logged by a clock that was
+        // wrong: waiting for it to come round is silence for as long as that.
+        if (last !== undefined && last <= now.getTime() && now.getTime() - last < REMIND_MS) {
             return;
         }
         this.alertedAt.set(target, now.getTime());
@@ -541,7 +592,7 @@ export class Scheduler {
         } else if (outage.ticks >= BLIP_TICKS || !this.reached.has(target.name)) {
             outage.logged = true;
             const now = this.deps.now();
-            this.alertedAt.set(target.name, now.getTime());
+            this.said(target.name, false);
             log.warn(
                 `backup server not reachable, waiting for it - ${describeLastSuccess(backoff.lastSuccessFor(target.name), now)}`,
                 { target: target.name, kind: result.failure ?? "unknown", error: result.detail },
@@ -566,7 +617,7 @@ export class Scheduler {
         this.lockHeld.set(target, { detail, ticks });
         const now = this.deps.now();
         if (seen === undefined || seen.detail !== detail) {
-            this.alertedAt.set(target, now.getTime());
+            this.said(target, false);
             this.deps.log.warn("skipped, another backupkit run has this target", { target, error: detail });
             return;
         }
@@ -586,9 +637,10 @@ export class Scheduler {
     }
 
     /** The target got through to a run: end any lock-held episode, logging its edge. */
-    private clearLockHeld(target: string): void {
+    private clearLockHeld(target: string, report: TargetRunReport): void {
         if (this.lockHeld.delete(target)) {
-            this.deps.log.info("the destination lock cleared - backing up again", { target });
+            const outcome = report.reason === "window" ? "the other run made this backup" : "backing up again";
+            this.deps.log.info(`the destination lock cleared - ${outcome}`, { target });
         }
     }
 }

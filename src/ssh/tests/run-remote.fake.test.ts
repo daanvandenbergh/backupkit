@@ -231,14 +231,35 @@ describe("resolveAlias (fake ssh -G)", () => {
     it("parses hostname/user/port from ssh -G output and records the -G argv", async () => {
         const stdout = "user daan\nhostname 10.0.0.5\nport 2222\nidentityfile ~/.ssh/id\n";
         const result = await resolveAlias(alias, { sshBin, env: fake.env({ ssh: [{ exit: 0, stdout }] }) });
-        expect(result).toEqual({ hostname: "10.0.0.5", user: "daan", port: "2222" });
+        expect(result).toEqual({ hostname: "10.0.0.5", user: "daan", port: "2222", proxied: false });
         expect((await fake.calls())[0].argv).toEqual(["-G", "myserver"]);
     });
 
     it("sanitizes control characters out of the resolved values", async () => {
         const stdout = "user da\x1ban\nhostname evil\x1b[2Jhost\nport 22\n";
         const result = await resolveAlias(alias, { sshBin, env: fake.env({ ssh: [{ exit: 0, stdout }] }) });
-        expect(result).toEqual({ hostname: "evil[2Jhost", user: "daan", port: "22" });
+        expect(result).toEqual({ hostname: "evil[2Jhost", user: "daan", port: "22", proxied: false });
+    });
+
+    // ssh reads ~/.ssh/config for an explicit remote as well, so what it will
+    // dial is asked of it the way the backup itself asks.
+    it("resolves an explicit remote with its own port and destination", async () => {
+        const stdout = "user backup\nhostname 10.0.0.9\nport 2222\n";
+        const explicit = EXPLICIT as Extract<ResolvedRemote, { kind: "explicit" }>;
+        await resolveAlias(explicit, { sshBin, env: fake.env({ ssh: [{ exit: 0, stdout }] }) });
+        expect((await fake.calls())[0].argv).toEqual(["-G", "-p", String(explicit.port), `${explicit.user}@${explicit.host}`]);
+    });
+
+    it.each([
+        ["proxyjump bastion.example", true],
+        ["proxycommand cloudflared access ssh --hostname %h", true],
+        ["proxyjump none", false],
+        ["proxycommand none", false],
+        ["proxyusefdpass no", false],
+    ])("knows whether ssh goes through somebody else: %s", async (line, proxied) => {
+        const stdout = `user daan\nhostname h\nport 22\n${line}\n`;
+        const result = await resolveAlias(alias, { sshBin, env: fake.env({ ssh: [{ exit: 0, stdout }] }) });
+        expect(result?.proxied).toBe(proxied);
     });
 
     it.each([

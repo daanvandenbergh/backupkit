@@ -58,6 +58,16 @@ export type RemoteRunner = (
 const NO_RETRY = { retryPolicy: NO_RETRY_POLICY } as const;
 
 /**
+ * Per-call options for deleting a whole snapshot. Millions of files on a slow
+ * disk take far longer than the 60 s a control command gets: that killed the
+ * `rm`, sent it again twice while the first was still running on the server,
+ * and reported "the host is offline" about a healthy one, on every run. A dead
+ * link still ends it (ssh keepalives) and so does a stop (the abort signal).
+ * One attempt: what is left over is `.deleting`, and the next run sweeps it.
+ */
+const LONG_DELETE = { timeoutMs: 6 * 60 * 60 * 1000, retryPolicy: NO_RETRY_POLICY } as const;
+
+/**
  * Per-call options for the lock RELEASE: run it detached from the store's
  * shutdown signal, on a hard time budget of its own.
  *
@@ -165,8 +175,11 @@ class RemoteLockBackend implements LockBackend {
      */
     ownerToken?: string;
 
-    /** The marker set the last `inspect()` saw, for `removeIfUnchanged`. */
-    private inspected: string | null | undefined;
+    /** The markers the last `inspect()` saw (see `markers`), for `removeIfUnchanged`. */
+    private inspected: string | undefined;
+
+    /** Why the last `tryAcquire()` did not win, in case it turns out there is no lock at all. */
+    private refusal = "";
 
     /** Construct the backend for one remote store root. */
     constructor(root: string, runner: RemoteRunner, now: () => Date, jailed: boolean, sshDestination: string) {
@@ -194,6 +207,7 @@ class RemoteLockBackend implements LockBackend {
             // process can name.
             this.ownerToken = formatSnapshotName(this.now());
         }
+        this.refusal = remoteFailure("lock creation", result.exitCode, result.stderr);
         return result.exitCode === 0;
     }
 
@@ -207,8 +221,35 @@ class RemoteLockBackend implements LockBackend {
     }
 
     /**
+     * Add a marker for the current time next to the first one. No `-p`: when
+     * somebody cleared the lock, this must fail and not put one back.
+     */
+    async refresh(): Promise<void> {
+        const result = await this.runner(["mkdir", "--", posix.join(this.lockPath, formatSnapshotName(this.now()))], NO_RETRY);
+        if (result.exitCode !== 0) {
+            throw new SnapshotStoreError(remoteFailure("lock refresh", result.exitCode, result.stderr));
+        }
+    }
+
+    /** The lock's time markers, oldest first, or null when the lock cannot be read. */
+    private async markers(): Promise<string[] | null> {
+        const result = await this.runner(listArgv(this.lockPath, this.jailed));
+        return result.exitCode === 0
+            ? parseListing(result.stdout, this.jailed).filter((name) => parseSnapshotName(name) !== null).sort()
+            : null;
+    }
+
+    /** Whether the archive root can be listed and holds no lock directory at all. */
+    private async noLockThere(): Promise<boolean> {
+        const root = await this.runner(listArgv(posix.dirname(this.lockPath), this.jailed));
+        return root.exitCode === 0 && !root.truncated && !parseListing(root.stdout, this.jailed).includes(LOCK_DIR_NAME);
+    }
+
+    /**
      * TTL staleness: list the lock directory and parse its snapshot-named
-     * marker; more than 24 h from now in EITHER direction means stale. A lock
+     * markers - the oldest records the acquisition and is the token, the later
+     * ones are the holder's hourly sign of life. None of them within 24 h of
+     * now, in EITHER direction, means stale. A lock
      * that cannot be READ AT ALL (the `find` exits non-zero - a permission
      * change, a transport failure, an FS error) is treated as held: "we could
      * not read the lock" is strictly LESS information than "the lock has no
@@ -237,34 +278,36 @@ class RemoteLockBackend implements LockBackend {
             detail,
             token,
         });
-        const result = await this.runner(listArgv(this.lockPath, this.jailed));
-        if (result.exitCode !== 0) {
+        const markers = await this.markers();
+        if (markers === null) {
+            this.inspected = undefined;
+            // No lock to read is not an unreadable lock: the `mkdir` was
+            // refused for a reason of its own (full disk, read-only archive).
+            if (await this.noLockThere()) {
+                return { ...stale("no lock", null), absent: this.refusal };
+            }
             // `token` stays UNDEFINED here, and that is load-bearing: it is the
             // difference between "the lock has no marker" (null) and "we could
             // not read the lock at all" (undefined). Only the first is ever
             // reclaimable. See LockInspection.token and invariant 35.
-            this.inspected = undefined;
             return { stale: false, pid: null, hostname: null, detail: "lock unreadable (assuming held)" };
         }
-        for (const name of parseListing(result.stdout, this.jailed)) {
-            const created = parseSnapshotName(name);
-            if (created === null) {
-                continue;
-            }
+        this.inspected = markers.join();
+        if (markers.length > 0) {
             // Math.abs, not a bare age: a marker dated in the FUTURE yields a
             // negative age, which no `> TTL` test can ever satisfy - the lock
             // would be reported held forever. A jailed writer can plant exactly
             // that with one `mkdir -p -- <lock>/2099-01-01T000000Z`, and so can
             // an honest holder whose clock is wrong when it is SIGKILLed. A
             // marker the client's clock could not have written is stale.
-            const ageMs = this.now().getTime() - created.getTime();
-            this.inspected = name;
-            if (Math.abs(ageMs) > LOCK_TTL_MS) {
-                return stale(`created ${formatUtc(created)}, past the 24h TTL`, name);
-            }
-            return { stale: false, pid: null, hostname: null, detail: `created ${formatUtc(created)}`, token: name };
+            const fresh = markers.some(
+                (name) => Math.abs(this.now().getTime() - (parseSnapshotName(name) as Date).getTime()) <= LOCK_TTL_MS,
+            );
+            const created = `created ${formatUtc(parseSnapshotName(markers[0]) as Date)}`;
+            return fresh
+                ? { stale: false, pid: null, hostname: null, detail: created, token: markers[0] }
+                : stale(`${created}, past the 24h TTL`, markers[0]);
         }
-        this.inspected = null;
         return {
             stale: false,
             pid: null,
@@ -275,8 +318,8 @@ class RemoteLockBackend implements LockBackend {
     }
 
     /**
-     * Compare-and-delete: remove the lock only if it still presents the marker
-     * the last `inspect()` judged. `inspect()` now reports that marker, so this
+     * Compare-and-delete: remove the lock only if it still presents the markers
+     * the last `inspect()` judged - one more means its holder is alive. `inspect()` now reports that marker, so this
      * costs one extra listing on the STEAL path only - and it retires the blind
      * delete this backend was documented as still doing (see `acquire`), which
      * let two contenders over one stale lock both end up inside.
@@ -285,18 +328,8 @@ class RemoteLockBackend implements LockBackend {
      * not deleting is the only safe answer (invariant 35).
      */
     async removeIfUnchanged(): Promise<boolean> {
-        const result = await this.runner(listArgv(this.lockPath, this.jailed));
-        if (result.exitCode !== 0) {
-            return false;
-        }
-        let marker: string | null = null;
-        for (const name of parseListing(result.stdout, this.jailed)) {
-            if (parseSnapshotName(name) !== null) {
-                marker = name;
-                break;
-            }
-        }
-        if (marker !== this.inspected) {
+        const markers = await this.markers();
+        if (markers === null || markers.join() !== this.inspected) {
             return false;
         }
         await this.remove();
@@ -400,7 +433,7 @@ export class RemoteSnapshotStore implements SnapshotStore {
     private async run(
         argv: readonly string[],
         what: string,
-        options?: { retryPolicy?: RetryPolicy },
+        options?: { retryPolicy?: RetryPolicy; timeoutMs?: number },
     ): Promise<ExecResult> {
         const result = await this.runner(argv, options);
         if (result.exitCode !== 0) {
@@ -495,10 +528,10 @@ export class RemoteSnapshotStore implements SnapshotStore {
     /** Delete one leftover; a failure is reported and never stops the backup. */
     private async sweep(garbage: string): Promise<void> {
         const path = posix.join(this.root, garbage);
-        await this.run(["rm", "-rf", "--", path], "leftover cleanup").catch((error) =>
+        await this.run(["rm", "-rf", "--", path], "leftover cleanup", LONG_DELETE).catch((error) =>
             this.log.warn(`could not delete the leftover ${sanitize(garbage)}, it keeps using disk space`, {
                 error: describeError(error),
-                hint: `delete ${sanitize(path)} on the backup server by hand`,
+                hint: `if this keeps coming back, delete ${sanitize(path)} on the backup server by hand (chmod -R u+w it first)`,
             }),
         );
     }
@@ -527,7 +560,17 @@ export class RemoteSnapshotStore implements SnapshotStore {
             throw new SnapshotStoreError(`no partial snapshot ${name}.partial to promote`);
         }
         const final = posix.join(this.root, name);
-        await this.run(["mv", "--", posix.join(this.root, `${name}.partial`), final], "promote", NO_RETRY);
+        try {
+            await this.run(["mv", "--", posix.join(this.root, `${name}.partial`), final], "promote", NO_RETRY);
+        } catch (error) {
+            // The link can drop after the server did the rename: that snapshot
+            // IS saved, and calling the run failed showed "not backed up" until
+            // the next schedule window.
+            const now = await this.listEntries().catch((): string[] => []);
+            if (!now.includes(name) || now.includes(`${name}.partial`)) {
+                throw error;
+            }
+        }
         const inside = await this.run(listArgv(final, this.jailed), "promote verification");
         const nested = parseListing(inside.stdout, this.jailed).includes(`${name}.partial`);
         if (nested) {
@@ -559,7 +602,7 @@ export class RemoteSnapshotStore implements SnapshotStore {
         }
         const deleting = posix.join(this.root, `${name}.deleting`);
         await this.run(["mv", "--", posix.join(this.root, name), deleting], "delete phase 1 (rename)", NO_RETRY);
-        await this.run(["rm", "-rf", "--", deleting], "delete phase 2 (recursive rm)");
+        await this.run(["rm", "-rf", "--", deleting], "delete phase 2 (recursive rm)", LONG_DELETE);
     }
 
     /**

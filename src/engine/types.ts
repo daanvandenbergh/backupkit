@@ -55,6 +55,14 @@ export interface TargetRunReport {
     stats: RunStats | null;
     /** On exit 23: up to 100 offending paths from stderr (sanitized). Empty otherwise. */
     skippedFiles: string[];
+    /** How many paths are missing in all, when that is more than `skippedFiles` names. */
+    skippedCount?: number;
+    /**
+     * How many more files are missing because the destination disk ignores upper
+     * and lower case and the source has names that differ in nothing else.
+     * Absent when none are.
+     */
+    mergedNames?: number;
     /** Sanitized error message when the run did not succeed cleanly, or null. */
     error: string | null;
     /**
@@ -65,6 +73,12 @@ export interface TargetRunReport {
      * on a dry run, and on older persisted reports.
      */
     lastSuccessAt?: string | null;
+    /**
+     * On the same reports: how many files the last trusted run found in the
+     * source, so that the guards that compare with it outlive that run's own
+     * report. Absent when there is none, or when a shrink has been saved since.
+     */
+    baselineFiles?: number;
     /**
      * Set when the content-collapse tripwire fired: this snapshot holds far
      * fewer files than the previous run's, so the snapshot was promoted but
@@ -113,6 +127,17 @@ export interface TargetRunReport {
         /** How many now sit at or below `previousNewest` - greater than `previousCount` is the trip. */
         count: number;
     } | null;
+    /**
+     * Set by `backupkit prune --force` on the report whose `historyInsertion`
+     * it overruled: the archive as the operator accepted it. The next run
+     * compares against this instead.
+     */
+    historyAccepted?: {
+        /** Newest complete snapshot at that moment. */
+        newest: string;
+        /** How many complete snapshots there were. */
+        count: number;
+    } | null;
 }
 
 /** The summary `run()` returns: one invocation over its due (or forced) targets. */
@@ -121,7 +146,12 @@ export interface RunReport {
     startedAt: string;
     /** ISO finish time of the invocation. */
     finishedAt: string;
-    /** One report per target that entered the pipeline, in run order. */
+    /**
+     * One report per target that was due (or forced), in run order - also for
+     * one that never got as far as a transfer: waiting after a failure
+     * (`backoff`), blocked by another run (`lock-held`), or thrown out of
+     * (`run-threw`).
+     */
     targets: TargetRunReport[];
 }
 
@@ -306,10 +336,16 @@ export interface RestoreReport {
 export interface TargetStatus {
     /** Target name. */
     target: string;
-    /** Newest snapshot recorded by a successful run report, or null. */
+    /** The snapshot of the last successful backup, whoever made it, or null (always null for a mirror target). */
     lastSnapshot: string | null;
     /** ISO time the target is next due (including any active backoff delay), or null when disabled. */
     nextDueAt: string | null;
+    /**
+     * True when the target has been due for more than 6 hours without a backup,
+     * or has never had one. A server that cannot be reached writes no report, so
+     * 19 days without a backup read as `success` with 0 failures.
+     */
+    overdue: boolean;
     /** Status of the newest run report, or null when the target never ran. */
     lastResult: RunStatus | null;
     /**
@@ -335,8 +371,8 @@ export interface TargetStatus {
      * a person checking on their backups needs is WHY, and they had to go and
      * find the log for it. Taken from the newest FAILED report, or from a newer
      * skip that means the target is not backing up at all (`lock-held`,
-     * `disk-low`) - never from an ordinary `window` skip, which must not hide
-     * the failure that is still driving the backoff. Those two skips had to be
+     * `disk-low`), and null once a later backup is on record, whoever made
+     * it. Those two skips had to be
      * added because they read as `skipped / no error / 0 failures`, exactly
      * like a healthy already-backed-up tick, so a target blocked behind a
      * leaked lock looked green for the 24 h its lock took to expire.

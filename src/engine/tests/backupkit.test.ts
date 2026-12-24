@@ -255,13 +255,15 @@ describe("Backupkit", () => {
                 return makeTransferResult();
             },
         });
-        expect((await kit.run({ force: true })).targets[0].lastSuccessAt).toBeUndefined();
+        const [good] = (await kit.run({ force: true })).targets;
+        expect([good.lastSuccessAt, good.baselineFiles]).toEqual([undefined, undefined]);
         fail = true;
         // More failures than reports are kept.
         for (let i = 1; i <= 52; i += 1) {
             fixture.clock.now = new Date(Date.parse("2026-08-10T12:00:00Z") + i * 3_600_000);
             const [failed] = (await kit.run({ force: true })).targets;
             expect(failed.lastSuccessAt).toBe("2026-08-10T12:00:00.000Z");
+            expect(failed.baselineFiles).toBe(10);
         }
         const [row] = await kit.status();
         expect(row.consecutiveFailures).toBe(50);
@@ -515,6 +517,44 @@ describe("Backupkit", () => {
             expect(report.targets[0].errors).toEqual([]);
         });
 
+        // The run that found the plants recorded the poisoned count as normal.
+        // One run later nothing looked wrong: 0 of 10 real snapshots were left.
+        it("stays up run after run, for `run` and `prune` alike, until --force accepts what is there", async () => {
+            const fixture = await plantedFixture(REAL_PLUS_PLANTS, { newest: "2026-08-03T000000Z", count: 3 });
+            const names = async () => (await readdir(fixture.destination)).filter((name) => /Z$/.test(name)).sort();
+
+            for (const minute of [1, 2, 3]) {
+                fixture.clock.now = new Date(`2026-08-10T12:0${minute}:00Z`);
+                const run = (await fixture.kit.run({ force: true })).targets[0];
+                expect(run.status).toBe("warning");
+                expect(run.historyInsertion).toMatchObject({ previousCount: 3, count: 5 });
+                expect((await fixture.kit.prune()).targets[0].errors).toHaveLength(1);
+            }
+            expect(await names()).toHaveLength(REAL_PLUS_PLANTS.length + 3);
+
+            await fixture.kit.prune({ force: true });
+            expect(await names()).toEqual(["2026-08-10T120300Z"]);
+        });
+
+        it("--force accepts an old snapshot copied back by hand, so retention works again", async () => {
+            const kept = ["2026-08-01T000000Z", "2026-08-02T000000Z", "2026-08-03T000000Z"];
+            const fixture = track(await makeKit({ target: { retention: { keepLast: 10 } } }));
+            for (const name of kept.slice(1)) {
+                await mkdir(join(fixture.destination, name), { recursive: true });
+            }
+            await fixture.kit.run({ force: true });
+            await mkdir(join(fixture.destination, kept[0]));
+
+            fixture.clock.now = new Date("2026-08-10T12:01:00Z");
+            expect((await fixture.kit.run({ force: true })).targets[0].historyInsertion).not.toBeNull();
+            await fixture.kit.prune({ force: true });
+            expect(existsSync(join(fixture.destination, kept[0]))).toBe(true);
+
+            fixture.clock.now = new Date("2026-08-10T12:02:00Z");
+            const after = (await fixture.kit.run({ force: true })).targets[0];
+            expect(after).toMatchObject({ status: "success", historyInsertion: null });
+        });
+
         it("prunes normally when no names appeared - the count may shrink, it just may not grow", async () => {
             const fixture = await plantedFixture(["2026-08-02T000000Z", "2026-08-03T000000Z"], {
                 newest: "2026-08-03T000000Z",
@@ -567,6 +607,47 @@ describe("Backupkit", () => {
         fixture.clock.now = new Date("2026-08-10T12:02:00Z");
         const healed = await fixture.kit.run({ force: true });
         expect(healed.targets[0].status).toBe("success");
+    });
+
+    // Every good snapshot newer than a wrong clock looks like a plant: 10 of 12
+    // were deleted, by the command the clock-skew error itself points at.
+    it("prune refuses on a clock that is behind this host's own snapshots, and --force overrules", async () => {
+        const fixture = track(await makeKit({ target: { retention: { keepLast: 5 } } }));
+        await mkdir(join(fixture.destination, "2026-08-01T000000Z"), { recursive: true });
+        for (const minute of [1, 2]) {
+            fixture.clock.now = new Date(`2026-08-10T12:0${minute}:00Z`);
+            await fixture.kit.run({ force: true });
+        }
+        fixture.clock.now = new Date("2026-08-05T00:00:00Z");
+        for (const dryRun of [true, false]) {
+            const [target] = (await fixture.kit.prune({ dryRun })).targets;
+            expect(target.executed).toBe(false);
+            expect(target.errors).toEqual([expect.stringContaining("clock reads 2026-08-05T00:00:00Z, but it made snapshot 2026-08-10T120200Z itself")]);
+        }
+        expect(existsSync(join(fixture.destination, "2026-08-10T120100Z"))).toBe(true);
+        expect((await fixture.kit.prune({ force: true })).targets[0].executed).toBe(true);
+        expect(existsSync(join(fixture.destination, "2026-08-10T120100Z"))).toBe(false);
+    });
+
+    it("restore latest is the newest REAL snapshot, not a name from the future", async () => {
+        const fixture = track(await makeKit({}));
+        for (const name of ["2026-08-01T000000Z", "2099-01-01T000000Z"]) {
+            await mkdir(join(fixture.destination, name), { recursive: true });
+        }
+        const output = `${fixture.destination}-restored`;
+        const report = await fixture.kit.restore({ target: "web", snapshot: "latest", output });
+        expect(report.snapshot).toBe("2026-08-01T000000Z");
+    });
+
+    it("an archive that is suddenly empty fails the run; --force starts a new one", async () => {
+        const fixture = track(await makeKit({}));
+        await fixture.kit.run({ force: true });
+        await rm(fixture.destination, { recursive: true });
+        fixture.clock.now = new Date("2026-08-20T12:00:00Z");
+        const [refused] = (await fixture.kit.run({})).targets;
+        expect(refused).toMatchObject({ status: "failed", lastSuccessAt: "2026-08-10T12:00:00.000Z" });
+        expect(refused.error).toContain("is its disk mounted?");
+        expect((await fixture.kit.run({ force: true })).targets[0].status).toBe("success");
     });
 
     it("a future-dated snapshot that is the ONLY snapshot is never pruned away", async () => {
@@ -675,9 +756,9 @@ describe("Backupkit", () => {
                 },
             },
         );
-        await expect(poisoned.run({ force: true })).rejects.toThrowError(
-            /rsync -e command.*whitespace or quote characters/s,
-        );
+        const [row] = (await poisoned.run({ force: true })).targets;
+        expect(row).toMatchObject({ status: "failed", reason: "run-threw" });
+        expect(row.error).toMatch(/rsync -e command.*whitespace or quote characters/s);
     });
 
     // A lock nobody releases (a future-dated remote marker, an operator's
@@ -700,7 +781,9 @@ describe("Backupkit", () => {
                 createdAt: fixture.clock.now.toISOString(),
             }),
         );
-        await expect(fixture.kit.run({ force: true })).rejects.toThrow(/lock/i);
+        const { targets } = await fixture.kit.run({ force: true });
+        expect(targets.map((t) => [t.status, t.reason, t.lastSuccessAt])).toEqual([["skipped", "lock-held", null]]);
+        expect(targets[0].error).toMatch(/another backupkit holds/);
         const [row] = await fixture.kit.status();
         expect(row.lastResult).toBe("skipped");
         expect(row.lockHeld).toBe(true);
@@ -741,7 +824,8 @@ describe("Backupkit", () => {
         );
         for (let attempt = 0; attempt < 5; attempt += 1) {
             fixture.clock.now = new Date(fixture.clock.now.getTime() + 30_000);
-            await expect(fixture.kit.run({ force: true })).rejects.toThrow(/lock/i);
+            const [row] = (await fixture.kit.run({ force: true })).targets;
+            expect(row).toMatchObject({ reason: "lock-held", lastSuccessAt: "2026-08-10T12:00:00.000Z" });
         }
         const after = await readdir(join(fixture.stateDir, "runs", "web"));
         expect(after).toHaveLength(2);
@@ -754,8 +838,7 @@ describe("Backupkit", () => {
     // never ran, got no report, and produced no log line naming it - `status`
     // then showed them with their last successful snapshot, `success`, 0
     // failures. The scheduler has had this containment all along (it catches
-    // lock-held per target and continues); the one-shot path had not. The
-    // invocation still ends non-zero (exit 3) so a cron wrapper alarms.
+    // lock-held per target and continues); the one-shot path had not.
     it("a lock held on one target does not stop the later targets of a one-shot run", async () => {
         const fixture = track(
             await makeKit({
@@ -779,7 +862,13 @@ describe("Backupkit", () => {
             }),
         );
 
-        await expect(fixture.kit.run({ force: true })).rejects.toThrow(/lock/i);
+        // Both are in the report. A lock used to be rethrown at the end of the
+        // pass, which threw away the rows of the targets that had FAILED in it.
+        const { targets } = await fixture.kit.run({ force: true });
+        expect(targets.map((t) => [t.target, t.status, t.reason])).toEqual([
+            ["web", "skipped", "lock-held"],
+            ["api", "success", null],
+        ]);
 
         // The second target ran, promoted its snapshot, and left a report.
         expect(existsSync(join(fixture.root, "api-archive", "2026-08-10T120000Z"))).toBe(true);

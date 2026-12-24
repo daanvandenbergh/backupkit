@@ -31,7 +31,7 @@ What you get is a full, browsable copy at every timestamp, for roughly the stora
 
 ## What a failed run leaves behind
 
-Nothing you can restore from by accident. A run that fails, for any reason, leaves at most a `<timestamp>.partial` directory: it is not in `backupkit list`, `restore` refuses it, `latest` skips it, and no later snapshot hard-links against it. The next run of that target resumes it - or, when there are several, resumes the newest and deletes the others.
+Nothing you can restore from by accident. A run that fails, for any reason, leaves at most a `<timestamp>.partial` directory: it is not in `backupkit list`, `restore` refuses it, `latest` skips it, and no later snapshot hard-links against it. The next run of that target resumes it - or, when there are several, resumes the newest and deletes the others. A local archive is the exception once it holds a finished snapshot: the unfinished one shares unchanged files with it, so it is deleted and the run starts fresh, which only copies again what had changed.
 
 Resuming does not trust what is already there. rsync compares every file with the source again and replaces the half-copied ones. If a file cannot be read at that point, what was left of it is deleted, and when backupkit cannot tell which file is affected it starts over from an empty directory - so a half-copied file is never saved as if it were whole.
 
@@ -44,11 +44,23 @@ rsync also reports "some files were not transferred" for very different situatio
 | Files were deleted from the source while the backup ran | Runs one more pass, then saves the snapshot as a success |
 | The source is missing, cannot be listed, or lost more than half its files mid-run (an unplugged disk) | Fails, saves nothing |
 | The source is **empty** while the backup before it was not | Fails, saves nothing, also with `--force` - that is what an unmounted disk looks like. With no earlier backup to compare with, it is saved as a warning |
-| The destination cannot store a name or a link (exFAT, some SMB shares) | Saves the snapshot without it, as a warning that names it |
+| The **archive** is empty while this target was backed up before (its disk is not mounted, or `destination` was changed) | Fails, saves nothing. `backupkit run <target> --force` starts a new archive there |
+| The destination cannot store a name or a link (exFAT, some SMB shares), or a path is too long for rsync | Saves the snapshot without it, as a warning that names it |
+| The destination disk treats `README` and `readme` as one name (any ordinary Mac volume, exFAT) and the source has both | Saves the snapshot with one of the two, as a warning that says how many files are missing. See [below](#files-that-differ-only-in-upper-and-lower-case) |
 | The destination could not write something else - full disk, refused rename | Fails, saves nothing |
-| Any message backupkit does not recognise | Fails, saves nothing, and quotes the message |
+| Any message backupkit does not recognise, or none that says what is missing | Fails, saves nothing, and quotes the message |
 
 `backupkit list` marks a snapshot that was saved with something missing. Two things it cannot promise: a file that is being written to while it is copied is saved as it was at that moment, so back up a database from its own dump; and nothing re-reads old snapshots to detect a disk that has gone bad since. [`rsync.verify`](/configuration/#rsync-tuning) compares every file by checksum before a snapshot is saved.
+
+### Files that differ only in upper and lower case
+
+A Linux source can hold `README` and `readme` side by side. A normal Mac volume, an exFAT drive and most SMB shares cannot: the second file replaces the first, and rsync does not notice. Backupkit compares what rsync says it copied with what is on the disk, and marks such a backup as not complete. It can say how many files are missing, not which; this lists them on the source:
+
+```bash
+cd /var/www && find . | sort -f | uniq -di
+```
+
+The fix is a destination that keeps upper and lower case apart, such as a case-sensitive APFS volume or disk image. This check only runs when the backup is on the machine that runs backupkit. With `rsync.verify` on, such a source fails the check instead of being saved.
 
 Version 2.5.0 and older could save a snapshot in the situations marked "saves nothing" above. Those snapshots are not re-checked; `backupkit restore <target> <snapshot> --output <path>` and a look at the result is the way to be sure of one you depend on.
 
@@ -130,6 +142,8 @@ A sustained collapse therefore keeps retention off run after run. That is bounde
 
 A [mirror target](/configuration/#snapshot-or-mirror) has the same wire at the same threshold, moved one step ahead of the transfer: backupkit estimates the source first, and if the count has collapsed it **refuses to transfer at all**, reporting the run as `content-collapse` and leaving the destination untouched.
 
+An empty source is refused even when there is nothing to compare it with, such as on a first run. The file count of the last good run is also handed on by the runs that fail after it, so a target that has been failing for weeks still has it.
+
 It has to be that way round. A snapshot target can promote and then skip the prune, because the previous snapshots are still there to protect; a mirror deletes in place, so by the time its transfer has finished there is nothing left to protect. The typical trigger is not a hostile source at all - it is a volume that failed to mount, or a directory restored halfway.
 
 `backupkit run --force <target>` is the override here, the way `backupkit prune` is for a snapshot target: it performs the run once you have confirmed the shrink is real.
@@ -140,13 +154,13 @@ Retention selects on names, so anything that can create a snapshot-shaped direct
 
 Two guards cover the two directions a planted name can point.
 
-**Dated in the future** - more than five minutes ahead of now, an allowance for ordinary NTP wander - a plant sorts newest and takes the top of every tier. Those names are separated out before retention plans and pruned, unless *every* name in the archive is future-dated, in which case none are touched, because a host clock that stepped backwards makes real snapshots look future-dated and auto-pruning there would delete real data. An automatic prune after a run logs the future-dated names at error level; `backupkit prune` lists them among the rows it is about to delete instead. With retention turned off for a target, runs never clear the plants either - a manual `backupkit prune` is the only thing that does.
+**Dated in the future** - more than five minutes ahead of now, an allowance for ordinary NTP wander - a plant sorts newest and takes the top of every tier. Those names are separated out before retention plans and pruned, unless *every* name in the archive is future-dated, in which case none are touched, because a host clock that stepped backwards makes real snapshots look future-dated and auto-pruning there would delete real data. An automatic prune after a run logs the future-dated names at error level and ends that run as a warning; `backupkit prune` lists them among the rows it is about to delete instead. A snapshot this machine made itself is never taken for a plant: when one turns out to be in the future, it is the clock that is wrong, so a run prunes nothing and `backupkit prune` refuses without `--force`. With retention turned off for a target, runs never clear the plants either - a manual `backupkit prune` is the only thing that does.
 
-**Dated in the past**, a plant is invisible to that check - the planter picks the timestamp, and one dated a second after each real snapshot quietly takes every bucket. Counting catches it instead: backupkit only ever creates snapshots named for the current time, so the number of snapshots at or below any past point can shrink as retention removes them, but can never grow. Each run records how much history it saw; if the next run finds more sitting below that mark, names appeared underneath it, and **retention is skipped** and logged at error level exactly like a content collapse.
+**Dated in the past**, a plant is invisible to that check - the planter picks the timestamp, and one dated a second after each real snapshot quietly takes every bucket. Counting catches it instead: backupkit only ever creates snapshots named for the current time, so the number of snapshots at or below any past point can shrink as retention removes them, but can never grow. Each run records how much history it saw; if the next run finds more sitting below that mark, names appeared underneath it, and **retention is skipped** and logged at error level exactly like a content collapse. It stays skipped on every later run, until the extra names are gone or you accept them.
 
-An operator restoring an old snapshot into the archive by hand trips this too. That is intended - it is indistinguishable from a plant by design, and it costs a skipped prune rather than data.
+An operator restoring an old snapshot into the archive by hand trips this too. That is intended - it is indistinguishable from a plant by design, and it costs disk space rather than data. `backupkit prune --force` is how you say it was you.
 
-`backupkit prune` applies the same check, because it is the one command that would otherwise act on a poisoned list and delete the real snapshots to make room for the planted ones. It **refuses by default** and tells you how many names appeared and where to look. `--dry-run` still prints the full plan, since that is how you see what would have been deleted. Once you have looked and removed anything that is not yours, `--force` prunes anyway:
+`backupkit prune` applies the same check, because it is the one command that would otherwise act on a poisoned list and delete the real snapshots to make room for the planted ones. It **refuses by default** and tells you how many names appeared and where to look. `--dry-run` still prints the full plan, since that is how you see what would have been deleted. Once you have looked and removed anything that is not yours, `--force` prunes anyway and accepts what is left as the new normal, so scheduled retention resumes:
 
 ```bash
 backupkit prune --dry-run     # what would happen, and what looks wrong

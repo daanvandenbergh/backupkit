@@ -5,10 +5,10 @@
  * Skips loudly when no rsync >= 3.2.5 is installed locally.
  */
 
-import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Logger } from "../../shared/logger.js";
 import { dryRunStats, probeLocalRsync, runTransfer, type TransferSpec } from "../rsync.js";
@@ -111,6 +111,31 @@ describe.skipIf(rsyncProbe === null)("rsync integration (real local rsync)", () 
         expect(existsSync(join(mirror, "cache"))).toBe(false);
         expect(existsSync(join(mirror, "stale.txt"))).toBe(false);
         expect(await readFile(join(mirror, "a.txt"), "utf8")).toBe("alpha v1\n");
+    }, 30_000);
+
+    // The account on a push server is not root: it cannot remove a file from a
+    // directory that is read-only, so a Go module cache in the source made every
+    // snapshot undeletable and retention freed nothing.
+    it("a read-only directory pushed to a server can be deleted there again", async () => {
+        const bin = (rsyncProbe as { bin: string }).bin;
+        await chmod(join(srcDir, "sub"), 0o555);
+        // ssh, without the network: drops the host and runs the command here.
+        const ssh = join(root, "ssh");
+        await writeFile(ssh, `#!/bin/sh\nshift\nPATH="${dirname(bin)}:$PATH" exec sh -c "$*"\n`, { mode: 0o755 });
+        const partial = join(storeDir, "2026-08-10T031500Z.partial");
+        const push = spec(srcDir, partial, {
+            dst: { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: partial },
+            sshTokens: [ssh],
+        });
+        try {
+            const result = await runTransfer({ rsyncBin: bin, spec: push, retryAttempts: 1, log: silentLog });
+            expect(result.status).toBe("success");
+            expect((await stat(join(partial, "sub"))).mode & 0o777).toBe(0o755);
+            await rm(partial, { recursive: true });
+            expect(existsSync(partial)).toBe(false);
+        } finally {
+            await chmod(join(srcDir, "sub"), 0o755);
+        }
     }, 30_000);
 
     it("second snapshot: unchanged files hardlink into --link-dest, changed files diverge", async () => {
