@@ -191,6 +191,8 @@ export interface SystemdUnitOptions {
     readWritePaths: string[];
     /** True when an alias remote is configured (emits ReadOnlyPaths=-/root/.ssh: root may never have used ssh). */
     aliasRemote: boolean;
+    /** True when a target sets `preserveDevices`, for which the service has to be able to make device nodes. */
+    makesDevices: boolean;
 }
 
 /**
@@ -231,7 +233,9 @@ export function systemdUnit(options: SystemdUnitOptions): string {
         "ProtectSystem=strict",
         `ReadWritePaths=${options.readWritePaths.map(systemdQuote).join(" ")}`,
         "RestrictSUIDSGID=true",
-        "PrivateDevices=true",
+        // It takes the right to make a device node away, so every backup of a
+        // target with `preserveDevices` was a warning, but not one made by hand.
+        ...(options.makesDevices ? [] : ["PrivateDevices=true"]),
         "ProtectHome=read-only",
         ...(options.aliasRemote ? ["ReadOnlyPaths=-/root/.ssh"] : []),
         "ProtectKernelModules=true",

@@ -161,6 +161,8 @@ Parts of the unit are derived from the config. The important one is `ReadWritePa
 
 Under `ProtectSystem=strict` the rest of the filesystem is read-only. So a unit written *before* you added a target would leave the daemon unable to write that target's archive at all.
 
+The unit also has `PrivateDevices=true`, which keeps every device file away from the daemon, unless a target sets [`preserveDevices`](/configuration/): with it no device can be made in a backup.
+
 You do not have to remember this. `start` and `restart` both re-derive the unit from the current config and rewrite it when it differs, printing `Config changed since install - refreshed the service unit.` **`restart` is the verb that makes the new unit take effect** - on macOS it always unloads and loads the job again (`bootout` plus `bootstrap`), because launchd would otherwise start the plist it has in memory. `start` against an already-running service refreshes the file on disk and then reports `Service is already running.` without reloading anything.
 
 So adding a target is an edit plus:

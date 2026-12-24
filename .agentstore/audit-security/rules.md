@@ -301,7 +301,7 @@ even when nothing visibly fails.
     exactly what the README promises cannot happen. Retention selects purely on names and
     counts, so it has no content signal of its own; the tripwire supplies one. It fails SAFE in
     one direction only: skipping a prune costs disk, never data, so a false trip is cheap and a
-    missed trip is permanent. `backupkit prune` is the operator's override once a human has
+    missed trip is permanent. `backupkit prune --force` is the operator's override once a human has
     confirmed the shrink is real, and one that succeeds is that confirmation (invariant 40). What counts is what is IN a snapshot (`savedFiles`), on both sides
     of the comparison: a source of files that nobody may read any more lists as many as ever, and
     folders alone made a "backup" of it. *graduated: `src/engine/tests/target-runner.test.ts` (collapse
@@ -503,8 +503,10 @@ the sink, not the file.
     compared with (`previousFiles`), never its own count, and the count a failed run hands on
     (`baselineFiles`, invariant 48). So nothing ends it but the files coming back or a person. It was
     bounded by `REPORTS_KEPT` once, "so that retention can resume": for an hourly target that is two
-    days, and after a weekend every good snapshot was gone without a word. `backupkit prune`
-    is the operator's override, and `acceptShrink` makes the smaller count the baseline - also over the
+    days, and after a weekend every good snapshot was gone without a word. `backupkit prune
+    --force` is the operator's override, and without `--force` it refuses (`pruneRefusals`): it deleted the last
+    full snapshots and said afterwards what it had accepted, to whoever only wanted room on a full disk. The runs
+    that fail on that disk hand the shrink on (`openCollapse`), as they do the count. `acceptShrink` makes the smaller count the baseline - also over the
     old count that failed runs since then hand on.
     It did not, so everybody who did what the message says got the same error again. Only a `prune` that was not refused and deleted all it planned accepts
     anything: ✗ `await acceptShrink(dir, reports)` / ✓ `if (errors.length === 0) { ... }`. Note also the asymmetry inside the comparison - NO
@@ -1561,11 +1563,14 @@ the sink, not the file.
     whoever reads them for a decision names the archive (`reportsOf`), and only what is asked about ONE
     snapshot by name (its caveat) may come from elsewhere. The file name has it too: cron starts two
     configs in the same second, and one report replaced the other.
+    The same goes for the MODE. A mirror that became a snapshot target in the same folder was "already backed
+    up", and then failed for ever because its archive was EMPTY. So the report has the mode as well
+    (`aboutTarget`), and `ofMode` ends the history where the other mode last wrote.
     ✗ `newestStats(await readTargetReports(stateDir, target.name, log, now), now)`
     ✓ `newestStats(await this.reportsOf(target), now)`
     ```hunt
-    rg -n "readTargetReports\(|reportsOf\(|writeTargetReport\(|\barchive: formatEndpoint|\.archive\b" src/engine --glob '!**/tests/**'
-    expect: >= 28
+    rg -n "readTargetReports\(|reportsOf\(|writeTargetReport\(|aboutTarget\(|ofMode\(|\barchive: formatEndpoint|\.archive\b" src/engine --glob '!**/tests/**'
+    expect: >= 37
     witness: src/engine/backupkit.ts
     ```
     *graduated: `src/engine/tests/run-history.test.ts` ("a report about another archive") and

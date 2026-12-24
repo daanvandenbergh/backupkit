@@ -435,7 +435,7 @@ function runLine(target: RunReport["targets"][number]): string {
     if (target.reason === "dry-run") {
         const does = [
             ...((target.stats?.deltaBytes ?? 0) > 0 ? [`copy about ${formatBytes(target.stats?.deltaBytes ?? 0)}`] : []),
-            ...((target.stats?.deletedFiles ?? 0) > 0 ? [`delete ${count(target.stats?.deletedFiles ?? 0, "file")} that the source does not have`] : []),
+            ...((target.stats?.deletedFiles ?? 0) > 0 ? [`delete ${target.stats?.deletedFiles} ${target.stats?.deletedFiles === 1 ? "file or folder" : "files and folders"} that the source does not have`] : []),
         ];
         return `${name}: dry run, nothing was written${does.length === 0 ? "" : ` (a real run would ${does.join(" and ")})`}`;
     }

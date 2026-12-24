@@ -73,7 +73,7 @@ export {
     onlySidecars,
     readableName,
 } from "./internal/classify.js";
-export { hasKept, mergedNames, withoutSidecars } from "./internal/local-files.js";
+export { hasKept, isDiskFolder, mergedNames, withoutSidecars } from "./internal/local-files.js";
 export { parseStats2, type RsyncStats } from "./internal/stats.js";
 
 /** The exec/ spawn function shape, injectable for tests (fake exec, no real child). */

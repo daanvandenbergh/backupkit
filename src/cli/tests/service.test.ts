@@ -50,6 +50,7 @@ function installedFiles(platform: string, config: ResolvedConfig = defaultConfig
             ...base,
             readWritePaths: readWritePathsOf(config),
             aliasRemote: hasAliasRemote(config),
+            makesDevices: false,
         }),
     };
 }

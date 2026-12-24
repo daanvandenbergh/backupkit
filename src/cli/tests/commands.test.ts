@@ -32,8 +32,8 @@ describe("run", () => {
     });
 
     it.each([
-        { deltaBytes: 1500, deletedFiles: 30, does: " (a real run would copy about 1.5 KiB and delete 30 files that the source does not have)" },
-        { deltaBytes: 0, deletedFiles: 1, does: " (a real run would delete 1 file that the source does not have)" },
+        { deltaBytes: 1500, deletedFiles: 30, does: " (a real run would copy about 1.5 KiB and delete 30 files and folders that the source does not have)" },
+        { deltaBytes: 0, deletedFiles: 1, does: " (a real run would delete 1 file or folder that the source does not have)" },
         { deltaBytes: 1500, deletedFiles: undefined, does: " (a real run would copy about 1.5 KiB)" },
         { deltaBytes: 0, deletedFiles: 0, does: "" },
     ])("a dry run says what a real one would copy and delete: $deltaBytes, $deletedFiles", async ({ does, ...sizes }) => {
@@ -734,7 +734,7 @@ describe("status", () => {
     });
 
     // The table said "warning", and nothing said which file is in no backup.
-    it("a backup with a problem says what is wrong, after a failure it does not matter", async () => {
+    it("a backup with a problem says what is wrong, also when runs have failed since", async () => {
         const h = fakeDeps();
         h.engine.statusRows = [
             statusRow({ target: "web", lastResult: "warning", lastWarning: "NOT complete - missing /srv/private.db" }),
@@ -744,7 +744,10 @@ describe("status", () => {
         expect(await main(["status"], h.deps)).toBe(0);
         const at = h.out.indexOf("web: Warning: the last backup has a problem");
         expect(h.out.slice(at - 1, at + 2)).toEqual(["", "web: Warning: the last backup has a problem", "  NOT complete - missing /srv/private.db"]);
-        expect(h.out.join("\n")).not.toContain("missing /a");
+        // After a shrink nothing is deleted, the disk gets full, and `status` said only that.
+        const db = h.out.indexOf("db: Warning: the last backup has a problem");
+        expect(h.out.slice(db - 1, db + 3)).toEqual(["", "db: Warning: the last backup has a problem", "  NOT complete - missing /a", ""]);
+        expect(h.out.slice(db + 3).join("\n")).toMatch(/^db: FAILED .*\n.*key refused/);
         expect(h.out.at(-1)).toBe(`  ${"x".repeat(800)}...`);
     });
 

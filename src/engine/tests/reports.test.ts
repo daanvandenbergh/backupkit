@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
     acceptHistory,
     acceptShrink,
+    collapseProblem,
     deriveBackoff,
     disownEmpty,
     forgetReport,
@@ -18,6 +19,8 @@ import {
     latestBackup,
     newestHistoryMark,
     newestStats,
+    ofMode,
+    openCollapse,
     readTargetReports,
     recordEmpty,
     reportDir,
@@ -713,6 +716,33 @@ describe("deriveBackoff - a long run of failures forgets nothing", () => {
     });
 });
 
+describe("ofMode", () => {
+    const attempts = [{ exitCode: 12, class: "transient" as const, durationMs: 5, stderrTail: "" }];
+    /** A run in a mode, as this version records it: a name for the test, whether it was a backup, and whether it wrote. */
+    const run = (runId: string, mode: "snapshot" | "mirror", kind: "backup" | "cut off" | "refused"): TargetRunReport =>
+        makeReport({ runId, mode, status: kind === "backup" ? "success" : "failed", snapshot: mode === "snapshot" && kind !== "refused" ? "2026-08-01T000000Z" : null, attempts: kind === "refused" ? [] : attempts });
+
+    it.each([
+        ["nothing older than what the other mode wrote", [run("c", "snapshot", "refused"), run("b", "mirror", "backup"), run("a", "snapshot", "backup")], "snapshot", ["c"]],
+        ["a run of the other mode that was cut off counts as well", [run("b", "mirror", "cut off"), run("a", "snapshot", "backup")], "snapshot", []],
+        ["one that was refused changed nothing", [run("c", "mirror", "refused"), run("b", "snapshot", "backup"), run("a", "snapshot", "refused")], "snapshot", ["b", "a"]],
+        ["the failures of the other mode go with it", [run("c", "snapshot", "refused"), run("b", "snapshot", "cut off"), run("a", "mirror", "backup")], "mirror", []],
+        ["nothing of the other mode, nothing changes", [run("b", "mirror", "refused"), run("a", "mirror", "backup")], "mirror", ["b", "a"]],
+    ] as const)("%s", (_name, reports, mode, kept) => {
+        expect(ofMode(reports, mode).map((report) => report.runId)).toEqual(kept);
+    });
+
+    it("of 2.5.0 a snapshot has a name, a finished mirror has none, and of a failed run nobody knows", () => {
+        const old = [
+            makeReport({ runId: "c", status: "failed", snapshot: null, attempts: [] }),
+            makeReport({ runId: "b", snapshot: null }),
+            makeReport({ runId: "a", status: "failed", snapshot: "2026-08-01T000000Z", attempts: [] }),
+        ];
+        expect(ofMode(old, "mirror").map((report) => report.runId)).toEqual(["c", "b"]);
+        expect(ofMode(old, "snapshot").map((report) => report.runId)).toEqual(["c"]);
+    });
+});
+
 describe("lastWroteMirror", () => {
     const attempts = [{ exitCode: 12, class: "transient" as const, durationMs: 5, stderrTail: "" }];
     const snapshot = "2026-08-01T000000Z";
@@ -724,6 +754,8 @@ describe("lastWroteMirror", () => {
         { name: "a mirror that was refused, after snapshots", reports: [{ status: "failed" as const, snapshot: null, attempts: [] }, { snapshot }], mirror: false },
         { name: "a snapshot that was cut off", reports: [{ status: "failed" as const, snapshot, attempts }, { snapshot: null }], mirror: false },
         { name: "a mirror after snapshots", reports: [{ snapshot: null }, { snapshot }], mirror: true },
+        { name: "nothing but failures since a mirror", reports: [{ status: "failed" as const, snapshot: null, attempts: [], lastSuccessAt: "2026-08-01T00:00:00.000Z" }], mirror: true },
+        { name: "nothing but failures of one that never was made", reports: [{ status: "failed" as const, snapshot: null, attempts: [], lastSuccessAt: null }], mirror: false },
         { name: "a skip", reports: [{ status: "skipped" as const, reason: "window" as const, snapshot: null, attempts: [] }], mirror: false },
     ])("$name: $mirror", ({ reports, mirror }) => {
         expect(lastWroteMirror(reports.map((report) => makeReport(report)))).toBe(mirror);
@@ -908,6 +940,37 @@ describe("newestStats - the content-collapse baseline", () => {
             expect(await acceptShrink(join(stateDir, "nowhere"), [accepted, small])).toBeNull();
         });
 
+        // The good one of 101 files, half a disk with 4, and the 41 that are right.
+        it("one with far fewer files than what is accepted now stays marked", async () => {
+            const day = (at: number, files: number) =>
+                withFiles(files, { runId: `2026-08-0${at}T000000Z_web`, finishedAt: `2026-08-0${at}T00:00:01.000Z`, contentCollapse: { previousFiles: 101, files } });
+            const [files, read] = await accept([day(9, 41), day(8, 4), day(7, 21), day(6, 20)]);
+            expect([files, read.map((report) => report.contentCollapse?.files)]).toEqual([41, [41, 21]]);
+        });
+
+        // The disk is full since: 50 runs have failed, and that is all there is.
+        it("also when only the failed runs since then are left, which hand it on", async () => {
+            const collapse = { previousFiles: 101, files: 21 };
+            const failed = (at: number, over: Partial<TargetRunReport>) =>
+                makeReport({ runId: `2026-08-0${at}T000000Z_web`, finishedAt: `2026-08-0${at}T00:00:01.000Z`, status: "failed", stats: null, ...over });
+            const reports = [failed(9, {}), failed(8, { baselineFiles: 101, openCollapse: collapse }), failed(7, { baselineFiles: 101, openCollapse: collapse })];
+            expect(openCollapse(reports)).toEqual(collapse);
+            const [files, read] = await accept(reports);
+            expect([files, read]).toEqual([21, [{ ...reports[1], baselineFiles: 21, openCollapse: undefined }].map((report) => JSON.parse(JSON.stringify(report)))]);
+            const after = [reports[0], read[0], reports[2]];
+            expect([openCollapse(after), newestStats(after)?.totalFiles]).toEqual([null, 21]);
+        });
+
+        it("the last backup has the last word on it", () => {
+            const collapse = { previousFiles: 101, files: 21 };
+            const failed = makeReport({ status: "failed", stats: null, baselineFiles: 101, openCollapse: collapse });
+            expect(openCollapse([failed, small])).toEqual(collapse);
+            expect(openCollapse([failed, { ...small, collapseAccepted: true }])).toBeNull();
+            expect(openCollapse([failed, withFiles(101)])).toBeNull();
+            expect(openCollapse([makeReport({ status: "failed", stats: null })])).toBeNull();
+            expect(openCollapse([])).toBeNull();
+        });
+
         it("also when no report is left of the time before it", async () => {
             const [files, read] = await accept([small]);
             expect([files, read[0]?.collapseAccepted]).toEqual([21, true]);
@@ -917,7 +980,8 @@ describe("newestStats - the content-collapse baseline", () => {
         // snapshot is possibly not complete for as long as its report was there.
         it("nothing goes on saying that retention is off, or that the snapshot may not be complete", async () => {
             const collapse = { contentCollapse: { previousFiles: 101, files: 21 } };
-            const said = "this snapshot has 21 files where an earlier one had 101 - retention skipped";
+            const said = collapseProblem({ target: "web", ...collapse }) as string;
+            expect(said).toBe("this snapshot has 21 files where an earlier one had 101 - no old ones are deleted until you accept that with `backupkit prune web --force`");
             const day = (at: number, over: Partial<TargetRunReport>) =>
                 makeReport({ runId: `2026-08-0${at}T000000Z_web`, snapshot: `2026-08-0${at}T000000Z`, finishedAt: `2026-08-0${at}T00:00:01.000Z`, status: "warning", ...over });
             const [, read] = await accept([

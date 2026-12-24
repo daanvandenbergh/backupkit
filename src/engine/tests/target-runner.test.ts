@@ -907,7 +907,7 @@ describe("runTarget pipeline", () => {
             expect(store.calls.filter((call) => call.startsWith("remove:"))).toEqual([]);
             expect(lines.some((line) => line.includes("ERROR") && line.includes("where an earlier one had"))).toBe(true);
             // Without its name it prunes every other target as well.
-            expect(lines.join("")).toContain("run `backupkit prune web` once");
+            expect(report.error).toContain("no old ones are deleted until you accept that with `backupkit prune web --force`");
             expect(report.error).toContain("where an earlier one had");
         });
 

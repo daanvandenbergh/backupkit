@@ -27,6 +27,7 @@ const base = {
     configPath: "/etc/backupkit/config.jsonc",
     readWritePaths: ["-/data/archive", "/var/lib/backupkit", "/etc/backupkit"],
     aliasRemote: false,
+    makesDevices: false,
 };
 
 describe("systemd unit", () => {
@@ -129,6 +130,11 @@ describe("systemd unit", () => {
         expect(aliasUnit.split("\n")).toContain("ReadOnlyPaths=-/root/.ssh");
         // The grant sits inside [Service], before the [Install] section.
         expect(aliasUnit.indexOf("ReadOnlyPaths")).toBeLessThan(aliasUnit.indexOf("[Install]"));
+    });
+
+    it("leaves PrivateDevices out only when a target is to make device nodes, and nothing else", () => {
+        const lines = systemdUnit({ ...base, makesDevices: true }).split("\n");
+        expect(unit.split("\n").filter((line) => !lines.includes(line))).toEqual(["PrivateDevices=true"]);
     });
 });
 

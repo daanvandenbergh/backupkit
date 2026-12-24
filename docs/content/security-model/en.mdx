@@ -33,7 +33,7 @@ It can serve an empty tree, or one quietly missing half its data. Retention deci
 
 Backupkit watches for that. If a promoted snapshot holds fewer than **half** the files of the previous trusted run - or if this run's file count could not be measured at all while a baseline exists, since a hostile source decides whether its rsync emits a parsable stats block - **the prune after that run is skipped** and the event is logged at error level and recorded on the run report. The snapshot itself is kept, because the data already crossed the wire and throwing it away would be the more destructive move. The archive only grows until a human looks at it.
 
-`backupkit prune` never consults this tripwire, and one that succeeds makes the smaller count the new normal. So it is your override once you have confirmed that the shrink was real, and nothing to run from a timer. See [the content-collapse tripwire](/retention/#the-content-collapse-tripwire) for what you see and what to do.
+`backupkit prune` refuses as well until you have looked. `backupkit prune <target> --force` is your override once you have confirmed that the shrink was real: it makes the smaller count the new normal, and is nothing to run from a timer. See [the content-collapse tripwire](/retention/#the-content-collapse-tripwire) for what you see and what to do.
 
 A [mirror target](/configuration/#snapshot-or-mirror) gets the same check ahead of its transfer instead of after it, where it **refuses the run** rather than skipping a prune - a mirror deletes in place, so it has no earlier version to fall back on. `backupkit run --force <target>`, with the name of the target, is the override there.
 

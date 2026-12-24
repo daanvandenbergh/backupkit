@@ -620,6 +620,28 @@ describe("restore", () => {
             expect(calls).toBe(1);
         });
 
+        // The scheduler and the restore had one signal, that of whichever came first.
+        it("next to a running scheduler, which ends as well", async () => {
+            let began = (): void => undefined;
+            const copying = new Promise<void>((resolve) => (began = resolve));
+            fixture = await makeKit({
+                deps: {
+                    execFn: (_bin, _args, options) =>
+                        new Promise((resolve) => {
+                            began();
+                            options?.signal?.addEventListener("abort", () => resolve(makeExecResult({ exitCode: 20 })));
+                        }),
+                },
+            });
+            await seedSnapshots(fixture);
+            const restoring = expect(fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out") })).rejects.toThrow("stopped before the restore was done");
+            await copying;
+            const scheduling = fixture.kit.start();
+            await vi.waitFor(() => expect((fixture as KitFixture).kit).toHaveProperty("startPromise", expect.any(Promise)));
+            await fixture.kit.stop();
+            await Promise.all([restoring, scheduling]);
+        });
+
         it("before it began: nothing is started", async () => {
             const seen: unknown[] = [];
             fixture = await makeKit({ deps: { execFn: async (_bin, args) => (seen.push(args), makeExecResult()) } });

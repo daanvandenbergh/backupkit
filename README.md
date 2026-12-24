@@ -97,7 +97,7 @@ The one guard that stays is the one a mirror cannot recover from without: before
 | `backupkit target [TARGET]` | Dump one target's settings as backupkit resolved them - every default filled in; no name lists every target (`--json`). |
 | `backupkit remote [REMOTE]` | Dump one remote's settings as backupkit resolved them, and the targets using it; no name lists every remote (`--json`). |
 | `backupkit restore TARGET SNAP` | Copy a snapshot (`SNAP` may be `latest`) to a fresh `--output` path; never overwrites, never deletes. `--dry-run` previews it. |
-| `backupkit prune [TARGET...]` | Apply retention now (`--dry-run` prints the keep/prune plan; `--force` overrides the guards against planted snapshots and a wrong clock). |
+| `backupkit prune [TARGET...]` | Apply retention now (`--dry-run` prints the keep/prune plan; `--force` overrides the guards against a source that has shrunk, planted snapshots and a wrong clock). |
 | `backupkit unlock [TARGET...]` | Clear a destination lock backupkit cannot retake itself - one left by another machine. A live lock is reported, not removed, unless `--force`. |
 | `backupkit service <verb>` | `install`/`uninstall`/`start`/`stop`/`restart`/`status` the systemd unit or launchd job. |
 | `backupkit logs [-f] [-n N]` | Tail the daemon logs (journald on Linux, log files on macOS). |
@@ -139,7 +139,7 @@ The jail is **recommended, not required**: set `"jail": false` on a push target 
 
 What the jail **cannot** prevent is the authority push mode inherently grants: the pushing host runs retention, so a compromised push client can retire completed snapshots one at a time exactly as the legitimate client does. The archive server holds no retention policy of its own and cannot tell a policy-driven prune from a targeted deletion. That is the structural reason pull is the recommendation, and it is why `backupkit prune` is the only bulk path.
 
-What neither direction can prevent is a source that lies about its own contents: a compromised source can present an almost empty tree (a completely empty one is refused), and count-based retention would eventually age out the snapshots holding the real data. Backupkit trips a content-collapse guard when a snapshot's file count collapses against the previous one - the snapshot is still stored and marked, but retention is skipped and the run is logged at error level until you confirm the shrink is real with `backupkit prune`. See the [security model](https://daanvandenbergh.github.io/backupkit/security-model).
+What neither direction can prevent is a source that lies about its own contents: a compromised source can present an almost empty tree (a completely empty one is refused), and count-based retention would eventually age out the snapshots holding the real data. Backupkit trips a content-collapse guard when a snapshot's file count collapses against the previous one - the snapshot is still stored and marked, but retention is skipped and the run is logged at error level until you confirm the shrink is real with `backupkit prune <target> --force`. See the [security model](https://daanvandenbergh.github.io/backupkit/security-model).
 
 ## Library API
 

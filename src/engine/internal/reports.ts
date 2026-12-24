@@ -26,6 +26,35 @@ const reportedUnreadable = new Set<string>();
 /** Reports kept per target - an order of magnitude more than the backoff derivation consumes. */
 export const REPORTS_KEPT = 50;
 
+/**
+ * Content-collapse tripwire threshold: a run whose file count is below this
+ * fraction of the previous run's is treated as a collapse.
+ *
+ * Why it exists: every transfer runs `--delete --force`, so a compromised source
+ * that presents an empty (or selectively emptied) tree on each scheduled run
+ * promotes empty snapshots, and retention - which selects purely on names and
+ * counts - then ages the real history out bucket by bucket. That is the one way
+ * a source can destroy its own archive despite the jail, and it contradicts the
+ * README's promise that a compromised source cannot corrupt the archive.
+ *
+ * A MIRROR has no snapshot to fall back on, so the same threshold is applied
+ * one step earlier there - to the pre-transfer estimate, refusing the run
+ * outright - because "promote and skip retention" has no mirror equivalent: by
+ * the time a mirror's transfer has run, the previous contents are already gone.
+ * That is the same failure this wire exists for (a source that presents an empty
+ * or emptied tree), reached by the shorter path: an unmounted volume, a
+ * half-restored home directory, a compromised sender.
+ *
+ * ponytail: one flat halving, file count only, no per-target knob. rsync's
+ * `--info=stats2` reports the transferred delta but never the tree's total size,
+ * so bytes are not a usable signal here - the file count is. A halving is well
+ * clear of normal churn; if a project legitimately halves its file count a
+ * snapshot target loses one prune cycle (`backupkit prune --force` clears the backlog)
+ * and a mirror target skips one run (`backupkit run --force <target>` performs
+ * it, which is the operator confirming the shrink is real).
+ */
+export const COLLAPSE_FRACTION = 0.5;
+
 /** The valid report statuses, for shape-checking files read back from disk. */
 const STATUSES: readonly RunStatus[] = ["success", "warning", "failed", "skipped", "aborted"];
 
@@ -228,9 +257,33 @@ function completed(report: TargetRunReport): boolean {
     return report.status === "success" || report.status === "warning";
 }
 
-/** Whether the last run that wrote something to the destination wrote a mirror there, and no snapshot. */
+/** Whether a run wrote something to the destination, or may have. */
+function wrote(report: TargetRunReport): boolean {
+    return completed(report) || report.attempts?.length > 0;
+}
+
+/**
+ * Those of `reports`, newest first, that say something about a target that has this
+ * `mode` now: none of the other mode, and nothing older than what a run of the other
+ * mode last wrote there. A mirror that was changed into snapshots "had its backup"
+ * for the rest of the window, `status` named a snapshot that never was, and after
+ * that every run said that the archive had been emptied.
+ */
+export function ofMode(reports: readonly TargetRunReport[], mode: "snapshot" | "mirror"): TargetRunReport[] {
+    /** Whether a run was made in the other mode. A failed one of 2.5.0 without a snapshot can have been either. */
+    const other = (report: TargetRunReport): boolean =>
+        (report.mode ?? (report.snapshot !== null ? "snapshot" : completed(report) ? "mirror" : mode)) !== mode;
+    const before = reports.findIndex((report) => other(report) && wrote(report));
+    return reports.slice(0, before < 0 ? undefined : before).filter((report) => !other(report));
+}
+
+/**
+ * Whether the last run that wrote something to the destination wrote a mirror
+ * there, and no snapshot. A failed run that hands on when the last one was counts
+ * as well: after 50 of those there is no other left.
+ */
 export function lastWroteMirror(reports: readonly TargetRunReport[]): boolean {
-    return reports.find((report) => completed(report) || report.attempts?.length > 0)?.snapshot === null;
+    return ofMode(reports, "mirror").some((report) => wrote(report) || typeof report.lastSuccessAt === "string");
 }
 
 /** Whether the snapshot of a run has far fewer files than an earlier one, and nobody has said since that this is right. */
@@ -348,8 +401,8 @@ export function latestBackup(a: Date | null, b: Date | null, now: Date): Date | 
  * Reports rotate at REPORTS_KEPT, and once the last good one was gone, retention
  * resumed. For an hourly target that is two days: a disk that broke on a Friday
  * evening had cost all 48 good snapshots by Monday, and nothing said so.
- * `backupkit prune` is the way out: it never consults the tripwire, and makes the
- * smaller count the baseline (`acceptShrink`). The runs that failed since that
+ * `backupkit prune --force` is the way out: it makes the smaller count the baseline
+ * (`acceptShrink`). The runs that failed since that
  * backup still hand on the old one, so they do not count then.
  *
  * Reports dated ahead of `now` are kept apart and never rotate (`writeTargetReport`),
@@ -389,38 +442,60 @@ export function newestStats(reports: readonly TargetRunReport[], now: Date = new
 }
 
 /**
- * `backupkit prune` has succeeded, and that is how a person says that a source
- * really did shrink: the last backup is the one to compare with from now on.
+ * The shrink of the last backup that nobody has accepted, or null. The runs after it
+ * hand it on: a full disk is what most often follows, and once 50 runs have failed on
+ * that, `prune` deleted the last full snapshots as if nothing were wrong with them.
+ */
+export function openCollapse(reports: readonly TargetRunReport[]): NonNullable<TargetRunReport["contentCollapse"]> | null {
+    const saved = reports.find(completed);
+    if (saved !== undefined) {
+        return shrunk(saved) ? (saved.contentCollapse ?? null) : null;
+    }
+    return reports.find((report) => typeof report.baselineFiles === "number")?.openCollapse ?? null;
+}
+
+/**
+ * `backupkit prune --force` has succeeded, and that is how a person says that a
+ * source really did shrink: the last backup is the one to compare with from now on.
  * Without this every later run went on asking for that `prune`, and pruned
  * nothing. The runs before it with the same problem are right as well, back to
- * the last one that was not, and none goes on saying that retention is off.
+ * the last one that was not, and none goes on saying that retention is off. Except
+ * one that has far fewer files than what is accepted now: that one is still wrong.
  * Returns the number of files that was accepted, or null when there was nothing to
  * accept: no shrink, or a count that is not known.
  */
 export async function acceptShrink(stateDir: string, reports: readonly TargetRunReport[]): Promise<number | null> {
-    const saved = reports.find(completed);
-    const files = saved?.contentCollapse?.files ?? null;
-    if (saved === undefined || files === null || !shrunk(saved)) {
+    const files = openCollapse(reports)?.files ?? null;
+    if (files === null) {
         return null;
     }
     const runs = reports.filter(completed);
+    if (runs.length === 0) {
+        // Its report is gone, so the newest one that hands the old count on takes the new one.
+        const newest = reports.find((report) => typeof report.baselineFiles === "number") as TargetRunReport;
+        await writeTargetReport(stateDir, { ...newest, baselineFiles: files, openCollapse: undefined });
+    }
     const whole = runs.findIndex((report) => !shrunk(report));
     for (const report of runs.slice(0, whole < 0 ? undefined : whole)) {
-        const others = report.error?.split("; ").filter((problem) => problem !== collapseProblem(report.contentCollapse)).join("; ");
+        if ((report.contentCollapse?.files ?? 0) < files * COLLAPSE_FRACTION) {
+            continue;
+        }
+        const others = report.error?.split("; ").filter((problem) => problem !== collapseProblem(report)).join("; ");
         await writeTargetReport(stateDir, { ...report, error: others || null, collapseAccepted: true });
     }
     return files;
 }
 
 /** What a run says that saved far fewer files than an earlier one, or null when it did not. */
-export function collapseProblem(collapse: TargetRunReport["contentCollapse"]): string | null {
-    if ((collapse ?? null) === null) {
+export function collapseProblem({ target, contentCollapse }: Pick<TargetRunReport, "target" | "contentCollapse">): string | null {
+    if ((contentCollapse ?? null) === null) {
         return null;
     }
-    const { files, previousFiles } = collapse as { files: number | null; previousFiles: number };
+    const { files, previousFiles } = contentCollapse as { files: number | null; previousFiles: number };
     return files === null
         ? "could not measure this run's file count - retention skipped"
-        : `this snapshot has ${files} files where an earlier one had ${previousFiles} - retention skipped`;
+        : `this snapshot has ${files} files where an earlier one had ${previousFiles} - no old ones are deleted until you accept that ` +
+              `with \`backupkit prune ${target} --force\``;
 }
 
 /** A known point in a target's history: how much of it existed, and up to which name. */
@@ -504,8 +579,10 @@ export function aheadOf(reports: readonly TargetRunReport[], now: Date): TargetR
  * A backup has succeeded, so the clock is right now: forget the runs dated ahead
  * of it, unless their snapshot is still in the archive. Somebody moved
  * those away, as the message about them asks, and once the date of such a run came
- * it was the newest one: a shrink that had been accepted was reported again, and
- * a mirror took it for the backup of that day.
+ * it was the newest one: a shrink that had been accepted was reported again. Not
+ * for a mirror. Its success does not say that the clock is right: nothing at its
+ * destination has a date to compare with, and one run with a clock that was behind
+ * made it forget every real one.
  */
 export async function forgetAhead(
     stateDir: string,

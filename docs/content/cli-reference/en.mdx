@@ -242,6 +242,8 @@ photos: Warning: the last backup has a problem
   NOT complete - missing /srv/photos/private.db
 ```
 
+A target whose last backup has a problem and that fails since gets both blocks: the first can be the reason for the second.
+
 A healthy target gets no block.
 
 All of it is derived from the run reports and the due calculation, so it is instant. The reports belong to the user that runs the backups: for the service, that makes it `sudo backupkit status`. A history that is there but cannot be read is an error and exit 1, never an empty table. A single report that cannot be read, such as one left by a `sudo backupkit run`, is named in a warning, and the row goes by the others. `service status` prints the same table with a unit-state header on top.
@@ -310,9 +312,11 @@ Apply retention now. `--dry-run` prints the plan - what is kept and why, then wh
 
 `prune` refuses if snapshots have appeared in the archive that no run created (see [the planted-snapshot guard](/retention/#the-planted-snapshot-guard)), because retention picks by name and a list with extra names in it would have it delete the real snapshots. Review with `--dry-run`, remove anything that is not yours, then `--force` to prune anyway and accept what is there.
 
-It also refuses while a snapshot with files in it is dated in the future, whoever made it: to a clock that is behind, every good snapshot newer than that clock looks like this. Check the clock first. If it is behind, set it right and there is nothing to delete. Only if it is right, `backupkit prune <target> --force` deletes them. `--force` overrules both refusals at once, so read every one that `prune` prints. An archive with nothing but snapshots from the future is left alone either way: `prune` then names the folders to move away by hand.
+It also refuses while a snapshot with files in it is dated in the future, whoever made it: to a clock that is behind, every good snapshot newer than that clock looks like this. Check the clock first. If it is behind, set it right and there is nothing to delete. Only if it is right, `backupkit prune <target> --force` deletes them.
 
-A `prune` that succeeds also accepts a source that [has shrunk](/retention/#the-content-collapse-tripwire): it says so in one line, and from then on later runs are compared with the smaller count. A dry run, a refusal, or a snapshot that could not be deleted accepts nothing.
+And it refuses after a source [has shrunk to under half](/retention/#the-content-collapse-tripwire). Nothing was deleted since, so the snapshots that still have everything are the oldest, and the first that would go. Look at the source first: a folder or a disk may be missing there. If it really is that much smaller, `backupkit prune <target> --force` prunes and accepts it: it says so in one line, and from then on later runs are compared with the smaller count. A dry run, a refusal, or a snapshot that could not be deleted accepts nothing.
+
+`--force` overrules all three refusals at once, so read every one that `prune` prints. An archive with nothing but snapshots from the future is left alone either way: `prune` then names the folders to move away by hand.
 
 ### unlock
 
@@ -350,7 +354,7 @@ The readiness gate you run before trusting a config. It validates the config (st
 
 That last part is informational: the jail is recommended but optional, `check` cannot tell whether a key is really restricted to it, and a `"jail": false` target gets a note instead. A target that shares its key with a jailed one gets a warning, because [each push target behind the jail needs a key of its own](/push-vs-pull/).
 
-It exits 2 on a config error and 1 if any check fails - an unusable local `rsync` or `ssh`, a key that will not load, a remote that cannot be used, a target whose local destination folder is missing or writable by others, one whose local source is missing or cannot be read, one that the push jail on the server turns away, a mirror whose local destination has snapshots in it, or one whose destination is [shared with another target](/configuration/#path-rules). What is wrong with a target that is disabled, or with a remote that only such targets use, is shown without failing. On a terminal it also unlocks encrypted keys into backupkit's agent, prompting for each - so it is worth running after a reboot on a deployment whose keys have passphrases, though `backupkit start` does the same thing and then keeps the schedule running.
+It exits 2 on a config error and 1 if any check fails - an unusable local `rsync` or `ssh`, a key that will not load, a remote that cannot be used, a target whose local destination folder is missing or writable by others, one whose local source is missing or cannot be read, one that the push jail on the server turns away, a mirror whose local destination has snapshots in it, one whose local destination is empty although it was backed up before (is its disk mounted?), or one whose destination is [shared with another target](/configuration/#path-rules). What is wrong with a target that is disabled, or with a remote that only such targets use, is shown without failing. On a terminal it also unlocks encrypted keys into backupkit's agent, prompting for each - so it is worth running after a reboot on a deployment whose keys have passphrases, though `backupkit start` does the same thing and then keeps the schedule running.
 
 A remote that does not work reads `NOT USABLE`, with the reason. One that no enabled target uses says so, and does not fail the check. When the config file or the state directory itself is not safe to use, nothing is run or connected to: rsync and ssh read `not tested`, and no remote is listed.
 
@@ -411,7 +415,7 @@ The **target leads**, so several targets running at once stay readable as a flus
 2026-08-23T08:30:03Z photos: Success: backup finished in 3s, 12 files copied (4.1 MiB) - saved as snapshot 2026-08-23T083000Z
 2026-08-23T08:30:04Z mail: Error: backup FAILED and will not fix itself - the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /keys/archive
 2026-08-23T08:30:04Z mail: Error: NOT BACKED UP, failed 3 times in a row, next try in 1h - last successful backup was 27d ago (2026-07-27T08:30:00Z)
-2026-08-23T08:30:09Z docs: Error: this snapshot has 3 files where an earlier one had 40000 - retention skipped. Fix: verify the source, then run `backupkit prune docs` once you are satisfied the shrink is real
+2026-08-23T08:30:09Z docs: Error: this snapshot has 3 files where an earlier one had 40000 - no old ones are deleted until you accept that with `backupkit prune docs --force`. Fix: look at the source first - a folder or a disk may be missing there
 ```
 
 **A backup that did not happen always says when the last one did.** That is the line to look for: a schedule can fail for weeks while the terminal keeps scrolling, and "failed" alone does not tell you whether you are an hour behind or a month. As long as a target is overdue and blocked - failing, server unreachable, destination locked, disk full - it is repeated every 6 hours in red.

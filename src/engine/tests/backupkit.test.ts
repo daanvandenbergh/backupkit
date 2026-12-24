@@ -1236,7 +1236,7 @@ describe("Backupkit", () => {
 
             const report = await fixture.kit.check();
 
-            expect(report.errors.filter((error) => error.includes("snapshots found at"))).toEqual([]);
+            expect(report.errors.filter((error) => error.includes("one level below"))).toEqual([]);
         });
 
         it("stays quiet on a mirror target, which never had a target-name level", async () => {
@@ -1245,7 +1245,7 @@ describe("Backupkit", () => {
 
             const report = await fixture.kit.check();
 
-            expect(report.errors.filter((error) => error.includes("snapshots found at"))).toEqual([]);
+            expect(report.errors.filter((error) => error.includes("one level below"))).toEqual([]);
         });
     });
 

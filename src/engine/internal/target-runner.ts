@@ -46,7 +46,7 @@ import type { SnapshotStore } from "../../snapshots/store.js";
 import { splitFutureSnapshots } from "../../snapshots/types.js";
 import type { ArchiveContents } from "./contents.js";
 import { evaluateDiskGuard } from "./disk-guard.js";
-import { collapseProblem, detectHistoryInsertion, type HistoryMark, NO_FILES, runIdFor, savedFiles, snapshotCaveat } from "./reports.js";
+import { COLLAPSE_FRACTION, collapseProblem, detectHistoryInsertion, type HistoryMark, NO_FILES, runIdFor, savedFiles, snapshotCaveat } from "./reports.js";
 import type { RunReason, RunStats, TargetRunReport } from "../types.js";
 
 /** The exec/ spawn function shape (re-declared to avoid importing the value module). */
@@ -179,35 +179,6 @@ function specFor(
 function deletionLimit(estimated: RsyncStats): number {
     return estimated.deletedFiles + 10 + Math.floor(estimated.totalFiles / 100);
 }
-
-/**
- * Content-collapse tripwire threshold: a run whose file count is below this
- * fraction of the previous run's is treated as a collapse.
- *
- * Why it exists: every transfer runs `--delete --force`, so a compromised source
- * that presents an empty (or selectively emptied) tree on each scheduled run
- * promotes empty snapshots, and retention - which selects purely on names and
- * counts - then ages the real history out bucket by bucket. That is the one way
- * a source can destroy its own archive despite the jail, and it contradicts the
- * README's promise that a compromised source cannot corrupt the archive.
- *
- * A MIRROR has no snapshot to fall back on, so the same threshold is applied
- * one step earlier there - to the pre-transfer estimate, refusing the run
- * outright - because "promote and skip retention" has no mirror equivalent: by
- * the time a mirror's transfer has run, the previous contents are already gone.
- * That is the same failure this wire exists for (a source that presents an empty
- * or emptied tree), reached by the shorter path: an unmounted volume, a
- * half-restored home directory, a compromised sender.
- *
- * ponytail: one flat halving, file count only, no per-target knob. rsync's
- * `--info=stats2` reports the transferred delta but never the tree's total size,
- * so bytes are not a usable signal here - the file count is. A halving is well
- * clear of normal churn; if a project legitimately halves its file count a
- * snapshot target loses one prune cycle (`backupkit prune` clears the backlog)
- * and a mirror target skips one run (`backupkit run --force <target>` performs
- * it, which is the operator confirming the shrink is real).
- */
-const COLLAPSE_FRACTION = 0.5;
 
 /**
  * The collapse detail when `current` holds fewer than COLLAPSE_FRACTION of
@@ -463,7 +434,7 @@ function startLine(target: ResolvedTarget, destination: string, options: TargetR
  * that fills it reports a success while the real copy grows old. `what` is the
  * name of the destination, with what it is.
  */
-function emptyDestination(what: string, lastAt: Date, target: ResolvedTarget): string {
+export function emptyDestination(what: string, lastAt: Date, target: ResolvedTarget): string {
     return (
         `${what} is EMPTY, but this target was last backed up ${formatUtc(lastAt)} - is its disk mounted? If you moved or ` +
         `emptied it yourself, start a new one with \`backupkit run ${target.name} --force\``
@@ -1191,14 +1162,14 @@ export async function runTarget(
             // would throw it away) but retention is NOT run, so the older
             // snapshots that still hold the real history cannot be aged out.
             if (contentCollapse !== null) {
-                const problem = collapseProblem(contentCollapse) as string;
+                const problem = collapseProblem({ target: target.name, contentCollapse }) as string;
                 problems.push(problem);
                 deps.log.error(
                     problem,
                     {
                         previousFiles: contentCollapse.previousFiles,
                         files: contentCollapse.files ?? "unmeasured",
-                        hint: `verify the source, then run \`backupkit prune ${target.name}\` once you are satisfied the shrink is real`,
+                        hint: "look at the source first - a folder or a disk may be missing there",
                     },
                 );
             }

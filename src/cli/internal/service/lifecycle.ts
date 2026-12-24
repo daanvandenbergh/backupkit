@@ -216,6 +216,7 @@ function writeUnits(deps: CliDeps, config: ResolvedConfig): boolean {
                       configPath: config.configPath,
                       readWritePaths: readWritePathsOf(config),
                       aliasRemote: hasAliasRemote(config),
+                      makesDevices: config.targets.some((target) => target.rsync.preserveDevices),
                   }),
               ];
     if (deps.platform === "darwin") {

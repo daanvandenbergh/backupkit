@@ -38,6 +38,7 @@ import {
     changedPath,
     classifyExit,
     dryRunStats,
+    isDiskFolder,
     MERGED_NAMES,
     mergedNames,
     onlySidecars,
@@ -69,6 +70,8 @@ import {
     lastWroteMirror,
     newestHistoryMark,
     newestStats,
+    ofMode,
+    openCollapse,
     readTargetReports,
     recordEmpty,
     runIdFor,
@@ -90,7 +93,7 @@ import {
     sourceProblem,
 } from "./internal/places.js";
 import { backoffUntil, BackoffTracker, isOverdue, nextDueAt, REMIND_MS, Scheduler } from "./internal/scheduler.js";
-import { deletePlanned, moveAway, planPruning, runMirror, runTarget, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
+import { deletePlanned, emptyDestination, moveAway, planPruning, runMirror, runTarget, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
 import type {
     CheckOptions,
     CheckProgress,
@@ -437,6 +440,9 @@ export class Backupkit {
 
     /** Abort controller for the in-flight transfer during graceful shutdown. */
     private abortController: AbortController | null = null;
+
+    /** The same for each running restore. They have their own: one can run next to a backup, and end before it does. */
+    private readonly restoring = new Set<AbortController>();
 
     /** When a `quietFailures` pass handed its caller a "not backed up" row, per target (epoch ms); see `SchedulerDeps.saidAt`. */
     private readonly saidAt = new Map<string, number>();
@@ -1040,8 +1046,7 @@ export class Backupkit {
      * asked about one snapshot by name: that one can have come along `fromElsewhere`.
      */
     private async reportsOf(target: ResolvedTarget, fromElsewhere = false): Promise<TargetRunReport[]> {
-        const archive = fromElsewhere ? undefined : formatEndpoint(target.dst);
-        const reports = await readTargetReports(this.config.stateDir, target.name, this.log, this.deps.now(), archive);
+        const reports = await this.recorded(target, fromElsewhere);
         if (fromElsewhere) {
             // Two configs can both have made one of this name.
             const own = new Set((await this.reportsOf(target)).map((report) => report.runId));
@@ -1051,6 +1056,18 @@ export class Backupkit {
         const kinds = [...this.kindsOf(target)];
         const empty = kinds.filter(([, kind]) => kind === "empty").map(([name]) => name);
         return empty.length < kinds.length ? disownEmpty(reports, empty) : reports;
+    }
+
+    /** What every report has to say of the target it is about, or it would count for another archive or mode. */
+    private aboutTarget(target: ResolvedTarget): Pick<TargetRunReport, "archive" | "mode"> {
+        return { archive: formatEndpoint(target.dst), mode: target.mode };
+    }
+
+    /** The run reports of `reportsOf` as they are on disk. */
+    private async recorded(target: ResolvedTarget, fromElsewhere = false): Promise<TargetRunReport[]> {
+        const archive = fromElsewhere ? undefined : formatEndpoint(target.dst);
+        const reports = await readTargetReports(this.config.stateDir, target.name, this.log, this.deps.now(), archive);
+        return fromElsewhere ? reports : ofMode(reports, target.mode);
     }
 
     /** What is known to be in each snapshot of a target; to be filled by whoever looks. */
@@ -1095,7 +1112,7 @@ export class Backupkit {
     /** Change the run history of a target as it is on disk. What was done to the archive is done, so a state directory that takes nothing is a warning. */
     private async correctHistory(target: ResolvedTarget, change: (reports: TargetRunReport[]) => Promise<void>): Promise<void> {
         try {
-            await change(await readTargetReports(this.config.stateDir, target.name, this.log, this.deps.now(), formatEndpoint(target.dst)));
+            await change(await this.recorded(target));
         } catch (error) {
             this.log.warn("could not correct the run history, so `backupkit status` can be out of date", {
                 target: target.name,
@@ -1213,22 +1230,21 @@ export class Backupkit {
             this.backoff.sawBackup(target.name, new Date(report.lastSuccessAt), report.reason === "window");
         }
         this.stampLastSuccess(report);
-        report.archive = formatEndpoint(target.dst);
+        Object.assign(report, this.aboutTarget(target));
         try {
             const earlier = await this.reportsOf(target);
             if (report.lastSuccessAt !== undefined) {
                 report.baselineFiles = newestStats(earlier, this.deps.now())?.totalFiles;
+                report.openCollapse = openCollapse(earlier) ?? undefined;
             }
             if (typeof report.completeCount !== "number") {
                 report.historyMark = newestHistoryMark(earlier) ?? undefined;
             }
             await writeTargetReport(this.config.stateDir, report);
             this.unsaved.delete(target.name);
-            if (report.status === "success" || report.status === "warning") {
+            if (target.mode === "snapshot" && (report.status === "success" || report.status === "warning")) {
                 await this.correctHistory(target, (reports) =>
-                    forgetAhead(this.config.stateDir, reports, this.deps.now(), async () =>
-                        target.mode === "mirror" ? [] : this.storeFor(target, "unattended").listComplete(),
-                    ),
+                    forgetAhead(this.config.stateDir, reports, this.deps.now(), () => this.storeFor(target, "unattended").listComplete()),
                 );
             }
         } catch (error) {
@@ -1628,7 +1644,7 @@ export class Backupkit {
                 lastSuccessAt: async () =>
                     (await this.historyOf(target)).lastSuccessAt,
                 // Only noted: when it fails, `persistReport` says so for the final one.
-                saved: (saved) => writeTargetReport(this.config.stateDir, { ...saved, archive: formatEndpoint(target.dst) }).catch(() => undefined),
+                saved: (saved) => writeTargetReport(this.config.stateDir, { ...saved, ...this.aboutTarget(target) }).catch(() => undefined),
                 beingRestored: (snapshot) => this.restores.reading(target.name, snapshot),
             };
             try {
@@ -1944,6 +1960,7 @@ export class Backupkit {
         const pending = this.startPromise;
         this.scheduler?.stop();
         this.abortController?.abort();
+        this.restoring.forEach((controller) => controller.abort());
         if (pending !== null) {
             await pending.catch(() => undefined);
         }
@@ -2115,9 +2132,8 @@ export class Backupkit {
      * what is left.
      */
     async restore(options: RestoreOptions): Promise<RestoreReport> {
-        const running = this.abortController;
-        const controller = running ?? new AbortController();
-        this.abortController = controller;
+        const controller = new AbortController();
+        this.restoring.add(controller);
         let left = "nothing was copied";
         try {
             return await this.restoreUntil(options, controller.signal, (text) => {
@@ -2126,9 +2142,7 @@ export class Backupkit {
         } catch (error) {
             throw controller.signal.aborted ? new RestoreError(`stopped before the restore was done - ${left}`) : error;
         } finally {
-            if (running === null) {
-                this.abortController = null;
-            }
+            this.restoring.delete(controller);
         }
     }
 
@@ -2578,13 +2592,18 @@ export class Backupkit {
      * while the planted names take every keep slot. So: detect, refuse by
      * default, require `--force`, and let `--dry-run` still print the plan.
      *
+     * And a source that has SHRUNK. The runs since then deleted nothing, so the
+     * snapshots with everything in them are the oldest, and the first to go: `prune`
+     * is what a person reaches for when the disk is full, which is how an endless
+     * "nothing is deleted" ends, and it said what it had accepted when they were gone.
+     *
      * Deliberately NOT "delete the unattested names and keep the rest": run
      * reports rotate, so a genuine snapshot older than the report window is
      * unattested exactly like a plant. The count knows HOW MANY names appeared,
      * never WHICH - naming suspects is best-effort context for a human, never
      * grounds for the machine to delete.
      *
-     * Both are said at once: `--force` overrules both, and whoever has checked only
+     * All are said at once: `--force` overrules them all, and whoever has checked only
      * the clock would accept planted snapshots with it.
      *
      * A method rather than two inline copies because `prune` asks it on two
@@ -2611,6 +2630,17 @@ export class Backupkit {
                     `${ahead.length === 1 ? "is dated after that and has" : `and ${ahead.length - 1} more are dated after that and have`} files. ` +
                     "Check the clock first: if it is behind, pruning now would delete good backups, so fix it and try again. Only if it is " +
                     `right, delete every snapshot dated after it with \`backupkit prune ${target.name} --force\`.`,
+            );
+        }
+        const collapse = openCollapse(reports);
+        if (collapse !== null) {
+            this.log.error("not pruning - the last backup has far fewer files than an earlier one", {
+                target: target.name, files: collapse.files ?? "unmeasured", previousFiles: collapse.previousFiles,
+            });
+            refusals.push(
+                `the last backup has ${collapse.files ?? "an unknown number of"} files where an earlier one had ${collapse.previousFiles}, so pruning now ` +
+                    "may delete the last snapshots that have everything. Look at the source first: a folder or a disk may be missing there. Only if it " +
+                    `really is that much smaller, prune and accept it with \`backupkit prune ${target.name} --force\`.`,
             );
         }
         const mark = newestHistoryMark(reports, complete);
@@ -2687,11 +2717,13 @@ export class Backupkit {
      * comes back with the local rows unknown and no remote rows at all.
      */
     /**
-     * The pre-2.0 archive layout, found where the config now says the archive
-     * root is: `<destination>/<name>/<snapshot>/` instead of
-     * `<destination>/<snapshot>/`. One error per target it is found on.
+     * What is in a local destination that makes the next run fail, or go wrong, or
+     * null: snapshots where a mirror is to come, nothing at all where there were
+     * backups (its disk is not mounted), or the pre-2.0 archive layout, found where
+     * the config now says the archive root is: `<destination>/<name>/<snapshot>/`
+     * instead of `<destination>/<snapshot>/`.
      *
-     * This exists because the upgrade fails SILENTLY otherwise, and the silence
+     * The last one exists because the upgrade fails SILENTLY otherwise, and the silence
      * is expensive. `destination` used to be a shared parent that backupkit
      * appended the target name to; it is now the target's own archive root. A
      * config carried over unchanged therefore still validates, still runs, and
@@ -2710,32 +2742,33 @@ export class Backupkit {
      * rejected outright until `backupkit jail install` is rerun there (which
      * `jail status`, and every command's drift warning, already say).
      */
-    private async legacyLayoutErrors(targets: ResolvedTarget[]): Promise<string[]> {
-        const errors: string[] = [];
-        for (const target of targets) {
-            if (target.mode !== "snapshot") {
-                const snapshots = (await readdir(target.dst.path).catch(() => [] as string[])).filter((name) => parseSnapshotName(name) !== null);
-                if (snapshots.length > 0 && !lastWroteMirror(await this.reportsOf(target))) {
-                    errors.push(
-                        `target ${target.name}: there ${snapshots.length === 1 ? "is 1 snapshot" : `are ${snapshots.length} snapshots`} in ${target.dst.path}, and a mirror deletes what the source does not ` +
-                            `have. Give the mirror a "destination" of its own, or, if they can go, run \`backupkit run --force ${target.name}\``,
-                    );
-                }
-                continue;
-            }
-            const legacy = join(target.dst.path, target.name);
-            const entries = await readdir(legacy).catch(() => [] as string[]);
-            if (!entries.some((entry) => parseSnapshotName(entry) !== null)) {
-                continue;
-            }
-            errors.push(
-                `target ${target.name}: snapshots found one level below its destination, at ${legacy}, so this ` +
-                    `target would start a second empty archive at ${target.dst.path} and orphan that history ` +
-                    "(backupkit 2.0 no longer appends the target name - a destination IS the archive root). " +
-                    `Fix the config, not the disk: set "destination": "${legacy}"`,
+    private async destinationProblem(target: ResolvedTarget): Promise<string | null> {
+        const isSnapshot = (name: string): boolean => parseSnapshotName(name) !== null;
+        const there = await readdir(target.dst.path).catch(() => [] as string[]);
+        const reports = await this.reportsOf(target);
+        const snapshots = there.filter(isSnapshot);
+        if (target.mode === "mirror" && snapshots.length > 0 && !lastWroteMirror(reports)) {
+            return (
+                `there ${snapshots.length === 1 ? "is 1 snapshot" : `are ${snapshots.length} snapshots`} in ${target.dst.path}, and a mirror deletes what the source does not ` +
+                `have. Give the mirror a "destination" of its own, or, if they can go, run \`backupkit run --force ${target.name}\``
             );
         }
-        return errors;
+        const legacy = join(target.dst.path, target.name);
+        if (target.mode === "snapshot" && (await readdir(legacy).catch(() => [] as string[])).some(isSnapshot)) {
+            return (
+                `snapshots found one level below its destination, at ${legacy}, so this ` +
+                `target would start a second empty archive at ${target.dst.path} and orphan that history ` +
+                "(backupkit 2.0 no longer appends the target name - a destination IS the archive root). " +
+                `Fix the config, not the disk: set "destination": "${legacy}"`
+            );
+        }
+        // The same question as each runner asks. A mirror of a source without files is rightly empty.
+        const empty =
+            target.mode === "snapshot"
+                ? snapshots.length === 0
+                : there.every(isDiskFolder) && (newestStats(reports, this.deps.now())?.totalFiles ?? 0) > 1;
+        const last = empty ? (await this.historyOf(target)).lastSuccessAt : null;
+        return last === null ? null : emptyDestination(target.dst.path, last, target);
     }
 
     /**
@@ -2762,26 +2795,34 @@ export class Backupkit {
         }
 
         /**
-         * Which of `targets` have a root that can be used. One bad root is no reason to refuse to run the others, but it is one
+         * One problem with a target. That is no reason to refuse to run the others, but it is one
          * to fail the check. Not for a disabled target: that one stops no backup.
          */
+        const complain = (target: ResolvedTarget, problem: string): void => {
+            if (target.enabled) {
+                errors.push(`target ${target.name}: ${problem}`);
+            } else {
+                this.log.warn("this disabled target could not be used now", { target: target.name, error: problem });
+            }
+        };
+        /** Which of `targets` have a root that can be used. */
         const checkRoots = async (targets: ResolvedTarget[]): Promise<ResolvedTarget[]> => {
             const usable: ResolvedTarget[] = [];
             for (const target of targets) {
-                await this.checkRoot(target).then(() => usable.push(target), (error: unknown) => {
-                    if (target.enabled) {
-                        errors.push(`target ${target.name}: ${describeError(error)}`);
-                    } else {
-                        this.log.warn("this disabled target could not be used now", { target: target.name, error: describeError(error) });
-                    }
-                });
+                await this.checkRoot(target).then(() => usable.push(target), (error: unknown) => complain(target, describeError(error)));
             }
             return usable;
         };
         const localRoots = await checkRoots(this.config.targets.filter((target) => target.dst.kind === "local"));
 
         // Only past the gate: this reads directories the config names.
-        errors.push(...(await this.legacyLayoutErrors(localRoots)));
+        for (const target of localRoots) {
+            // A run history that cannot be read is a problem as well: every run needs it.
+            const problem = await this.destinationProblem(target).catch(describeError);
+            if (problem !== null) {
+                complain(target, problem);
+            }
+        }
 
         // Which of the two ways to schedule this config supports. Reported, not
         // judged: an encrypted key is a valid setup that belongs to

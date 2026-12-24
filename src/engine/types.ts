@@ -46,6 +46,12 @@ export interface TargetRunReport {
      * the reports of 2.5.0, which count for every archive.
      */
     archive?: string;
+    /**
+     * What the target was when this run was made: another mode writes something else
+     * into the same folder, so its runs are no backups of this one. Absent on the
+     * reports of 2.5.0 (`ofMode` tells what can be told of those).
+     */
+    mode?: "snapshot" | "mirror";
     /** Human-facing transfer direction word. */
     direction: "pull" | "push";
     /** Snapshot name this run created (or resumed into), or null when none was attempted. */
@@ -96,6 +102,11 @@ export interface TargetRunReport {
      */
     baselineFiles?: number;
     /**
+     * On the same reports: the `contentCollapse` of the last backup while nobody has
+     * accepted it, so that `prune` still knows of it when that run's report is gone.
+     */
+    openCollapse?: NonNullable<TargetRunReport["contentCollapse"]>;
+    /**
      * Set when this run found files in the archive, and nothing empty is left in
      * it: every snapshot up to this name has files, so nobody has to look again.
      */
@@ -119,7 +130,7 @@ export interface TargetRunReport {
         files: number | null;
     } | null;
     /**
-     * Set by a successful `backupkit prune` on the newest completed run, when
+     * Set by a successful `backupkit prune --force` on the newest completed run, when
      * that one has a `contentCollapse`: the source really is that much smaller,
      * and the next run compares with this one.
      */
