@@ -175,3 +175,35 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
   so it does refuse a live lock in every ordinary case. README and `daemon-setup` say to restart
   whatever is still running right after an upgrade, and `service install` names the command.
 - **wrong_if:** the docs stop saying so, or a version newer than 2.5.0 judges a lock by one marker.
+
+## A9. A clock that jumps forward right after an unconfirmed release
+
+- **Rule in play:** invariant 77 (a command without an answer is not over).
+- **What is accepted.** The release of a remote lock got no answer, and within about 100 s this host's
+  clock jumps more than 5 minutes ahead. The host then retakes its lock too early, and the old delete
+  can still remove the new one.
+- **Why it is not fixed.** Only time that does not follow the clock would help, and that does not
+  outlive the process that remembers it.
+- **Compensating controls.** It takes a lost answer, a late delete and a jump within the same two
+  minutes. A clock that is set back starts the wait over.
+- **wrong_if:** `LATE_COMMAND_MS` becomes shorter, or the wait is no longer kept on disk.
+
+## A10. Two hosts, or two runs of one process, that take a push lock within one second
+
+- **Rule in play:** invariant 85 (a lock is ours only when every time in it is one we know).
+- **What is accepted.** A marker counts whole seconds and carries no identity, so such two holds look
+  the same to `LockJournal`.
+- **Why it is not fixed.** A jail accepts only names that look like a time.
+- **Compensating controls.** `mkdir` lets one of them win, so it takes a lost answer or a crash as well.
+  Two processes of one host are told apart by their pid.
+- **wrong_if:** a marker can carry more than a time.
+
+## A11. A clock that is more than 24 hours ahead calls the live lock of another host stale
+
+- **Rule in play:** invariants 26 and 45 (a TTL judges a holder nobody can ask).
+- **What is accepted.** Such a machine takes over the lock of a backup that is running elsewhere.
+- **Why it is not fixed.** Old snapshots are normal, so the archive cannot show that a clock is ahead,
+  and the jail has no command that tells the server's time.
+- **Compensating controls.** A clock that is behind is caught (`clockIsBehind`). A holder on the same
+  host is asked by pid, not by age. Two machines that back up to one archive are not the normal case.
+- **wrong_if:** the jail gets a way to tell the time.

@@ -22,6 +22,7 @@ import { formatSnapshotName, isDeletingName, isPartialName, parseSnapshotName } 
 import type { SnapshotStore } from "../store.js";
 import { newestUndeletable } from "../types.js";
 import {
+    clockIsBehind,
     forceUnlock,
     lostLock,
     processLocks,
@@ -344,11 +345,17 @@ class RemoteLockBackend implements LockBackend {
      * failed and nobody was told.
      */
     private async noLockThere(options?: typeof DETACHED): Promise<boolean> {
+        const { names, truncated } = await this.archive(options);
+        return !truncated && !names.includes(LOCK_DIR_NAME);
+    }
+
+    /** The entries of the archive root, and whether that list was cut short. Throws when it cannot be listed. */
+    private async archive(options?: typeof DETACHED): Promise<{ names: string[]; truncated: boolean }> {
         const root = await this.runner(listArgv(posix.dirname(this.lockPath), this.jailed), options);
         if (root.exitCode !== 0) {
             throw new SnapshotStoreError(remoteFailure("archive listing", root.exitCode, root.stderr));
         }
-        return !root.truncated && !parseListing(root.stdout, this.jailed).includes(LOCK_DIR_NAME);
+        return { names: parseListing(root.stdout, this.jailed), truncated: root.truncated };
     }
 
     /**
@@ -399,19 +406,25 @@ class RemoteLockBackend implements LockBackend {
             const why = "either just acquired, or left behind by a dropped connection";
             return { stale: false, pid: null, hostname: null, detail: `no creation marker - ${why}; ${cleared}`, token: null, claim };
         }
-        // Math.abs, not a bare age: a marker dated in the FUTURE yields a
-        // negative age, which no `> TTL` test can ever satisfy - the lock
-        // would be reported held forever. A jailed writer can plant exactly
-        // that with one `mkdir -p -- <lock>/2099-01-01T000000Z`, and so can
-        // an honest holder whose clock is wrong when it is SIGKILLed. A
-        // marker the client's clock could not have written is stale.
-        const fresh = times.some(
-            (name) => Math.abs(this.now().getTime() - (parseSnapshotName(name) as Date).getTime()) <= LOCK_TTL_MS,
-        );
+        const fresh = this.isFresh(times);
         const created = `created ${formatUtc(parseSnapshotName(times[0]) as Date)}${fresh ? "" : ", past the 24h TTL"}`;
         const taking = `, and another backupkit is taking it over${fresh ? "" : `; ${cleared}`}`;
         const detail = `${created}${claim === undefined ? "" : taking}`;
         return { stale: !fresh, pid: null, hostname: null, detail, token: times[0], others: times.slice(1), claim };
+    }
+
+    /**
+     * Whether one of the `times` a lock shows lies within its TTL.
+     *
+     * Math.abs, not a bare age: a marker dated in the FUTURE yields a
+     * negative age, which no `> TTL` test can ever satisfy - the lock
+     * would be reported held forever. A jailed writer can plant exactly
+     * that with one `mkdir -p -- <lock>/2099-01-01T000000Z`, and so can
+     * an honest holder whose clock is wrong when it is SIGKILLed. A
+     * marker the client's clock could not have written is stale.
+     */
+    private isFresh(times: readonly string[]): boolean {
+        return times.some((name) => Math.abs(this.now().getTime() - (parseSnapshotName(name) as Date).getTime()) <= LOCK_TTL_MS);
     }
 
     /**
@@ -437,11 +450,20 @@ class RemoteLockBackend implements LockBackend {
      * A claim that is refused in a lock that stays exactly as it was is no lost
      * race but an archive that takes nothing: full, or read-only. It was called
      * one, on every run, and not one run failed.
+     *
+     * A lock past its TTL costs one look more, at the snapshots: when they are
+     * dated in the future as well it is our clock that is wrong, and the lock can
+     * be one of a live backup (`clockIsBehind`).
      */
     async takeOver(): Promise<boolean> {
         const seen = this.inspected;
         if (seen === undefined) {
             return false;
+        }
+        const times = timesOf(seen);
+        const behind = times.length === 0 || this.isFresh(times) ? null : clockIsBehind((await this.archive()).names, this.now());
+        if (behind !== null) {
+            throw new LockHeldError(`the lock ${this.displayPath} was left alone: ${behind}`, { pid: null, hostname: null });
         }
         const last = seen.at(-1) ?? "";
         const first = claimOn(seen);
@@ -457,7 +479,7 @@ class RemoteLockBackend implements LockBackend {
             return false;
         }
         this.assertSoon(since);
-        if (timesOf(seen).length === 0) {
+        if (times.length === 0) {
             this.ownerToken = formatSnapshotName(this.now());
             return true;
         }
@@ -691,7 +713,7 @@ export class RemoteSnapshotStore implements SnapshotStore {
         if (keep !== claimed) {
             await this.run(
                 ["mv", "--", posix.join(this.root, keep), posix.join(this.root, claimed)],
-                "partial claim",
+                `claim of the unfinished snapshot ${posix.join(this.root, keep)}`,
                 NO_RETRY,
             );
         }

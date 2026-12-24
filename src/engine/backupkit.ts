@@ -1671,7 +1671,7 @@ export class Backupkit {
                 const locked = isBackupkitError(error) && error.code === "lock-held";
                 this.log.failure(
                     locked ? "warn" : "error",
-                    locked ? "skipped, another backupkit run has this target" : "backup FAILED before it could start",
+                    locked ? "skipped, the archive is locked" : "backup FAILED before it could start",
                     { target: target.name, error: message },
                 );
                 if (!locked && options.dryRun !== true) {

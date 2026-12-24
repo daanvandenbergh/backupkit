@@ -52,7 +52,7 @@ This is strongly recommended but not required - see [running without the jail](#
 
 `backupkit-remote` lives on the archive server, and the pushing client cannot update it. That is deliberate: a key confined by the jail must never be able to rewrite its own jail.
 
-The script also validates commands against the exact grammar the client sends, so a stale copy on the server rejects pushes from a newer client. The rejection is a bare `backupkit-remote: rejected` on the wire - backupkit recognises it and logs *the backup server's backupkit-remote jail REFUSED this command ... run "sudo backupkit jail install" on the server to reinstall it*, rather than the transport error rsync reports. It is also treated as permanent: a refusal is not retried, because the identical command can only be refused again.
+The script also validates commands against the exact grammar the client sends, so a stale copy on the server rejects pushes from a newer client. The rejection is a bare `backupkit-remote: rejected` on the wire - backupkit recognises it and logs *the backup server's backupkit-remote jail REFUSED this command ... run "sudo backupkit jail install" on the server to reinstall it*, rather than the transport error rsync reports. The jail says the same about a path with a symlink in it, such as a `<snapshot>.partial` that somebody replaced by one: the message then names the path, and the symlink has to be deleted on the server. It is also treated as permanent: a refusal is not retried, because the identical command can only be refused again.
 
 The easy fix is to install backupkit on the archive server too, and run this after every package update there:
 

@@ -392,7 +392,7 @@ export async function schedulePreview(engine: CliContext["engine"], now: Date = 
  * "undefined".
  */
 const REASON_TEXT: Record<RunReason, string> = {
-    window: "already backed up in this schedule window, run again now with --force",
+    window: "already backed up in this schedule window",
     "disk-low": "not enough free disk space",
     "clock-skew": "this host's clock is behind the newest snapshot",
     "verify-failed": "the copy does not match the source",
@@ -401,7 +401,7 @@ const REASON_TEXT: Record<RunReason, string> = {
     "remote-unavailable": "could not reach the backup server",
     "destination-unavailable": "the destination folder cannot be used",
     "content-collapse": "the source holds far fewer files than last time",
-    "lock-held": "another backupkit run is already working on this target",
+    "lock-held": "the archive is locked",
     backoff: "waiting after a failure",
     "due-check-failed": "could not read the archive to see whether a backup was due",
     "run-threw": "an unexpected error inside backupkit",

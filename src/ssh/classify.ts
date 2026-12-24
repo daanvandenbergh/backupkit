@@ -177,7 +177,8 @@ const REMOTE_STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
         needle: /backupkit-remote: rejected/,
         meaning:
             "the backup server's backupkit-remote jail REFUSED this command - the jail script there and this client " +
-            'disagree about the command shape; run "sudo backupkit jail install" on the server to reinstall it',
+            'disagree about the command shape; run "sudo backupkit jail install" on the server to reinstall it. If that ' +
+            "does not help, a folder in that path is a symlink, which the jail never follows: delete the symlink on the server",
     },
     {
         needle: ARCHIVE_BUSY,

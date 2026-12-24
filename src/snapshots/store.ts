@@ -79,8 +79,10 @@ export interface SnapshotStore {
     withLock<T>(fn: () => Promise<T>): Promise<T>;
     /**
      * Clear a leaked lock by hand (`backupkit unlock`). A live lock is reported
-     * and left alone unless `force`; a stale one is removed either way. See
-     * `forceUnlock` for why "is anything holding it" is answered by acquiring.
+     * and left alone unless `force`; a stale one is removed either way. Throws
+     * `LockHeldError` on a lock that nobody holds and that must rest for a moment
+     * all the same, with the words for when it is free. See `forceUnlock` for why
+     * "is anything holding it" is answered by acquiring.
      */
     unlock(force: boolean): Promise<UnlockOutcome>;
 }

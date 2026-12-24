@@ -157,6 +157,17 @@ describe("RemoteSnapshotStore", () => {
         }
     });
 
+    // Every run stopped at a partial that was a symlink, and all it said was that
+    // the jail script and the client disagree.
+    it("names the unfinished snapshot that the jail refuses to touch, and that it can be a symlink", async () => {
+        const { runner } = fakeRunner((argv) =>
+            argv[0] === "mv" ? { exitCode: 1, stderr: "backupkit-remote: rejected\n" } : rootListing([`${OLD}.partial`])(argv),
+        );
+        await expect(new RemoteSnapshotStore(ROOT, runner, log).claimPartial(NEW)).rejects.toThrow(
+            new RegExp(`claim of the unfinished snapshot ${ROOT}/${OLD}\\.partial failed .*a symlink, which the jail never follows: delete the symlink`),
+        );
+    });
+
     describe("truncated remote output", () => {
         it("refuses a truncated listing instead of treating the head as the whole archive", async () => {
             const { runner } = fakeRunner((argv) =>

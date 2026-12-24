@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { exec, minimalEnv } from "../../exec/exec.js";
 import { LockHeldError } from "../../shared/errors.js";
 import { Logger } from "../../shared/logger.js";
+import { formatSnapshotName } from "../../shared/snapshot-name.js";
 import {
     forceUnlock,
     isPidAlive,
@@ -21,6 +22,17 @@ import { LocalSnapshotStore } from "../internal/local-store.js";
 
 /** Silent logger for the suites. */
 const log = new Logger({ level: "error", stdout: { write() {} }, stderr: { write() {} } });
+
+/** What happens right before the next `rm`: the moment in which a lock is being deleted. */
+const disk = vi.hoisted(() => ({ beforeRm: null as (() => Promise<void>) | null }));
+vi.mock("node:fs/promises", async (original) => {
+    const real = await original<typeof import("node:fs/promises")>();
+    const rm: typeof real.rm = async (...args) => {
+        await disk.beforeRm?.();
+        return real.rm(...args);
+    };
+    return { ...real, rm };
+});
 
 /** Poll until `cond` holds (100 ms steps, 10 s budget). */
 async function waitFor(cond: () => boolean): Promise<void> {
@@ -162,6 +174,34 @@ describe("local store lock (mkdir + meta)", () => {
         }
     });
 
+    // The lock was three days old to a machine that had started with the clock of
+    // three days ago, and it took it from a live backup of another host.
+    it("a foreign lock is not past its TTL by a clock that is behind the snapshots", async () => {
+        const day = 24 * 60 * 60 * 1000;
+        const at = (days: number): Date => new Date(Date.now() + days * day);
+        await plantLock({ pid: 5, pidStartTime: "x", hostname: `${hostname()}-other`, createdAt: at(3).toISOString() });
+        const snapshot = join(root, formatSnapshotName(at(2)));
+        await mkdir(snapshot);
+        await expect(store.withLock(async () => "no")).rejects.toThrow(/clock is behind the newest snapshot there, .*Check the clock/);
+        await expect(store.unlock(false)).resolves.toMatchObject({ status: "held", detail: expect.stringContaining("Check the clock") });
+        await rename(snapshot, join(root, formatSnapshotName(at(-2))));
+        await expect(store.withLock(async () => "took over")).resolves.toBe("took over");
+    });
+
+    // Another user of this machine writes a meta that only that user can read. It
+    // counted as missing, so half a minute later the lock of a live backup was
+    // stale, and the run FAILED on taking it over.
+    it.skipIf(process.getuid?.() === 0)("a lock whose meta may not be read is held, and says whose it is", async () => {
+        await plantLock({ pid: 99_997, pidStartTime: "x", hostname: hostname(), createdAt: OLD_LOCK_TIME.toISOString() });
+        await chmod(join(lockPath, "meta"), 0o000);
+        const error = await store.withLock(async () => "no").then(() => null, (e: unknown) => e);
+        expect(error).toBeInstanceOf(LockHeldError);
+        expect(String(error)).toContain(`taken by another user, uid ${process.getuid?.()}; if that run is gone, that user or root can clear the lock`);
+        expect(await readdir(lockPath)).toEqual(["meta"]);
+        await chmod(join(lockPath, "meta"), 0o600);
+        await expect(store.withLock(async () => "took over")).resolves.toBe("took over");
+    });
+
     it("takes over a stale lock whose live pid has a mismatched start time (recycled pid)", async () => {
         await plantLock({
             pid: process.pid,
@@ -257,6 +297,20 @@ describe("local store lock (mkdir + meta)", () => {
                 await expect(next.withLock(async () => "ran")).resolves.toBe("ran");
                 expect(existsSync(lockPath)).toBe(false);
             }
+        });
+
+        // The process said that it was out before it deleted the lock. Another
+        // engine in it then took the lock while it was being deleted: one run
+        // failed on a file that was gone, and now and then both were inside.
+        it("is not one that it is still deleting", async () => {
+            let error: unknown = null;
+            disk.beforeRm = async () => {
+                disk.beforeRm = null;
+                error = await new LocalSnapshotStore(root, log).withLock(async () => undefined).catch((e: unknown) => e);
+            };
+            await store.withLock(async () => undefined);
+            expect(error).toBeInstanceOf(LockHeldError);
+            expect(existsSync(lockPath)).toBe(false);
         });
 
         it("is cleared by `unlock` without --force", async () => {
@@ -676,7 +730,7 @@ function makeTokenWorld(options: { unreadable?: boolean } = {}) {
 // itself an ssh command, so it failed too - and because the run had already
 // failed, the release error was only logged. The lock stayed on the archive
 // host, and the SAME still-running daemon was then locked out of its own target
-// for 24 h, logging "skipped, another backupkit run has this target" every
+// for 24 h, logging "skipped, the archive is locked" every
 // 30 s tick until the TTL expired.
 //
 // The fix rests on one observation: `inspect()` already reads a value that
@@ -719,11 +773,34 @@ describe("lock journal: reclaiming a lock this process could not release", () =>
         await withLockScope(backend(), log, async () => "first", journal);
         world.failRemove = false;
         const soon = (seconds: number) => (): Date => new Date(Date.now() + seconds * 1000);
+        const says = new Set<string>();
         for (const seconds of [0, 290]) {
-            const again = withLockScope(backend(), log, async () => "no", journal, soon(seconds));
-            await expect(again).rejects.toThrow("the server did not confirm that; retaken after 5m");
+            for (const again of [withLockScope(backend(), log, async () => "no", journal, soon(seconds)), forceUnlock(backend(), false, journal, soon(seconds))]) {
+                const error = await again.then(() => null, (e: unknown) => e);
+                expect(error).toBeInstanceOf(LockHeldError);
+                says.add((error as LockHeldError).message);
+            }
         }
+        // One text, the same on every tick, that sends nobody to `--force`: a lock taken after that would be deleted.
+        expect(says.size).toBe(1);
+        const [text] = says;
+        expect(text).toMatch(/^no backup is running, but the server did not confirm .* the next run from \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ on takes it back by itself, 5m after/);
+        expect(text).not.toMatch(/force|another backupkit/);
+        const from = Date.parse(/from (\S+) on/.exec(text)?.[1] ?? "");
+        expect(Math.abs(from - (Date.now() + 300_000))).toBeLessThan(5000);
         await expect(withLockScope(backend(), log, async () => "second", journal, soon(301))).resolves.toBe("second");
+    });
+
+    // The first delete is still on its way, and would take the lock of a run that starts now.
+    it("cleared with --force all the same, it says until when to wait", async () => {
+        const { world, backend } = makeTokenWorld();
+        const journal = new LockJournal();
+        world.failRemove = true;
+        await withLockScope(backend(), log, async () => "first", journal);
+        world.failRemove = false;
+        const outcome = await forceUnlock(backend(), true, journal);
+        expect(outcome).toMatchObject({ status: "removed", detail: expect.stringMatching(/a run that is over, .* until \d{4}-\S+Z: start the next run after that$/) });
+        expect(world.lock).toBeNull();
     });
 
     // A release failure after a SUCCESSFUL run used to be rethrown, turning a
@@ -749,6 +826,98 @@ describe("lock journal: reclaiming a lock this process could not release", () =>
         );
         expect(inner).toBeInstanceOf(LockHeldError);
         expect(world.removes).toBe(1);
+    });
+
+    // A laptop fell asleep while one process waited for its look at the lock. The
+    // other one ended its run right after waking up, and by the time from before
+    // the sleep its delete had been on the way for an hour.
+    it("goes by the time after the look, not before it", async () => {
+        const { world, backend } = makeTokenWorld();
+        const journal = new LockJournal();
+        let asleep = 0;
+        const now = (): Date => new Date(Date.now() + asleep);
+        for (const attempt of [withLockScope, forceUnlock]) {
+            const lock = backend();
+            const inspect = lock.inspect.bind(lock);
+            let look!: () => void;
+            const looking = new Promise<void>((resolve) => (look = resolve));
+            let answer!: () => void;
+            const answered = new Promise<void>((resolve) => (answer = resolve));
+            lock.inspect = async () => {
+                look();
+                await answered;
+                return inspect();
+            };
+            world.failRemove = true;
+            let second: Promise<unknown> = Promise.resolve();
+            await withLockScope(backend(), log, async () => {
+                second =
+                    attempt === forceUnlock
+                        ? forceUnlock(lock, false, journal, now)
+                        : withLockScope(lock, log, async () => "never", journal, now);
+                second.catch(() => undefined);
+                await looking;
+                asleep += 60 * 60_000;
+            }, journal, now);
+            world.failRemove = false;
+            answer();
+            await expect(second).rejects.toThrow("no backup is running, but the server did not confirm");
+            await expect(withLockScope(backend(), log, async () => "never", journal, now)).rejects.toThrow("did not confirm");
+            world.lock = null;
+        }
+    });
+
+    // One `Backupkit` has one journal. Its `run` ended, the delete worked and the
+    // answer got lost; its `prune` took the lock; and then the run noted that
+    // nobody is in it.
+    it("a late end of one run says nothing about the lock that the next one of this process holds", async () => {
+        const { world, backend } = makeTokenWorld();
+        const journal = new LockJournal();
+        const lock = backend();
+        let inside!: () => void;
+        const entered = new Promise<void>((resolve) => (inside = resolve));
+        let end!: () => void;
+        const ended = new Promise<void>((resolve) => (end = resolve));
+        let prune: Promise<unknown> = Promise.resolve();
+        lock.release = async () => {
+            world.lock = null;
+            prune = withLockScope(backend(), log, async () => {
+                inside();
+                await ended;
+            }, journal);
+            await entered;
+            throw new Error("the connection dropped");
+        };
+        await withLockScope(lock, log, async () => "ran", journal);
+        await expect(withLockScope(backend(), log, async () => "never", journal, later)).rejects.toThrow("still running");
+        end();
+        await prune;
+        expect(world.lock).toBeNull();
+    });
+
+    // And its late success forgot that lock, so nobody would have retaken it.
+    it("nor does a late success make it forget that lock", async () => {
+        const journal = new LockJournal();
+        const [run, prune] = ["2026-08-10T031500Z", "2026-08-10T031600Z"];
+        await journal.held("/lock", run);
+        await journal.held("/lock", prune);
+        await journal.released("/lock", run);
+        expect(journal.knows("/lock", prune, [prune])).toBe(true);
+        await journal.released("/lock", prune);
+        expect(journal.knows("/lock", prune, [prune])).toBe(false);
+    });
+
+    // The clock went back ten minutes a second after a release got no answer.
+    it("counts the five minutes again when the clock is set back, and only once", async () => {
+        const { world, backend } = makeTokenWorld();
+        const journal = new LockJournal();
+        world.failRemove = true;
+        await withLockScope(backend(), log, async () => "first", journal);
+        world.failRemove = false;
+        const at = (minutes: number) => (): Date => new Date(Date.now() + minutes * 60_000);
+        await expect(withLockScope(backend(), log, async () => "no", journal, at(-10))).rejects.toThrow("did not confirm");
+        await expect(withLockScope(backend(), log, async () => "no", journal, at(-6))).rejects.toThrow("did not confirm");
+        await expect(withLockScope(backend(), log, async () => "second", journal, at(-4))).resolves.toBe("second");
     });
 
     it("never reclaims a lock whose token is not the one we wrote", async () => {
@@ -825,9 +994,10 @@ describe("lock journal: reclaiming a lock this process could not release", () =>
             journal: LockJournal,
             minutes: number,
             watching: (seconds: number) => void = () => undefined,
+            now: () => Date = () => new Date(START + minutes * MINUTE),
         ): Promise<boolean> {
             let ran: boolean | null = null;
-            const done = withLockScope(backend, log, async () => true, journal, () => new Date(START + minutes * MINUTE)).then(
+            const done = withLockScope(backend, log, async () => true, journal, now).then(
                 () => (ran = true),
                 (error: unknown) => {
                     ran = false;
@@ -953,6 +1123,25 @@ describe("lock journal: reclaiming a lock this process could not release", () =>
                 }),
             ).toBe(false);
             expect(seen).toEqual([10]);
+        });
+
+        // An answer got lost and the look took a minute. In that minute another
+        // host cleared the lock, had its run and made the next lock, which looks
+        // exactly the same until its marker arrives: two backups in one archive.
+        it("counts the five minutes again after a minute without a look, but not for ever", async () => {
+            for (const [slow, looks, ran] of [[[], 30, true], [[290], 59, true], [[100, 300], 60, true], [[290, 580, 870], 90, false]] as const) {
+                const { backend } = leaked();
+                const journal = new LockJournal();
+                await attempt(backend(), journal, 0);
+                let at = START + 15 * MINUTE;
+                const seen: number[] = [];
+                const watching = (seconds: number): void => {
+                    seen.push(seconds);
+                    at += (slow as readonly number[]).includes(seconds) ? 62_000 : 10_500;
+                };
+                expect(await attempt(backend(), journal, 15, watching, () => new Date(at))).toBe(ran);
+                expect(seen).toHaveLength(looks);
+            }
         });
 
         it("one sighting of a marker starts the time over - somebody live is using it", async () => {
@@ -1106,11 +1295,64 @@ describe("unlock: the probe must not silently leave the lock it created", () => 
         expect(world.lock).not.toBeNull();
     });
 
-    it("names the command that clears what it left behind", async () => {
+    // It used to send people to `unlock --force`, and the delete that got no
+    // answer then took the lock of the run after it.
+    it("says that it goes away by itself, and it does", async () => {
         const { world, backend } = makeTokenWorld();
+        const journal = new LockJournal();
         world.failRemove = true;
-        await expect(forceUnlock(backend(), false, new LockJournal())).rejects.toThrow(/backupkit unlock --force/);
+        const error = await forceUnlock(backend(), false, journal).then(() => null, (e: unknown) => e as Error);
+        expect(error?.message).toMatch(/A later run takes that one back by itself$/);
+        expect(error?.message).not.toContain("--force");
         expect(world.removes).toBe(1);
+        world.failRemove = false;
+        await expect(withLockScope(backend(), log, async () => "ran", journal, later)).resolves.toBe("ran");
+    });
+
+    // `unlock --force` got no answer, and the next run retook the lock at once:
+    // it was one of a dead process of this machine. Then the delete arrived.
+    describe("the delete of `--force` that gets no answer", () => {
+        const dead = 2 ** 22 + 1;
+
+        it.each<[string, (record: { pid: number }) => void]>([
+            ["a dead process of this machine", (record) => (record.pid = dead)],
+            ["somebody unknown to it", (record) => Object.assign(record, { marker: "2026-08-10T020000Z" })],
+        ])("keeps this host out for as long as that of any release: a lock of %s", async (_, change) => {
+            const { world, backend } = makeTokenWorld();
+            const dir = await mkdtemp(join(tmpdir(), "backupkit-force-"));
+            try {
+                const lock = backend();
+                await lock.tryAcquire();
+                await new LockJournal(dir).held(lock.lockPath, lock.ownerToken);
+                await lock.writeMeta();
+                const file = join(dir, (await readdir(dir))[0]);
+                const record = JSON.parse(await readFile(file, "utf8")) as { pid: number };
+                change(record);
+                await writeFile(file, JSON.stringify(record));
+
+                world.failRemove = true;
+                await expect(forceUnlock(backend(), true, new LockJournal(dir))).rejects.toThrow("could not be resolved");
+                world.failRemove = false;
+                const next = withLockScope(backend(), log, async () => "no", new LockJournal(dir));
+                await expect(next).rejects.toThrow("no backup is running, but the server did not confirm");
+                await expect(withLockScope(backend(), log, async () => "ran", new LockJournal(dir), later)).resolves.toBe("ran");
+                expect(await readdir(dir)).toEqual([]);
+            } finally {
+                await rm(dir, { recursive: true, force: true });
+            }
+        });
+
+        it("does not call a run of this machine over that is still inside", async () => {
+            const { world, backend } = makeTokenWorld();
+            const journal = new LockJournal();
+            await withLockScope(backend(), log, async () => {
+                world.failRemove = true;
+                await expect(forceUnlock(backend(), true, journal)).rejects.toThrow("could not be resolved");
+                await expect(withLockScope(backend(), log, async () => "never", journal, later)).rejects.toThrow("still running");
+                world.failRemove = false;
+            }, journal);
+            expect(world.lock).toBeNull();
+        });
     });
 
     it("says so when its probe could not even be marked", async () => {
@@ -1278,8 +1520,8 @@ describe("lock journal: persisted across a restart", () => {
         it("does not delete the record of that process when it forgets its own", async () => {
             await withLockScope(backend(), log, async () => {
                 const before = await readdir(dir);
-                await daemon.orphaned(backend().lockPath, new Date());
-                await daemon.released(backend().lockPath);
+                await daemon.orphaned(backend().lockPath, "2026-08-10T031501Z", new Date());
+                await daemon.released(backend().lockPath, "2026-08-10T031501Z");
                 expect(await readdir(dir)).toEqual(before);
                 expect(JSON.parse(await readFile(join(dir, before[0]), "utf8"))).not.toHaveProperty("orphanedAt");
             }, new LockJournal(dir), later);
@@ -1310,7 +1552,7 @@ describe("lock journal: persisted across a restart", () => {
         const at = (): Date => new Date(clock);
         await withLockScope(lock, log, async () => "ran", new LockJournal(dir), at);
         clock = start + 6 * 60_000;
-        await expect(withLockScope(backend(), log, async () => "no", new LockJournal(dir), at)).rejects.toThrow("retaken after 5m");
+        await expect(withLockScope(backend(), log, async () => "no", new LockJournal(dir), at)).rejects.toThrow("did not confirm");
         clock = start + 9 * 60_000;
         await expect(withLockScope(backend(), log, async () => "ran", new LockJournal(dir), at)).resolves.toBe("ran");
     });
@@ -1374,7 +1616,7 @@ describe("lock journal: persisted across a restart", () => {
             await journal.held(KEY, marker);
             await journal.add(KEY, marker, hourly);
             if (!running) {
-                await journal.orphaned(KEY, new Date());
+                await journal.orphaned(KEY, marker, new Date());
             }
             return journal;
         }
@@ -1399,10 +1641,25 @@ describe("lock journal: persisted across a restart", () => {
             const daemon = await record(MINE, []);
             const run = await record(THEIRS, [], true);
             await expect(daemon.holder(KEY, MINE, later(), [THEIRS])).resolves.toMatchObject({ gone: false, pid: process.pid });
-            await run.orphaned(KEY, new Date());
+            await run.orphaned(KEY, THEIRS, new Date());
             await expect(daemon.holder(KEY, MINE, later(), [THEIRS])).resolves.toMatchObject({ gone: true });
             // The one that is done last decides how long the lock has to rest.
             await expect(daemon.holder(KEY, MINE, new Date(), [THEIRS])).resolves.toMatchObject({ gone: false, pid: null });
+        });
+
+        // A marker counts whole seconds. `unlock` and a daemon took the lock within
+        // one, and the late word of the first went into the record of the second.
+        it("tells two processes of this host apart that took it within one second", async () => {
+            const daemon = new LockJournal(dir);
+            await daemon.held(KEY, MINE);
+            const file = join(dir, (await readdir(dir))[0]);
+            const theirs = { ...(JSON.parse(await readFile(file, "utf8")) as object), pid: process.ppid, pidStartTime: null, pidStartTimeUtc: null };
+            await writeFile(file, JSON.stringify(theirs));
+            await daemon.orphaned(KEY, MINE, new Date());
+            expect(JSON.parse(await readFile(file, "utf8"))).toEqual(theirs);
+            await expect(daemon.holder(KEY, MINE, later())).resolves.toMatchObject({ gone: false, pid: process.ppid });
+            await daemon.released(KEY, MINE);
+            expect(await readdir(dir)).toHaveLength(1);
         });
 
         it("keeps out of a lock whose holder still runs here, whatever else it shows", async () => {

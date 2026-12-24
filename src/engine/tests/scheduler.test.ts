@@ -531,7 +531,7 @@ describe("Scheduler loop (fake timers)", () => {
         });
         const loop = scheduler.start();
         await vi.advanceTimersByTimeAsync(0);
-        expect(lines.some((line) => line.includes("another backupkit run has this target"))).toBe(true);
+        expect(lines.some((line) => line.includes("the archive is locked"))).toBe(true);
         scheduler.stop();
         await loop;
     });
@@ -762,12 +762,12 @@ describe("Scheduler loop (fake timers)", () => {
         scheduler.stop();
         await loop;
 
-        const skips = lines.filter((line) => line.includes("another backupkit run has this target"));
+        const skips = lines.filter((line) => line.includes("the archive is locked"));
         expect(skips).toHaveLength(1);
         const escalations = lines.filter((line) => line.includes("NOT BACKED UP"));
         expect(escalations).toHaveLength(1);
         expect(escalations[0]).toContain("ERROR");
-        expect(escalations[0]).toContain("backupkit unlock --force web");
+        expect(escalations[0]).toContain("`backupkit unlock web` says who holds it, and clears it when that one is gone");
         expect(escalations[0]).toContain("there is NO successful backup on record");
     });
 
@@ -1180,7 +1180,7 @@ describe("Scheduler loop (fake timers)", () => {
         scheduler.stop();
         await loop;
 
-        expect(lines.filter((line) => line.includes("another backupkit run has this target"))).toHaveLength(1);
+        expect(lines.filter((line) => line.includes("the archive is locked"))).toHaveLength(1);
         expect(lines.filter((line) => line.includes("destination lock cleared"))).toHaveLength(1);
     });
 

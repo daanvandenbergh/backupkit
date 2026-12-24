@@ -14,8 +14,8 @@
  * Every bug these tests were written for shows with two.
  */
 
-import { existsSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -69,7 +69,7 @@ const FRESH = "2026-08-10T021500Z";
 async function leftBehind(): Promise<LockJournal> {
     const journal = new LockJournal();
     await journal.held(LOCK, FRESH);
-    await journal.orphaned(LOCK, new Date(NOW.getTime() - 60 * 60_000));
+    await journal.orphaned(LOCK, FRESH, new Date(NOW.getTime() - 60 * 60_000));
     return journal;
 }
 
@@ -83,7 +83,7 @@ const STRAY_SENT_MS = 60_000;
 async function gaveUp(): Promise<LockJournal> {
     const journal = new LockJournal();
     await journal.held(LOCK, STRAY);
-    await journal.orphaned(LOCK, new Date(NOW.getTime() - STRAY_SENT_MS));
+    await journal.orphaned(LOCK, STRAY, new Date(NOW.getTime() - STRAY_SENT_MS));
     return journal;
 }
 
@@ -165,6 +165,7 @@ async function race(world: LockWorld, journals: LockJournal[], order: number[], 
     };
     const contenders = journals.map(async (journal, me) => {
         let looks = 0;
+        let lookedAt = 0;
         const turn = (): Promise<void> => new Promise((resolve) => (waiting[me] = resolve));
         const serve = (argv: readonly string[]): object => {
             const name = argv.at(-1)?.slice(LOCK.length + 1) ?? "";
@@ -185,6 +186,7 @@ async function race(world: LockWorld, journals: LockJournal[], order: number[], 
             if (looks > 1) {
                 pass(LOOK_MS);
                 if (looks < WATCH_LOOKS) {
+                    lookedAt = clock;
                     return reply(world.run(argv));
                 }
             }
@@ -196,7 +198,16 @@ async function race(world: LockWorld, journals: LockJournal[], order: number[], 
                     late = { run: () => void serve(argv), sent: clock };
                 }
                 const answer = reply(late === null || !fails ? serve(argv) : {});
-                await turn();
+                // Nobody changes what the archive itself shows, so it does not matter
+                // who comes in between, and trying it would double the orders.
+                if (argv[0] !== "find" || argv[1] !== ROOT) {
+                    await turn();
+                }
+                if (looks > 0) {
+                    // An answer that took this long makes it the first look of a new watch.
+                    looks = looks > 1 && clock - lookedAt > 3 * LOOK_MS ? 1 : looks;
+                    lookedAt = clock;
+                }
                 if (!fails) {
                     return answer;
                 }
@@ -396,6 +407,8 @@ describe("the claim on a remote lock", () => {
         expect(calls.slice(1)).toEqual([
             `mkdir -- ${LOCK}`,
             list,
+            // Only for a lock past its TTL: do the snapshots agree with our clock?
+            `find ${ROOT} -maxdepth 1 -mindepth 1 -print0`,
             `mkdir -- ${LOCK}/9026-08-01T000000Z`,
             list,
             `rm -rf -- ${LOCK}`,
@@ -405,6 +418,35 @@ describe("the claim on a remote lock", () => {
             list,
             `rm -rf -- ${LOCK}`,
         ]);
+    });
+
+    // A machine without a battery for its clock starts days behind, and every live
+    // lock is out of date to it. It took one, and only then refused the backup.
+    it("is not made when it is our clock that is wrong", async () => {
+        const live = "2026-08-13T031000Z";
+        for (const [snapshot, taken] of [["2026-08-12T030000Z", false], ["2026-08-10T031900Z", true]] as const) {
+            const world = new LockWorld(ROOT, [live]);
+            const { calls, store } = open(world);
+            const listing = store as unknown as { runner: RemoteRunner };
+            const run = listing.runner;
+            listing.runner = async (argv, options) => {
+                const answer = await run(argv, options);
+                return argv[1] === ROOT ? { ...answer, stdout: `${ROOT}/.backupkit.lock\0${ROOT}/${snapshot}\0` } : answer;
+            };
+            if (taken) {
+                // Five minutes ahead is ordinary: that is a lock whose own holder's clock was wrong.
+                await expect(store.withLock(async () => "ran")).resolves.toBe("ran");
+                continue;
+            }
+            for (const attempt of [store.withLock(async () => "no"), store.unlock(false)]) {
+                const error: unknown = await attempt.catch((e: unknown) => e);
+                expect(error).toBeInstanceOf(LockHeldError);
+                expect(String(error)).toContain(`clock is behind the newest snapshot there, ${snapshot}`);
+            }
+            expect(world.markers).toEqual(new Set([live]));
+            expect(calls.some((call) => call.startsWith("rm"))).toBe(false);
+            await expect(store.unlock(true)).resolves.toMatchObject({ status: "removed" });
+        }
     });
 
     it("a lock without a marker is kept and marked, not replaced", async () => {
@@ -437,8 +479,8 @@ describe("the claim on a remote lock", () => {
         const world = new LockWorld(ROOT, [STALE]);
         let looks = 0;
         const runner: RemoteRunner = async (argv) => {
-            looks += argv[0] === "find" ? 1 : 0;
-            return reply(argv[0] === "find" && looks > 1 ? { exitCode: 255 } : world.run(argv));
+            looks += argv[1] === LOCK ? 1 : 0;
+            return reply(argv[1] === LOCK && looks > 1 ? { exitCode: 255 } : world.run(argv));
         };
         const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", new LockJournal());
         await expect(store.withLock(async () => "no")).rejects.toBeInstanceOf(LockHeldError);
@@ -506,7 +548,7 @@ describe("the claim on a remote lock", () => {
         const world = new LockWorld(ROOT, [STALE, "9026-08-01T000000Z"]);
         const journal = new LockJournal();
         await journal.held(LOCK, STALE);
-        await journal.orphaned(LOCK, new Date(0));
+        await journal.orphaned(LOCK, STALE, new Date(0));
         await expect(open(world, journal).store.withLock(async () => "no")).rejects.toBeInstanceOf(LockHeldError);
     });
 
@@ -872,7 +914,7 @@ describe("a marker that comes late, in somebody else's lock", () => {
         });
         await expect(store.withLock(async () => "no")).rejects.toThrow("this machine slept or the connection hung");
         expect(world.markers).toEqual(new Set([MINE]));
-        await expect(open().store.withLock(async () => "no")).rejects.toThrow("retaken after 5m");
+        await expect(open().store.withLock(async () => "no")).rejects.toThrow("the server did not confirm");
         rest();
         await expect(open().store.withLock(async () => "ran")).resolves.toBe("ran");
     });
@@ -942,9 +984,9 @@ describe("the claim on a local lock", () => {
         await writeFile(join(lock, "meta"), JSON.stringify(meta));
     }
 
-    /** Make an entry look `seconds` old. */
+    /** Make an entry look `seconds` old by the clock of the disk, whatever a test makes of `Date.now`. */
     async function age(path: string, seconds: number): Promise<void> {
-        const at = new Date(Date.now() - seconds * 1000);
+        const at = new Date(new Date().getTime() - seconds * 1000);
         await utimes(path, at, at);
     }
 
@@ -1031,16 +1073,41 @@ describe("the claim on a local lock", () => {
 
     // The lock is on a file server whose clock runs two minutes behind this
     // machine's: a lock its holder made this very second looks two minutes old.
+    // Every look at it made it a new one, so two backupkits that looked in turn
+    // never got it at all.
     it("a lock without a meta file is not old because a file server's clock says so", async () => {
         await mkdir(lock);
+        await age(lock, 20);
+        const { mtimeMs } = await stat(lock);
         const real = Date.now;
         const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + 120_000);
         try {
-            await expect(open().withLock(async () => "no")).rejects.toBeInstanceOf(LockHeldError);
+            await expect(open().withLock(async () => "no")).rejects.toThrow("young lock");
+            expect(await readdir(root)).toEqual([".backupkit.lock"]);
+            expect(await readdir(lock)).toEqual([]);
+            expect((await stat(lock)).mtimeMs).toBe(mtimeMs);
+            await age(lock, 31);
+            await expect(open().withLock(async () => "ran")).resolves.toBe("ran");
         } finally {
             clock.mockRestore();
         }
-        expect(await readdir(lock)).toEqual(["takeover-1"]);
+    });
+
+    // To that clock the claim somebody made this very second was two minutes old:
+    // the next one passed it over, and both had won.
+    it.each([120_000, -120_000])("nor is a claim (this machine's clock is %i ms off)", async (off) => {
+        await plantStale();
+        await mkdir(join(lock, "takeover-1"));
+        const real = Date.now;
+        const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + off);
+        try {
+            await expect(open().withLock(async () => "no")).rejects.toThrow(/took over the stale lock/);
+            expect((await readdir(lock)).sort()).toEqual(["meta", "takeover-1"]);
+            await age(join(lock, "takeover-1"), 60);
+            await expect(open().withLock(async () => "ran")).resolves.toBe("ran");
+        } finally {
+            clock.mockRestore();
+        }
     });
 
     // This process was suspended between its `mkdir` and its meta. After 30
@@ -1064,6 +1131,59 @@ describe("the claim on a local lock", () => {
             expect(slept).toBe(true);
             expect(await readFile(meta, "utf8")).toBe(theirs);
             await rm(lock, { recursive: true });
+        }
+    });
+
+    // The same, a moment earlier: whoever took it has claimed it, and has not
+    // written its own meta yet. Both went in.
+    it.each([
+        ["a lock it made itself", false],
+        ["a lock it was taking over", true],
+    ])("a holder that wakes up in %s, claimed by somebody else, stays out of it", async (_label, stale) => {
+        if (stale) {
+            await plantStale();
+        }
+        const before = stale ? await readFile(join(lock, "meta"), "utf8") : null;
+        const store = new LocalSnapshotStore(root, log, () => {
+            mkdirSync(join(lock, stale ? "takeover-2" : "takeover-1"));
+            return new Date();
+        });
+        await expect(store.withLock(async () => "no")).rejects.toThrow(/took over the lock/);
+        expect(await readFile(join(lock, "meta"), "utf8").catch(() => null)).toBe(before);
+        expect(await readdir(lock)).toContain(stale ? "takeover-2" : "takeover-1");
+    });
+
+    // Whoever judged the lock before this one leaves its claim in the lock of a
+    // live backup, and that one is still the holder.
+    it("a claim that comes late neither stops the holder's refresh nor its release", async () => {
+        vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+        try {
+            await open().withLock(async () => {
+                await mkdir(join(lock, "takeover-1"));
+                const before = await readFile(join(lock, "meta"), "utf8");
+                vi.advanceTimersByTime(60 * 60_000);
+                await vi.waitFor(async () => expect(await readFile(join(lock, "meta"), "utf8")).not.toBe(before));
+            });
+        } finally {
+            vi.useRealTimers();
+        }
+        expect(existsSync(lock)).toBe(false);
+    });
+
+    // Two that write their meta at the same moment renamed each other's text, and
+    // the lock of the one inside named the one that had stayed out.
+    it("writes its meta under a name that nobody else uses", async () => {
+        vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+        try {
+            await open().withLock(async () => {
+                // A meta that cannot be replaced, so that what was written stays.
+                await rm(join(lock, "meta"));
+                await mkdir(join(lock, "meta"));
+                await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
+                await vi.waitFor(async () => expect(await readdir(lock)).toHaveLength(3));
+            });
+        } finally {
+            vi.useRealTimers();
         }
     });
 

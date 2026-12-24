@@ -269,7 +269,9 @@ even when nothing visibly fails.
     `Math.abs`, and `prune` can always clear a future-dated name - EXCEPT when it is the only
     snapshot, since it might be the sole copy. Do NOT solve this by excluding future names from
     the newest computation: a backwards clock makes real snapshots look future-dated, and that
-    would auto-prune real data. *graduated: `src/snapshots/tests/remote-store.test.ts` (future
+    would auto-prune real data. And before a lock past its TTL is taken over, they say that OUR
+    clock is wrong, to which every live lock looks out of date (`clockIsBehind`).
+    *graduated: `src/snapshots/tests/remote-store.test.ts` (future
     marker is stale), `src/engine/tests/backupkit.test.ts` ("a future-dated snapshot fails the
     run, is pruned by prune, and the target then runs again", "...that is the ONLY snapshot is
     never pruned away").*
@@ -419,7 +421,8 @@ the sink, not the file.
     watched (see 45), and a refactor collapsing `null | undefined` into one falsy check re-opens the
     original bug silently. Held is not the answer to everything unknown either: an archive that
     cannot be listed at all, or that refuses the claim on a stale lock and stays as it was, is a run
-    that FAILED. Called "held", it was skipped for ever and `status` showed no failure.
+    that FAILED. Called "held", it was skipped for ever and `status` showed no failure. Locally, a
+    meta that this user may not read (a run with `sudo` wrote it) is held, not stale.
     ✗ `if (!inspection.token) { /* treat as ours */ }`     // "unreadable" reads as "no marker"
     ✓ `if (observed === undefined) { return false; }`      // unknown refuses before anything else
     *graduated: `src/snapshots/tests/remote-store.test.ts` (an unlistable lock is HELD, never
@@ -606,7 +609,8 @@ the sink, not the file.
     holder a moment before its marker. So an earlier sighting (`MARKERLESS_ABANDONED_MS` ago) only
     decides whether watching is worth five minutes, and one is enough: asking for five of them cost a
     daily cron job five backups. A takeover that nobody finishes (`LockInspection.claim`) goes the
-    same way.
+    same way. In a gap of more than 30 s between two looks all of that can happen, so it starts the
+    watch over, for three times the five minutes at most.
     The same holds for AGE. A TTL judges a holder nobody can ask, so the holder has to keep saying it is
     alive (`refresh`, hourly) and a holder on THIS host is asked instead (`LockJournal.holder`): a
     first upload longer than 24 h used to lose its lock to the next `backupkit run`, which promoted
@@ -861,12 +865,13 @@ the sink, not the file.
     must be neither fresh nor the oldest marker, which is the owner's token: year 9xxx. The name
     follows from the newest TIME in the lock and from nothing else (`claimOn`): it followed from the
     newest entry, so the second of two processes that both knew a dead run's lock as their own saw the
-    first one's claim, took the next name, and both had won.
+    first one's claim, took the next name, and both had won. Locally the age of a claim is measured by
+    the clock of the disk (`diskNow`), and whoever has no meta in the lock yet gives way to a later claim.
     ✗ `if (sameAsInspected) await this.remove()`, or a claim one second after the claim that is there
     ✓ `mkdir -- <lock>/9026-...` won, listing equals `[...seen, claim]`, and only then `remove()`
     ```hunt
     rg -n "takeOver|claimOn|CLAIM_FLOOR|CLAIM_PREFIX" src/snapshots/internal
-    expect: >= 21
+    expect: >= 22
     witness: src/snapshots/internal/lock.ts
     ```
     *graduated: `src/snapshots/tests/lock-takeover.test.ts` (the orders in which the commands of two
@@ -1080,13 +1085,16 @@ the sink, not the file.
     that not even this host retakes the lock. The times hang together: `NEXT_STEP_MS` plus those
     100 s has to stay below `UNMARKED_WATCH_MS` AND below `LATE_COMMAND_MS`. That one was 3 minutes: a
     marker of ours that came late in a lock somebody had just made passed for our own lock before the
-    holder had put its marker next to it. What is left is a machine that falls asleep while the
-    delete itself is on its way; no command a jail accepts can close that.
+    holder had put its marker next to it. The clock is read AFTER a look, which a machine can sleep
+    through, and one that was set back starts the wait over. `unlock --force` records its delete like any
+    release. What is left is a machine that falls asleep while the delete itself is on its way, or a
+    local process that is suspended for over 30 s between its last look and the rename or delete; no
+    command a jail accepts can close that.
     ✗ `await backend.writeMeta(); return fn();`   // whose lock is it by now?
     ✓ our marker is the newest, no claim, `this.assertSoon(since)`: then `return`, else `lostLock`
     ```hunt
     rg -n "NEXT_STEP_MS|LATE_COMMAND_MS|UNMARKED_WATCH_MS|lostLock\(|assertSoon\(|orphaned\(" src/snapshots/internal
-    expect: >= 27
+    expect: >= 31
     witness: src/snapshots/internal/remote-store.ts
     ```
     *graduated: `src/snapshots/tests/lock-takeover.test.ts` ("one falls asleep", "one command comes
@@ -1183,11 +1191,14 @@ the sink, not the file.
     (`LockJournal.holder`) or to release (`holds`), and only its holder, who knows that nobody else can
     be inside, adds a stray one to its own list. A local lock has the same question about its pid: "it
     is alive" says nothing about the RUN that took the lock, so the meta names that as well (`scope`).
+    A marker counts whole seconds, so a hold is a marker AND a pid (`sameHold`). One process can have
+    two runs on one archive: a run ends only the record of its own marker, and a local scope is over
+    only after its lock is deleted.
     ✗ `if (record.marker === markers[0]) { /* ours */ }`   / ✗ `markers.includes(this.ownerToken)`
     ✓ `accountedFor(record, times).length === times.length`
     ```hunt
     rg -n "accountedFor\(|\.knows\(|\.holder\(|journal\.add\(|others|ownerToken|SCOPE_PREFIX|running\." src/snapshots/internal
-    expect: >= 37
+    expect: >= 45
     witness: src/snapshots/internal/lock.ts
     ```
     *graduated: `src/snapshots/tests/lock-takeover.test.ts` ("a marker that comes late, in somebody

@@ -701,7 +701,7 @@ export class Scheduler {
         const now = this.deps.now();
         if (seen === undefined || seen.detail !== detail) {
             this.said(target, false);
-            this.deps.log.warn("skipped, another backupkit run has this target", { target, error: detail });
+            this.deps.log.warn("skipped, the archive is locked", { target, error: detail });
             return;
         }
         if (ticks === LOCK_HELD_ESCALATE_TICKS) {
@@ -714,7 +714,7 @@ export class Scheduler {
                 {
                     target,
                     error: detail,
-                    hint: `if no other backupkit is running, clear it with \`backupkit unlock --force ${target}\``,
+                    hint: `\`backupkit unlock ${target}\` says who holds it, and clears it when that one is gone`,
                 },
             );
             return;

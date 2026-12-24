@@ -26,8 +26,9 @@ import { join } from "node:path";
 
 import { exec, minimalEnv } from "../../exec/exec.js";
 import { describeError, LockHeldError, SnapshotStoreError } from "../../shared/errors.js";
-import { formatDuration } from "../../shared/format.js";
+import { formatDuration, formatUtc } from "../../shared/format.js";
 import type { Logger } from "../../shared/logger.js";
+import { splitFutureSnapshots } from "../types.js";
 
 /** Meta recorded inside the lock directory by the holder. */
 export interface LockMeta extends StartTime {
@@ -259,7 +260,10 @@ interface KnownHolder {
     gone: boolean;
     /** Pid of the process that holds it, or null when that one said it was done. */
     pid: number | null;
-    /** Why the lock is still held, for a person. Only meaningful while it is not `gone`. */
+    /**
+     * The holder, for a person. When it said it was done: from when on this host
+     * retakes the lock. Only meaningful while it is not `gone`.
+     */
     detail: string;
 }
 
@@ -277,6 +281,15 @@ function isLockRecord(value: unknown): value is LockRecord {
         typeof r.hostname === "string" &&
         typeof r.acquiredAt === "string"
     );
+}
+
+/**
+ * Whether two records are of one and the same hold of a lock. The marker is not
+ * enough: it counts whole seconds, and `unlock` and a daemon of one machine can
+ * both take the lock within one.
+ */
+function sameHold(a: LockRecord | null, b: LockRecord | undefined): boolean {
+    return a !== null && a.marker === b?.marker && a.pid === b.pid;
 }
 
 /**
@@ -343,18 +356,19 @@ export class LockJournal {
     }
 
     /**
-     * Record winning `key` with `marker`. A backend with no token
+     * Record winning `key` with `marker`, or a lock that shows `others` as well
+     * and that `unlock --force` is about to delete. A backend with no token
      * (the local store, whose lock carries a real holder identity already) is
      * not journalled at all.
      */
-    async held(key: string, marker: string | undefined): Promise<void> {
+    async held(key: string, marker: string | undefined, others: readonly string[] = []): Promise<void> {
         if (marker === undefined) {
             return;
         }
         const record: LockRecord = {
             lockPath: key,
             marker,
-            others: [],
+            others: [...others],
             pid: process.pid,
             ...(this.dir === null ? { pidStartTime: null } : await startTime(process.pid)),
             hostname: hostname(),
@@ -389,7 +403,7 @@ export class LockJournal {
 
     /** Persist a record that changed, unless another process of this host has recorded its own lock since. */
     private async update(key: string, own: LockRecord): Promise<void> {
-        if ((await this.read(key))?.marker === own.marker) {
+        if (sameHold(await this.read(key), own)) {
             await this.write(key, own);
         }
     }
@@ -409,25 +423,32 @@ export class LockJournal {
     }
 
     /**
-     * The lock is not ours any more, released or lost: forget it. The file stays
-     * when another process of this host has recorded its own lock in it since.
+     * The lock we took with `marker` is not ours any more, released or lost:
+     * forget it. The record stays when somebody else on this host has recorded
+     * another lock in it since: another process in the file, or another run of
+     * this one in memory. One `Backupkit` has one journal, and the end of its
+     * `run` said of the lock its `prune` had just taken that nobody is in it.
      */
-    async released(key: string): Promise<void> {
+    async released(key: string, marker: string | undefined): Promise<void> {
         const own = this.records.get(key);
+        if (own === undefined || own.marker !== marker) {
+            return;
+        }
         this.records.delete(key);
         const file = this.fileFor(key);
-        if (file !== null && (own === undefined || (await this.read(key))?.marker === own.marker)) {
+        if (file !== null && sameHold(await this.read(key), own)) {
             await rm(file, { force: true }).catch(() => undefined);
         }
     }
 
     /**
-     * Nobody is inside the lock any more, and its release begins now. Until that
-     * is confirmed (`released`) the lock may still be out there, and it is ours.
+     * Nobody is inside the lock we took with `marker` any more, and its release
+     * begins now. Until that is confirmed (`released`) the lock may still be out
+     * there, and it is ours.
      */
-    async orphaned(key: string, now: Date): Promise<void> {
+    async orphaned(key: string, marker: string | undefined, now: Date): Promise<void> {
         const own = this.records.get(key);
-        if (own === undefined) {
+        if (own === undefined || own.marker !== marker) {
             return;
         }
         own.orphanedAt = now.toISOString();
@@ -475,7 +496,7 @@ export class LockJournal {
             records.push(own);
         }
         const filed = await this.read(key);
-        if (filed !== null && filed.marker !== own?.marker && filed.hostname === hostname()) {
+        if (filed !== null && !sameHold(filed, own) && filed.hostname === hostname()) {
             records.push(filed);
         }
         let unknown: readonly string[] = [observed, ...others];
@@ -484,7 +505,7 @@ export class LockJournal {
             const known = accountedFor(record, [observed, ...others]);
             if (known.length > 0) {
                 unknown = unknown.filter((time) => !known.includes(time));
-                holders.push(await this.judge(record, now));
+                holders.push(await this.judge(key, record, now));
             }
         }
         const running = holders.find(({ gone, pid }) => !gone && pid !== null);
@@ -495,12 +516,17 @@ export class LockJournal {
     }
 
     /** What one record says about whoever took that lock. */
-    private async judge(record: LockRecord, now: Date): Promise<KnownHolder> {
+    private async judge(key: string, record: LockRecord, now: Date): Promise<KnownHolder> {
         if (record.orphanedAt !== undefined) {
+            if (now.getTime() < Date.parse(record.orphanedAt)) {
+                // The clock was set back, so nobody knows how long ago that was: count from now.
+                record.orphanedAt = now.toISOString();
+                await this.update(key, record);
+            }
+            const free = Date.parse(record.orphanedAt) + LATE_COMMAND_MS;
             // Negated, so that a time nobody can read does not keep us out for ever.
-            const gone = !(Math.abs(now.getTime() - Date.parse(record.orphanedAt)) < LATE_COMMAND_MS);
-            const wait = formatDuration(LATE_COMMAND_MS);
-            return { gone, pid: null, detail: `this machine let go of it, but the server did not confirm that; retaken after ${wait}` };
+            const gone = !(now.getTime() < free);
+            return { gone, pid: null, detail: gone ? "" : formatUtc(new Date(free)) };
         }
         const gone = !isPidAlive(record.pid) || (await isPidRecycled(record.pid, record));
         return { gone, pid: record.pid, detail: `pid ${record.pid} on this machine, still running` };
@@ -609,32 +635,76 @@ interface Judgement {
     gone: boolean;
 }
 
-/** Look at the lock and judge whether its holder is gone. */
-async function inspectLock(backend: LockBackend, journal: LockJournal, where: string, now: Date): Promise<Judgement> {
+/**
+ * Look at the lock and judge whether its holder is gone. By the time it is AFTER
+ * the look: a laptop fell asleep during one, and what another process of it had
+ * let go of a moment ago then seemed to be free for as long as it had slept.
+ */
+async function inspectLock(backend: LockBackend, journal: LockJournal, where: string, now: () => Date): Promise<Judgement> {
     const inspection = await backend.inspect();
-    const known = await journal.holder(where, inspection.token, now, inspection.others);
+    const known = await journal.holder(where, inspection.token, now(), inspection.others);
     if (known?.gone === false) {
         const { pid, detail } = known;
-        return { inspection: { ...inspection, stale: false, pid, detail }, mine: false, gone: false };
+        return { inspection: { ...inspection, stale: false, pid, detail }, mine: pid === null, gone: false };
     }
     return { inspection, mine: known !== null, gone: inspection.stale || known !== null };
+}
+
+/**
+ * What an attempt ends with on a lock that this host let go of a moment ago,
+ * without a word from the server (`LATE_COMMAND_MS`). Nobody is running, and
+ * whoever is told to use `--force` gets a new lock that the old delete can still
+ * take away. `from` is when the wait is over.
+ */
+function notConfirmed(where: string, from: string): LockHeldError {
+    return new LockHeldError(
+        `no backup is running, but the server did not confirm that the lock ${where} of the last one is gone. ` +
+            `Nothing to do: the next run from ${from} on takes it back by itself, ${formatDuration(LATE_COMMAND_MS)} after the last try to delete it`,
+        { pid: null, hostname: null },
+    );
+}
+
+/**
+ * Asked about a lock that is past its TTL: why this machine cannot tell, or null
+ * when it can. A machine that starts with a clock days behind (one without a
+ * battery for it, before NTP) finds every live lock out of date. The archive
+ * shows that: its snapshots are dated in the future as well. `names` are the
+ * entries of the archive root.
+ */
+export function clockIsBehind(names: readonly string[], now: Date): string | null {
+    const newest = splitFutureSnapshots(names, now).future.sort().at(-1);
+    // Without the time of now: the daemon says the same thing twice only when it changes.
+    return newest === undefined
+        ? null
+        : `this machine's clock is behind the newest snapshot there, ${newest}, so it cannot tell how old the lock is. ` +
+              "Check the clock; only if it is right, clear the lock with `backupkit unlock --force`";
 }
 
 /**
  * Whether the lock just inspected keeps having no marker for as long as a live
  * holder could need to write one, looking all the time. `claim` is the
  * unfinished takeover it showed (`LockInspection.claim`), if any.
+ *
+ * All locks without a marker look the same. In a minute without a look (an
+ * answer that got lost, a machine that slept) another host can clear this one,
+ * use it and make the next, so then the time starts over - twice at most, or a
+ * link that is always that slow would hold up the run for ever.
  */
-async function staysUnmarked(backend: LockBackend, claim: string | undefined): Promise<boolean> {
-    for (let waited = 0; waited < UNMARKED_WATCH_MS; waited += UNMARKED_LOOK_MS) {
+async function staysUnmarked(backend: LockBackend, claim: string | undefined, now: () => Date): Promise<boolean> {
+    let last = now().getTime();
+    let waited = 0;
+    for (let total = 0; total < 3 * UNMARKED_WATCH_MS && waited < UNMARKED_WATCH_MS; total += UNMARKED_LOOK_MS) {
         await new Promise((resolve) => setTimeout(resolve, UNMARKED_LOOK_MS));
         const seen = await backend.inspect();
         // A lock that is gone reads as stale.
         if (seen.claim !== claim || (claim === undefined && (seen.token !== null || seen.stale))) {
             return false;
         }
+        const at = now().getTime();
+        waited = Math.abs(at - last) > 3 * UNMARKED_LOOK_MS ? 0 : waited + UNMARKED_LOOK_MS;
+        last = at;
     }
-    return true;
+    return waited >= UNMARKED_WATCH_MS;
 }
 
 /**
@@ -653,7 +723,7 @@ async function mark(backend: LockBackend, journal: LockJournal, where: string, n
         await backend.writeMeta();
     } catch (error) {
         if (error instanceof LockHeldError) {
-            await journal.orphaned(where, now());
+            await journal.orphaned(where, backend.ownerToken, now());
             await journal.abandoned(where, null, now());
         }
         throw error;
@@ -667,14 +737,14 @@ async function mark(backend: LockBackend, journal: LockJournal, where: string, n
  * delete can have been sent long after the release began.
  */
 async function leave(backend: LockBackend, journal: LockJournal, where: string, now: () => Date): Promise<void> {
-    await journal.orphaned(where, now());
+    await journal.orphaned(where, backend.ownerToken, now());
     try {
         await backend.release();
     } catch (error) {
-        await journal.orphaned(where, now());
+        await journal.orphaned(where, backend.ownerToken, now());
         throw error;
     }
-    await journal.released(where);
+    await journal.released(where, backend.ownerToken);
 }
 
 /** Note a lock that may be there without its marker, because the answer to the command that makes it got lost. */
@@ -702,7 +772,7 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, 
     const where = backend.displayPath ?? backend.lockPath;
     const noted = noting(journal, where, now);
     for (let attempt = 1; !(await backend.tryAcquire().catch(noted)); attempt += 1) {
-        const { inspection, mine, gone } = await inspectLock(backend, journal, where, now());
+        const { inspection, mine, gone } = await inspectLock(backend, journal, where, now);
         if (inspection.absent !== undefined) {
             // Released between the `mkdir` and the look, or never creatable:
             // trying again tells the two apart. Three times, because another
@@ -719,12 +789,15 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, 
         let abandoned = await journal.abandoned(where, unmarked ? null : token, now(), claim);
         if (abandoned) {
             log.info(`nobody seems to hold the lock ${where} - watching it for ${formatDuration(UNMARKED_WATCH_MS)} before taking it over`);
-            abandoned = await staysUnmarked(backend, claim);
+            abandoned = await staysUnmarked(backend, claim, now);
             if (!abandoned) {
                 await journal.forgetMarkerless(where);
             }
         }
         if (unmarked ? !abandoned : !gone) {
+            if (mine && !gone) {
+                throw notConfirmed(where, inspection.detail);
+            }
             const suffix = inspection.detail === "" ? "" : ` (${inspection.detail})`;
             throw new LockHeldError(`another backupkit holds ${where}${suffix}`, {
                 pid: inspection.pid,
@@ -819,7 +892,7 @@ export async function forceUnlock(
             await journal.abandoned(where, null, now());
             throw new SnapshotStoreError(
                 `${before} ${where}, but probing it left a NEW lock that could not be removed: ` +
-                    `${describeError(error)}. Fix: run \`backupkit unlock --force\` once the destination is reachable`,
+                    `${describeError(error)}. A later run takes that one back by itself`,
             );
         }
     };
@@ -827,9 +900,12 @@ export async function forceUnlock(
         await removeOwn("nothing was holding");
         return { status: "none" };
     }
-    const { inspection, gone } = await inspectLock(backend, journal, where, now());
+    const { inspection, mine, gone } = await inspectLock(backend, journal, where, now);
     if (inspection.absent !== undefined) {
         return { status: "none" };
+    }
+    if (!force && mine && !gone) {
+        throw notConfirmed(where, inspection.detail);
     }
     if (!force && (!gone || inspection.claim !== undefined)) {
         return { status: "held", detail: inspection.detail };
@@ -843,10 +919,22 @@ export async function forceUnlock(
         await removeOwn("a stale lock was cleared at");
         return { status: "removed", detail: inspection.detail };
     }
-    await backend.remove();
-    await journal.released(where);
+    // This delete can stay without an answer and arrive later, like that of any
+    // release: on record it keeps this host out for as long. A process of this
+    // host that is still inside keeps the record it has.
+    const marker = inspection.pid === null ? (inspection.token ?? undefined) : undefined;
+    await journal.held(where, marker, inspection.others);
+    await journal.orphaned(where, marker, now());
+    try {
+        await backend.remove();
+    } catch (error) {
+        await journal.orphaned(where, marker, now());
+        throw error;
+    }
+    await journal.released(where, marker);
     await journal.forgetMarkerless(where);
-    return { status: "removed", detail: inspection.detail };
+    const early = `it was of a run that is over, whose own delete can still arrive until ${inspection.detail}: start the next run after that`;
+    return { status: "removed", detail: mine && !gone ? early : inspection.detail };
 }
 
 /**

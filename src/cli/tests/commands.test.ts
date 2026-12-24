@@ -79,7 +79,7 @@ describe("run", () => {
         expect(await main(["run"], h.deps)).toBe(3);
         expect(h.out).toEqual([
             "web: FAILED - key refused",
-            "db: Warning: NOT backed up, another backupkit run is already working on this target (another backupkit holds /srv/db)",
+            "db: Warning: NOT backed up, the archive is locked (another backupkit holds /srv/db)",
             // Both: it said 1 of 2, and only the failed one was counted.
             "FAILED - 2 of 2 targets not backed up, see above or run: backupkit status",
         ]);
@@ -119,7 +119,7 @@ describe("run", () => {
         };
         expect(await main(["run"], h.deps)).toBe(0);
         expect(h.out).toEqual([
-            "web: skipped, already backed up in this schedule window, run again now with --force",
+            "web: skipped, already backed up in this schedule window",
             "Done. 1 skipped.",
         ]);
     });

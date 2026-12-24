@@ -129,7 +129,7 @@ Nothing that goes wrong with one target stops the others, and every target that 
 
 - **Failed** - exit 1. That includes a failure outside the transfer, such as no usable `rsync` on this machine, or a destination folder that is not there because its disk is not mounted. Backupkit never creates that folder.
 - **Not enough disk space**, **still waiting after an earlier failure**, or **stopped** with Ctrl-C, before or during its turn - a warning, and exit 1 as well: the data is not in a backup. The row of a waiting target says what went wrong and when the next try is; `backupkit run <target>` does not wait.
-- **Locked by another run** - a warning, and exit 3, whatever happened to the other targets.
+- **Locked** - a warning that says who holds the lock, and exit 3, whatever happened to the other targets.
 
 A target that is already backed up for its window gets no line and does not count. When no target needed a line, `run` says so in one sentence and exits 0 - also when every target is disabled, which it names as the reason.
 
@@ -311,17 +311,17 @@ Each target's archive root is locked for the length of a run, and the release is
 
 Two things defeat that, and backupkit recovers from both by itself:
 
-- **The release could not run.** Releasing a remote lock is itself an ssh command, so a link that dies mid-run takes the release with it. backupkit remembers the lock it took, so its next run on that target retakes it, with no command from you. Only in the first five minutes it does not: the release may still be on its way to the server, and would delete the new lock instead. The memory outlives a restart too: it is kept under the state dir, and a daemon that was killed while holding a lock retakes it when it comes back, once it can see that the process that held it is really gone.
+- **The release could not run.** Releasing a remote lock is itself an ssh command, so a link that dies mid-run takes the release with it. backupkit remembers the lock it took, so its next run on that target retakes it, with no command from you. Only in the first five minutes it does not: the release may still be on its way to the server, and would delete the new lock instead. `run` and `unlock` then say that no backup is running, and from when on the next run takes the lock back. Wait for that, and do not use `--force`. The memory outlives a restart too: it is kept under the state dir, and a daemon that was killed while holding a lock retakes it when it comes back, once it can see that the process that held it is really gone.
 - **The holder died, or its disk went away.** A **local** lock records its holder's pid, so the next run sees the process is gone and takes it over. A scheduler that could not remove its own lock, because the disk was unplugged in the middle of a run, takes it over on its next run.
 
-What is left for this verb is a lock backupkit cannot prove is its own: one left by a run on **another machine**, or one whose state dir was wiped. A running backup refreshes its lock every hour, and a lock that was not refreshed for 24 hours is cleared by the next run. Until then it looks like the lock of a live backup, and a plain `unlock` refuses to remove it. If you do not want to wait, make sure that the run is really gone and use `--force`:
+What is left for this verb is a lock backupkit cannot prove is its own: one left by a run on **another machine**, or one whose state dir was wiped. A running backup refreshes its lock every hour, and a lock that was not refreshed for 24 hours is cleared by the next run. Until then it looks like the lock of a live backup, and a plain `unlock` refuses to remove it. A machine whose clock is behind the newest snapshot in the archive cannot tell how old a lock is, so it leaves the lock alone and tells you to check the clock. If you do not want to wait, make sure that the run is really gone and use `--force`:
 
 ```bash
 backupkit unlock persistance --force    # that run is gone, do not wait 24 hours
 backupkit unlock                        # every target, but only locks whose run is provably gone
 ```
 
-A remote lock interrupted between the lock and its timestamp marker carries no timestamp to expire by, and the same goes for a takeover that was interrupted. The first run that finds such a lock skips the target. A run at least 15 minutes later watches it for five minutes, and clears it if nothing happens to it - so a daily `backupkit run` misses one backup at most.
+A remote lock interrupted between the lock and its timestamp marker carries no timestamp to expire by, and the same goes for a takeover that was interrupted. The first run that finds such a lock skips the target. A run at least 15 minutes later watches it for five minutes - up to fifteen over a link that loses answers - and clears it if nothing happens to it, so a daily `backupkit run` misses one backup at most.
 
 Each target reports one line: `no lock held`, `lock cleared (...)`, or a refusal.
 

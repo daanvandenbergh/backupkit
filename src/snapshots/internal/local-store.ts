@@ -8,9 +8,9 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, statfs, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, constants, lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, statfs, unlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { describeError, SnapshotStoreError } from "../../shared/errors.js";
 import type { Logger } from "../../shared/logger.js";
@@ -19,6 +19,7 @@ import { isDeletingName, isPartialName, parseSnapshotName } from "../../shared/s
 import type { SnapshotStore } from "../store.js";
 import { newestUndeletable } from "../types.js";
 import {
+    clockIsBehind,
     forceUnlock,
     isPidAlive,
     isPidRecycled,
@@ -179,6 +180,9 @@ class LocalLockBackend implements LockBackend {
      */
     private inspected: { ino: number; directory: boolean; mtimeMs: number; meta: string | null } | null = null;
 
+    /** The number of the claim this backend took the lock over with, or 0 when it made the lock itself. */
+    private claimed = 0;
+
     /** Every meta text this backend has written or taken over, so that it can tell its own lock from the next holder's. */
     private readonly written = new Set<string>();
 
@@ -210,7 +214,7 @@ class LocalLockBackend implements LockBackend {
 
     /**
      * Write the holder meta file (0600) inside the lock directory, unless
-     * somebody else's is there by now: 30 seconds without a meta make a lock
+     * the lock is somebody else's by now: 30 seconds without a meta make it
      * free for the taking, and this process can have been suspended for longer.
      * That is looked up last, right before the rename.
      */
@@ -222,16 +226,19 @@ class LocalLockBackend implements LockBackend {
             createdAt: this.now().toISOString(),
             scope: this.scope,
         };
-        // tmp + rename: `refresh` rewrites it under a contender that may be reading.
+        // tmp + rename: `refresh` rewrites it under a contender that may be
+        // reading. A name of its own: two that write at the same moment would
+        // rename each other's text, and the holder's meta then names the other one.
         const path = join(this.lockPath, "meta");
+        const tmp = `${path}.${randomUUID()}`;
         const text = JSON.stringify(meta);
-        await writeFile(`${path}.tmp`, text, { mode: 0o600 });
+        await writeFile(tmp, text, { mode: 0o600 });
         if (await this.changedHands()) {
             throw lostLock(this.lockPath);
         }
         this.written.add(text);
         running.add(this.scope);
-        await rename(`${path}.tmp`, path);
+        await rename(tmp, path);
     }
 
     /** Move `createdAt` to now, for a contender on another host that has only the TTL to go by. */
@@ -241,13 +248,15 @@ class LocalLockBackend implements LockBackend {
 
     /**
      * Whether the lock shows a meta that is not ours: this machine slept, and
-     * another backupkit rightly took the lock over.
+     * another backupkit rightly took the lock over. That one may not have written
+     * its meta yet, so until ours is in the lock a claim later than ours says the
+     * same. Afterwards it does not: whoever comes late leaves one in a live lock.
      * No readable meta is no proof of that, and a lock of ours that is left behind
      * keeps every other process out for as long as this one lives.
      */
     private async changedHands(): Promise<boolean> {
         const text = await this.metaText();
-        return text !== null && !this.written.has(text);
+        return (text !== null && !this.written.has(text)) || (!running.has(this.scope) && (await this.lastClaim()) > this.claimed);
     }
 
     /**
@@ -257,15 +266,16 @@ class LocalLockBackend implements LockBackend {
      * this very process that no run in it holds any more. A live pid
      * with a matching (or currently unverifiable) start time is live
      * contention. A lock whose meta names a DIFFERENT host, or records no start
-     * time to verify, is judged on its age - see `byAge`.
+     * time to verify, is judged on its age - see `byAge`. One whose meta this user
+     * may not read is held: unknown is not stale.
      */
     async inspect(): Promise<LockInspection> {
         const stale = (detail: string): LockInspection => ({ stale: true, pid: null, hostname: null, detail });
         // A lock with missing/unparseable meta is stale - unless it is younger
         // than the grace window, in which case its creator may simply not have
         // written the meta yet and the lock is assumed held.
-        const unparseable = (mtimeMs: number, detail: string): LockInspection =>
-            Date.now() - mtimeMs < META_GRACE_MS
+        const unparseable = async (mtimeMs: number, detail: string): Promise<LockInspection> =>
+            (await this.diskNow()) - mtimeMs < META_GRACE_MS
                 ? { stale: false, pid: null, hostname: null, detail: `${detail} (young lock, assuming held)` }
                 : stale(detail);
         let stats;
@@ -281,6 +291,16 @@ class LocalLockBackend implements LockBackend {
         if (!stats.isDirectory()) {
             return stale("lock path is not a directory");
         }
+        // Another user of this machine wrote it, and that backup can be running
+        // right now. It was called stale, and the run FAILED on the takeover.
+        const denied = await access(join(this.lockPath, "meta"), constants.R_OK).then(
+            () => false,
+            (error: unknown) => errnoCode(error) === "EACCES",
+        );
+        if (denied) {
+            const whose = `taken by another user, uid ${stats.uid}; if that run is gone, that user or root can clear the lock with \`backupkit unlock\``;
+            return { stale: false, pid: null, hostname: null, detail: whose };
+        }
         let meta: LockMeta;
         try {
             meta = JSON.parse(text ?? "") as LockMeta;
@@ -294,14 +314,16 @@ class LocalLockBackend implements LockBackend {
             return stale("an earlier run of this process could not release it");
         }
         const holderHost = typeof meta.hostname === "string" ? sanitize(meta.hostname) : null;
-        const byAge = (detail: string): LockInspection => {
+        const byAge = async (detail: string): Promise<LockInspection> => {
             const created = Date.parse(typeof meta.createdAt === "string" ? meta.createdAt : "");
             const ageMs = Date.now() - (Number.isNaN(created) ? stats.mtimeMs : created);
             // Math.abs: a future-dated meta (the holder's clock is wrong) must
             // not make the TTL unreachable and the lock permanent.
-            return Math.abs(ageMs) > FOREIGN_LOCK_TTL_MS
+            const expired = Math.abs(ageMs) > FOREIGN_LOCK_TTL_MS;
+            const behind = expired ? clockIsBehind(await readdir(dirname(this.lockPath)), new Date()) : null;
+            return expired && behind === null
                 ? stale(`${detail}, past the 24h TTL`)
-                : { stale: false, pid: meta.pid, hostname: holderHost, detail };
+                : { stale: false, pid: meta.pid, hostname: holderHost, detail: behind === null ? detail : `${detail}; ${behind}` };
         };
         // A pid probe only proves something about the LOCAL process table. On a
         // shared archive (NFS/SMB, or two containers sharing a volume with
@@ -332,11 +354,19 @@ class LocalLockBackend implements LockBackend {
         };
     }
 
-    /** Remove the lock, unless it changed hands. This hold of it is over in any case. */
+    /**
+     * Remove the lock, unless it changed hands. This hold of it is over in any
+     * case, but only then: another run in this process that finds the lock of a
+     * scope that is not running any more takes it, and did so while it was being
+     * deleted.
+     */
     async release(): Promise<void> {
-        running.delete(this.scope);
-        if (!(await this.changedHands())) {
-            await this.remove();
+        try {
+            if (!(await this.changedHands())) {
+                await this.remove();
+            }
+        } finally {
+            running.delete(this.scope);
         }
     }
 
@@ -350,6 +380,35 @@ class LocalLockBackend implements LockBackend {
         return readFile(join(this.lockPath, "meta"), "utf8").catch(() => null);
     }
 
+    /** The highest number that a claim on the lock has (see `takeOver`), or 0 without one. */
+    private async lastClaim(): Promise<number> {
+        const claims = (await readdir(this.lockPath))
+            .filter((name) => name.startsWith(CLAIM_PREFIX))
+            .map((name) => Number(name.slice(CLAIM_PREFIX.length)))
+            .filter(Number.isSafeInteger);
+        return Math.max(0, ...claims);
+    }
+
+    /**
+     * What time it is for whoever put the times on this disk. A file server uses
+     * its own clock, and with one 40 seconds behind ours a claim made just now
+     * looked old enough to be passed over. Read from a folder made for it, next to
+     * the lock: in it, every look would make the lock a young one again. Where
+     * that folder cannot be made our own clock has to do, and a takeover fails
+     * with the reason.
+     */
+    private async diskNow(): Promise<number> {
+        const probe = `${this.lockPath}.${randomUUID()}`;
+        try {
+            await mkdir(probe);
+            const { mtimeMs } = await lstat(probe);
+            await rmdir(probe);
+            return mtimeMs;
+        } catch {
+            return Date.now();
+        }
+    }
+
     /**
      * Claim the stale lock with a `mkdir` inside it and keep it: the winner's
      * own meta then replaces the dead holder's. The claims are numbered because
@@ -360,10 +419,6 @@ class LocalLockBackend implements LockBackend {
      * After winning, the lock must still be the one that was judged. If the
      * whole takeover AND release of another contender fitted in between, this
      * claim sits in somebody's live lock, where it does no harm.
-     *
-     * A lock without a meta was judged by its age, with this machine's clock
-     * against the time a file server put on it. The claim has a time from that
-     * same server, so it settles whether the holder really had its 30 seconds.
      */
     async takeOver(): Promise<boolean> {
         const seen = this.inspected;
@@ -379,22 +434,15 @@ class LocalLockBackend implements LockBackend {
             );
         }
         try {
-            const claims = (await readdir(this.lockPath))
-                .filter((name) => name.startsWith(CLAIM_PREFIX))
-                .map((name) => Number(name.slice(CLAIM_PREFIX.length)))
-                .filter(Number.isSafeInteger);
-            const last = Math.max(0, ...claims);
+            const last = await this.lastClaim();
             if (last > 0) {
                 const { mtimeMs } = await lstat(join(this.lockPath, `${CLAIM_PREFIX}${last}`));
-                if (Date.now() - mtimeMs < META_GRACE_MS) {
+                if ((await this.diskNow()) - mtimeMs < META_GRACE_MS) {
                     return false;
                 }
             }
-            const claim = join(this.lockPath, `${CLAIM_PREFIX}${last + 1}`);
-            await mkdir(claim);
-            if (seen.meta === null && (await lstat(claim)).mtimeMs - seen.mtimeMs < META_GRACE_MS) {
-                return false;
-            }
+            await mkdir(join(this.lockPath, `${CLAIM_PREFIX}${last + 1}`));
+            this.claimed = last + 1;
         } catch (error) {
             if (["EEXIST", "ENOENT", "ENOTDIR"].includes(errnoCode(error) ?? "")) {
                 return false;
