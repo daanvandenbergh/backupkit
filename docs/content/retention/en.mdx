@@ -25,7 +25,9 @@ A target's snapshots live at `<destination>/<timestamp>/`, one directory per run
 
 A run transfers into `<timestamp>.partial` and is renamed into place only once it completes, so an interrupted run never appears in history: the next run resumes or discards it. "Complete" is exactly that rename, which is why `backupkit list` and retention only ever see finished snapshots.
 
-Files that have not changed since the previous complete snapshot are hard-linked instead of copied - meaning the new snapshot points at the same data on disk rather than duplicating it. So an unchanged tree costs almost nothing, and only changed and new files take up space.
+Files that have not changed since the previous complete snapshot are hard-linked instead of copied - meaning the new snapshot points at the same data on disk rather than duplicating it. So an unchanged tree costs almost nothing, and only changed and new files take up space. A file of which only the owner, the permissions or an attribute changed counts as changed, although no content is sent: after a `chmod -R` of the source, the next snapshot takes the space of a full one, and the look at the free space before a run does not see that coming.
+
+**An archive on a disk that ignores owners** can record them all the same. macOS mounts every external disk like that, and so do many network shares. When backupkit runs as root, it notices, and keeps the owners in extended attributes, as it does without root. For a **push** it cannot look at the disk of the server. If the server is a Mac with the archive on an external disk, run `sudo diskutil enableOwnership <disk>` there once, or set `"preserveOwnership": false` in the [`rsync` options](/configuration/) of the target. Otherwise every file whose group is another one than the server's account gives its files is copied in full into each snapshot.
 
 What you get is a full, browsable copy at every timestamp, for roughly the storage cost of an incremental backup. Snapshot names sort as plain strings, so "newest" is always unambiguous and history reads in order.
 
@@ -50,7 +52,7 @@ rsync also reports "some files were not transferred" for very different situatio
 | The destination cannot store a name, a symlink or, with `preserveDevices`, a pipe (exFAT, some SMB shares), or a path is too long for rsync | Saves the snapshot without it, as a warning that names it |
 | The destination has no hard links (exFAT, some SMB shares) | Goes over the source once more and saves every name as a file of its own |
 | The destination disk treats two names in the source as one, such as `README` and `readme` (any ordinary Mac volume, exFAT) | Saves the snapshot with one of the two, as a warning that says how many are missing. Two folders, such as `Docs` and `docs`, become one folder with the files of both. When one is a file and the other a folder, such as `BUILD` and `build`, it names what is missing. See [below](#names-that-a-disk-treats-as-the-same) |
-| The archive disk has no extended attributes, and backupkit runs without root | Saves the snapshot with every file, as a warning that the owners are not in it |
+| The archive disk has no extended attributes, and backupkit runs without root, or the disk [ignores owners](#every-run-is-a-hard-linked-snapshot) | Saves the snapshot with every file, as a warning that the owners are not in it |
 | The destination could not write something else - full disk, refused rename | Fails, saves nothing |
 | Any message backupkit does not recognise, or none that says what is missing | Fails, saves nothing, and quotes the message |
 
@@ -82,7 +84,7 @@ Version 2.5.0 and older could save a snapshot in the situations marked "saves no
 
 On a Mac, a disk with the format Mac OS Extended (HFS+), exFAT or FAT lists every accent the second way, however the source writes it. Backupkit still finds a file with such a name, and leaves it in place when it did not change. APFS keeps names as they are, so it is the better format for an archive, and above all for a mirror.
 
-FAT is the worst of them: macOS 15 does not keep the date of a file there, so nearly every file is copied again on every run. And exFAT drops an invisible sign that some programs put at the start of a name (U+FEFF), so a file with such a name is copied again each time too.
+FAT is the worst of them: macOS 15 does not keep the date of a file there, so nearly every file is copied again on every run. It cannot hold a file of 4 GiB or more either: one of those in the source fails every run. And exFAT drops an invisible sign that some programs put at the start of a name (U+FEFF), so a file with such a name is copied again each time too.
 
 **A snapshot** on such a disk is complete. `restore` gives back each name as the disk lists it, so `é` comes back as an `e` with an accent added to it. On a Mac you notice nothing. A program on Linux that asks for the name with `é` as one character does not find the file until you rename it. In a name that is not valid UTF-8, HFS+ writes such a byte as `%E9`, and that stays too.
 

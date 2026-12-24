@@ -1864,10 +1864,10 @@ describe("verifyTransfer", () => {
     });
 
     /** One verify pass over scripted results. */
-    async function verify(results: ExecResult[], transferred = done()) {
+    async function verify(results: ExecResult[], transferred = done(), spec = localSpec()) {
         const { fn, calls } = queuedExec(results);
         const outcome = await settle(
-            verifyTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), transferred, log: captureLogger().log, execFn: fn }),
+            verifyTransfer({ rsyncBin: "/bin/rsync", spec, transferred, log: captureLogger().log, execFn: fn }),
         );
         return { ...outcome, calls };
     }
@@ -1878,6 +1878,15 @@ describe("verifyTransfer", () => {
         expect(calls[0].args).toContain("--checksum");
         expect(calls[0].args).toContain("--dry-run");
         expect(calls[0].options?.maxCapturedChars).toBe(16 * 1024 * 1024);
+    });
+
+    // HFS+ lists `é` as two characters: a push to such a Mac with `verify` never was a backup.
+    it("an extra name outside ASCII on a server says nothing, any other difference does", async () => {
+        const listed = res({ stdout: "*deleting   cafe\\#314\\#201\n*deleting   plain\n>fc........ caf\\#303\\#251\n" });
+        const push: TransferSpec = { ...localSpec(), dst: { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: "/b/x.partial" } };
+        expect((await verify([listed], done(), push)).ok).toHaveLength(2);
+        expect((await verify([listed], done(), push)).ok?.map(({ line }) => line.slice(0, 9))).toEqual(["*deleting", ">fc......"]);
+        expect((await verify([listed])).ok).toHaveLength(3);
     });
 
     it("tells a file that changed from one whose content differs all the same", async () => {

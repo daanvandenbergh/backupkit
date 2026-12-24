@@ -80,11 +80,15 @@ export interface TransferSpec {
     adding?: boolean;
     /**
      * True when the receiving side runs as non-root (spec: `process.getuid() !== 0`
-     * on the receiver): adds --fake-super. "refused" once its disk turned out to
+     * on the receiver), or its disk ignores owners: adds --fake-super. "refused" once its disk turned out to
      * have no attributes to record owners and modes in: the modes the files get
      * are then the only ones there are.
      */
     fakeSuper: boolean | "refused";
+    /** True when the disk of the copy, here, takes every new owner or group and keeps none; see `ignoresOwners`. */
+    ignoresOwners?: boolean;
+    /** True when the machine with the copy, this one or the far end, is a Mac. */
+    macReceiver?: boolean;
     /** True when the disk of the copy, here, may list names in another way than it was given them; see `KEEP_REWRITTEN`. */
     rewritesNames?: boolean;
     /** True when macOS keeps attributes in `._name` files on the disk of the copy, here; see `hasSidecar`. */
@@ -255,7 +259,9 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     const checksum = mode === "verify" || (mode === "transfer" && spec.checksum === true);
     args.push(checksum ? "--checksum" : `--timeout=${o.ioTimeoutSec}`);
     args.push("--info=stats2");
-    if (!o.preserveOwnership) {
+    // An owner that a disk does not keep never matches, and rsync makes a new copy
+    // of a file with another owner in the place of a link to the one before.
+    if (!o.preserveOwnership || (spec.ignoresOwners === true && spec.fakeSuper !== true)) {
         args.push("--no-owner", "--no-group");
     }
     if (spec.fakeSuper === true) {
@@ -263,6 +269,14 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     }
     if (o.xattrs) {
         args.push("--xattrs");
+        // macOS gives each file this mark of the program that wrote it, and lets
+        // nobody change it: no file ever matched its copy, so each snapshot was a
+        // full one, under "no new or changed files". Any rule about attributes
+        // switches off the one that rsync has on Linux, so that comes with it.
+        // "sr": --delete-excluded makes a rule without it one for the sender.
+        if (spec.macReceiver === true) {
+            args.push("--filter=-xsr com.apple.provenance", "--filter=-xsr system.*");
+        }
     }
     if (o.bwlimit !== null) {
         args.push(`--bwlimit=${o.bwlimit}`);

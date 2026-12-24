@@ -32,13 +32,13 @@ describe.skipIf(rsyncProbe === null)("engine integration (real local rsync, full
     let clock = { now: new Date("2026-08-10T12:00:00Z") };
 
     /** Build a fresh engine over the fixture dirs with the real transfer stack. */
-    function makeEngine(retention: { keepLast: number } | null, mode: "snapshot" | "mirror" = "snapshot", verify = false): Backupkit {
+    function makeEngine(retention: { keepLast: number } | null, mode: "snapshot" | "mirror" = "snapshot", verify = false, xattrs = false): Backupkit {
         const target = makeTarget({
             mode,
             source,
             destination,
             retention,
-            rsync: { ...makeTarget().rsync, verify },
+            rsync: { ...makeTarget().rsync, verify, xattrs },
             minFree: { kind: "percent", percent: 0 }, // exercises the estimate + statfs path, floor 0
             src: { kind: "local", path: source },
             dst: { kind: "local", path: destination },
@@ -67,6 +67,18 @@ describe.skipIf(rsyncProbe === null)("engine integration (real local rsync, full
 
     afterEach(async () => {
         await rm(root, { recursive: true, force: true });
+    });
+
+    // macOS puts an attribute on every file that nobody can change or copy: it never
+    // matched, so each snapshot was a full copy, and the run said "no new or changed files".
+    it("a file that did not change is on the disk once, also with its attributes", async () => {
+        const files = new Set<number>();
+        for (const day of ["10", "11", "12"]) {
+            clock.now = new Date(`2026-08-${day}T12:00:00Z`);
+            expect((await makeEngine(null, "snapshot", false, true).run()).targets[0]).toMatchObject({ status: "success", error: null });
+            files.add((await stat(join(destination, `2026-08-${day}T120000Z`, "a.txt"))).ino);
+        }
+        expect(files.size).toBe(1);
     });
 
     it("full pipeline: first snapshot, hardlink proof, retention prune, restore", async () => {

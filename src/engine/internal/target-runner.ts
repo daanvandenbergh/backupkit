@@ -64,6 +64,8 @@ export interface TargetRunnerDeps {
     rsyncBin: string;
     /** Prebuilt ssh token array for this target's remote ([] for local-only transfers). */
     sshTokens: string[];
+    /** Whether the server with the copy is a Mac; `fitToDisk` knows it of this machine. */
+    macReceiver?: boolean;
     /** COMPLETE child env for rsync spawns (exec semantics), or undefined for exec's minimal default. */
     env: Record<string, string> | undefined;
     /** The transfer function (production: rsync/'s runTransfer). */
@@ -141,7 +143,7 @@ function specFor(
     target: ResolvedTarget,
     dst: Endpoint,
     linkDestBase: string | null,
-    sshTokens: string[],
+    { sshTokens, macReceiver }: Pick<TargetRunnerDeps, "sshTokens" | "macReceiver">,
 ): TransferSpec {
     return {
         src: target.src,
@@ -158,6 +160,7 @@ function specFor(
         exclude: target.exclude,
         sshTokens,
         linkDestBase,
+        macReceiver,
         // The receiver-uid decision: --fake-super when the receiving side is
         // THIS process and it is not root. ponytail: remote receivers (push)
         // get no --fake-super - the remote uid is unknowable here; the jail
@@ -451,6 +454,8 @@ export interface MirrorRunnerDeps {
     rsyncBin: string;
     /** Prebuilt ssh token array for this target's remote ([] for local-only transfers). */
     sshTokens: string[];
+    /** Whether the server with the copy is a Mac; `fitToDisk` knows it of this machine. */
+    macReceiver?: boolean;
     /** COMPLETE child env for rsync spawns (exec semantics), or undefined for exec's minimal default. */
     env: Record<string, string> | undefined;
     /** The transfer function (production: rsync/'s runTransfer). */
@@ -562,7 +567,7 @@ export async function runMirror(
 
         const execWithSignal: ExecFn = (bin, args, execOptions) =>
             deps.execFn(bin, args, { ...execOptions, signal: options.signal });
-        const spec = await fitToDisk({ ...specFor(target, target.dst, null, deps.sshTokens), mirror: { maxDelete: 0 } });
+        const spec = await fitToDisk({ ...specFor(target, target.dst, null, deps), mirror: { maxDelete: 0 } });
 
         // The estimate is NOT optional here the way the disk guard's is: it is
         // the collapse guard's only view of the source, and it is the last point
@@ -947,7 +952,7 @@ export async function runTarget(
             // is in flight (spec section 6: no pass may overrun TimeoutStopSec).
             const execWithSignal: ExecFn = (bin, args, execOptions) =>
                 deps.execFn(bin, args, { ...execOptions, signal: options.signal });
-            const spec = await fitToDisk(specFor(target, partialEndpoint(target, snapName), newest, deps.sshTokens));
+            const spec = await fitToDisk(specFor(target, partialEndpoint(target, snapName), newest, deps));
 
             // Dry-run: estimate only - no claim, no transfer, no writes; retention planned, not executed.
             if (options.dryRun === true) {

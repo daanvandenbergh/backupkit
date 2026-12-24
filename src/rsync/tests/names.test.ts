@@ -1,14 +1,14 @@
-import { chmod, mkdtemp, mkdir, readdir, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, chown, lstat, mkdtemp, mkdir, readdir, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { deleteRewritten, hasKept, listsDecomposed } from "../internal/local-files.js";
+import { deleteRewritten, hasKept, ignoresOwners, listsDecomposed } from "../internal/local-files.js";
 import { fitToDisk, type TransferSpec } from "../rsync.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
     const real = await importOriginal<typeof import("node:fs/promises")>();
-    return { ...real, mkdir: vi.fn(real.mkdir), readdir: vi.fn(real.readdir), rename: vi.fn(real.rename), rm: vi.fn(real.rm) };
+    return { ...real, chown: vi.fn(real.chown), lstat: vi.fn(real.lstat), mkdir: vi.fn(real.mkdir), readdir: vi.fn(real.readdir), rename: vi.fn(real.rename), rm: vi.fn(real.rm) };
 });
 const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
 
@@ -38,6 +38,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
     vi.restoreAllMocks();
+    vi.mocked(chown).mockImplementation(real.chown);
+    vi.mocked(lstat).mockImplementation(real.lstat);
     vi.mocked(readdir).mockImplementation(real.readdir);
     vi.mocked(mkdir).mockImplementation(real.mkdir);
     vi.mocked(rename).mockImplementation(real.rename);
@@ -73,6 +75,47 @@ describe("listsDecomposed", () => {
     });
 });
 
+/** Pretend to be root, on a disk where a new owner is accepted, and kept or not. */
+function asRoot(keeps: boolean): void {
+    vi.spyOn(process as { getuid: () => number }, "getuid").mockReturnValue(0);
+    let gid = 99;
+    vi.mocked(chown).mockImplementation(async (_path, _uid, group) => {
+        gid = keeps ? group : gid;
+    });
+    vi.mocked(lstat).mockImplementation((async () => ({ uid: 99, gid })) as unknown as typeof lstat);
+}
+
+describe("ignoresOwners", () => {
+    it("asks the disk, and leaves nothing behind", async () => {
+        asRoot(false);
+        expect(await ignoresOwners(dir)).toBe(true);
+        expect(vi.mocked(chown).mock.calls.at(-1)?.slice(1)).toEqual([100, 100]);
+        asRoot(true);
+        expect(await ignoresOwners(dir)).toBe(false);
+        expect(await real.readdir(dir)).toEqual([]);
+    });
+
+    it("without root it tries another group of this user, and has no answer when there is none", async () => {
+        vi.spyOn(process as { getuid: () => number }, "getuid").mockReturnValue(501);
+        vi.spyOn(process as { getgroups: () => number[] }, "getgroups").mockReturnValue([99, 80]);
+        vi.mocked(chown).mockResolvedValue(undefined);
+        vi.mocked(lstat).mockImplementation((async () => ({ uid: 501, gid: 99 })) as unknown as typeof lstat);
+        expect(await ignoresOwners(dir)).toBe(true);
+        expect(vi.mocked(chown).mock.calls.at(-1)?.slice(1)).toEqual([501, 80]);
+        vi.spyOn(process as { getgroups: () => number[] }, "getgroups").mockReturnValue([99]);
+        expect(await ignoresOwners(dir)).toBe(false);
+        expect(await real.readdir(dir)).toEqual([]);
+    });
+
+    it("a disk that refuses, or that cannot be asked, does not ignore them in silence", async () => {
+        vi.spyOn(process as { getuid: () => number }, "getuid").mockReturnValue(0);
+        vi.mocked(chown).mockRejectedValue(Object.assign(new Error("EPERM"), { code: "EPERM" }));
+        expect(await ignoresOwners(dir)).toBe(false);
+        expect(await real.readdir(dir)).toEqual([]);
+        expect(await ignoresOwners(join(dir, "gone"))).toBe(false);
+    });
+});
+
 describe("fitToDisk", () => {
     /** A pull into `dir`, as a mirror or as a snapshot in it. */
     const spec = (kind: "mirror" | "snapshot"): TransferSpec => ({
@@ -88,9 +131,23 @@ describe("fitToDisk", () => {
 
     it.each(["mirror", "snapshot"] as const)("says how the disk lists names (%s)", async (kind) => {
         pretend(asMacDisk);
-        expect(await fitToDisk(spec(kind))).toEqual({ ...spec(kind), rewritesNames: true, sidecars: false });
+        expect(await fitToDisk(spec(kind))).toEqual({ ...spec(kind), macReceiver: true, rewritesNames: true, sidecars: false });
         pretend((names) => names);
-        expect(await fitToDisk(spec(kind))).toEqual({ ...spec(kind), rewritesNames: false, sidecars: false });
+        expect(await fitToDisk(spec(kind))).toEqual({ ...spec(kind), macReceiver: true, rewritesNames: false, sidecars: false });
+        pretend((names) => names, "linux");
+        expect(await fitToDisk(spec(kind))).toEqual({ ...spec(kind), macReceiver: false, rewritesNames: false, sidecars: false });
+    });
+
+    // Every external disk of a Mac. The owner in the last snapshot was never that of
+    // the source, so each one was a full copy, and the log said "no new or changed files".
+    it("root records owners in attributes for snapshots on a disk that keeps none", async () => {
+        asRoot(false);
+        const root = { ...spec("snapshot"), fakeSuper: false };
+        expect(await fitToDisk(root)).toMatchObject({ fakeSuper: true, ignoresOwners: true });
+        expect(await fitToDisk({ ...spec("mirror"), fakeSuper: false })).toMatchObject({ fakeSuper: false });
+        expect(await fitToDisk({ ...root, options: { ...root.options, preserveOwnership: false } })).toMatchObject({ fakeSuper: false });
+        asRoot(true);
+        expect((await fitToDisk(root)).fakeSuper).toBe(false);
     });
 
     it("and whether macOS keeps attributes in files there", async () => {

@@ -126,7 +126,7 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
      second as the source's.
   2. Resuming a `.partial` that already holds hard links into older snapshots can change the MODE or
      OWNER of a file those snapshots share. Never its content: rsync replaces files, it does not
-     write into them.
+     write into them. The second copy of `rsync.verify` goes by content, and can change the DATE like that.
   3. A `kill -9` of backupkit can orphan its rsync, which keeps writing while the next run resumes.
   4. Nothing is fsynced before the rename, so a power cut on the archive host can lose the newest
      snapshot's data after it got its name.
@@ -229,3 +229,13 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
 - **What is accepted.** Every run fails, with rsync's own error, until one of the two gets another name.
 - **Why it is not fixed.** Nothing wrong is saved, and nothing is lost: the earlier snapshots stay.
 - **wrong_if:** the run ends in anything but a failure.
+
+## A14. The disk guard does not see files that are stored again for their attributes only
+
+- **Rule in play:** invariant 102 (what never matches is a full copy each time).
+- **What is accepted.** After a `chmod -R` of the source every file gets a copy of its own, and rsync's
+  estimate of that is 0 bytes. The disk can go below `minFree` once, or get full: then the run fails, and
+  says so.
+- **Why it is not fixed.** rsync has no count of it. It takes a line of output for every file, on every run.
+- **Compensating controls.** Documented. The next run counts the space that is really free.
+- **wrong_if:** a disk that is full makes a run save an incomplete snapshot.

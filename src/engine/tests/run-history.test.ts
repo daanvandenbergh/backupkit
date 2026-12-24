@@ -1702,7 +1702,9 @@ describe("run history", () => {
             fixture.clock.now = ahead;
             await fixture.kit.run({ force: true, targets: ["web"] });
             fixture.clock.now = new Date("2026-08-10T12:00:00Z");
-            expect((await again(fixture).run({ force: true })).targets[0].status).toBe("success");
+            const { log, lines } = captureLogger("warn");
+            expect((await again(fixture, { logger: log }).run({ force: true })).targets[0].status).toBe("success");
+            expect(lines).toEqual([]);
             expect((await reports(fixture)).map(({ startedAt }) => startedAt)).toEqual(["2026-08-10T12:00:00.000Z", ahead.toISOString()]);
         });
     });
@@ -1780,6 +1782,14 @@ describe("run history", () => {
             await chmod(join(fixture.stateDir, "runs", "web"), 0o000);
             expect((await again(fixture).check()).errors).toEqual([expect.stringMatching(/^target web: .*(EACCES|permission|read)/i)]);
             await chmod(join(fixture.stateDir, "runs", "web"), 0o700);
+        });
+
+        it("is right for a mirror of a source without files", async () => {
+            const fixture = await emptied({ mode: "mirror", retention: null, minFree: null });
+            for (const report of await reports(fixture)) {
+                await writeTargetReport(fixture.stateDir, { ...report, stats: makeStats({ totalFiles: 1 }) as unknown as TargetRunReport["stats"] });
+            }
+            expect((await again(fixture).check()).errors).toEqual([]);
         });
 
         it("is right for a target that was never backed up", async () => {

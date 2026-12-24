@@ -39,6 +39,7 @@ import {
     classifyExit,
     dryRunStats,
     isDiskFolder,
+    isRemoteMac,
     MERGED_NAMES,
     mergedNames,
     onlySidecars,
@@ -1603,6 +1604,7 @@ export class Backupkit {
         const gates = [() => this.rootGate(target, options.signal), () => this.remoteGate(target, options.signal)];
         const [first, second] = target.dst.kind === "local" ? gates : gates.reverse();
         let report = (await this.sourceGate(target, options.signal)) ?? (await first()) ?? (await second());
+        const macReceiver = target.dst.kind === "remote" && isRemoteMac(remoteIdentity(target.dst.remote), target.rsync.remoteRsyncBin);
         if (report === null && target.mode === "mirror") {
             const { bin } = await this.localRsync();
             const mirrorDeps: MirrorRunnerDeps = {
@@ -1610,6 +1612,7 @@ export class Backupkit {
                 now: this.deps.now,
                 rsyncBin: bin,
                 sshTokens: this.sshCommandFor(remoteOf(target)),
+                macReceiver,
                 env: this.childEnvFor(target),
                 transfer: this.deps.transfer,
                 estimate: this.deps.estimate,
@@ -1630,6 +1633,7 @@ export class Backupkit {
                 now: this.deps.now,
                 rsyncBin: bin,
                 sshTokens: this.sshCommandFor(remoteOf(target)),
+                macReceiver,
                 env: this.childEnvFor(target),
                 transfer: this.deps.transfer,
                 estimate: this.deps.estimate,

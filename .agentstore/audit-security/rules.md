@@ -1581,6 +1581,8 @@ the sink, not the file.
     characters stopped the whole process for 15 seconds - every target, the stop signal and the lock with
     it - and a line of 16 MiB would have for most of a day. So a pattern for a whole line has one `.*`, or
     parts that cannot match each other's text, and one that tries every place in a line gets only its end.
+    A pattern that ends in `$` and begins with a sign that can come often is such a one: `\.([^/]+)\.\w{6}$` began again
+    at each of 60,000 dots, for 18 seconds. Cut out the part it is about, and begin the pattern with `^`.
     ✗ `/^rsync: \[generator\] failed to hard-link .* with .*: Operation not supported \(\d+\)$/`
     ✓ `/^rsync: \[generator\] failed to hard-link .*: Operation not supported \(\d+\)$/`
     ✓ `/:\s*([A-Za-z][^:()]*?)\s*\(\d+\)\s*$/.exec(line.slice(-200))`
@@ -1590,3 +1592,18 @@ the sink, not the file.
     witness: src/rsync/internal/classify.ts
     ```
     *graduated: `src/rsync/tests/classify.test.ts` ("a line without end") for every reader of rsync's output.*
+102. Whatever rsync compares and the disk of the copy cannot keep is a full copy in EVERY snapshot. rsync
+    links an unchanged file to the snapshot before only when everything it is told to copy is the same: owner,
+    group, mode, attributes. An external Mac disk accepts a new owner and forgets it; macOS gives each file
+    `com.apple.provenance` itself. Nothing fails. The run says "no new or changed files", the disk guard counts 0
+    bytes, and the disk fills with full copies. So a new thing to copy (`--acls`, `--crtimes`) first gets
+    an answer to: what does a disk do that does not keep it?
+    ✗ `args.push("--xattrs")`
+    ✓ `args.push("--xattrs"); if (spec.macReceiver === true) { args.push("--filter=-xsr com.apple.provenance", ...) }`
+    ```hunt
+    rg -n '"-a"|"-H"|--xattrs|--no-owner|--fake-super"|--chmod|--acls|--crtimes|--atimes|ignoresOwners|macReceiver' src/rsync/internal/args.ts src/rsync/rsync.ts
+    expect: >= 14
+    witness: src/rsync/internal/args.ts
+    ```
+    *graduated: `src/engine/tests/engine.integration.test.ts` ("a file that did not change is on the disk once, also with its
+    attributes"), `src/rsync/tests/names.test.ts` ("root records owners in attributes for snapshots on a disk that keeps none").*

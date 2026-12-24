@@ -55,6 +55,7 @@ import {
     hasDiskFolder,
     hasSidecar,
     isDiskFolder,
+    ignoresOwners,
     listsDecomposed,
     mergedNames,
     sidecarsAmong,
@@ -170,6 +171,14 @@ export async function probeLocalRsync(
  */
 const remoteVersionCache = new Map<string, Promise<string>>();
 
+/** The probes, by the same key, that found a Mac at the far end. */
+const macs = new Set<string>();
+
+/** Whether the last probe of this server and binary found a Mac: only an rsync for those (and Cygwin) copies creation times. */
+export function isRemoteMac(identity: string, remoteRsyncBin: string | null): boolean {
+    return macs.has(probeCacheKey(identity, remoteRsyncBin));
+}
+
 /** The cache key for one probe: the connection identity plus the binary being probed. */
 function probeCacheKey(identity: string, remoteRsyncBin: string | null): string {
     return `${identity}\0${remoteRsyncBin ?? ""}`;
@@ -178,6 +187,7 @@ function probeCacheKey(identity: string, remoteRsyncBin: string | null): string 
 /** Drop every cached remote probe result (tests, and nothing else, need this). */
 export function clearRemoteVersionCache(): void {
     remoteVersionCache.clear();
+    macs.clear();
 }
 
 /**
@@ -234,6 +244,9 @@ export function probeRemoteRsync(params: {
         }
         if (result.exitCode !== 0) {
             refuse(`${bin} --version failed on ${params.identity} (exit ${result.exitCode}) - ${fix}`);
+        }
+        if (/, crtimes\b/.test(result.stdout)) {
+            macs.add(key);
         }
         return judgeVersionBanner(`${bin} on ${params.identity}`, result.stdout, fix);
     })();
@@ -805,8 +818,8 @@ export async function runTransfer(params: {
         const ownersLost = fakeSuper === "refused";
         if (ownersLost) {
             params.log.warn(
-                "owners are not in this backup, and some permissions may not be: without root, backupkit records them in extended " +
-                    "attributes, and the disk of the archive has none. The files themselves are not affected.",
+                "owners are not in this backup, and some permissions may not be: backupkit records them in extended attributes " +
+                    "here, and the disk of the archive has none. The files themselves are not affected.",
             );
         }
         if (result.exitCode === 24) {
@@ -876,13 +889,24 @@ function devicesAsFiles(spec: TransferSpec): boolean {
     return spec.fakeSuper === true && spec.options.preserveDevices;
 }
 
-/** `spec` with what the disk of the copy does, for every rsync of one run. A disk at the far end cannot be asked. */
+/**
+ * `spec` with what the disk of the copy does, for every rsync of one run. A disk at
+ * the far end cannot be asked. Where a snapshot cannot have the owners themselves,
+ * root records them in attributes too, as everybody else does.
+ */
 export async function fitToDisk(spec: TransferSpec): Promise<TransferSpec> {
     if (spec.dst.kind === "remote") {
         return spec;
     }
     const root = spec.mirror === undefined ? dirname(spec.dst.path) : spec.dst.path;
-    return { ...spec, rewritesNames: await listsDecomposed(root), sidecars: await hasSidecar(root) };
+    const noOwners = spec.mirror === undefined && spec.options.preserveOwnership && (await ignoresOwners(root));
+    return {
+        ...spec,
+        macReceiver: process.platform === "darwin",
+        rewritesNames: await listsDecomposed(root),
+        sidecars: await hasSidecar(root),
+        ...(noOwners ? { ignoresOwners: true, fakeSuper: true } : {}),
+    };
 }
 
 /**
@@ -974,6 +998,7 @@ export async function verifyTransfer(params: {
 }): Promise<Difference[]> {
     const execFn = params.execFn ?? exec;
     const { extrasLeft, how, leftOut } = params.transferred;
+    const { dst } = params.spec;
     return withTransientRetry(
         async () => {
             const result = await withExcludeFile(leftOut, (excludeFile) =>
@@ -1005,21 +1030,22 @@ export async function verifyTransfer(params: {
             /**
              * Whether the line is about something the transfer knew it would leave
              * in the copy: rsync lists what is excluded here as extra. And what the
-             * disk lists in its own way looks like one, whether it is or not.
+             * disk lists in its own way looks like one, whether it is or not. The disk
+             * of a server can be one that does that, and nobody can ask it: one name
+             * with an accent, and a push to such a Mac never was a backup.
              */
             const expected = (line: string): boolean => {
                 const extra = extraPath(line);
                 return (
                     extra !== null &&
                     (extrasLeft ||
-                        (params.spec.rewritesNames === true && REWRITTEN.test(extra)) ||
+                        ((params.spec.rewritesNames === true || dst.kind === "remote") && REWRITTEN.test(extra)) ||
                         leftOut.some((path) => extra === path || extra.startsWith(`${path}/`)))
                 );
             };
             const listed = result.stdout.split("\n").map(parseDifference).filter((entry) => entry !== null) as Difference[];
             const changed = [...unreadableDifferences(result.stderr, params.spec.src.path, listed), ...listed.filter((entry) => !expected(entry.line))];
             const extras = changed.map((entry) => extraPath(entry.line)).filter((path) => path !== null);
-            const { dst } = params.spec;
             const madeByMac = dst.kind === "local" ? await sidecarsAmong(dst.path, extras) : new Set<string>();
             return changed
                 .filter((entry) => !madeByMac.has(extraPath(entry.line) ?? ""))

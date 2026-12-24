@@ -526,7 +526,10 @@ function unstorablePath(line: string): string | null {
     const path = /"(.*?)"(?: failed| is a directory$| -> | => |: )/.exec(line)?.[1] ?? line;
     // The receiver writes to `.name.AbCdEf` and the generator links to
     // `.name.12345` before the file there gets replaced, and they name that.
-    return /^rsync: (\[receiver\] (mkstemp|rename)|(\[\w+\] )?(link|mknod)) /.test(line) ? path.replace(/\.([^/]+)\.(?:\w{6}|\d+)$/, "$1") : path;
+    // Of the name only: a pattern for the whole path begins again at every dot in it.
+    const name = path.slice(path.lastIndexOf("/") + 1);
+    const own = /^rsync: (\[receiver\] (mkstemp|rename)|(\[\w+\] )?(link|mknod)) /.test(line) ? /^\.(.+)\.(?:\w{6}|\d+)$/.exec(name)?.[1] : undefined;
+    return own === undefined ? path : path.slice(0, path.length - name.length) + own;
 }
 
 /** One source path that is not in the backup. */

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExecResult } from "../../exec/exec.js";
 import { Logger } from "../../shared/logger.js";
-import { clearRemoteVersionCache, probeLocalRsync, probeRemoteRsync, type ExecFn } from "../rsync.js";
+import { clearRemoteVersionCache, isRemoteMac, probeLocalRsync, probeRemoteRsync, type ExecFn } from "../rsync.js";
 
 /** Build one ExecResult with success defaults. */
 function res(overrides?: Partial<ExecResult>): ExecResult {
@@ -142,6 +142,18 @@ describe("probeRemoteRsync", () => {
         );
         expect(outcome.ok).toBe("3.2.7");
         expect(runner.calls).toEqual([["rsync", "--version"]]);
+    });
+
+    it("knows a Mac by what its rsync can do, for each server and binary", async () => {
+        const capabilities = (last: string): string => `${GOOD_BANNER}\nCapabilities:\n    xattrs, optional secluded-args, iconv, no prealloc, stop-at, ${last}\nOptimizations:\n`;
+        const runner = fakeRunner([res({ stdout: capabilities("crtimes") }), res({ stdout: capabilities("no crtimes") }), res({ stdout: GOOD_BANNER })]);
+        for (const [identity, remoteRsyncBin, mac] of [["mac", null, true], ["mac", "/opt/rsync", false], ["old", null, false]] as const) {
+            expect((await settle(probeRemoteRsync({ identity, runRemote: runner.run, remoteRsyncBin }))).ok).toBe("3.2.7");
+            expect(isRemoteMac(identity, remoteRsyncBin)).toBe(mac);
+        }
+        expect(isRemoteMac("never asked", null)).toBe(false);
+        clearRemoteVersionCache();
+        expect(isRemoteMac("mac", null)).toBe(false);
     });
 
     it("uses remoteRsyncBin when set", async () => {

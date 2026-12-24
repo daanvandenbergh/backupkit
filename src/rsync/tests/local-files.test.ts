@@ -156,6 +156,8 @@ describe("mergedNames", () => {
         await chmod(join(dir, "caf\u00e9"), 0);
         try {
             expect(await mergedNames(dir, 7, 0, ["caf\xc3\xa9"])).toBe(1);
+            // The copy can have it from an earlier run, under a name with another case.
+            expect(await mergedNames(dir, 7, 0, ["CAF\xc3\x89"])).toBe(1);
             expect(await mergedNames(dir, 7, 0, ["sub"])).toBe(0);
             expect(await mergedNames(dir, 7)).toBe(0);
         } finally {

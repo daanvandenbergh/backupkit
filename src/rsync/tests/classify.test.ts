@@ -364,6 +364,10 @@ describe("a line without end", () => {
         ['rsync: [sender] send_files failed to open "/s/', "/./"],
         ['rsync: [generator] link "', '" => a failed: '],
         ['rsync: [receiver] mkstemp "/d/', ".a"],
+        // Each dot was a new place to begin: 60,000 of them stopped every target for 18 seconds.
+        ['rsync: [generator] link "', ".", '" failed: Operation not supported (45)'],
+        ['rsync: [generator] link "/d/.', "1.", '" failed: Operation not supported (45)'],
+        ['rsync: [receiver] mkstemp "/d/.', "/.a", '.AbCdEf" failed: File name too long (63)'],
         ['recv_files: "', '" is a directory'],
         ["*deleting   ", "/"],
         [">f..t...... ", " [1 "],

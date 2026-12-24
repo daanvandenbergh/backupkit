@@ -145,6 +145,22 @@ describe("buildArgs: exact full-argv equality across all three modes", () => {
         ]);
     });
 
+    // macOS puts a mark on every file, and nobody can change it: each snapshot was a full copy.
+    it.each(MODES)("attributes to a Mac go without the mark of macOS itself, mode %s", (mode) => {
+        const args = buildArgs({ ...pushMaximal, macReceiver: true }, mode);
+        expect(args.filter((arg) => arg.startsWith("--filter=-x"))).toEqual(["--filter=-xsr com.apple.provenance", "--filter=-xsr system.*"]);
+        const without = buildArgs({ ...pushMaximal, macReceiver: true, options: { ...pushMaximal.options, xattrs: false } }, mode);
+        expect(without.filter((arg) => arg.startsWith("--filter"))).toEqual([]);
+    });
+
+    it("a disk that keeps no owner is given none, unless they go in attributes", () => {
+        const spec: TransferSpec = { ...pushMaximal, options: { ...pushMaximal.options, preserveOwnership: true } };
+        const owners = (over: Partial<TransferSpec>): string[] => buildArgs({ ...spec, ...over }, "transfer").filter((arg) => /^--(no-owner|no-group|fake-super)$/.test(arg));
+        expect(owners({ ignoresOwners: true, fakeSuper: true })).toEqual(["--fake-super"]);
+        expect(owners({ ignoresOwners: true, fakeSuper: "refused" })).toEqual(["--no-owner", "--no-group"]);
+        expect(owners({ fakeSuper: "refused" })).toEqual([]);
+    });
+
     // The second copy of `verify`. rsync is silent while it reads there too.
     it("a transfer that goes by content has no --timeout; the look before it goes by size and time", () => {
         const spec = { ...pullMinimal, checksum: true };

@@ -5,7 +5,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, stat, statfs, writeFile } from "node:fs/promises";
+import { chown, lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, stat, statfs, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -80,6 +80,34 @@ export async function listsDecomposed(dir: string): Promise<boolean> {
         }
     } catch {
         return true;
+    }
+}
+
+/**
+ * Whether the disk under the folder `dir` takes a new owner or group for a file
+ * without an error, and keeps the old one. A Mac does so on every external disk
+ * unless it is told not to, and Linux on many a network share. Found out by making
+ * a folder there and removing it again; false where that is not possible, or when
+ * this user has no other group to try.
+ */
+export async function ignoresOwners(dir: string): Promise<boolean> {
+    const root = process.getuid?.() === 0;
+    const made = join(dir, `.backupkit-${randomUUID()}`);
+    try {
+        await mkdir(made);
+        try {
+            const { uid, gid } = await lstat(made);
+            const other = root ? gid + 1 : process.getgroups?.().find((group) => group !== gid);
+            if (other === undefined) {
+                return false;
+            }
+            await chown(made, root ? uid + 1 : uid, other);
+            return (await lstat(made)).gid === gid;
+        } finally {
+            await rmdir(made).catch(() => undefined);
+        }
+    } catch {
+        return false;
     }
 }
 
@@ -288,18 +316,19 @@ export type SkipPath = (path: string) => boolean;
 /**
  * How many files, directories and symlinks there are at and below `dir`, itself
  * included, and how many of those are a `._name` next to a `name`. One of the
- * folders `locked` counts as empty when it cannot be listed; any other rejects.
+ * folders `locked` counts as empty when it cannot be listed, whatever its case in
+ * the copy; any other rejects.
  * Leaves out each path below `dir` for which `skip` is true, with everything in it.
  */
 async function countEntries(dir: string, locked: readonly string[], skip: SkipPath): Promise<{ entries: number; sidecars: number }> {
     const count = { entries: 1, sidecars: 0 };
-    const closed = new Set(locked.map((path) => join(dir, Buffer.from(path, "latin1").toString("utf8")).normalize()));
+    const closed = new Set(locked.map((path) => join(dir, Buffer.from(path, "latin1").toString("utf8")).normalize().toLowerCase()));
     const top = await isTop(dir);
     const todo = [""];
     for (let below = todo.pop(); below !== undefined; below = todo.pop()) {
         const here = join(dir, below);
         const found = await readdir(here, { withFileTypes: true }).catch((error: unknown) => {
-            if (closed.has(here.normalize())) {
+            if (closed.has(here.normalize().toLowerCase())) {
                 return [];
             }
             throw error;

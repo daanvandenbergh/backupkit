@@ -11,12 +11,40 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { ResolvedRemote } from "../../shared/types.js";
+import { clearRemoteVersionCache, probeRemoteRsync } from "../../rsync/rsync.js";
 import { defaultPermissionDeps } from "../../ssh/permissions.js";
 import type { BackupkitDeps } from "../backupkit.js";
 import { captureLogger, makeKit, makeRemote, makeTarget, type KitFixture } from "./fakes.js";
 
 /** An explicit remote. */
 type Explicit = Extract<ResolvedRemote, { kind: "explicit" }>;
+
+describe("a server that is a Mac", () => {
+    it.each([["crtimes", true], ["no crtimes", false]])("is known by its rsync (%s) before the first copy goes there", async (last, mac) => {
+        clearRemoteVersionCache();
+        const seen: unknown[] = [];
+        const remote: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" };
+        const fixture = await makeKit({
+            target: { direction: "push", jail: false, dst: { kind: "remote", remote, path: "/unused" }, retention: null },
+            ssh: `case "$*" in *--version*) echo "rsync  version 3.4.4  protocol version 32"; echo "    iconv, stop-at, ${last}";; *) for last; do :; done; eval "$last";; esac`,
+            deps: {
+                probeRemote: probeRemoteRsync,
+                transfer: async (params) => {
+                    seen.push(params.spec.macReceiver);
+                    throw new Error("enough");
+                },
+            },
+        });
+        fixture.target.dst.path = fixture.destination;
+        try {
+            await fixture.kit.run();
+            expect(seen).toEqual([mac]);
+        } finally {
+            clearRemoteVersionCache();
+            await rm(fixture.root, { recursive: true, force: true });
+        }
+    });
+});
 
 describe.skipIf(process.getuid?.() === 0)("the files of one remote", () => {
     const fixtures: KitFixture[] = [];
