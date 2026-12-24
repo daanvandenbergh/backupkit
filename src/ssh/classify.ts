@@ -21,6 +21,10 @@ export type PermanentSshPattern = "auth-failure" | "host-key-verification" | "ho
 
 /**
  * The exact fixed patterns, one per permanent class - never extended casually.
+ * The first match wins, and "host-key-changed" has to come before
+ * "host-key-verification": for a changed key ssh prints both lines, the second
+ * one last. The other way round a changed key, which can be somebody in the
+ * middle, read as "not pinned yet, run backupkit check to pin it" - for ever.
  *
  * The auth-failure pattern requires ssh's METHOD LIST inside the parentheses
  * (`Permission denied (publickey,password).`) and not merely the parenthesis.
@@ -34,8 +38,8 @@ export type PermanentSshPattern = "auth-failure" | "host-key-verification" | "ho
  */
 const PATTERNS: readonly { pattern: PermanentSshPattern; needle: RegExp }[] = [
     { pattern: "auth-failure", needle: /Permission denied \([a-z][a-z,-]*\)/ },
-    { pattern: "host-key-verification", needle: /Host key verification failed/ },
     { pattern: "host-key-changed", needle: /REMOTE HOST IDENTIFICATION HAS CHANGED/ },
+    { pattern: "host-key-verification", needle: /Host key verification failed/ },
 ];
 
 /**
@@ -58,6 +62,15 @@ export function matchPermanentSshPattern(stderrTail: string): PermanentSshPatter
         }
     }
     return null;
+}
+
+/**
+ * Where the pinned key is that a changed host key does not match, as ssh names
+ * it ("Offending ED25519 key in <file>:<line>"), or null when it does not.
+ */
+export function offendingKey(stderrTail: string): { file: string; line: string } | null {
+    const match = /Offending [\w-]+ key in (\/.*?):(\d+)/.exec(stderrTail);
+    return match === null ? null : { file: match[1], line: match[2] };
 }
 
 /**

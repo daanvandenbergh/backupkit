@@ -4,10 +4,12 @@
  * never the user's session agent. Alias remotes are never primed: the user's
  * ssh_config/agent arrangement is authoritative, and a config whose remotes
  * are all aliases starts no agent at all. Every tool call is bounded by a
- * timeout except ssh-add's own TTY prompt (a human is present by definition -
- * the flow is TTY-gated before spawning), so no code path can hang.
+ * timeout, except one that asks a person for a passphrase (the flow is
+ * TTY-gated before spawning): they may take as long as they like, and
+ * `AgentDeps.signal` ends it. So no code path can hang.
  */
 
+import { createHash } from "node:crypto";
 import { rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { exec, minimalEnv, type ExecResult } from "../exec/exec.js";
@@ -16,6 +18,7 @@ import type { Logger } from "../shared/logger.js";
 import { sanitize } from "../shared/sanitize.js";
 import type { ResolvedRemote } from "../shared/types.js";
 import { askpassEnv } from "./internal/askpass.js";
+import { needsPassphrase } from "./internal/keydiag.js";
 
 /** An explicit-kind resolved remote. */
 type ExplicitRemote = Extract<ResolvedRemote, { kind: "explicit" }>;
@@ -36,6 +39,8 @@ export interface AgentDeps {
     hasTty?: boolean;
     /** Timeout per non-interactive tool call in milliseconds. Default 10000. */
     timeoutMs?: number;
+    /** Ends key loading, also while a person is being asked for a passphrase: a stop, or Ctrl-C. */
+    signal?: AbortSignal;
     /**
      * True when this process is the SERVICE (`backupkit daemon` under systemd
      * or launchd). Passphrase-protected keys are then refused up front - see
@@ -55,11 +60,6 @@ function baseEnv(deps: AgentDeps): Record<string, string> {
     return deps.env ?? minimalEnv();
 }
 
-/** The resolved per-call timeout. */
-function toolTimeout(deps: AgentDeps): number {
-    return deps.timeoutMs ?? 10_000;
-}
-
 /** The resolved TTY availability. */
 function hasTty(deps: AgentDeps): boolean {
     return deps.hasTty ?? process.stdin.isTTY === true;
@@ -74,17 +74,20 @@ function toolTail(stderr: string): string {
  * Run one agent tool (ssh-add / ssh-agent / ssh-keygen) with a hard timeout.
  * Throws an actionable SshError when the binary cannot be spawned or the call
  * times out (hang prevention); every other outcome - including non-zero
- * exits - resolves for the caller to judge.
+ * exits - resolves for the caller to judge. `asks` is for a call that asks a
+ * person for a passphrase: no timeout then, only the abort `signal` of `deps`.
  */
 async function runTool(
     bin: string,
     args: readonly string[],
     env: Record<string, string>,
-    timeoutMs: number,
+    deps: AgentDeps,
+    asks = false,
 ): Promise<ExecResult> {
+    const timeoutMs = deps.timeoutMs ?? 10_000;
     let result: ExecResult;
     try {
-        result = await exec(bin, args, { env, timeoutMs });
+        result = await exec(bin, args, { env, signal: deps.signal, ...(asks ? {} : { timeoutMs }) });
     } catch (error) {
         const message = describeError(error);
         throw new SshError(`${bin} could not be spawned: ${message}`);
@@ -98,22 +101,36 @@ async function runTool(
 /**
  * Ensure the persistent backupkit agent is alive at `<runtimeDir>/agent.sock`
  * and return the socket path. Probes with `ssh-add -l` (exit 0/1 = alive,
- * adopt it); otherwise removes any stale socket and spawns
- * `ssh-agent -a <sock>` (its env output is ignored - the socket path is
- * already known). Keys are added without lifetime; the agent survives process
- * restarts and `stop()` never kills it.
+ * adopt it); otherwise spawns `ssh-agent -a <sock>` (its env output is ignored
+ * - the socket path is already known). When that fails, the socket is either
+ * stale, or another backupkit started its agent there a moment ago: two that
+ * started together failed each other, so only a socket that a second probe
+ * gets no answer from is removed. Keys are added without lifetime; the agent
+ * survives process restarts and `stop()` never kills it.
  */
 export async function ensureAgent(deps: AgentDeps): Promise<string> {
     const sock = agentSocketPath(deps.runtimeDir);
     const env = baseEnv(deps);
-    const timeout = toolTimeout(deps);
-    const probe = await runTool("ssh-add", ["-l"], { ...env, SSH_AUTH_SOCK: sock }, timeout);
-    if (probe.exitCode === 0 || probe.exitCode === 1) {
+    /** Whether an agent answers at the socket, which is then adopted. */
+    const adopt = async (): Promise<boolean> => {
+        const { exitCode } = await runTool("ssh-add", ["-l"], { ...env, SSH_AUTH_SOCK: sock }, deps);
+        if (exitCode !== 0 && exitCode !== 1) {
+            return false;
+        }
         deps.log.debug("adopted existing backupkit ssh-agent", { socket: sock });
+        return true;
+    };
+    if (await adopt()) {
         return sock;
     }
-    await rm(sock, { force: true });
-    const spawned = await runTool("ssh-agent", ["-a", sock], env, timeout);
+    let spawned = await runTool("ssh-agent", ["-a", sock], env, deps);
+    if (spawned.exitCode !== 0) {
+        if (await adopt()) {
+            return sock;
+        }
+        await rm(sock, { force: true });
+        spawned = await runTool("ssh-agent", ["-a", sock], env, deps);
+    }
     if (spawned.exitCode !== 0) {
         throw new SshError(`ssh-agent -a ${sock} failed (exit ${spawned.exitCode}): ${toolTail(spawned.stderr)}`);
     }
@@ -178,7 +195,7 @@ function explicitRemotesByKey(remotes: readonly ResolvedRemote[]): Map<string, E
  * whitespace field is the fingerprint; output is sanitized before parsing.
  */
 async function loadedFingerprints(sock: string, deps: AgentDeps): Promise<Set<string>> {
-    const result = await runTool("ssh-add", ["-l"], { ...baseEnv(deps), SSH_AUTH_SOCK: sock }, toolTimeout(deps));
+    const result = await runTool("ssh-add", ["-l"], { ...baseEnv(deps), SSH_AUTH_SOCK: sock }, deps);
     if (result.exitCode === 1) {
         return new Set();
     }
@@ -201,64 +218,12 @@ async function loadedFingerprints(sock: string, deps: AgentDeps): Promise<Set<st
  * invariant 3 holds.
  */
 async function probeUnencrypted(key: string, deps: AgentDeps): Promise<ExecResult> {
-    return runTool("ssh-keygen", ["-y", "-P", "", "-f", key], baseEnv(deps), toolTimeout(deps));
-}
-
-/**
- * Ensure the `.pub` sidecar exists next to a key, generating it when allowed
- * (spec section 4 step 6): unencrypted keys regenerate it any time from the
- * `-y -P ""` probe; encrypted keys regenerate it only interactively (`file:`
- * passphrase via the askpass env, otherwise via ssh-keygen's own /dev/tty
- * prompt - declared `prompt` and undeclared alike) and fail unattended with a
- * pointer at `backupkit check`. Written
- * 0644 through `writePubSidecar` (O_EXCL - never following a planted symlink).
- * Returns the unencrypted probe result when one was run (so the caller need
- * not repeat it).
- */
-async function ensurePubSidecar(remote: ExplicitRemote, deps: AgentDeps): Promise<ExecResult | null> {
-    const key = remote.identityFile;
-    const pubPath = `${key}.pub`;
-    if (await fileExists(pubPath)) {
-        return null;
-    }
-    if (remote.passphrase === null) {
-        const probe = await probeUnencrypted(key, deps);
-        if (probe.exitCode === 0) {
-            await writePubSidecar(pubPath, probe.stdout);
-            return probe;
-        }
-        if (!hasTty(deps)) {
-            throw new SshError(
-                `key ${key} could not be read without a passphrase (is it encrypted?); ` +
-                    `configure "passphrase" for remote "${remote.name}" or fix the key: ${toolTail(probe.stderr)}`,
-            );
-        }
-        // Encrypted, undeclared, and a human is here (`backupkit start`,
-        // `check`): ssh-keygen's own /dev/tty prompt settles it, exactly as it
-        // would for a declared "prompt" key. Demanding the declaration first
-        // would be a hoop with no purpose - the terminal is right there.
-    } else if (!hasTty(deps)) {
-        throw new SshError(
-            `key ${key} is encrypted and has no ${pubPath} sidecar; ` +
-                `run "backupkit check" in a terminal to generate it, then restart the service`,
-        );
-    }
-    const env =
-        remote.passphrase?.kind === "file"
-            ? { ...baseEnv(deps), ...askpassEnv(remote.passphrase.value) }
-            : baseEnv(deps);
-    // "prompt" keys: ssh-keygen prompts on /dev/tty itself; stdout is still captured.
-    const generated = await runTool("ssh-keygen", ["-y", "-f", key], env, toolTimeout(deps));
-    if (generated.exitCode !== 0) {
-        throw new SshError(`ssh-keygen -y -f ${key} failed (exit ${generated.exitCode}): ${toolTail(generated.stderr)}`);
-    }
-    await writePubSidecar(pubPath, generated.stdout);
-    return null;
+    return runTool("ssh-keygen", ["-y", "-P", "", "-f", key], baseEnv(deps), deps);
 }
 
 /** The key's fingerprint via `ssh-keygen -lf <key>.pub` (second whitespace field, sanitized). */
 async function keyFingerprint(pubPath: string, deps: AgentDeps): Promise<string | null> {
-    const result = await runTool("ssh-keygen", ["-lf", pubPath], baseEnv(deps), toolTimeout(deps));
+    const result = await runTool("ssh-keygen", ["-lf", pubPath], baseEnv(deps), deps);
     if (result.exitCode !== 0) {
         throw new SshError(`ssh-keygen -lf ${pubPath} failed (exit ${result.exitCode}): ${toolTail(result.stderr)}`);
     }
@@ -268,27 +233,63 @@ async function keyFingerprint(pubPath: string, deps: AgentDeps): Promise<string 
 
 /** Run `ssh-add <key>` non-interactively with the given full environment; throws on failure. */
 async function sshAdd(key: string, env: Record<string, string>, deps: AgentDeps): Promise<void> {
-    const result = await runTool("ssh-add", [key], env, toolTimeout(deps));
+    const result = await runTool("ssh-add", [key], env, deps);
     if (result.exitCode !== 0) {
         throw new SshError(`ssh-add ${key} failed (exit ${result.exitCode}): ${toolTail(result.stderr)}`);
     }
     deps.log.info(`loaded key ${sanitize(key)} into the agent`, { key });
 }
 
+/** Run `ssh-add <key>` on ssh-add's own TTY prompt: inherited stdio and no timeout, a person is typing. */
+async function sshAddAsking(key: string, env: Record<string, string>, deps: AgentDeps): Promise<void> {
+    const result = await exec("ssh-add", [key], { env, stdio: "inherit", signal: deps.signal });
+    if (result.exitCode !== 0) {
+        throw new SshError(`ssh-add ${key} failed (exit ${result.exitCode ?? "signal"})`);
+    }
+    deps.log.info(`loaded key ${sanitize(key)} into the agent`, { key });
+}
+
+/**
+ * The public half of an encrypted key that has just been loaded. The agent
+ * knows it, so nobody types the passphrase a second time for it; only for the
+ * older formats, whose fingerprint cannot be read without the passphrase, does
+ * ssh-keygen ask again.
+ */
+async function publicHalf(key: string, env: Record<string, string>, deps: AgentDeps): Promise<string> {
+    const own = await runTool("ssh-keygen", ["-lf", key], baseEnv(deps), deps);
+    const listed = await runTool("ssh-add", ["-L"], env, deps);
+    const line = listed.stdout.split("\n").find((entry) => {
+        const digest = createHash("sha256").update(Buffer.from(entry.split(" ")[1] ?? "", "base64")).digest("base64");
+        return own.exitCode === 0 && own.stdout.split(" ")[1] === `SHA256:${digest.replace(/=+$/, "")}`;
+    });
+    if (line !== undefined) {
+        return `${line}\n`;
+    }
+    const generated = await runTool("ssh-keygen", ["-y", "-f", key], env, deps, env.SSH_ASKPASS === undefined);
+    if (generated.exitCode !== 0) {
+        throw new SshError(`ssh-keygen -y -f ${key} failed (exit ${generated.exitCode ?? "signal"}): ${toolTail(generated.stderr)}`);
+    }
+    return generated.stdout;
+}
+
 /**
  * Prime one explicit remote's key into the agent (spec section 4 steps 2-6):
- * skip when its fingerprint is already loaded; otherwise add it - unencrypted
- * keys directly (after the `-y -P ""` probe confirms they need no
- * passphrase), `file:` passphrase keys via the askpass env (the passphrase is
- * never in argv or env - only the file path is), `prompt` keys via ssh-add's
- * own TTY prompt with inherited stdio (backupkit never sees the passphrase),
- * refused with an actionable error when no TTY is present.
+ * skip when its fingerprint is already loaded, otherwise add it. Whether it
+ * needs a passphrase is asked of the key, not of the config: unencrypted keys
+ * are added directly, `file:` passphrase keys via the askpass env (the
+ * passphrase is never in argv or env - only the file path is), all others via
+ * ssh-add's own TTY prompt (backupkit never sees the passphrase), refused with
+ * an actionable error when no TTY is present.
  *
  * An encrypted key whose remote declares NO passphrase takes that same TTY
  * prompt when a human is present - `backupkit start` is meant to load every key
  * it was given, and refusing over a missing declaration when the terminal is
  * right there would be a hoop, not a safeguard. Without a TTY it stays the
  * actionable failure it was.
+ *
+ * A missing `.pub` sidecar is written on the way, 0644 through
+ * `writePubSidecar` (O_EXCL - never following a planted symlink): for an
+ * unencrypted key any time, for an encrypted one only with a person there.
  */
 async function primeKey(
     remote: ExplicitRemote,
@@ -298,47 +299,59 @@ async function primeKey(
 ): Promise<void> {
     const key = remote.identityFile;
     const pubPath = `${key}.pub`;
-    let unencryptedProbe = await ensurePubSidecar(remote, deps);
-
-    const fingerprint = await keyFingerprint(pubPath, deps);
-    if (fingerprint !== null && loaded.has(fingerprint)) {
+    /** Whether the agent already holds the key that the sidecar names. */
+    const isLoaded = async (): Promise<boolean> => {
+        const fingerprint = await keyFingerprint(pubPath, deps);
+        if (fingerprint === null || !loaded.has(fingerprint)) {
+            return false;
+        }
         deps.log.debug("key already loaded in agent", { key });
+        return true;
+    };
+    const hasPub = await fileExists(pubPath);
+    if (hasPub && (await isLoaded())) {
         return;
     }
 
     const agentEnv = { ...baseEnv(deps), SSH_AUTH_SOCK: sock };
-    if (remote.passphrase === null) {
-        if (unencryptedProbe === null) {
-            unencryptedProbe = await probeUnencrypted(key, deps);
+    const probe = await probeUnencrypted(key, deps);
+    if (probe.exitCode === 0) {
+        if (!hasPub) {
+            await writePubSidecar(pubPath, probe.stdout);
+            if (await isLoaded()) {
+                return;
+            }
         }
-        if (unencryptedProbe.exitCode === 0) {
-            await sshAdd(key, agentEnv, deps);
-            return;
-        }
-        if (!hasTty(deps)) {
+        await sshAdd(key, agentEnv, deps);
+        return;
+    }
+    if (!needsPassphrase(probe.stderr)) {
+        throw new SshError(`key ${key} cannot be read: ${toolTail(probe.stderr)}`);
+    }
+    if (!hasTty(deps)) {
+        if (remote.passphrase === null) {
             throw new SshError(
-                `key ${key} appears to be encrypted but remote "${remote.name}" configures no passphrase; ` +
+                `key ${key} is encrypted but remote "${remote.name}" configures no passphrase; ` +
                     `add "passphrase": "file:/path" or "prompt" to the remote, or run "backupkit start" in a terminal`,
             );
         }
-        // Encrypted but undeclared, with a human present: fall through to
-        // ssh-add's own prompt rather than refusing over a missing declaration.
-        // This is what makes `backupkit start` load EVERY key it was given.
-    } else if (remote.passphrase.kind === "file") {
-        await sshAdd(key, { ...agentEnv, ...askpassEnv(remote.passphrase.value) }, deps);
-        return;
+        if (!hasPub) {
+            throw new SshError(
+                `key ${key} is encrypted and has no ${pubPath} sidecar; ` +
+                    `run "backupkit check" in a terminal to generate it, then restart the service`,
+            );
+        }
+        if (remote.passphrase.kind === "prompt") {
+            throw new SshError(
+                `key ${key} is encrypted and not loaded; run "backupkit check" in a terminal, then restart the service`,
+            );
+        }
     }
-    if (!hasTty(deps)) {
-        throw new SshError(
-            `key ${key} is encrypted and not loaded; run "backupkit check" in a terminal, then restart the service`,
-        );
+    const env = remote.passphrase?.kind === "file" ? { ...agentEnv, ...askpassEnv(remote.passphrase.value) } : agentEnv;
+    await (remote.passphrase?.kind === "file" ? sshAdd : sshAddAsking)(key, env, deps);
+    if (!hasPub) {
+        await writePubSidecar(pubPath, await publicHalf(key, env, deps));
     }
-    // ssh-add's own TTY prompt: inherited stdio, no timeout (a human is typing).
-    const result = await exec("ssh-add", [key], { env: agentEnv, stdio: "inherit" });
-    if (result.exitCode !== 0) {
-        throw new SshError(`ssh-add ${key} failed (exit ${result.exitCode ?? "signal"})`);
-    }
-    deps.log.info(`loaded key ${sanitize(key)} into the agent`, { key });
 }
 
 /** One explicit remote whose private key is passphrase-protected. */
@@ -351,11 +364,9 @@ export interface EncryptedKey {
 
 /**
  * Every unique explicit-remote key that is passphrase-protected, in config
- * order. A key counts as encrypted when the remote DECLARES a passphrase
- * source (`file:` or `prompt`) or when `ssh-keygen -y -P ""` cannot read it -
- * the second half is what catches an encrypted key whose remote declares
- * nothing, which is the shape that used to fail later, per-remote, as a
- * priming error.
+ * order. Only ssh-keygen naming a passphrase makes it one, whatever the remote
+ * declares: a key that cannot be read for another reason used to be called
+ * encrypted, and one damaged file kept the service from starting at all.
  *
  * Why the service refuses these outright (see {@link loadKeys}): unlocking a
  * key needs either a human at a TTY - which a launchd/systemd unit never has -
@@ -372,7 +383,8 @@ export async function findEncryptedKeys(
     const encrypted: EncryptedKey[] = [];
     for (const group of explicitRemotesByKey(remotes).values()) {
         const remote = group[0];
-        if (remote.passphrase !== null || (await probeUnencrypted(remote.identityFile, deps)).exitCode !== 0) {
+        const probe = await probeUnencrypted(remote.identityFile, deps);
+        if (probe.exitCode !== 0 && needsPassphrase(probe.stderr)) {
             encrypted.push({ remote: remote.name, key: remote.identityFile });
         }
     }
@@ -430,10 +442,18 @@ export async function loadKeys(remotes: readonly ResolvedRemote[], deps: AgentDe
     const sock = await ensureAgent(deps);
     const loaded = await loadedFingerprints(sock, deps);
     const failures = new Map<string, string>();
+    /** Whether the caller has been told to stop. */
+    const stopped = (): boolean => deps.signal?.aborted === true;
     for (const group of groups.values()) {
+        if (stopped()) {
+            break;
+        }
         try {
             await primeKey(group[0], sock, loaded, deps);
         } catch (error) {
+            if (stopped()) {
+                break;
+            }
             const message = describeError(error);
             for (const remote of group) {
                 failures.set(remote.name, message);

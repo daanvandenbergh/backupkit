@@ -11,7 +11,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { ConfigError } from "../shared/errors.js";
 import { loadDocument } from "./internal/include.js";
-import { expandHome } from "./internal/home.js";
+import { expandHome, SSH_EXPANDS } from "./internal/home.js";
 import { validateConfig } from "./internal/validate.js";
 import { resolveConfig } from "./internal/defaults.js";
 import type { ResolvedConfig } from "./types.js";
@@ -78,6 +78,11 @@ function defaultProbeDirs(env: Record<string, string | undefined>): string[] {
  * every explicitly-written path already passes through.
  */
 export function normalizeConfigPath(value: string, home: string): string {
+    if (value === "") {
+        // `--config "$CFG"` with CFG not set. Any other config that is found
+        // instead is the wrong one, and `prune` and `run` act on it.
+        throw new ConfigError("config file path is empty - is the variable in your --config argument set?");
+    }
     const expanded = expandHome(value, home);
     if ("error" in expanded) {
         throw new ConfigError(`config file path: ${expanded.error}`);
@@ -91,6 +96,11 @@ export function normalizeConfigPath(value: string, home: string): string {
             "config file path may not contain whitespace or quote characters. " +
                 "Fix: move the config to a path without spaces or quotes - its directory becomes the default " +
                 "known_hosts location, which rsync word-splits out of its -e command string",
+        );
+    }
+    if (SSH_EXPANDS.test(value)) {
+        throw new ConfigError(
+            'config file path may not contain "%" or "${" - its directory becomes the default known_hosts location, and ssh replaces them there',
         );
     }
     return resolve(value);
@@ -112,8 +122,8 @@ export function resolveConfigPath(cliArg?: string, options?: ResolvePathOptions)
     // `BACKUPKIT_CONFIG=~/x` in a unit file or a launchd plist does not: there
     // is no shell there to do it.
     const home = env.HOME ?? homedir();
-    const verbatim = cliArg ?? env.BACKUPKIT_CONFIG;
-    if (verbatim !== undefined && verbatim !== "") {
+    const verbatim = cliArg ?? (env.BACKUPKIT_CONFIG || undefined);
+    if (verbatim !== undefined) {
         const path = normalizeConfigPath(verbatim, home);
         if (!existsSync(path)) {
             throw new ConfigError(`config file not found: ${path}`);

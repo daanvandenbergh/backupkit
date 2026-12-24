@@ -200,6 +200,22 @@ describe("resolveConfigPath", () => {
     });
 });
 
+describe("resolveConfigPath: values that pointed at another file", () => {
+    // `--config "$CFG"` with CFG not set: `prune` went on with the config it
+    // found by itself, which is another one.
+    it("refuses an empty --config, and takes an empty $BACKUPKIT_CONFIG as not set", () => {
+        const file = join(dirA, "config.jsonc");
+        writeFileSync(file, VALID_CONFIG);
+        expect(() => resolvePath("")).toThrow("config file path is empty");
+        expect(resolvePath(undefined, { BACKUPKIT_CONFIG: "" })).toBe(file);
+    });
+
+    // known_hosts is beside the config, and ssh would look for it elsewhere.
+    it.each(["/srv/50%/config.jsonc", "/srv/${X}/config.jsonc"])("refuses a path in which ssh would replace something: %s", (value) => {
+        expect(() => resolvePath(value)).toThrow('may not contain "%" or "${"');
+    });
+});
+
 describe("loadConfig", () => {
     /** Load with the tmp probe dirs and a fixed non-root environment. */
     function load(cliArg?: string, env: Record<string, string | undefined> = {}) {

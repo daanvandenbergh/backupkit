@@ -10,7 +10,7 @@ export const STARTER_CONFIG: string = `// backupkit - /etc/backupkit/config.json
 // Comments (// and /* */) and trailing commas are allowed; otherwise strict JSON.
 // Reference: https://daanvandenbergh.github.io/backupkit/configuration
 {
-    // Instance label used in logs and lock files.
+    // A label for this config. Nothing shows it yet.
     "name": "backupkit",
 
     // Machines this host talks to, keyed by a short name targets refer to.

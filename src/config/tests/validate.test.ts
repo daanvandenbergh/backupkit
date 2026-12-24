@@ -232,6 +232,21 @@ describe("explicit remotes", () => {
         expect("passphrase" in remote && remote.passphrase).toBe("file:/etc/keys/pass");
     });
 
+    // ssh looked for a file of another name, and `check` said that the server
+    // had refused the key.
+    it.each([
+        ["identityFile", "/keys/50%h"],
+        ["identityFile", "/keys/${USER}/id"],
+        ["knownHostsFile", "/keys/%%/known_hosts"],
+        ["knownHostsFile", "/keys/${HOME}/kh"],
+    ])("rejects a %s in which ssh would replace something: %s", (field, value) => {
+        expectFail(base({ remotes: { r1: { ...REMOTE, [field]: value } } }), `remotes.r1.${field}`, 'may not contain "%" or "${"');
+    });
+
+    it("leaves a lone $ alone, which ssh does not replace", () => {
+        expect(() => validate(base({ remotes: { r1: { ...REMOTE, identityFile: "/keys/$USER" } } }))).not.toThrow();
+    });
+
     it("rejects a knownHostsFile with whitespace", () => {
         expectFail(
             base({ remotes: { r1: { ...REMOTE, knownHostsFile: "/e t c/kh" } } }),
@@ -565,10 +580,10 @@ describe("schedule matrix", () => {
         },
     );
 
-    it.each([[0], [-1], [1.5], ["2"]])("rejects intervalCount %s", (intervalCount) => {
+    it.each([[0], [-1], [1.5], ["2"], [525_601]])("rejects intervalCount %s", (intervalCount) => {
         expectFail(
             base({ targets: { t1: { ...TARGET, schedule: { interval: "day", intervalCount } } } }),
-            "expected a positive integer",
+            "expected an integer between 1 and 525600",
         );
     });
 
@@ -709,19 +724,19 @@ describe("rsync options", () => {
         expect(validate(base({ targets: { t1: { ...TARGET, rsync } } })).targets[0].target.rsync).toEqual(rsync);
     });
 
-    it.each([["10Kbps"], ["10T"], ["K"], ["1 M"], [""]])("rejects bwlimit %s", (bwlimit) => {
+    it.each([["10Kbps"], ["10T"], ["K"], ["1 M"], [""], ["0.4"], ["0.4K"], ["1025G"]])("rejects bwlimit %s", (bwlimit) => {
         expectFail(
             base({ targets: { t1: { ...TARGET, rsync: { bwlimit } } } }),
             "bwlimit must be a number with an optional K/M/G suffix",
         );
     });
 
-    it.each([["500K"], ["10M"], ["2G"], ["1"], ["1.5"]])("accepts bwlimit %s", (bwlimit) => {
+    it.each([["500K"], ["10M"], ["2G"], ["1"], ["1.5"], ["0"], ["0.5"], ["1024G"]])("accepts bwlimit %s", (bwlimit) => {
         expect(() => validate(base({ targets: { t1: { ...TARGET, rsync: { bwlimit } } } }))).not.toThrow();
     });
 
-    it.each([[0], [-1], [1.5]])("rejects ioTimeoutSec %s", (ioTimeoutSec) => {
-        expectFail(base({ targets: { t1: { ...TARGET, rsync: { ioTimeoutSec } } } }), "expected a positive integer");
+    it.each([[0], [-1], [1.5], [86_401]])("rejects ioTimeoutSec %s", (ioTimeoutSec) => {
+        expectFail(base({ targets: { t1: { ...TARGET, rsync: { ioTimeoutSec } } } }), "expected an integer between 1 and 86400 (a day)");
     });
 
     it("rejects a relative remoteRsyncBin", () => {
@@ -827,6 +842,40 @@ describe("cross-field rules", () => {
             "targets.db.destination",
             "write root /srv/backups/web collides with targets.web's write root /srv/backups",
         );
+    });
+
+    // Two names for one server hid that both write into one folder there.
+    describe("push targets through two remotes", () => {
+        /** Two targets that push into /srv/www, each through its own remote. */
+        const twice = (a: object, b: object) =>
+            base({
+                remotes: { a, b },
+                targets: {
+                    web: { ...TARGET, direction: "push", jail: false, remote: "a", destination: "/srv/www" },
+                    db: { ...TARGET, direction: "push", jail: false, remote: "b", destination: "/srv/www" },
+                },
+            });
+        const server = { ...REMOTE, host: "nas.lan", user: "backup" };
+
+        it.each([
+            ["the same account", server, { ...server, identityFile: "/other/key" }],
+            ["the host in capitals", server, { ...server, host: "NAS.lan" }],
+            ["the default port, written out", server, { ...server, port: 22 }],
+            ["one alias", { alias: "nas" }, { alias: "nas", restrictedShell: true }],
+        ])("are refused on %s", (_label, a, b) => {
+            expectFail(twice(a, b), "targets.db.destination", "destination /srv/www is also targets.web's destination");
+        });
+
+        // The sub-accounts of one storage server each see a "/" of their own.
+        it.each([
+            ["another user", server, { ...server, user: "backup-sub1" }],
+            ["another port", server, { ...server, port: 23 }],
+            ["another host", server, { ...server, host: "nas2.lan" }],
+            ["another alias", { alias: "nas" }, { alias: "nas2" }],
+            ["an alias, which only ssh can resolve", server, { alias: "nas.lan" }],
+        ])("are fine with %s", (_label, a, b) => {
+            expect(() => validate(twice(a, b))).not.toThrow();
+        });
     });
 
     // A mirror's write root is its destination itself, and it transfers with

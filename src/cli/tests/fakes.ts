@@ -111,9 +111,17 @@ export class FakeEngine implements EngineLike {
         return this.answer("status", options, this.statusRows);
     }
 
-    /** Fake listSnapshots. */
+    /** What listSnapshots() rejects with, by target name. */
+    listFailures: Record<string, Error> = {};
+
+    /** Fake listSnapshots: the snapshots of the targets it is asked for. */
     listSnapshots(options?: { targets?: string[] }): Promise<SnapshotInfo[]> {
-        return this.answer("listSnapshots", options, this.snapshots);
+        const wanted = options?.targets;
+        const failure = wanted?.map((name) => this.listFailures[name]).find((error) => error !== undefined);
+        if (failure !== undefined) {
+            return Promise.reject(failure);
+        }
+        return this.answer("listSnapshots", options, this.snapshots.filter(({ target }) => wanted?.includes(target) ?? true));
     }
 
     /** Fake restore. */
@@ -152,6 +160,7 @@ export class FakeEngine implements EngineLike {
                 kind: "local",
                 localRsync: this.checkReport.localRsync,
                 sshOk: this.checkReport.sshOk,
+                untested: this.checkReport.untested,
             });
             for (const remote of this.checkReport.remotes) {
                 options.onProgress({ kind: "remote", remote });

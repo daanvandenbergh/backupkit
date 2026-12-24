@@ -17,13 +17,10 @@
  * one just validated is worse than no suggestion.
  */
 
-import { dirname } from "node:path";
-
-import { SYSTEM_CONFIG_DIR } from "../../../config/config.js";
 import { remoteCheckError } from "../../../engine/backupkit.js";
 import type { CheckReport, RemoteCheck } from "../../../engine/types.js";
 import type { CliDeps } from "../context.js";
-import { count, parseFlags } from "../context.js";
+import { configFlag, count, parseFlags } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
 
 /** The `backupkit check` command entry. */
@@ -33,7 +30,8 @@ export async function checkCommand(argv: string[], deps: CliDeps): Promise<numbe
         deps.stdout(COMMAND_HELP.check);
         return 0;
     }
-    const { config, engine } = deps.loadContext(values.config as string | undefined);
+    // Everything that is wrong ends up in the report, so the log need not say it too.
+    const { config, engine } = deps.loadContext(values.config as string | undefined, { printsFailures: true });
     deps.stdout(`Config:      ${config.configPath} (valid)`);
 
     // Printed AS THEY SETTLE, not after the whole report is built: probing an
@@ -44,18 +42,18 @@ export async function checkCommand(argv: string[], deps: CliDeps): Promise<numbe
     // one) prints exactly the same lines - just all at once, as before.
     let localsPrinted = false;
     /** Print the two local-binary lines once. */
-    const printLocals = (localRsync: CheckReport["localRsync"], sshOk: boolean): void => {
+    const printLocals = ({ localRsync, sshOk, untested }: Pick<CheckReport, "localRsync" | "sshOk" | "untested">): void => {
         if (localsPrinted) {
             return;
         }
         localsPrinted = true;
-        deps.stdout(
-            localRsync === null
-                ? "Local rsync: NOT USABLE (see the errors below)"
-                : `Local rsync: ${localRsync.bin} ${localRsync.version}`,
-        );
-        deps.stdout(`Local ssh:   ${sshOk ? "ok" : "NOT USABLE (see the errors below)"}`);
+        // Nothing is run on the word of a config that is not in order. That
+        // says nothing about rsync and ssh, and used to be told as if it did.
+        const bad = `${untested === true ? "not tested" : "NOT USABLE"} (see the errors below)`;
+        deps.stdout(`Local rsync: ${localRsync === null ? bad : `${localRsync.bin} ${localRsync.version}`}`);
+        deps.stdout(`Local ssh:   ${sshOk ? "ok" : bad}`);
     };
+    const used = new Set(config.targets.filter((target) => target.enabled).map((target) => target.remoteName));
     const remotesPrinted = new Set<string>();
     /** Print one remote's row once. */
     const printRemote = (remote: RemoteCheck): void => {
@@ -69,20 +67,20 @@ export async function checkCommand(argv: string[], deps: CliDeps): Promise<numbe
                 : `, ${remote.resolved.user}@${remote.resolved.hostname}:${remote.resolved.port}`;
         const state = remote.reachable
             ? `reachable, rsync ${remote.rsyncVersion ?? "version unknown"}`
-            : `NOT REACHABLE${remote.error === null ? "" : ` - ${remote.error}`}`;
+            : `NOT USABLE${used.has(remote.remote) ? "" : ", but no enabled target uses it"}${remote.error === null ? "" : ` - ${remote.error}`}`;
         deps.stdout(`Remote ${remote.remote} (${remote.kind}${resolved}): ${state}`);
     };
 
     const report = await engine.check({
         onProgress: (event) => {
             if (event.kind === "local") {
-                printLocals(event.localRsync, event.sshOk);
+                printLocals(event);
             } else {
                 printRemote(event.remote);
             }
         },
     });
-    printLocals(report.localRsync, report.sshOk);
+    printLocals(report);
     for (const remote of report.remotes) {
         printRemote(remote);
     }
@@ -110,7 +108,7 @@ export async function checkCommand(argv: string[], deps: CliDeps): Promise<numbe
         }
     }
 
-    // A remote's own row already read `NOT REACHABLE - <reason>`. Repeating
+    // A remote's own row already read `NOT USABLE - <reason>`. Repeating
     // that exact sentence in the closing error block is the same fact twice, so
     // only errors NO row showed are printed here - the local rsync, the ssh
     // binary, a legacy on-disk layout. The COUNT below still comes from
@@ -138,11 +136,11 @@ export async function checkCommand(argv: string[], deps: CliDeps): Promise<numbe
     // root at that), so any other path is named explicitly - otherwise
     // `check` blessed ~/.backupkit/config.jsonc and then told the operator to
     // install a service that resolves root's /etc copy, or nothing at all.
-    const configFlag = dirname(config.configPath) === SYSTEM_CONFIG_DIR ? "" : ` --config ${config.configPath}`;
+    const flag = configFlag(config.configPath);
     deps.stdout("Check passed - backupkit is ready. Schedule it either way:");
-    deps.stdout(`    in this session:   backupkit start${configFlag}`);
+    deps.stdout(`    in this session:   backupkit start${flag}`);
     if (report.encryptedKeys.length === 0) {
-        deps.stdout(`    as a root service: sudo backupkit service install${configFlag}`);
+        deps.stdout(`    as a root service: sudo backupkit service install${flag}`);
         const aliases = Object.values(config.remotes).filter((remote) => remote.kind === "alias");
         if (aliases.length > 0) {
             deps.stdout(

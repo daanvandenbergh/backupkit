@@ -10,7 +10,7 @@
 
 import { ConfigError } from "../../shared/errors.js";
 import { isValidBwlimit, parseMinFree } from "../../shared/format.js";
-import { expandHome } from "./home.js";
+import { expandHome, SSH_EXPANDS } from "./home.js";
 import type {
     AliasRemoteConfig,
     ExplicitRemoteConfig,
@@ -240,6 +240,19 @@ class Validator {
     }
 
     /**
+     * `expectPath` for a local path that ssh gets as the value of an option:
+     * no whitespace or quotes, and nothing that ssh expands. It would look for
+     * `/keys/50%h` under another name, and say that the server refused the key.
+     */
+    private expectSshPath(node: JsoncNode, path: string): string {
+        const value = this.expectPath(node, path, true, "local");
+        if (SSH_EXPANDS.test(value)) {
+            this.fail(node, path, `path may not contain "%" or "\${", because ssh replaces them - rename that file or folder`);
+        }
+        return value;
+    }
+
+    /**
      * `expectPath`'s rules applied to a path that is only PART of the node's
      * string - today the remainder of a `"file:/abs/path"` passphrase source,
      * which is published as an absolute path in the ResolvedConfig and so must
@@ -361,7 +374,7 @@ class Validator {
         const remote: ExplicitRemoteConfig = {
             host,
             user,
-            identityFile: this.expectPath(obj.entries.get("identityFile")!, `${path}.identityFile`, true, "local"),
+            identityFile: this.expectSshPath(obj.entries.get("identityFile")!, `${path}.identityFile`),
         };
         const portNode = obj.entries.get("port");
         if (portNode !== undefined) {
@@ -388,7 +401,7 @@ class Validator {
         }
         const knownHostsNode = obj.entries.get("knownHostsFile");
         if (knownHostsNode !== undefined) {
-            remote.knownHostsFile = this.expectPath(knownHostsNode, `${path}.knownHostsFile`, true, "local");
+            remote.knownHostsFile = this.expectSshPath(knownHostsNode, `${path}.knownHostsFile`);
         }
         const shellNode = obj.entries.get("restrictedShell");
         if (shellNode !== undefined) {
@@ -439,8 +452,10 @@ class Validator {
                 countNode,
                 `${path}.intervalCount`,
                 1,
-                Number.MAX_SAFE_INTEGER,
-                "expected a positive integer",
+                // Far beyond this the next run has no valid date, and one such
+                // target made `status` fail for all of them.
+                525_600,
+                "expected an integer between 1 and 525600 (a year in minutes)",
             );
         }
         const atNode = obj.entries.get("at");
@@ -504,7 +519,8 @@ class Validator {
                 this.fail(
                     bwlimitNode,
                     `${path}.bwlimit`,
-                    "bwlimit must be a number with an optional K/M/G suffix (a bare number is KiB/s)",
+                    'bwlimit must be a number with an optional K/M/G suffix (a bare number is KiB/s): "0" for no limit, ' +
+                        'or "0.5" (512 bytes a second) up to "1024G"',
                 );
             }
             options.bwlimit = bwlimit;
@@ -515,8 +531,9 @@ class Validator {
                 timeoutNode,
                 `${path}.ioTimeoutSec`,
                 1,
-                Number.MAX_SAFE_INTEGER,
-                "expected a positive integer",
+                // A day. From 2^31 on rsync itself refuses it, on every run.
+                86_400,
+                "expected an integer between 1 and 86400 (a day)",
             );
         }
         const remoteRsyncNode = obj.entries.get("remoteRsyncBin");
@@ -735,10 +752,14 @@ class Validator {
 
     /**
      * Cross-field rule: no target's write root may equal or nest inside
-     * another's within the same storage location (local for pull, the target's
-     * remote for push). The write root is the target's `destination` in BOTH
-     * modes - a snapshot target owns its destination outright (its snapshots
-     * are the directories in it) exactly as a mirror does.
+     * another's within the same storage location (local for pull, the account
+     * on the server for push). The write root is the target's `destination` in
+     * BOTH modes - a snapshot target owns its destination outright (its
+     * snapshots are the directories in it) exactly as a mirror does.
+     *
+     * This compares how the paths are WRITTEN. One folder can be written in two
+     * ways (a symlink, upper and lower case), which only the disk can tell:
+     * `checkPlace` in the engine does, whenever a destination is opened.
      *
      * That makes SHARING one destination between two snapshot targets an error
      * rather than the normal arrangement it used to be, and this is the rule
@@ -752,10 +773,23 @@ class Validator {
      * another target's archive deletes that archive on its first run - the one
      * config mistake in this file that destroys data rather than failing.
      */
-    private checkSnapshotRoots(targets: ValidatedTarget[], nodes: Map<string, JsoncNode>): void {
+    private checkSnapshotRoots(
+        targets: ValidatedTarget[],
+        remotes: { name: string; remote: RemoteConfig }[],
+        nodes: Map<string, JsoncNode>,
+    ): void {
+        /**
+         * Where a push goes: the account, not the short name in the config, or
+         * two remotes for one server hide the collision. Not the host alone:
+         * sub-accounts of one storage server each see a "/" of their own.
+         */
+        const account = (name: string): string => {
+            const { remote } = remotes.find((entry) => entry.name === name)!;
+            return "alias" in remote ? `alias:${remote.alias}` : `${remote.user}@${remote.host.toLowerCase()}:${remote.port ?? 22}`;
+        };
         const roots: { name: string; scope: string; root: string }[] = targets.map(({ name, target }) => ({
             name,
-            scope: target.direction === "pull" ? "local" : `remote:${target.remote}`,
+            scope: target.direction === "pull" ? "local" : account(target.remote),
             root: normalizePath(target.destination),
         }));
         for (let i = 0; i < roots.length; i += 1) {
@@ -880,7 +914,7 @@ class Validator {
             result.targets.push({ name: key, target });
             targetNodes.set(key, valueNode);
         }
-        this.checkSnapshotRoots(result.targets, targetNodes);
+        this.checkSnapshotRoots(result.targets, result.remotes, targetNodes);
         this.checkRestrictedShellJail(result.targets, result.remotes, targetNodes);
 
         const retentionNode = obj.entries.get("retention");

@@ -83,6 +83,13 @@ describe("classifyExit: the 255 x stderr cross-table", () => {
         expect(result.promote).toBe(false);
     });
 
+    // ssh ends both on the same line. A changed key is the one to tell people about.
+    it("tells a changed host key from one that is not pinned yet", () => {
+        const changed = "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!Offending ED25519 key in /k:1Host key verification failed.";
+        expect(classifyExit(255, changed).message).toContain("remote host key changed");
+        expect(classifyExit(255, "Host key verification failed.").message).toContain("pin the host key");
+    });
+
     it.each([
         "",
         "Connection reset by peer",

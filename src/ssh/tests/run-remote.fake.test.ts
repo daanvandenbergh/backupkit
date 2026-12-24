@@ -3,7 +3,7 @@ import { SshError, isBackupkitError } from "../../shared/errors.js";
 import { Logger } from "../../shared/logger.js";
 import type { RetryPolicy } from "../../shared/retry.js";
 import type { ResolvedRemote } from "../../shared/types.js";
-import { resolveAlias, runRemote, sshArgs, type RunRemoteOptions } from "../ssh.js";
+import { resolveAlias, runRemote, runRemotePinning, sshArgs, type RunRemoteOptions } from "../ssh.js";
 import { FakeBinDir, type FakeCallBehavior } from "./fake-bin.js";
 
 /** Silent logger for the suites. */
@@ -27,6 +27,14 @@ const EXPLICIT: ResolvedRemote = {
 
 /** The alias remote fixture. */
 const ALIAS: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "myserver", alias: "myserver" };
+
+/** All that ssh prints about a changed host key; its last line is the one it also prints for a key that is not pinned. */
+const CHANGED =
+    "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n" +
+    "Add correct host key in /cfg/known_hosts to get rid of this message.\n" +
+    "Offending ED25519 key in /cfg/known_hosts:3\n" +
+    "Host key for 10.0.0.11 has changed and you have requested strict checking.\n" +
+    "Host key verification failed.\n";
 
 describe("runRemote (fake ssh)", () => {
     let fake: FakeBinDir;
@@ -137,8 +145,28 @@ describe("runRemote (fake ssh)", () => {
     it("auth failure short-circuits: exactly one invocation, retriable false, actionable message", async () => {
         await expect(
             runRemote(EXPLICIT, ["true"], options([{ exit: 255, stderr: "backup@10.0.0.11: Permission denied (publickey)." }])),
-        ).rejects.toThrowError(/backupkit check/);
+            // "Fix: backupkit check" was what it said to somebody who had just run that.
+        ).rejects.toThrowError(
+            "backup@10.0.0.11 refused the SSH key /keys/id_ed25519. Fix: authorize /keys/id_ed25519.pub for backup on that " +
+                "server (in authorized_keys) - for a push target, with the line that backupkit check prints",
+        );
         expect(await fake.calls()).toHaveLength(1);
+    });
+
+    // Every one of these used to say that the host is offline.
+    it.each([
+        { stderr: "Unable to negotiate with 10.0.0.11 port 22: no matching host key type found. Their offer: ssh-rsa", says: "ssh failed (ssh said: Unable to negotiate with" },
+        { stderr: "ssh: connect to host 10.0.0.11 port 22: Connection refused", says: "Connection refused)" },
+        {
+            stderr: "",
+            says: "ssh failed and did not say why. To see why, run: SSH -v -p 22 -i /keys/id_ed25519 -o UserKnownHostsFile=/cfg/known_hosts backup@10.0.0.11",
+        },
+        { stderr: "", remote: ALIAS, says: "ssh failed and did not say why. To see why, run: SSH -v myserver" },
+    ])("says what ssh said, or how to see it - never 'offline' as a guess: $says", async ({ stderr, says, remote }) => {
+        const error = await runRemote(remote ?? EXPLICIT, ["true"], options([{ exit: 255, stderr }])).catch((e: Error) => e);
+        expect(error).toMatchObject({ retriable: true });
+        expect((error as Error).message).toContain(says.replace("SSH", sshBin));
+        expect((error as Error).message).not.toContain("the host is offline");
     });
 
     it("alias auth failure names the alias and the no-key-management rule", async () => {
@@ -162,14 +190,47 @@ describe("runRemote (fake ssh)", () => {
         expect(calls[1].argv).toEqual(["-G", "myserver"]);
     });
 
-    it("host key mismatch is permanent and never auto-healed", async () => {
-        await expect(
-            runRemote(EXPLICIT, ["true"], options([{ exit: 255, stderr: "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!" }])),
-        ).rejects.toSatisfy(
-            (error: unknown) =>
-                error instanceof SshError && error.retriable === false && /never removes a pinned key for you/.test(error.message),
-        );
+    it.each([
+        ["with ssh's complete output", CHANGED, "delete line 3 of /cfg/known_hosts by hand"],
+        ["with the banner alone", "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!", "delete its old key from /cfg/known_hosts by hand"],
+    ])("host key mismatch is permanent and never auto-healed: %s", async (_label, stderr, fix) => {
+        const error = await runRemote(EXPLICIT, ["true"], options([{ exit: 255, stderr }])).catch((e: Error) => e);
+        expect(error).toMatchObject({ retriable: false });
+        expect((error as Error).message).toContain("host key CHANGED - this can be a man-in-the-middle");
+        expect((error as Error).message).toContain(fix);
+        expect((error as Error).message).not.toContain("not pinned yet");
         expect(await fake.calls()).toHaveLength(1);
+    });
+
+    // `UserKnownHostsFile /dev/null`: accepted in `check`, refused by every run.
+    describe("runRemotePinning", () => {
+        const refused = { exit: 255, stderr: "Host key verification failed." };
+
+        it("accepts a new key, then answers with what a backup gets", async () => {
+            const result = await runRemotePinning(EXPLICIT, ["true"], options([{ stdout: "first" }, { stdout: "second" }]));
+            expect(result.stdout).toBe("second");
+            const policies = (await fake.calls()).map((call) => call.argv.find((arg) => arg.startsWith("StrictHostKeyChecking")));
+            expect(policies).toEqual(["StrictHostKeyChecking=accept-new", "StrictHostKeyChecking=yes"]);
+        });
+
+        it.each([
+            [ALIAS, "give Host myserver in ssh_config a UserKnownHostsFile that is a real file, not /dev/null"],
+            [EXPLICIT, "make sure that you may write to /cfg/known_hosts"],
+        ])("says that the key was not saved, and where to look: $name", async (remote, fix) => {
+            const error = await runRemotePinning(remote, ["true"], options([{}, refused])).catch((e: Error) => e);
+            expect(error).toMatchObject({ retriable: false });
+            expect((error as Error).message).toContain("host key was accepted, but ssh did not save it");
+            expect((error as Error).message).toContain(fix);
+        });
+
+        it("passes any other failure on as it is", async () => {
+            await expect(runRemotePinning(EXPLICIT, ["true"], options([{ exit: 255, stderr: CHANGED }]))).rejects.toThrow("host key CHANGED");
+            await fake.dispose();
+            fake = await FakeBinDir.create();
+            sshBin = await fake.install("ssh");
+            const gone = { exit: 255, stderr: "backup@10.0.0.11: Permission denied (publickey)." };
+            await expect(runRemotePinning(EXPLICIT, ["true"], options([{}, gone]))).rejects.toThrow("refused the SSH key");
+        });
     });
 
     it("unpinned host key is permanent, pointing at backupkit check", async () => {

@@ -40,7 +40,7 @@ Every command looks in the same order:
 3. `/etc/backupkit/` - trying `config.jsonc`, then `config.json`
 4. `~/.backupkit/` - same two names
 
-A path from `--config` or `$BACKUPKIT_CONFIG` is resolved against the current directory and normalized - it may hold no `.` or `..` component, and no whitespace or quote character, because its directory becomes the default `known_hosts` location that ends up inside rsync's `-e` string. An empty `$BACKUPKIT_CONFIG` counts as unset and falls through to the probe directories. If nothing is at a path you named, that is an error, not a reason to keep looking. Having both `config.jsonc` and `config.json` in one directory is also an error, and it names both files.
+A path from `--config` or `$BACKUPKIT_CONFIG` is resolved against the current directory and normalized - it may hold no whitespace or quote character, no `%` and no `${`, because its directory becomes the default `known_hosts` location that ends up inside rsync's `-e` string and in an option of ssh. An empty `$BACKUPKIT_CONFIG` counts as unset and falls through to the probe directories. An empty `--config` is an error: it is nearly always a variable in a script that was never set. If nothing is at a path you named, that is an error, not a reason to keep looking. Having both `config.jsonc` and `config.json` in one directory is also an error, and it names both files.
 
 **The two run modes normally keep two different files.** `/etc/backupkit/config.jsonc` is the system config - root-owned, and the only one [a service](/daemon-setup/) finds by itself, since its unit runs as root. `~/.backupkit/config.jsonc` is your own, the one [a scheduler you run yourself](/run-it-yourself/) uses. `backupkit init` writes whichever matches the identity that ran it.
 
@@ -61,7 +61,7 @@ A config can pull in others with a top-level `include` - one path, or an array o
 
 **Later wins, and the file doing the including wins last.** The listed files are merged in the order you write them, then the including file's own keys go on top - so the file you are editing always overrides what it pulls in. (That is the opposite of `ssh_config`, where the first value seen wins.)
 
-**Objects merge, arrays and scalars replace.** `remotes`, `targets`, and a single target's `schedule`, `retry`, `rsync` and `retention` merge key by key, so an override file can change one field of one target and leave the rest alone - the `www` target above keeps its `mode`, `remote` and `destination` from the base. An array (`exclude`, `extraArgs`) or a plain value replaces the inherited one outright; a merge that appended would make an inherited exclude impossible to remove.
+**Objects merge, arrays and scalars replace.** `remotes`, `targets`, and a single target's `schedule`, `retry`, `rsync` and `retention` merge key by key, so an override file can change one field of one target and leave the rest alone - the `www` target above keeps its `mode`, `remote` and `destination` from the base. An array (`exclude`) or a plain value replaces the inherited one outright; a merge that appended would make an inherited exclude impossible to remove.
 
 The rules around it:
 
@@ -81,7 +81,7 @@ The rules around it:
 | `include` | string or array | none | Other config files to merge in first - see [Including other files](#including-other-files) |
 | `remotes` | object | required | Machines this host talks to, keyed by short name |
 | `targets` | object | required | What to back up, keyed by target name (they run in the order you write them) |
-| `name` | string | `"backupkit"` | Instance label the schema accepts; nothing surfaces it yet |
+| `name` | string | `"backupkit"` | A label for this config. Nothing shows it yet |
 | `retention` | object | keep everything | Default retention for targets that define none |
 | `stateDir` | string | `/var/lib/backupkit` as root (`/var/db/backupkit` on macOS), else `$XDG_STATE_HOME/backupkit` falling back to `~/.local/state/backupkit` | Where run reports and lock records are stored |
 | `logging` | object | `{ level: "info" }` | `level` (`error`/`warn`/`info`/`debug`) and an optional `file` |
@@ -104,10 +104,10 @@ Backupkit owns the identity, loads the key, and manages known_hosts.
 | --- | --- | --- | --- |
 | `host` | string | required | Hostname or IPv4 matching `/^[a-z0-9_][a-z0-9._-]*$/i`, or an **unbracketed** IPv6 literal (`::1`, `fe80::1%eth0`); max 253 |
 | `user` | string | required | SSH username, `/^[a-z_][a-z0-9._-]{0,31}$/i` |
-| `identityFile` | string | required | Absolute path to the private key (no whitespace or quotes) |
+| `identityFile` | string | required | Absolute path to the private key (no whitespace, quotes, `%` or `${`) |
 | `port` | integer | `22` | SSH port, 1-65535 |
 | `passphrase` | string | none | `"file:/abs/path"` or `"prompt"` - never the passphrase itself. **Not usable under the service** |
-| `knownHostsFile` | string | `<configDir>/known_hosts` | Override the dedicated known_hosts path |
+| `knownHostsFile` | string | `<configDir>/known_hosts` | Override the dedicated known_hosts path (no whitespace, quotes, `%` or `${`) |
 | `restrictedShell` | boolean | `false` | The remote's shell parses no quoting (an appliance account) - send bare, charset-checked words. Only usable on a target with `"jail": false` |
 
 ```jsonc
@@ -122,7 +122,7 @@ Backupkit owns the identity, loads the key, and manages known_hosts.
 
 `passphrase` accepts only `"file:/..."` or exactly `"prompt"`. A raw passphrase or an `env:` form is rejected. The path after `file:` is validated like every other path field. See the [Security Model](/security-model/#permissions-are-checked-before-anything-talks-to-the-network) for how each form is loaded.
 
-**A passphrase-protected key rules out the service.** `backupkit daemon` refuses to start when any configured key is encrypted - by declaration or in fact - because a service has no terminal to unlock one on. A config with this field therefore belongs to the mode you [run yourself](/run-it-yourself/), where `backupkit start` prompts once per key and then schedules identically; the alternative is giving the service a key with no passphrase. See [a service cannot hold an encrypted key](/daemon-setup/#a-service-cannot-hold-an-encrypted-key).
+**A passphrase-protected key rules out the service.** `backupkit daemon` refuses to start when the key of an enabled target is encrypted, because a service has no terminal to unlock one on. A config with such a key therefore belongs to the mode you [run yourself](/run-it-yourself/), where `backupkit start` prompts once per key and then schedules identically; the alternative is giving the service a key with no passphrase. See [a service cannot hold an encrypted key](/daemon-setup/#a-service-cannot-hold-an-encrypted-key).
 
 `host` is validated against a list of allowed characters rather than a list of banned ones, because the failure modes are quiet: a value containing `/` makes rsync read `user@host/x:/path` as a *local* path and write your archive into a relative directory, and a leading `-` or a control character reaches ssh's option parser or your terminal. A pre-bracketed `[::1]` is rejected because backupkit adds the brackets itself.
 
@@ -218,6 +218,7 @@ What changes for a mirror:
 - `backupkit status` still shows it: last result, next due, and consecutive failures all work, and `lastSnapshot` is empty.
 - Its schedule window is fulfilled by its own run reports rather than by an archive listing, so the reports in `stateDir` are what keep it from re-running every tick.
 - It takes no destination lock, so `backupkit unlock` always reports nothing to clear.
+- It may not cover backupkit's own files. A local mirror whose destination contains the config file, an included file, the state or runtime directory, the log file, or a key, passphrase file or `known_hosts` file of a remote would delete them, so the target is refused. An `exclude` does not save them, because [an exclude deletes too](#excludes). To mirror a whole home directory, run backupkit as [the service](/daemon-setup/) with its config and keys in `/etc/backupkit`: then none of its files lie in that home. If you run it yourself, also point `stateDir` and `$XDG_RUNTIME_DIR` at folders outside it.
 - A pull mirror run without root does not keep the owners of files: they belong to the user that runs backupkit. A snapshot records them on the side and `restore` puts them back, but a mirror is there to be used as it is.
 - A run that is stopped halfway leaves every file either old or new, never half-copied. A large file that did not finish is sent again from the start.
 - When a folder in the source could not be read, rsync stops deleting. The run is a warning that says so, and files the source no longer has can stay in the copy until a run can read everything. A file that could not be read keeps its older version in the copy, if there is one.
@@ -270,9 +271,11 @@ Every path field has to be absolute, free of NUL and newline, and free of any `.
 
 **It is refused for paths on the remote** - a push `destination`, a pull `source`, and `rsync.remoteRsyncBin` - because this machine's home says nothing about the archive host's, and a push destination is baked into the jail's forced command as the literal root every incoming path is prefix-tested against. Write those out as they are on that host. `~user` is refused everywhere for the same reason: resolving another account's home would make the config mean different things on different machines.
 
-The paths that end up inside rsync's `-e` string or a remote command are stricter still: `identityFile`, `knownHostsFile`, `rsyncBin`, `sshBin`, `rsync.remoteRsyncBin`, the path after `passphrase: "file:"`, and a push `destination` additionally reject whitespace and quote characters. `source`, `stateDir`, `logging.file`, and a pull `destination` accept both, so `/Volumes/My Backups` is a perfectly good pull destination.
+The paths that end up inside rsync's `-e` string or a remote command are stricter still: `identityFile`, `knownHostsFile`, `rsyncBin`, `sshBin`, `rsync.remoteRsyncBin`, the path after `passphrase: "file:"`, and a push `destination` additionally reject whitespace and quote characters. `identityFile` and `knownHostsFile` also reject `%` and `${`, which ssh would replace with something else and then look for a file of another name. `source`, `stateDir`, `logging.file`, and a pull `destination` accept both, so `/Volumes/My Backups` is a perfectly good pull destination.
 
 **Every target needs a destination of its own.** The write root is the target's `destination` in both modes, and no target's may equal or sit inside another's in the same place. Two snapshot targets pointed at one directory would interleave their snapshots in it, where each one's retention prunes the other's history and the hard-link base comes from the wrong source - so that is a config error naming both targets and the two directories to use instead. Nesting is refused for the same reason: destinations `/b` for target `a` and `/b/a` for target `b` collide. With a mirror in the mix this stops something worse than untidiness: a mirror deletes whatever its source does not have, so a mirror whose destination contained another target's archive would delete that archive on its first run.
+
+For **local** destinations backupkit also compares the folders themselves, not only how they are written: a symlink, a second mount of one folder, or `/Volumes/Disk` and `/volumes/disk` on a Mac can be two names of one place. It looks before every use, because a disk can be plugged in later. Two targets that turn out to share a folder both fail, disabled ones count as well, and nothing is written or deleted. `backupkit check` reports it too. A push `destination` is compared by its name only, among all targets that push to the same `user@host:port` or the same alias - so an alias and an explicit remote that lead to one server are not recognised as one.
 
 Paths are normalized when the config loads: duplicate slashes collapse and a trailing slash is stripped, so `/srv/backups//archive/` and `/srv/backups/archive` are the same destination.
 
@@ -291,7 +294,7 @@ The `schedule` object sets the window. Anchors are optional, and each one only a
 | Field | Type / range | Valid for | Default |
 | --- | --- | --- | --- |
 | `interval` | `minute` \| `hour` \| `day` \| `week` \| `month` | always (required) | - |
-| `intervalCount` | integer >= 1 | every interval | `1` |
+| `intervalCount` | integer 1-525600 | every interval | `1` |
 | `at` | `"HH:MM"` UTC | day, week, month | `"00:00"` |
 | `on` | `mon`..`sun` | week | `"mon"` |
 | `dayOfMonth` | integer 1-28 | month | `1` |
@@ -334,8 +337,8 @@ The optional `rsync` object tunes the transfer for one target. Every field is op
 | Field | Type | Default | Effect |
 | --- | --- | --- | --- |
 | `compress` | boolean | `true` | `-z` compression |
-| `bwlimit` | string | unlimited | `--bwlimit`, e.g. `"10M"` or a bare number (KiB/s) |
-| `ioTimeoutSec` | integer | `600` | `--timeout` seconds. Not used by the `verify` check, during which rsync is silent for as long as it takes to read a file |
+| `bwlimit` | string | unlimited | `--bwlimit`, e.g. `"10M"` or a bare number (KiB/s). From `"0.5"` (512 bytes/s, the least rsync takes) up to `"1024G"`; `"0"` is unlimited |
+| `ioTimeoutSec` | integer | `600` | `--timeout` seconds, 1-86400. Not used by the `verify` check, during which rsync is silent for as long as it takes to read a file |
 | `xattrs` | boolean | `false` | `--xattrs`, on `restore` as well |
 | `preserveOwnership` | boolean | `true` | Receive owner and group; `false` adds `--no-owner --no-group` |
 | `preserveDevices` | boolean | `false` | Allow device and special files (rsync `-D`) |

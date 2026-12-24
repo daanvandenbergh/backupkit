@@ -1,7 +1,8 @@
 /**
  * The file permission preflight (spec section 4): before any network I/O,
- * fail hard on permissive modes for every file backupkit owns. Rows marked
- * explicit-only are skipped entirely for alias remotes - ssh_config files,
+ * fail hard on permissive modes for every file backupkit owns
+ * (`checkFilePermissions`), and before any connection to a remote for the files
+ * of that remote (`checkRemoteFiles`). Alias remotes have none - ssh_config files,
  * the keys they name, and the user's known_hosts are ssh's own enforcement
  * domain (ssh already refuses world-readable keys itself); skipping them is
  * never a reason to skip checking backupkit's own files.
@@ -74,8 +75,6 @@ export interface PermissionPreflightInput {
     stateDir: string;
     /** Runtime directory holding the agent socket (created 0700 if absent). */
     runtimeDir: string;
-    /** Every configured remote; explicit-only rows are skipped for alias remotes. */
-    remotes: readonly ResolvedRemote[];
     /** Resolved `logging.file` path, or null when file logging is off. Checked with its directory. */
     loggingFile: string | null;
 }
@@ -259,25 +258,18 @@ export async function checkDestinationRoot(root: string, deps: PermissionDeps): 
 }
 
 /**
- * Run the full permission preflight matrix (spec section 4), failing hard on
- * the first violation. Always checked: the config file and every file it includes (not group/other-
- * writable, owner euid or root), runtimeDir and stateDir (0700, owner euid,
- * created so when absent), and `logging.file`
- * when configured (0640-class, owner euid or root). Per EXPLICIT
- * remote only: the private key and any `file:` passphrase file (0600-class,
- * owner euid or root), the `.pub` sidecar when present (not group/other-
- * writable, owner euid or root - the engine prints its content as the archive
- * server's authorized_keys line, so a foreign-owned sidecar installs a foreign
- * key), and the dedicated known_hosts file (not group/other-writable, owner
- * euid or root - a foreign-owned known_hosts pins a host key of the attacker's
- * choosing and StrictHostKeyChecking=yes then accepts the MITM silently;
- * created 0600 when absent). Alias remotes contribute no rows of their own.
+ * The part of the permission matrix (spec section 4) that every backup hangs
+ * on, failing hard on the first violation: the config file and every file it
+ * includes (not group/other-writable, owner euid or root), runtimeDir and
+ * stateDir (0700, owner euid, created so when absent), and `logging.file` when
+ * configured (0640-class, owner euid or root).
  *
  * Every one of those paths is ALSO checked through its containing directory
  * (`checkParentDir`): a group/other-writable or foreign-OWNED parent makes the
  * path's own mode irrelevant, since whoever holds the parent can unlink it and
- * put their own there. Local destination roots have their own function,
- * `checkDestinationRoot`: a bad one is that target's problem, not everybody's.
+ * put their own there. What concerns one remote or one target only has its own
+ * function, `checkRemoteFiles` and `checkDestinationRoot`: a bad one is that
+ * remote's or that target's problem, not everybody's.
  */
 export async function checkFilePermissions(
     input: PermissionPreflightInput,
@@ -310,39 +302,51 @@ export async function checkFilePermissions(
     if (input.loggingFile !== null) {
         await checkLoggingFile(input.loggingFile, deps);
     }
+}
 
-    const checkedPaths = new Set<string>();
-    for (const remote of input.remotes) {
-        if (remote.kind !== "explicit") {
-            continue;
-        }
-        if (!checkedPaths.has(remote.identityFile)) {
-            checkedPaths.add(remote.identityFile);
-            await checkPrivateFile(remote.identityFile, "private key", deps);
-            await checkParentDir(remote.identityFile, "private key", deps);
-            const pubPath = `${remote.identityFile}.pub`;
-            const pubInfo = await deps.stat(pubPath);
-            if (pubInfo !== null) {
-                checkNotGroupOtherWritable(pubPath, "public key", pubInfo, deps.euid);
-            }
-        }
-        if (remote.passphrase !== null && remote.passphrase.kind === "file" && !checkedPaths.has(remote.passphrase.value)) {
-            checkedPaths.add(remote.passphrase.value);
-            await checkPrivateFile(remote.passphrase.value, "passphrase file", deps);
-            await checkParentDir(remote.passphrase.value, "passphrase file", deps);
-        }
-        if (!checkedPaths.has(remote.knownHostsFile)) {
-            checkedPaths.add(remote.knownHostsFile);
-            await checkParentDir(remote.knownHostsFile, "known_hosts", deps);
-            const info = await deps.stat(remote.knownHostsFile);
-            if (info === null) {
-                await deps.createFile(remote.knownHostsFile, 0o600);
-            } else {
-                if (info.kind !== "file") {
-                    throw new SshError(`known_hosts ${remote.knownHostsFile} exists but is not a regular file`);
-                }
-                checkNotGroupOtherWritable(remote.knownHostsFile, "known_hosts", info, deps.euid);
-            }
-        }
+/**
+ * The rows of the matrix for the files of ONE remote, failing hard on the first
+ * violation: the private key and any `file:` passphrase file (0600-class, owner
+ * euid or root), the `.pub` sidecar when present (not group/other-writable,
+ * owner euid or root - the engine prints its content as the archive server's
+ * authorized_keys line, so a foreign-owned sidecar installs a foreign key), and
+ * the dedicated known_hosts file (not group/other-writable, owner euid or root -
+ * a foreign-owned known_hosts pins a host key of the attacker's choosing and
+ * StrictHostKeyChecking=yes then accepts the MITM silently; created 0600 when
+ * absent). Each through its containing directory as well. An alias remote has
+ * no files that are backupkit's to judge.
+ *
+ * NOT part of `checkFilePermissions`: one missing key, even of a remote nothing
+ * uses, stopped every backup on the machine with nothing in `status` to say so.
+ * The engine calls this before the first connection to the remote, and a
+ * violation fails that remote's targets only (`Backupkit.loadKeys`).
+ */
+export async function checkRemoteFiles(
+    remote: ResolvedRemote,
+    deps: PermissionDeps = defaultPermissionDeps(),
+): Promise<void> {
+    if (remote.kind !== "explicit") {
+        return;
     }
+    await checkPrivateFile(remote.identityFile, "private key", deps);
+    await checkParentDir(remote.identityFile, "private key", deps);
+    const pubPath = `${remote.identityFile}.pub`;
+    const pubInfo = await deps.stat(pubPath);
+    if (pubInfo !== null) {
+        checkNotGroupOtherWritable(pubPath, "public key", pubInfo, deps.euid);
+    }
+    if (remote.passphrase !== null && remote.passphrase.kind === "file") {
+        await checkPrivateFile(remote.passphrase.value, "passphrase file", deps);
+        await checkParentDir(remote.passphrase.value, "passphrase file", deps);
+    }
+    await checkParentDir(remote.knownHostsFile, "known_hosts", deps);
+    const info = await deps.stat(remote.knownHostsFile);
+    if (info === null) {
+        await deps.createFile(remote.knownHostsFile, 0o600);
+        return;
+    }
+    if (info.kind !== "file") {
+        throw new SshError(`known_hosts ${remote.knownHostsFile} exists but is not a regular file`);
+    }
+    checkNotGroupOtherWritable(remote.knownHostsFile, "known_hosts", info, deps.euid);
 }

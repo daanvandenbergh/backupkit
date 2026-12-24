@@ -16,6 +16,7 @@ import type { RsyncStats, TransferAttempt, TransferResult } from "../../rsync/rs
 import type { UnlockOutcome } from "../../snapshots/internal/lock.js";
 import type { SnapshotStore } from "../../snapshots/store.js";
 import { newestUndeletable } from "../../snapshots/types.js";
+import type { ResolvedRemote } from "../../shared/types.js";
 import { Backupkit, type BackupkitDeps } from "../backupkit.js";
 
 /** A logger writing into an in-memory line buffer, for asserting log output. */
@@ -199,6 +200,23 @@ export function makeTarget(overrides: Partial<ResolvedTarget> = {}): ResolvedTar
     };
 }
 
+/** An explicit remote whose files are all in order: a key of mode 0600 in `dir`, and room for known_hosts beside it. */
+export async function makeRemote(dir: string, name = "srv"): Promise<Extract<ResolvedRemote, { kind: "explicit" }>> {
+    const identityFile = join(dir, `${name}.key`);
+    await writeFile(identityFile, "", { mode: 0o600 });
+    return {
+        kind: "explicit",
+        restrictedShell: false,
+        name,
+        host: `${name}.test`,
+        user: "backup",
+        port: 22,
+        identityFile,
+        passphrase: null,
+        knownHostsFile: join(dir, "known_hosts"),
+    };
+}
+
 /** A ResolvedConfig fixture over the given targets and directories. */
 export function makeConfig(params: {
     /** Loaded-config-file path (must exist with sane modes for preflight tests). */
@@ -207,10 +225,12 @@ export function makeConfig(params: {
     stateDir: string;
     /** Targets in document order. */
     targets: ResolvedTarget[];
+    /** Configured remotes. A target's own need not be in here, unless the test is about `check` or about files. */
+    remotes?: ResolvedRemote[];
 }): ResolvedConfig {
     return {
         name: "backupkit",
-        remotes: {},
+        remotes: Object.fromEntries((params.remotes ?? []).map((remote) => [remote.name, remote])),
         targets: params.targets,
         retention: null,
         stateDir: params.stateDir,
@@ -301,6 +321,8 @@ export async function makeKit(params: {
     target?: Partial<ResolvedTarget>;
     /** Engine seam overrides. */
     deps?: Partial<BackupkitDeps>;
+    /** Which end of the target is on an explicit remote `srv` (`makeRemote`), at /srv/data; it is in the config as well. Default: none. */
+    remote?: "src" | "dst";
     /** The body of a shell script that is run instead of `ssh`, in the kit's root directory: a snapshot store starts the real one. */
     ssh?: string;
     /**
@@ -311,7 +333,7 @@ export async function makeKit(params: {
      * Every local destination is created, permission-clean, before the engine
      * sees it: a target whose destination root does not exist only fails.
      */
-    extraTargets?: (archiveParent: string) => ResolvedTarget[];
+    extraTargets?: (archiveParent: string) => ResolvedTarget[] | Promise<ResolvedTarget[]>;
 } = {}): Promise<KitFixture> {
     const root = await mkdtemp(join(tmpdir(), "backupkit-engine-"));
     const configPath = join(root, "config.jsonc");
@@ -329,10 +351,16 @@ export async function makeKit(params: {
         dst: { kind: "local", path: destination },
         ...params.target,
     });
+    const remotes = params.remote === undefined ? [] : [await makeRemote(root)];
+    if (params.remote !== undefined) {
+        target.direction = params.remote === "src" ? "pull" : "push";
+        target[params.remote] = { kind: "remote", remote: remotes[0], path: "/srv/data" };
+    }
     const config = makeConfig({
+        remotes,
         configPath,
         stateDir,
-        targets: [target, ...(params.extraTargets?.(root) ?? [])],
+        targets: [target, ...((await params.extraTargets?.(root)) ?? [])],
     });
     for (const configured of config.targets) {
         if (configured.dst.kind === "local") {

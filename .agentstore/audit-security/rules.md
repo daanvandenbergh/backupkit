@@ -38,9 +38,11 @@ even when nothing visibly fails.
    0600 askpass file ever carries one. Alias remotes carry no passphrase at all (structurally
    impossible).
    A SERVICE holds no encrypted key at all: `loadKeys` in `serviceMode` refuses every
-   passphrase-protected key (declared `file:`/`prompt`, or merely encrypted in fact - the
-   `ssh-keygen -y -P ""` probe decides) BEFORE it starts an agent, and `backupkit daemon` is the
-   only caller that sets that flag. The silent failure is dropping the flag at that one call
+   passphrase-protected key of an enabled target BEFORE it starts an agent, and `backupkit
+   daemon` is the only caller that sets that flag. The key decides, not the config: it is
+   encrypted when `ssh-keygen -y -P ""` says that the passphrase is wrong. A key that cannot be
+   read for another reason fails its own remote only (83) - calling every failed probe
+   "encrypted" kept a service with one damaged key from starting at all. The silent failure is dropping the flag at that one call
    site: the daemon then comes back up looking healthy and fails every target on every tick
    instead, with an error no unattended process can ever resolve. Do not "fix" a report of this
    by adding an askpass file to the service - a passphrase file beside the key it unlocks is not
@@ -62,8 +64,12 @@ even when nothing visibly fails.
    that goes through the store - never an attacker holding the jailed key. The server-side half
    is invariant 23, and neither one alone is sufficient.
 8. Private keys, passphrase files, config, known_hosts, `logging.file`, stateDir, destination
-   roots, AND THE PARENT DIRECTORY OF EACH fail closed on permissive modes before any network
-   I/O - for the files backupkit owns; ssh_config-managed files (alias mode) are ssh's own
+   roots, AND THE PARENT DIRECTORY OF EACH fail closed on permissive modes. How much fails
+   depends on whose file it is: the config, its included files, `logging.file`, the state and
+   the runtime directory (`checkFilePermissions`) stop everything, before any network I/O; the
+   key, `.pub`, passphrase file and known_hosts of one remote (`checkRemoteFiles`) fail that
+   remote's targets, before any connection to that remote (83); a local destination root fails
+   its own target, at every use (75). This is for the files backupkit owns; ssh_config-managed files (alias mode) are ssh's own
    enforcement domain and are never a reason to skip checking backupkit's own files. Checking a
    0600 file inside a world-writable directory proves nothing: the attacker replaces the file.
    The MODE check (no group/other access) is the confidentiality boundary and ALWAYS runs.
@@ -84,10 +90,10 @@ even when nothing visibly fails.
    "Before any network I/O" binds EVERY engine verb that reaches a remote, not just the obvious
    ones - `listSnapshots` and `prune` were the sibling paths that skipped the gate while being
    exactly the verbs an operator uses to confirm the archive is healthy.
-   A LOCAL destination root fails closed for its own target only, at every use (rule 75).
    *graduated: `src/ssh/tests/permissions.test.ts` ("checkFilePermissions - parent directories",
    "checkFilePermissions - logging.file", "checkDestinationRoot"), `src/engine/tests/backupkit.test.ts` ("%s fails closed
-   on a group-writable config, before any store access") - expect: one row per remote-I/O verb.*
+   on a group-writable config, before any store access") and `src/engine/tests/remotes.test.ts` ("no
+   verb connects to a push server with a key that is not in order") - expect: one row per remote-I/O verb.*
 9. All remote-derived data is untrusted: shape-validated before use, control-char-sanitized
    before logging, never interpolated into a subsequent command.
 10. Push-mode keys are jailed by the `backupkit-remote` forced command by default - opting out
@@ -1042,8 +1048,8 @@ the sink, not the file.
     ✗ `await this.preflight(); ... this.storeFor(target, "unattended").listComplete()`
     ✓ `await this.checkRoot(target); ... this.storeFor(target, "unattended").listComplete()`
     ```hunt
-    rg -n "storeFor\(|checkRoot\(|preflightArchives\(" src/engine/backupkit.ts
-    expect: >= 14
+    rg -n "storeFor\(|checkRoot\(" src/engine/backupkit.ts
+    expect: >= 16
     witness: src/engine/backupkit.ts
     ```
     *graduated: `src/engine/tests/run-history.test.ts` ("a destination folder that is not there") -
@@ -1109,6 +1115,50 @@ the sink, not the file.
     *graduated: `src/ssh/tests/permissions.test.ts` ("included config files"),
     `src/cli/tests/service.test.ts` ("refuses the same for a file that the config includes") and
     `src/config/tests/include.test.ts` ("names every file it read").*
+81. The PLACE of a local destination is compared, not its spelling. The check in the config compares
+    strings, and a symlink, a second mount or another case is another string for the same folder: a
+    mirror wrote into the archive of another target, deleted every snapshot in it and reported a
+    success, and the next pass did it again. `checkPlace` compares device and inode of the folder and
+    all its parents with every other local destination, disabled ones included, because their archives
+    are there all the same. It belongs in `checkRoot` (75), never in the global preflight: a disk can
+    be plugged in later, and a folder that is not there cannot collide.
+    ✗ `outer === inner || inner.startsWith(`${outer}/`)`   // as the only check
+    ✓ `holds(await placeOf(outer), await placeOf(inner))`
+    ```hunt
+    rg -n "holds\(|placeOf\(|checkPlace\(|startsWith\(.*oot" src/engine src/config --glob '!**/tests/**'
+    expect: >= 11
+    witness: src/engine/internal/places.ts
+    ```
+    *graduated: `src/engine/tests/places.test.ts` ("a destination that is another target's folder under
+    a second name") - expect: both targets of a pair refused by run, --dry-run, prune and check.*
+82. A mirror never covers a file that backupkit itself needs. It deletes what its source does not have,
+    so a mirror of a home directory deleted the config, the keys and the run reports of the backupkit
+    that ran it. `exclude` is no way out: rsync gets `--delete-excluded`. Whatever backupkit starts to
+    keep on disk - a new file named in the config, a new directory - goes into `ownFiles`.
+    ✗ `files.push(["the audit log", config.audit.file])`   // read and written, but not in `ownFiles`
+    ✓ the same row in `ownFiles` of `src/engine/internal/places.ts`
+    ```hunt
+    rg -n "configPath|includedFiles|stateDir|runtimeDir|logging\.file|identityFile|knownHostsFile|passphrase" src/config/types.ts src/shared/types.ts src/engine/internal/places.ts
+    expect: >= 29
+    witness: src/engine/internal/places.ts
+    ```
+    *graduated: `src/engine/tests/places.test.ts` ("a mirror over backupkit's own files") - expect: a
+    refusal for each kind of file, by either name.*
+83. What is wrong with ONE remote fails the targets of that remote, and it still fails them before
+    anything connects. In the global preflight a missing key, even of a remote that nothing used, ended
+    `run`, `start` and the service, and `status` had no failure to show. Outside it the danger is the
+    opposite one: a connection with a key that others can write, because a new verb forgot to look.
+    So every connection to a remote takes its agent from `authSockFor`, which throws for a remote that
+    was not prepared or is not in order, and every verb calls `prepare` with the remotes of its targets.
+    ✗ `runRemote(remote, argv, { authSock: this.authSock })`
+    ✓ `runRemote(remote, argv, { authSock: this.authSockFor(remote) })`
+    ```hunt
+    rg -n "authSock|this\.prepare\(|checkRemoteFiles\(" src/engine/backupkit.ts
+    expect: >= 16
+    witness: src/engine/backupkit.ts
+    ```
+    *graduated: `src/engine/tests/remotes.test.ts` ("fails the targets of that remote, before any
+    connection, and no other", "no verb connects to a push server with a key that is not in order").*
 86. An archive goes by names, so whoever takes a name for a backup asks `emptySnapshots` first.
     Version 2.5.0 saved an empty folder on every run while the source was missing. The reports of those
     runs are read as failures, but each reader of the listing had the last word: the due check called

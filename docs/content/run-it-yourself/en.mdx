@@ -73,13 +73,13 @@ Declare the passphrase source on the remote - never the passphrase itself:
 }
 ```
 
-On startup `backupkit start` starts backupkit's own ssh-agent - or adopts the one it left running - and never your login agent. It adds every explicit remote's key to it, one prompt per key *file* rather than per remote, and from then on the schedule runs against that unlocked agent.
+On startup `backupkit start` starts backupkit's own ssh-agent - or adopts the one it left running - and never your login agent. It adds the key of every explicit remote that an enabled target uses, one prompt per key *file* rather than per remote, and from then on the schedule runs against that unlocked agent.
 
 Four details worth knowing:
 
-- **A key that will not unlock stops the scheduler before it starts.** A mistyped passphrase or an unreadable key makes `start` exit 1 with `Error: not every SSH key could be loaded into the agent, so the scheduler was not started - ...`, naming each remote and why - nothing is scheduled half-blind. Fix the key and re-run `start`; keys that did load stay in the agent and are not re-prompted. This applies only on a terminal: run without one (from your own launchd or systemd file, say) `start` comes up anyway and only that key's targets fail, again on each [retry](/daemon-setup/#crash-loop-backoff), with the reason logged - an exit there would just be a restart loop.
+- **A key that will not unlock stops the scheduler before it starts.** A mistyped passphrase or an unreadable key makes `start` exit 1 with `Error: a remote cannot be used, so the scheduler was not started - ...`, naming each remote and why - nothing is scheduled half-blind. Take all the time you need to type; Ctrl-C ends the prompt. Fix the key and re-run `start`; keys that did load stay in the agent and are not re-prompted. This applies only on a terminal: run without one (from your own launchd or systemd file, say) `start` comes up anyway and only that key's targets fail, again on each [retry](/daemon-setup/#crash-loop-backoff), with the reason logged - an exit there would just be a restart loop.
 
-- **An undeclared encrypted key still works here.** If the key file turns out to be encrypted and the remote declares no `passphrase`, `start` prompts anyway, because a terminal is right there. Declaring it just tells you (and `check`) the truth up front.
+- **An undeclared encrypted key still works here.** If the key file turns out to be encrypted and the remote declares no `passphrase`, `start` prompts anyway, because a terminal is right there. Declaring `"prompt"` does the same.
 - **The agent outlives the process.** It is a persistent socket, and stopping the scheduler never kills it. Restart `backupkit start` and keys already loaded are not re-prompted.
 - **Alias remotes use your own agent.** A `{ "alias": "..." }` remote is resolved by ssh against *your* `ssh_config` and *your* agent; backupkit never primes its key. If your login agent already holds it, it just works - and a config whose remotes are all aliases starts no backupkit agent at all. If it does not - a reboot empties the agent - `start` finds out before it schedules anything: on a terminal it connects to every remote once, and exits 1 with the `ssh-add` to run when a server refuses the key.
 

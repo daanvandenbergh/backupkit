@@ -8,11 +8,12 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { ResolvedTarget } from "../../config/types.js";
 import type { TargetStatus } from "../../engine/types.js";
 import { SshError } from "../../shared/errors.js";
 import { logStyleFor } from "../internal/context.js";
 import { main } from "../main.js";
-import { fakeDeps, makeConfig, makeRunReport, makeTarget, type FakeEngine } from "./fakes.js";
+import { fakeDeps, makeConfig, makeRunReport, makeTarget, type FakeDeps, type FakeEngine } from "./fakes.js";
 
 describe("run", () => {
     it("passes force/dry-run/targets to the engine and reports per-target lines", async () => {
@@ -397,9 +398,9 @@ describe("start", () => {
             await h.stops[0]();
         };
         expect(await main(["start", "--force"], h.deps)).toBe(0);
-        expect(h.engine.calls.map((call) => call.method)).not.toContain("run");
-        // It knows about the stop, and consumes it.
-        expect(h.engine.calls.at(-1)?.method).toBe("start");
+        // Nor does it say that a scheduler started.
+        expect(h.engine.calls.map((call) => call.method)).toEqual(["preflight", "stop"]);
+        expect(h.out).toEqual(["Stopped before the scheduler started."]);
     });
 
     it("says the schedule only lives as long as this process", async () => {
@@ -441,8 +442,18 @@ describe("start", () => {
 });
 
 describe("list", () => {
+    /** Deps over a config with these targets. */
+    function withTargets(...targets: Partial<ResolvedTarget>[]): FakeDeps {
+        return fakeDeps({
+            config: makeConfig({ configPath: "/etc/backupkit/config.jsonc", stateDir: "/var/lib/backupkit", targets: targets.map(makeTarget) }),
+        });
+    }
+
+    /** One snapshot of a target. */
+    const snapshotOf = (target: string) => ({ target, name: "2026-08-10T031500Z", createdAt: new Date("2026-08-10T03:15:00Z"), caveat: null });
+
     it("prints aligned ANSI-free columns", async () => {
-        const h = fakeDeps();
+        const h = withTargets({ name: "web" }, { name: "database-long-name" });
         h.engine.snapshots = [
             { target: "web", name: "2026-08-10T031500Z", createdAt: new Date("2026-08-10T03:15:00Z"), caveat: null },
             { target: "database-long-name", name: "2026-08-09T031500Z", createdAt: new Date("2026-08-09T03:15:00Z"), caveat: null },
@@ -481,6 +492,62 @@ describe("list", () => {
         const parsed = JSON.parse(h.out.join("\n")) as { target: string; name: string }[];
         expect(parsed).toHaveLength(1);
         expect(parsed[0].name).toBe("2026-08-10T031500Z");
+    });
+
+    // One disk that was not plugged in hid the snapshots of every other target.
+    describe("an archive that cannot be opened", () => {
+        const gone = new SshError("destination root /mnt/usb does not exist");
+
+        it("is said, by name, and the others are listed all the same - exit 1", async () => {
+            const h = withTargets({ name: "usb" }, { name: "web" });
+            h.engine.snapshots = [snapshotOf("web")];
+            h.engine.listFailures = { usb: gone };
+            expect(await main(["list"], h.deps)).toBe(1);
+            expect(h.err).toEqual(["Error: could not list usb: destination root /mnt/usb does not exist"]);
+            expect(h.out[1]).toContain("web");
+        });
+
+        it("leaves --json one document, of what could be listed", async () => {
+            const h = withTargets({ name: "usb" }, { name: "web" });
+            h.engine.snapshots = [snapshotOf("web")];
+            h.engine.listFailures = { usb: gone };
+            expect(await main(["list", "--json"], h.deps)).toBe(1);
+            expect(JSON.parse(h.out.join("\n"))).toMatchObject([{ target: "web" }]);
+        });
+
+        it("says one cause once, and never 'No snapshots yet' for what it could not look at", async () => {
+            const h = withTargets({ name: "usb" }, { name: "usb2" });
+            h.engine.listFailures = { usb: gone, usb2: gone };
+            expect(await main(["list"], h.deps)).toBe(1);
+            expect(h.err).toEqual(["Error: could not list usb, usb2: destination root /mnt/usb does not exist"]);
+            expect(h.out).toEqual([]);
+        });
+
+        it("gives a single target its own error", async () => {
+            const h = withTargets({ name: "usb" }, { name: "web" });
+            h.engine.listFailures = { usb: gone };
+            expect(await main(["list", "usb"], h.deps)).toBe(1);
+            expect(h.err.join("\n")).toContain("destination root /mnt/usb does not exist");
+            expect(h.err.join("\n")).not.toContain("could not list");
+        });
+    });
+
+    // "No snapshots yet. Create the first one with: backupkit run" sent people
+    // who asked for a mirror round in circles.
+    it.each([
+        { asked: ["list", "photos"], out: ["photos: a mirror has no snapshots, only the one live copy in /srv/photos"] },
+        { asked: ["list"], out: ["No snapshots yet. Create the first one with: backupkit run"] },
+        { asked: ["list", "photos", "--json"], out: ["[]"] },
+    ])("says what a mirror is when one is asked for: $asked", async ({ asked, out }) => {
+        const h = withTargets({ name: "web" }, { name: "photos", mode: "mirror", dst: { kind: "local", path: "/srv/photos" } });
+        expect(await main(asked, h.deps)).toBe(0);
+        expect(h.out).toEqual(out);
+    });
+
+    it("says it for every mirror when there is nothing else", async () => {
+        const h = withTargets({ name: "photos", mode: "mirror", dst: { kind: "local", path: "/srv/photos" } });
+        expect(await main(["list"], h.deps)).toBe(0);
+        expect(h.out).toEqual(["photos: a mirror has no snapshots, only the one live copy in /srv/photos"]);
     });
 });
 
@@ -963,10 +1030,35 @@ describe("check", () => {
         // Both problems are COUNTED...
         expect(h.out.join("\n")).toContain("Check FAILED - 2 problems above need fixing");
         // ...but the remote's failure was already on its own row as
-        // `NOT REACHABLE - host unreachable`, so the closing block carries only
+        // `NOT USABLE - host unreachable`, so the closing block carries only
         // the error no row showed. Saying it twice is what made the output a wall.
-        expect(h.out.join("\n")).toContain("Remote example (explicit): NOT REACHABLE - host unreachable");
+        expect(h.out.join("\n")).toContain("Remote example (explicit): NOT USABLE - host unreachable");
         expect(h.err).toEqual(["Error: rsync too old"]);
+    });
+});
+
+// "Local ssh: NOT USABLE" for a config file with the wrong mode sent people to
+// reinstall programs that were fine.
+describe("check that tested nothing", () => {
+    it.each([false, true])("says so, and not that rsync and ssh are broken (streamed: %s)", async (streamed) => {
+        const h = fakeDeps();
+        h.engine.streamCheckProgress = streamed;
+        h.engine.checkReport = {
+            ok: false,
+            localRsync: null,
+            sshOk: false,
+            untested: true,
+            remotes: [],
+            jailLines: [],
+            encryptedKeys: [],
+            errors: ["config file /c is group/other-writable"],
+        };
+        expect(await main(["check"], h.deps)).toBe(1);
+        expect(h.out.slice(1, 3)).toEqual([
+            "Local rsync: not tested (see the errors below)",
+            "Local ssh:   not tested (see the errors below)",
+        ]);
+        expect(h.err).toEqual(["Error: config file /c is group/other-writable"]);
     });
 });
 
@@ -995,7 +1087,7 @@ describe("check streams its report instead of printing it all at the end", () =>
         const out = h.out.join("\n");
         expect(out).toContain("Local rsync: /usr/bin/rsync 3.2.7");
         expect(out).toContain("Remote fast (explicit): reachable, rsync 3.2.7");
-        expect(out).toContain("Remote down (alias): NOT REACHABLE - no answer");
+        expect(out).toContain("Remote down (alias): NOT USABLE, but no enabled target uses it - no answer");
         // Idempotence is the whole safety of streaming + replaying: every line
         // appears exactly once.
         expect(h.out.filter((line) => line.startsWith("Local rsync:"))).toHaveLength(1);
@@ -1035,6 +1127,18 @@ describe("logStyleFor - who is reading the log lines", () => {
         // same sentence appeared twice, once as an ERROR log line directly above
         // the report row - which is exactly what made the output unreadable.
         expect(logStyleFor({ printsFailures: true })).toEqual({ human: true, timestamps: false, consoleMute: ["error"] });
+    });
+
+    it.each(["run", "check", "unlock"])("%s is such a verb", async (verb) => {
+        const h = fakeDeps();
+        const load = h.deps.loadContext;
+        let asked: unknown;
+        h.deps.loadContext = (configArg, options) => {
+            asked = options;
+            return load(configArg, options);
+        };
+        await main([verb], h.deps);
+        expect(asked).toEqual({ printsFailures: true });
     });
 
     it("the service keeps the MACHINE format - its console is the journal", () => {

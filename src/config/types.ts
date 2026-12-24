@@ -48,7 +48,7 @@ export interface ExplicitRemoteConfig {
     user: string;
     /** SSH port, integer 1-65535. Default 22. */
     port?: number;
-    /** Absolute path to the private key. No whitespace or quote chars in the path. Required. */
+    /** Absolute path to the private key. No whitespace, quote chars, "%" or "${" in the path. Required. */
     identityFile: string;
     /**
      * Passphrase source for an encrypted key. "file:/abs/path" (0600, owner euid/root,
@@ -60,7 +60,7 @@ export interface ExplicitRemoteConfig {
      * alongside identityFile - alias remotes cannot carry a passphrase.
      */
     passphrase?: string;
-    /** Override the dedicated known_hosts file path. Default: <configDir>/known_hosts. */
+    /** Override the dedicated known_hosts file path; the same rules as `identityFile`. Default: <configDir>/known_hosts. */
     knownHostsFile?: string;
     /** This host's shell does not parse quotes - see {@link AliasRemoteConfig.restrictedShell}. Default false. */
     restrictedShell?: boolean;
@@ -107,7 +107,7 @@ export interface ScheduleInput {
      * approximation. Required.
      */
     interval: Interval;
-    /** Run once every N intervals. Positive integer. Default 1. */
+    /** Run once every N intervals. Integer 1-525600. Default 1. */
     intervalCount?: number;
     /**
      * "HH:MM" UTC: the earliest time-of-day the window's run may fire, measured
@@ -134,9 +134,9 @@ export type ScheduleConfig = ScheduleSpec;
 export interface RsyncOptions {
     /** -z compression. Default true. */
     compress?: boolean;
-    /** rsync --bwlimit: "500K", "10M", or a bare number string (KiB/s). Default: unlimited. */
+    /** rsync --bwlimit: "500K", "10M", or a bare number string (KiB/s); "0" is unlimited, else "0.5" to "1024G". Default: unlimited. */
     bwlimit?: string;
-    /** rsync --timeout seconds, except for the `verify` check. Default 600. */
+    /** rsync --timeout seconds, except for the `verify` check. Integer 1-86400. Default 600. */
     ioTimeoutSec?: number;
     /** --xattrs. Default false. */
     xattrs?: boolean;
@@ -233,7 +233,7 @@ export interface TargetConfig {
 
 /** The root config object an operator writes (config.jsonc). */
 export interface BackupkitConfig {
-    /** Instance label for logs/locks. Default "backupkit". */
+    /** A label for this config. Nothing shows it yet. Default "backupkit". */
     name?: string;
     /** At least one entry. Key charset same as target names. */
     remotes: Record<string, RemoteConfig>;
@@ -332,7 +332,7 @@ export interface ResolvedTarget {
  * to JS integer-key reordering for names like "2024").
  */
 export interface ResolvedConfig {
-    /** Instance label for logs/locks. */
+    /** A label for this config. Nothing shows it yet. */
     name: string;
     /** Resolved remotes keyed by short name. */
     remotes: Record<string, ResolvedRemote>;

@@ -6,8 +6,15 @@
  * The plain-text table shows AGE rather than the creation timestamp, because
  * the snapshot name already is that timestamp. `--json` keeps `createdAt`
  * full-precision - it is the machine contract, and machines subtract.
+ *
+ * Each target on its own, as `run` does: one archive that cannot be opened, on a
+ * disk that is not plugged in, is said on stderr and makes the exit code 1, and
+ * the others are listed.
  */
 
+import { describeError } from "../../../shared/errors.js";
+import { formatEndpoint } from "../../../shared/format.js";
+import type { SnapshotInfo } from "../../../snapshots/types.js";
 import type { CliDeps } from "../context.js";
 import { alignRows, parseFlags, selectTargets, timeAgo } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
@@ -25,14 +32,41 @@ export async function listCommand(argv: string[], deps: CliDeps): Promise<number
     }
     const { config, engine } = deps.loadContext(values.config as string | undefined);
     const targets = selectTargets(positionals, config);
-    const infos = await engine.listSnapshots(targets === undefined ? undefined : { targets });
+    const chosen = config.targets.filter((target) => targets === undefined || targets.includes(target.name));
+    const archives = chosen.filter((target) => target.mode !== "mirror");
+    const infos: SnapshotInfo[] = [];
+    // By message: what is wrong with the config or with one disk is said once.
+    const failed = new Map<string, string[]>();
+    for (const { name } of archives) {
+        try {
+            infos.push(...(await engine.listSnapshots({ targets: [name] })));
+        } catch (error) {
+            // There is nobody else to go on to: the error itself decides the exit code.
+            if (archives.length === 1) {
+                throw error;
+            }
+            const message = describeError(error);
+            failed.set(message, [...(failed.get(message) ?? []), name]);
+        }
+    }
+    for (const [message, names] of failed) {
+        deps.stderr(`Error: could not list ${names.join(", ")}: ${message}`);
+    }
+    const code = failed.size === 0 ? 0 : 1;
     if (values.json === true) {
         deps.stdout(JSON.stringify(infos, null, 2));
-        return 0;
+        return code;
+    }
+    if (targets !== undefined || archives.length === 0) {
+        for (const mirror of chosen.filter((target) => target.mode === "mirror")) {
+            deps.stdout(`${mirror.name}: a mirror has no snapshots, only the one live copy in ${formatEndpoint(mirror.dst)}`);
+        }
     }
     if (infos.length === 0) {
-        deps.stdout("No snapshots yet. Create the first one with: backupkit run");
-        return 0;
+        if (archives.length > 0 && code === 0) {
+            deps.stdout("No snapshots yet. Create the first one with: backupkit run");
+        }
+        return code;
     }
     // AGE, not a second copy of the creation time: a snapshot's NAME already IS
     // its UTC timestamp, so `2026-08-21T000000Z  2026-08-21T00:00:00Z` was two
@@ -53,5 +87,5 @@ export async function listCommand(argv: string[], deps: CliDeps): Promise<number
     for (const info of infos.filter((entry) => entry.caveat !== null)) {
         deps.stdout(`${info.target}: Warning: snapshot ${info.name} is ${info.caveat}`);
     }
-    return 0;
+    return code;
 }

@@ -6,8 +6,10 @@
  * target-name validation shared by every command taking positional targets.
  */
 
+import { dirname } from "node:path";
 import { parseArgs } from "node:util";
 
+import { SYSTEM_CONFIG_DIR } from "../../config/config.js";
 import type { ResolvedConfig } from "../../config/types.js";
 import type { ExecOptions, ExecResult } from "../../exec/exec.js";
 import type {
@@ -33,7 +35,7 @@ export type ExecFn = (bin: string, args: readonly string[], options?: ExecOption
  * this shape, never the class, so tests inject a plain fake object.
  */
 export interface EngineLike {
-    /** Ensure agent + keys + permission checks; `serviceMode` refuses passphrase-protected keys, `requireKeys` makes any unloaded key fatal at a TTY. */
+    /** Ensure agent + keys + permission checks; `serviceMode` refuses passphrase-protected keys, `requireKeys` makes any remote that cannot be used fatal at a TTY. */
     preflight(options?: { serviceMode?: boolean; requireKeys?: boolean }): Promise<void>;
     /** Run every due target once (or the named subset); `quietFailures` leaves the per-target ERROR console lines to the caller's own report. */
     run(options?: { targets?: string[]; force?: boolean; dryRun?: boolean; quietFailures?: boolean }): Promise<RunReport>;
@@ -67,6 +69,14 @@ export interface CliContext {
     config: ResolvedConfig;
     /** The engine over that config. */
     engine: EngineLike;
+}
+
+/**
+ * The ` --config <path>` that a command printed for somebody to run needs, or
+ * nothing for the one directory in which a root service looks by itself.
+ */
+export function configFlag(configPath: string): string {
+    return dirname(configPath) === SYSTEM_CONFIG_DIR ? "" : ` --config ${configPath}`;
 }
 
 /** Filesystem seam for the service/init commands (fake-able; tests never touch /etc). */

@@ -16,7 +16,7 @@ export async function unlockCommand(argv: string[], deps: CliDeps): Promise<numb
         deps.stdout(COMMAND_HELP.unlock);
         return 0;
     }
-    const { config, engine } = deps.loadContext(values.config as string | undefined);
+    const { config, engine } = deps.loadContext(values.config as string | undefined, { printsFailures: true });
     const targets = selectTargets(positionals, config);
     const rows = await engine.unlock({ targets, force: values.force === true });
     let failed = false;

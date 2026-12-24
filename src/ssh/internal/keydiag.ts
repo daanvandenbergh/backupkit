@@ -107,16 +107,21 @@ async function exists(path: string): Promise<boolean> {
 }
 
 /**
+ * Whether the stderr of `ssh-keygen -y -P "" -f <key>` says that the key needs
+ * a passphrase. The failure alone does not: ssh-keygen fails the same way on a
+ * truncated key, a PuTTY .ppk, a directory, or a file the process cannot read
+ * ("invalid format", "No such file or directory"), and an operator who is told
+ * to unlock a corrupt key goes looking for a passphrase that does not exist.
+ */
+export function needsPassphrase(stderr: string): boolean {
+    return /incorrect passphrase/i.test(sanitize(stderr));
+}
+
+/**
  * Whether a private key needs a passphrase: `ssh-keygen -y -P "" -f <key>`
  * exits 0 for an unencrypted key. The empty `-P ""` is not a passphrase - it
- * is how ssh-keygen is told not to prompt.
- *
- * A non-zero exit is NOT enough to call the key encrypted: ssh-keygen fails
- * the same way on a truncated key, a PuTTY .ppk, a directory, or a file the
- * process cannot read ("invalid format", "No such file or directory"), and
- * telling an operator to `ssh-add` a corrupt key sends them chasing a
- * passphrase that does not exist. Only ssh-keygen naming a passphrase counts;
- * anything else is null - unknown.
+ * is how ssh-keygen is told not to prompt. Null when it fails for any other
+ * reason than a passphrase - unknown.
  */
 async function isEncrypted(key: string, options: AliasAuthDiagnosisOptions): Promise<boolean | null> {
     const result = await probe("ssh-keygen", ["-y", "-P", "", "-f", key], options);
@@ -126,7 +131,7 @@ async function isEncrypted(key: string, options: AliasAuthDiagnosisOptions): Pro
     if (result.exitCode === 0) {
         return false;
     }
-    return /passphrase/i.test(sanitize(result.stderr)) ? true : null;
+    return needsPassphrase(result.stderr) ? true : null;
 }
 
 /** A key's fingerprint via `ssh-keygen -lf <key>` (works on an ENCRYPTED private key - only its public half is read), or null. */

@@ -143,7 +143,7 @@ The guards against a disk that is not mounted hold under `--force` too. A mirror
 
 Run the scheduler in the foreground **in your own session**, for as long as the process lives. Ctrl-C stops it cleanly.
 
-This is the supported home for **passphrase-protected keys**. On startup it launches backupkit's ssh-agent and adds every explicit remote's key to it, prompting on your terminal for each encrypted one; the schedule then runs against that unlocked agent. On a terminal, a key that fails to load - a mistyped passphrase, an unreadable file - makes `start` exit 1 naming each affected remote instead of scheduling. It then connects once to every remote an enabled target uses, `ssh_config` aliases included, and a server that **refuses** this machine - an empty ssh-agent, a wrong key, a changed host key - stops it the same way, with the fix. A server that is merely offline does not: that passes by itself. Without a terminal it starts anyway and only the affected targets fail. Everything else - windows, retention, locking, the disk guard - is identical to the service.
+This is the supported home for **passphrase-protected keys**. On startup it launches backupkit's ssh-agent and adds the key of every explicit remote that an enabled target uses, prompting on your terminal for each encrypted one; the schedule then runs against that unlocked agent. On a terminal, a key that fails to load - a mistyped passphrase, a missing file, a file that others can read - makes `start` exit 1 naming each affected remote instead of scheduling. Only remotes that an enabled target uses count. It then connects once to every remote an enabled target uses, `ssh_config` aliases included, and a server that **refuses** this machine - an empty ssh-agent, a wrong key, a changed host key - stops it the same way, with the fix. A server that is merely offline does not: that passes by itself. Without a terminal it starts anyway and only the affected targets fail. Everything else - windows, retention, locking, the disk guard - is identical to the service.
 
 Use it when a key has a passphrase, when you want to watch a schedule run before installing it, or on a machine where you would rather not install a root service. Its schedule dies with the process: nothing runs while you are logged out, and nothing comes back after a reboot. See [Run It Yourself](/run-it-yourself/) for the whole mode - which config it reads, where its state lives, and how to survive a logout.
 
@@ -170,7 +170,9 @@ Without it a scheduler with nothing due for six hours prints nothing for six hou
 
 Run the scheduler in the foreground. This is exactly what the installed service unit runs. Use `backupkit service` to install and drive it instead of running this yourself.
 
-**It refuses to start when any configured key is passphrase-protected**, naming each offending key and remote. A service has no terminal to unlock a key on, so such a key could never be primed - the run would simply fail on every tick forever. A key counts as protected when its remote declares a `passphrase` (`file:` or `prompt`) *or* when the key file itself turns out to be encrypted. Fix it by giving the service a key of its own with no passphrase (`ssh-keygen -t ed25519 -N ""`), or stop the service and [run the scheduler yourself](/run-it-yourself/) with `backupkit start` instead.
+**It refuses to start when the key of an enabled target is passphrase-protected**, naming each offending key and remote. A service has no terminal to unlock a key on, so such a key could never be primed - the run would simply fail on every tick forever. What counts is the key file itself, not whether its remote has a `passphrase` in the config. Fix it by giving the service a key of its own with no passphrase (`ssh-keygen -t ed25519 -N ""`), or stop the service and [run the scheduler yourself](/run-it-yourself/) with `backupkit start` instead.
+
+Any other problem with a key - it is missing, damaged, or others can read it - does not stop the service. Only the targets of that remote fail, `status` says why, and every attempt looks again.
 
 ### service
 
@@ -198,9 +200,9 @@ List complete snapshots per target, oldest first. A snapshot counts as complete 
 photos: Warning: snapshot 2026-08-23T083000Z is NOT complete - missing /srv/photos/private.db
 ```
 
-That comes from the run reports, which go back 50 runs per target; an older snapshot is listed without it. `ls` is the only alias in the CLI. If a push target's archive directory does not exist yet it says there are no snapshots, points at `backupkit run`, and exits 0. A pull target's missing destination folder is an error and exit 1, because its disk may simply not be mounted.
+That comes from the run reports, which go back 50 runs per target; an older snapshot is listed without it. `ls` is the only alias in the CLI. If a push target's archive directory does not exist yet it says there are no snapshots, points at `backupkit run`, and exits 0. A pull target's missing destination folder is an error and exit 1, because its disk may simply not be mounted. A target that cannot be listed does not hide the others: they are printed, each error goes to stderr, and the exit code is 1.
 
-A [mirror target](/configuration/#snapshot-or-mirror) contributes nothing here: it holds one live copy at its destination and no snapshots at all. Directories inside a mirrored tree are the source's own files, never archive entries, so backupkit never reads one as a listing.
+A [mirror target](/configuration/#snapshot-or-mirror) has no snapshots, only one live copy. It is left out of the listing, and when you name it, a line says where the copy is. Directories inside a mirrored tree are the source's own files, never archive entries, so backupkit never reads one as a listing.
 
 ### status
 
@@ -297,7 +299,7 @@ Restoring a mirror target is an error naming its destination: a mirror keeps one
 
 ### prune
 
-Apply retention now. `--dry-run` prints the plan - what is kept and why, then what would be deleted - and stops without deleting anything. Mirror targets are skipped: they keep no history to prune. With several targets, one that cannot be pruned now - another run holds its lock, or its server is down - is reported as an error, exit 1, and the others are still pruned. When you name a single target, a lock held by another run is exit 3, as in `run`.
+Apply retention now. `--dry-run` prints the plan - what is kept and why, then what would be deleted - and stops without deleting anything. Mirror targets are skipped: they keep no history to prune. With several targets, one that cannot be pruned now - another run holds its lock, its server is down, or its disk is not mounted - is reported as an error, exit 1, and the others are still pruned. When you name a single target, a lock held by another run is exit 3, as in `run`.
 
 `prune` refuses if snapshots have appeared in the archive that no run created (see [the planted-snapshot guard](/retention/#the-planted-snapshot-guard)), because retention picks by name and a list with extra names in it would have it delete the real snapshots. Review with `--dry-run`, remove anything that is not yours, then `--force` to prune anyway and accept what is there. It also refuses when this machine's clock is behind snapshots it made itself, because it would then delete good ones as dated in the future. If the clock is right now and was ahead when they were made, `--force` deletes them. An archive with nothing but snapshots from the future is left alone either way: `prune` then names the folders to move away by hand.
 
@@ -329,11 +331,13 @@ Exit 1 if any target was left locked or could not be reached.
 
 ### check
 
-The readiness gate you run before trusting a config. It validates the config (stopping at the first error), checks your local `rsync` version against the 3.2.5 floor and confirms `ssh` runs, loads keys, opens a test connection to each remote, records host keys for unknown hosts when run on a terminal, and prints the `authorized_keys` line for push targets.
+The readiness gate you run before trusting a config. It validates the config (stopping at the first error), checks your local `rsync` version against the 3.2.5 floor and confirms `ssh` runs, loads keys, opens a test connection to each remote, records host keys for unknown hosts when run on a terminal - and then connects once more the way a scheduled run does, to see that the key was really saved - and prints the `authorized_keys` line for push targets.
 
 That last part is informational: the jail is recommended but optional and is never probed, and a `"jail": false` target gets a note instead.
 
-It exits 2 on a config error and 1 if any check fails - an unusable local `rsync` or `ssh`, a key that will not load, an unreachable remote, or a target whose local destination folder is missing or writable by others. On a terminal it also unlocks encrypted keys into backupkit's agent, prompting for each - so it is worth running after a reboot on a deployment whose keys have passphrases, though `backupkit start` does the same thing and then keeps the schedule running.
+It exits 2 on a config error and 1 if any check fails - an unusable local `rsync` or `ssh`, a key that will not load, a remote that cannot be used, or a target whose local destination folder is missing, writable by others, or [shared with another target](/configuration/#path-rules). On a terminal it also unlocks encrypted keys into backupkit's agent, prompting for each - so it is worth running after a reboot on a deployment whose keys have passphrases, though `backupkit start` does the same thing and then keeps the schedule running.
+
+A remote that does not work reads `NOT USABLE`, with the reason. One that no enabled target uses says so, and does not fail the check. When the config file or the state directory itself is not safe to use, nothing is run or connected to: rsync and ssh read `not tested`, and no remote is listed.
 
 A passing check ends by naming both ways to schedule *this* config:
 
@@ -343,13 +347,13 @@ Check passed - backupkit is ready. Schedule it either way:
     as a root service: sudo backupkit service install --config /home/dan/.backupkit/config.jsonc
 ```
 
-Two details there are deliberate. Each command carries `--config` unless the checked config lives in `/etc/backupkit`, because that is the only directory a root service finds on its own - a bare `sudo backupkit service install` after checking a config in your home directory would install a service over root's `/etc` copy, or over nothing at all. And when any configured key is passphrase-protected, the service line is replaced by `NOT POSSIBLE` naming the key, since [a service can never unlock one](/daemon-setup/#a-service-cannot-hold-an-encrypted-key). That is not a failure - the check still passes and still exits 0; only one of the two ways to schedule is open to it.
+Two details there are deliberate. Each command carries `--config` unless the checked config lives in `/etc/backupkit`, because that is the only directory a root service finds on its own - a bare `sudo backupkit service install` after checking a config in your home directory would install a service over root's `/etc` copy, or over nothing at all. And when the key of an enabled target is passphrase-protected, the service line is replaced by `NOT POSSIBLE` naming the key, since [a service can never unlock one](/daemon-setup/#a-service-cannot-hold-an-encrypted-key). That is not a failure - the check still passes and still exits 0; only one of the two ways to schedule is open to it.
 
 If any remote is an `ssh_config` alias, it adds a note alongside that service line: the check resolved that alias against *your* `ssh_config` and *your* agent, and a root service resolves it against root's. The note rides with the service line, so a config that also holds a passphrase-protected key prints the `NOT POSSIBLE` line instead and no alias note.
 
 ### init
 
-Write the commented starter `config.jsonc` at the resolved path - `--config <path>` or `$BACKUPKIT_CONFIG` when either is set, else `/etc/backupkit` for root and `~/.backupkit` otherwise. It refuses to overwrite without `--force`, naming the config already in the way, and refuses just as firmly when the sibling spelling `config.json` sits in the same directory, since a directory holding both fails to load at all. Its output is three lines.
+Write the commented starter `config.jsonc` at the resolved path - `--config <path>` or `$BACKUPKIT_CONFIG` when either is set, else `/etc/backupkit` for root and `~/.backupkit` otherwise. It refuses to overwrite without `--force`, naming the config already in the way, and refuses just as firmly when the sibling spelling `config.json` sits in the same directory, since a directory holding both fails to load at all. Its output is three lines: where the file is, and the next two commands, with `--config` when backupkit would not find that file by itself. `--config ""` is refused.
 
 ### jail
 

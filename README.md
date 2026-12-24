@@ -90,7 +90,7 @@ The one guard that stays is the one a mirror cannot recover from without: before
 | Command | What it does |
 |---|---|
 | `backupkit init` | Write a commented starter `config.jsonc` at the resolved path. |
-| `backupkit check` | Validate config; verify rsync/ssh versions on both ends, probe each host, pin host keys (on a TTY), print the recommended push-jail `authorized_keys` lines (informational - the jail is never probed). |
+| `backupkit check` | Validate config; verify rsync/ssh versions on both ends, probe each host, pin the host keys of new servers (on a TTY), print the recommended push-jail `authorized_keys` lines (informational - the jail is never probed). |
 | `backupkit run [TARGET...]` | Back up due targets now (a target you name does not wait after a failure, `--force` ignores the schedule, `--dry-run` transfers nothing). |
 | `backupkit status [TARGET...]` | One row per target: last run, next due, consecutive failures, lock state (`--json`). |
 | `backupkit list [TARGET...]` | Complete snapshots, oldest first (alias `ls`, `--json`). |
@@ -101,8 +101,8 @@ The one guard that stays is the one a mirror cannot recover from without: before
 | `backupkit unlock [TARGET...]` | Clear a destination lock backupkit cannot retake itself - one left by another machine. A live lock is reported, not removed, unless `--force`. |
 | `backupkit service <verb>` | `install`/`uninstall`/`start`/`stop`/`restart`/`status` the systemd unit or launchd job. |
 | `backupkit logs [-f] [-n N]` | Tail the daemon logs (journald on Linux, log files on macOS). |
-| `backupkit start` | Foreground scheduler loop **in your own session**: starts an ssh-agent, adds every key (prompting for each passphrase), checks that every server accepts this machine, then schedules until Ctrl-C. `--force` runs every target once first. The supported home for passphrase-protected keys. |
-| `backupkit daemon` | Foreground scheduler loop (what the installed service runs). Refuses to start if any configured key is passphrase-protected - a service has no terminal to unlock one on. |
+| `backupkit start` | Foreground scheduler loop **in your own session**: starts an ssh-agent, adds the keys that its enabled targets need (prompting for each passphrase), checks that every server accepts this machine, then schedules until Ctrl-C. `--force` runs every target once first. The supported home for passphrase-protected keys. |
+| `backupkit daemon` | Foreground scheduler loop (what the installed service runs). Refuses to start if the key of an enabled target is passphrase-protected - a service has no terminal to unlock one on. |
 | `backupkit jail install\|status` | Run **on an archive server** (config-free): atomically install/update the shipped `backupkit-remote` jail script at `/usr/local/bin/backupkit-remote`, or verify the installed copy matches this package version. |
 
 `--config <path>` overrides the default lookup (`$BACKUPKIT_CONFIG`, then `/etc/backupkit/config.jsonc`, then `~/.backupkit/config.jsonc`). `init` writes at that same resolved path - `/etc/backupkit/` under `sudo`, `~/.backupkit/` as yourself - and since the daemon runs as root, a config kept in your home directory has to be named at install time: `sudo backupkit service install --config ~/.backupkit/config.jsonc`. See the [configuration reference](https://daanvandenbergh.github.io/backupkit/configuration) and [CLI reference](https://daanvandenbergh.github.io/backupkit/cli-reference).
@@ -121,7 +121,7 @@ The same scheduler - same windows, same retention, same locking - runs in one of
 | Survives logout/reboot | no | yes |
 | Logs | this terminal (plus `logging.file`) | journald / `/var/log/backupkit`, via `backupkit logs` |
 
-`backupkit daemon` - the loop the installed service runs - checks every configured key before it starts anything and **exits with an error if any of them is passphrase-protected**, naming the key and its remote. A launchd job or systemd unit has no terminal to type a passphrase on, and putting the passphrase in a file beside the key buys no secrecy while adding a second secret to lose. A key counts as protected when its remote declares a `passphrase` *or* when the key file itself turns out to be encrypted.
+`backupkit daemon` - the loop the installed service runs - checks the key of every enabled target before it starts anything and **exits with an error if any of them is passphrase-protected**, naming the key and its remote. A launchd job or systemd unit has no terminal to type a passphrase on, and putting the passphrase in a file beside the key buys no secrecy while adding a second secret to lose. What counts is the key file itself, not whether its remote has a `passphrase` in the config.
 
 So either give the service its own key with no passphrase (`ssh-keygen -t ed25519 -N ""`), or run the scheduler yourself:
 

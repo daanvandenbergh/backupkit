@@ -207,9 +207,8 @@ describe("run history", () => {
         it("a key that could not be loaded is tried again by the next attempt", async () => {
             const asked: string[][] = [];
             let failure: string | null = "ssh-add timed out";
-            const remote = { kind: "explicit", name: "srv", user: "b", host: "h", port: 22, identityFile: "/k", hostKeyPolicy: "strict" };
             const fixture = await kit({
-                target: { src: { kind: "remote", remote: remote as never, path: "/srv/data" } },
+                remote: "src",
                 deps: {
                     probeRemote: async () => "3.2.7",
                     loadKeysFn: async (remotes) => {
@@ -233,9 +232,8 @@ describe("run history", () => {
         // A push target lists its archive over SSH before the run itself starts.
         it("a push target tries its key again to look whether it is due", async () => {
             let loads = 0;
-            const remote = { kind: "explicit", name: "srv", user: "b", host: "h", port: 22, identityFile: "/k", hostKeyPolicy: "strict" };
             const fixture = await kit({
-                target: { direction: "push", dst: { kind: "remote", remote: remote as never, path: "/srv/web" } },
+                remote: "dst",
                 ssh: "echo 'Permission denied (publickey).' >&2; exit 255",
                 deps: {
                     loadKeysFn: async () => {
@@ -284,6 +282,7 @@ describe("run history", () => {
         // while the keys were loaded, and everything was backed up regardless.
         it("a stop while the keys are being loaded starts nothing", async () => {
             const fixture: KitFixture = await kit({
+                remote: "src",
                 deps: {
                     loadKeysFn: async () => {
                         void fixture.kit.stop();
@@ -361,7 +360,7 @@ describe("run history", () => {
             expect(await readdir(fixture.destination)).toEqual([]);
             const refused = /destination root .* is group\/other-writable/;
             await expect(fixture.kit.listSnapshots()).rejects.toThrow(refused);
-            await expect(fixture.kit.prune()).rejects.toThrow(refused);
+            await expect(fixture.kit.prune({ targets: ["web"] })).rejects.toThrow(refused);
             await expect(fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out") })).rejects.toThrow(refused);
             expect(await fixture.kit.unlock()).toMatchObject([
                 { target: "web", status: "failed", detail: expect.stringMatching(refused) },
@@ -369,6 +368,15 @@ describe("run history", () => {
             ]);
             // The other archive is as usable as before.
             expect(await fixture.kit.listSnapshots({ targets: ["api"] })).toHaveLength(1);
+        });
+
+        it("does not keep `prune` from the other archives", async () => {
+            const { kit: backupkit } = await unplugged();
+            await backupkit.run();
+            expect((await backupkit.prune()).targets).toMatchObject([
+                { target: "web", errors: [expect.stringContaining("does not exist - plug in or mount its disk")], executed: false },
+                { target: "api", errors: [], plan: { keep: [expect.anything()] } },
+            ]);
         });
 
         it("fails `check`, by name", async () => {

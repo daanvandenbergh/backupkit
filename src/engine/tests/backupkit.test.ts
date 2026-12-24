@@ -23,6 +23,7 @@ import {
     makeConfig,
     makeExecResult,
     makeKit,
+    makeRemote,
     makeStats,
     makeTarget,
     makeTransferResult,
@@ -783,6 +784,7 @@ describe("Backupkit", () => {
                 deps: { probeRemote: async () => "3.2.7" },
             }),
         );
+        await mkdir(join(fixture.root, "my dir"), { mode: 0o700 });
         const poisoned = new Backupkit(
             {
                 ...makeConfig({
@@ -796,14 +798,7 @@ describe("Backupkit", () => {
                                 kind: "remote",
                                 path: "/srv/data",
                                 remote: {
-                                    kind: "explicit",
-                                    restrictedShell: false,
-                                    name: "srv",
-                                    host: "10.0.0.1",
-                                    user: "backup",
-                                    port: 22,
-                                    identityFile: join(fixture.root, "id_ed25519"),
-                                    passphrase: null,
+                                    ...(await makeRemote(fixture.root)),
                                     // The shape the old default produced from a
                                     // config path containing a space.
                                     knownHostsFile: join(fixture.root, "my dir", "known_hosts"),
@@ -1442,7 +1437,9 @@ describe("Backupkit", () => {
         await kitWithTty(true).check();
         const interactive = await strictnessLines();
         expect(interactive.length).toBeGreaterThan(0);
-        expect(interactive.every((argv) => argv.includes("StrictHostKeyChecking=accept-new"))).toBe(true);
+        // Accepted once, and then asked again in the way of every backup.
+        const policy = interactive.map((argv) => argv.find((arg) => arg.startsWith("StrictHostKeyChecking")));
+        expect(policy).toEqual(["StrictHostKeyChecking=accept-new", "StrictHostKeyChecking=yes"]);
     });
 
     it("run path enforces the remote rsync floor: refusal fails the target without transfer, success is probed once", async () => {
@@ -1549,28 +1546,20 @@ describe("Backupkit", () => {
         // crash-loop the daemon, taking every healthy target down with it.
         let probeCount = 0;
         const fixture = track(await makeKit());
-        const remote: ResolvedRemote = {
-            kind: "explicit",
-            restrictedShell: false,
-            name: "srv",
-            host: "10.0.0.9",
-            user: "backup",
-            port: 22,
-            identityFile: "/fake/id",
-            passphrase: { kind: "prompt", value: "" },
-            knownHostsFile: "/fake/kh",
-        };
+        const remote: ResolvedRemote = { ...(await makeRemote(fixture.root)), passphrase: { kind: "prompt", value: "" } };
+        await mkdir(join(fixture.root, "rweb"), { mode: 0o700 });
         const remoteTarget = makeTarget({
             name: "rweb",
             src: { kind: "remote", remote, path: "/srv/data" },
-            dst: { kind: "local", path: fixture.destination },
-            destination: fixture.destination,
+            dst: { kind: "local", path: join(fixture.root, "rweb") },
+            destination: join(fixture.root, "rweb"),
         });
         const kit = new Backupkit(
             makeConfig({
                 configPath: join(fixture.root, "config.jsonc"),
                 stateDir: fixture.stateDir,
                 targets: [remoteTarget, fixture.target],
+                remotes: [remote],
             }),
             {
                 now: () => fixture.clock.now,
@@ -1624,6 +1613,15 @@ describe("Backupkit", () => {
         let loads = 0;
         const fixture = track(
             await makeKit({
+                remote: "src",
+                extraTargets: async (root) => [
+                    makeTarget({
+                        name: "db",
+                        src: { kind: "remote", remote: await makeRemote(root, "nas"), path: "/srv/db" },
+                        dst: { kind: "local", path: join(root, "db") },
+                        destination: join(root, "db"),
+                    }),
+                ],
                 deps: {
                     hasTty: true,
                     loadKeysFn: async () => {
@@ -1642,9 +1640,9 @@ describe("Backupkit", () => {
         const attempt = fixture.kit.preflight({ requireKeys: true });
         await expect(attempt).rejects.toBeInstanceOf(SshError);
         await expect(attempt).rejects.toThrow(
-            'not every SSH key could be loaded into the agent, so the scheduler was not started - ' +
+            'a remote cannot be used, so the scheduler was not started - ' +
                 'remote "srv": ssh-add /k/a failed (exit 1); remote "nas": ssh-add /k/b failed (exit 1). ' +
-                "Fix the key (or retype its passphrase) and start again.",
+                "Fix that (or retype the passphrase) and start again.",
         );
         // A failed preflight is not memoized: the next call primes again.
         await expect(fixture.kit.preflight({ requireKeys: true })).rejects.toBeInstanceOf(SshError);
@@ -1735,8 +1733,10 @@ describe("Backupkit", () => {
     ])("$label: preflight resolves", async ({ hasTty, requireKeys, failed }) => {
         const fixture = track(
             await makeKit({
+                remote: "src",
                 deps: {
                     hasTty,
+                    probeRemote: async () => "3.2.7",
                     loadKeysFn: async () => ({
                         sock: null,
                         failures: new Map(failed ? [["srv", "ssh-add /k/a failed (exit 1)"]] : []),

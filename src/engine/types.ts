@@ -244,7 +244,10 @@ export interface RemoteCheck {
     rsyncVersion: string | null;
     /** For alias remotes: what `ssh -G` says ssh will dial, or null when unresolvable. */
     resolved: { hostname: string; user: string; port: string } | null;
-    /** Actionable probe error, or null. */
+    /**
+     * What is wrong with it and what to do, or null. In `CheckReport.errors` as
+     * well, unless no enabled target uses this remote: then it stops no backup.
+     */
     error: string | null;
 }
 
@@ -270,12 +273,14 @@ export interface CheckReport {
     localRsync: { bin: string; version: string } | null;
     /** True when the local ssh binary answered `-V`. */
     sshOk: boolean;
+    /** True when the config file or another file of backupkit's own is not in order: then nothing was tested, and `errors` says why. */
+    untested?: true;
     /** One probe row per configured remote, in config order. */
     remotes: RemoteCheck[];
     /** Jail-line data for every push target with the jail enabled (`jail: false` targets are omitted). */
     jailLines: JailLine[];
     /**
-     * Every configured key a SERVICE could never unlock, in config order -
+     * Every key of an enabled target that a SERVICE could never unlock, in config order -
      * empty when this config can run unattended. Not an error: such a config is
      * perfectly valid, it just belongs to `backupkit start` rather than to
      * `backupkit service install`, and `check` has to say which of the two it
@@ -305,6 +310,8 @@ export type CheckProgress =
           localRsync: { bin: string; version: string } | null;
           /** True when the local ssh binary answered `-V`. */
           sshOk: boolean;
+          /** True when neither was tested; see `CheckReport.untested`. */
+          untested?: true;
       }
     | {
           /** One remote's probe row is final. */

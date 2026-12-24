@@ -4,6 +4,7 @@ import {
     isPermanentSshStderr,
     matchPermanentSshPattern,
     matchTransientSshCause,
+    offendingKey,
     SSH_NO_ANSWER_MESSAGE,
     sshStderrTail,
     describeRemoteStderr,
@@ -25,14 +26,38 @@ export const PERMANENT_FIXTURES = [
         pattern: "host-key-verification",
     },
     {
+        // All that OpenSSH 9.9 prints, the last line included: with the banner
+        // alone in here, a changed key passed for one that is not pinned yet.
         label: "host key changed",
         stderr:
             "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n" +
             "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n" +
-            "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@",
+            "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n" +
+            "IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!\n" +
+            "Someone could be eavesdropping on you right now (man-in-the-middle attack)!\n" +
+            "It is also possible that a host key has just been changed.\n" +
+            "The fingerprint for the ED25519 key sent by the remote host is\n" +
+            "SHA256:C7OzNHSS73v/eksra8J/R+iDDe1x9X2TEDxLXjKzOvw.\n" +
+            "Please contact your system administrator.\n" +
+            "Add correct host key in /cfg/known_hosts to get rid of this message.\n" +
+            "Offending ED25519 key in /cfg/known_hosts:3\n" +
+            "Host key for [10.0.0.11]:22622 has changed and you have requested strict checking.\n" +
+            "Host key verification failed.\n",
         pattern: "host-key-changed",
     },
 ] as const;
+
+describe("offendingKey", () => {
+    it("finds the file and the line in ssh's own output, whose line breaks are gone by then", () => {
+        const tail = sshStderrTail(PERMANENT_FIXTURES[2].stderr);
+        expect(tail).toContain("/cfg/known_hosts:3Host key for [10.0.0.11]:22622");
+        expect(offendingKey(tail)).toEqual({ file: "/cfg/known_hosts", line: "3" });
+    });
+
+    it.each(["", "Host key verification failed.", "Offending ED25519 key in nowhere"])("is null when ssh names none: %j", (tail) => {
+        expect(offendingKey(tail)).toBeNull();
+    });
+});
 
 describe("matchPermanentSshPattern / isPermanentSshStderr", () => {
     it.each([...PERMANENT_FIXTURES])("$label is permanent", ({ stderr, pattern }) => {

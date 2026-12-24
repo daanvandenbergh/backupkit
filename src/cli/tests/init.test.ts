@@ -49,10 +49,44 @@ describe("writing", () => {
         expect(h.fileMap.get("/tmp/bk/config.jsonc")).toBe(STARTER_CONFIG);
         expect(h.out).toEqual([
             "Wrote a starter config to /tmp/bk/config.jsonc",
-            "Next, edit it to describe your backups, then check it with: backupkit check",
-            "Then register the daemon with: sudo backupkit service install",
+            // Without the path both of them look at another config, or at none.
+            "Next, edit it to describe your backups, then check it with: backupkit check --config /tmp/bk/config.jsonc",
+            "Then register the daemon with: sudo backupkit service install --config /tmp/bk/config.jsonc",
         ]);
         expect(h.err).toEqual([]);
+        // 0775 with the umask of many Linux users, which the next command refuses.
+        expect(h.mkdirs).toEqual([{ path: "/tmp/bk", mode: 0o755 }]);
+    });
+
+    it.each([
+        { as: "root", euid: 0, env: {}, check: "backupkit check", install: "sudo backupkit service install" },
+        {
+            as: "a user",
+            euid: 501,
+            env: { HOME: "/home/dev" },
+            check: "backupkit check",
+            install: "sudo backupkit service install --config /home/dev/.backupkit/config.jsonc",
+        },
+        {
+            as: "$BACKUPKIT_CONFIG",
+            euid: 501,
+            env: { BACKUPKIT_CONFIG: "/bk/config.jsonc" },
+            check: "backupkit check",
+            install: "sudo backupkit service install --config /bk/config.jsonc",
+        },
+    ])("prints commands that find the file it wrote for $as", async ({ euid, env, check, install }) => {
+        const h = fakeDeps({ euid, env });
+        expect(await main(["init"], h.deps)).toBe(0);
+        expect(h.out[1].split("with: ")[1]).toBe(check);
+        expect(h.out[2].split("with: ")[1]).toBe(install);
+    });
+
+    // `--config "$CFG"` with CFG not set wrote to the default place instead.
+    it("refuses an empty --config", async () => {
+        const h = fakeDeps();
+        expect(await main(["init", "--config", ""], h.deps)).toBe(2);
+        expect(h.err.join("\n")).toContain("config file path is empty");
+        expect(h.fileMap.size).toBe(0);
     });
 
     it("refuses to overwrite an existing config without --force", async () => {

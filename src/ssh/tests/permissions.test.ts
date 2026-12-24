@@ -3,6 +3,7 @@ import type { ResolvedRemote } from "../../shared/types.js";
 import {
     checkDestinationRoot,
     checkFilePermissions,
+    checkRemoteFiles,
     type FileStatInfo,
     type PermissionDeps,
     type PermissionPreflightInput,
@@ -75,8 +76,19 @@ const EXPLICIT: ResolvedRemote = {
 /** The alias remote fixture. */
 const ALIAS: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "myserver", alias: "myserver" };
 
+/** The input of `checkAll`. */
+type FullInput = PermissionPreflightInput & { remotes: ResolvedRemote[] };
+
+/** The whole matrix, as the engine runs it: backupkit's own files, then those of each remote. */
+async function checkAll({ remotes, ...own }: FullInput, deps: PermissionDeps): Promise<void> {
+    await checkFilePermissions(own, deps);
+    for (const remote of remotes) {
+        await checkRemoteFiles(remote, deps);
+    }
+}
+
 /** A baseline input where every always-row passes for euid 501. */
-function baseInput(remotes: ResolvedRemote[], loggingFile: string | null = null): PermissionPreflightInput {
+function baseInput(remotes: ResolvedRemote[], loggingFile: string | null = null): FullInput {
     return {
         configFiles: ["/cfg/config.jsonc"],
         stateDir: "/state",
@@ -123,8 +135,8 @@ describe("checkFilePermissions - included config files", () => {
     ])("refuses when %s", async (_label, wrong, message) => {
         const input = { ...baseInput([]), configFiles: ["/cfg/config.jsonc", "/inc/base.jsonc"] };
         const good = { ...goodEntries(501), "/inc": dir(0o755, 501), "/inc/base.jsonc": file(0o644, 501) };
-        await expect(checkFilePermissions(input, makeDeps(501, good).deps)).resolves.toBeUndefined();
-        await expect(checkFilePermissions(input, makeDeps(501, { ...good, ...wrong }).deps)).rejects.toThrow(message);
+        await expect(checkAll(input, makeDeps(501, good).deps)).resolves.toBeUndefined();
+        await expect(checkAll(input, makeDeps(501, { ...good, ...wrong }).deps)).rejects.toThrow(message);
     });
 });
 
@@ -134,7 +146,7 @@ describe("checkFilePermissions - passing matrices", () => {
         ["root", 0],
     ])("full explicit matrix passes (%s)", async (_label, euid) => {
         const { deps, created } = makeDeps(euid, goodEntries(euid));
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
         expect(created).toEqual([]);
     });
 
@@ -144,7 +156,7 @@ describe("checkFilePermissions - passing matrices", () => {
         entries["/keys/id_ed25519"] = file(0o600, 0);
         entries["/keys/id.pass"] = file(0o600, 0);
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
     });
 
     it("creates runtimeDir and stateDir 0700 when absent", async () => {
@@ -152,7 +164,7 @@ describe("checkFilePermissions - passing matrices", () => {
         delete entries["/state"];
         delete entries["/run/backupkit"];
         const { deps, created } = makeDeps(501, entries);
-        await checkFilePermissions(baseInput([EXPLICIT]), deps);
+        await checkAll(baseInput([EXPLICIT]), deps);
         expect(created).toEqual([
             { path: "/run/backupkit", mode: 0o700, kind: "dir" },
             { path: "/state", mode: 0o700, kind: "dir" },
@@ -163,7 +175,7 @@ describe("checkFilePermissions - passing matrices", () => {
         const entries = goodEntries(501);
         delete entries["/cfg/known_hosts"];
         const { deps, created } = makeDeps(501, entries);
-        await checkFilePermissions(baseInput([EXPLICIT]), deps);
+        await checkAll(baseInput([EXPLICIT]), deps);
         expect(created).toEqual([{ path: "/cfg/known_hosts", mode: 0o600, kind: "file" }]);
     });
 
@@ -171,7 +183,7 @@ describe("checkFilePermissions - passing matrices", () => {
         const entries = goodEntries(501);
         delete entries["/keys/id_ed25519.pub"];
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
     });
 });
 
@@ -200,7 +212,7 @@ describe("checkFilePermissions - failing rows", () => {
         const entries = goodEntries(501);
         entries[path] = info;
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).rejects.toThrowError(message);
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).rejects.toThrowError(message);
     });
 
     // Intentional exception (security invariant 8): a root process (euid 0) can
@@ -220,14 +232,14 @@ describe("checkFilePermissions - failing rows", () => {
         entries["/run/backupkit"] = dir(0o700, 501);
         entries["/srv/backups"] = dir(0o755, 501);
         const { deps } = makeDeps(0, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
     });
 
     it("root (euid 0) still fails closed on a permissive MODE (ownership waived, mode is not)", async () => {
         const entries = goodEntries(0);
         entries["/keys/id_ed25519"] = file(0o640, 501); // group-readable: leaks to other users
         const { deps } = makeDeps(0, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).rejects.toThrowError(/group\/other-accessible/);
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).rejects.toThrowError(/group\/other-accessible/);
     });
 
     it.each([
@@ -238,7 +250,7 @@ describe("checkFilePermissions - failing rows", () => {
         const entries = goodEntries(501);
         delete entries[path];
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).rejects.toThrowError(message);
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).rejects.toThrowError(message);
     });
 });
 
@@ -264,7 +276,7 @@ describe("checkFilePermissions - alias scoping", () => {
             createFile: async () => {},
             euid: 501,
         };
-        await expect(checkFilePermissions(baseInput([ALIAS]), deps)).resolves.toBeUndefined();
+        await expect(checkAll(baseInput([ALIAS]), deps)).resolves.toBeUndefined();
         // The parent-directory rows are always-rows too; what alias mode must
         // never touch is /keys/*, the passphrase file, or a known_hosts.
         expect([...new Set(statted)].sort()).toEqual([
@@ -286,26 +298,7 @@ describe("checkFilePermissions - alias scoping", () => {
             "/state": dir(0o700, 501),
             "/run/backupkit": dir(0o700, 501),
         });
-        await expect(checkFilePermissions(baseInput([ALIAS]), deps)).rejects.toThrowError(/group\/other-writable/);
-    });
-
-    it("mixed remotes check explicit rows exactly once per unique path", async () => {
-        const statted: string[] = [];
-        const entries = goodEntries(501);
-        const deps: PermissionDeps = {
-            stat: async (path) => {
-                statted.push(path);
-                return entries[path] ?? null;
-            },
-            mkdir: async () => {},
-            createFile: async () => {},
-            euid: 501,
-        };
-        const twice = baseInput([EXPLICIT, ALIAS, { ...EXPLICIT, name: "again" }]);
-        await checkFilePermissions(twice, deps);
-        expect(statted.filter((p) => p === "/keys/id_ed25519")).toHaveLength(1);
-        expect(statted.filter((p) => p === "/keys/id.pass")).toHaveLength(1);
-        expect(statted.filter((p) => p === "/cfg/known_hosts")).toHaveLength(1);
+        await expect(checkAll(baseInput([ALIAS]), deps)).rejects.toThrowError(/group\/other-writable/);
     });
 });
 
@@ -322,7 +315,7 @@ describe("checkFilePermissions - parent directories", () => {
         const entries = goodEntries(501);
         entries[parent] = dir(0o777, 0);
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).rejects.toThrowError(message);
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).rejects.toThrowError(message);
     });
 
     // A directory's OWNER has full write+unlink rights over every child name
@@ -338,7 +331,7 @@ describe("checkFilePermissions - parent directories", () => {
         const entries = goodEntries(501);
         entries[parent] = dir(0o700, 1000);
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).rejects.toThrowError(message);
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).rejects.toThrowError(message);
     });
 
     it("the passphrase file's own parent is checked when it differs from the key's", async () => {
@@ -347,7 +340,7 @@ describe("checkFilePermissions - parent directories", () => {
         entries["/secrets/id.pass"] = file(0o600, 501);
         const remote: ResolvedRemote = { ...EXPLICIT, passphrase: { kind: "file", value: "/secrets/id.pass" } };
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([remote]), deps)).rejects.toThrowError(
+        await expect(checkAll(baseInput([remote]), deps)).rejects.toThrowError(
             /the directory holding the passphrase file, \/secrets is group\/other-writable/,
         );
     });
@@ -357,7 +350,7 @@ describe("checkFilePermissions - parent directories", () => {
         entries["/hosts"] = dir(0o757, 501);
         const remote: ResolvedRemote = { ...EXPLICIT, knownHostsFile: "/hosts/known_hosts" };
         const { deps, created } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([remote]), deps)).rejects.toThrowError(
+        await expect(checkAll(baseInput([remote]), deps)).rejects.toThrowError(
             /the directory holding the known_hosts, \/hosts is group\/other-writable/,
         );
         expect(created).toEqual([]);
@@ -375,7 +368,7 @@ describe("checkFilePermissions - parent directories", () => {
         delete entries["/run/backupkit"];
         delete entries["/state"];
         const { deps, created } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
         expect(created).toEqual([
             { path: "/run/backupkit", mode: 0o700, kind: "dir" },
             { path: "/state", mode: 0o700, kind: "dir" },
@@ -390,7 +383,7 @@ describe("checkFilePermissions - parent directories", () => {
         delete entries["/run/backupkit"];
         entries["/run"] = dir(0o777, 0);
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).rejects.toThrowError(
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).rejects.toThrowError(
             /the directory holding the runtime dir, \/run is group\/other-writable/,
         );
     });
@@ -399,7 +392,7 @@ describe("checkFilePermissions - parent directories", () => {
         const entries = goodEntries(501);
         delete entries["/keys"];
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).rejects.toThrowError(
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).rejects.toThrowError(
             /the directory holding the private key does not exist: \/keys/,
         );
     });
@@ -408,7 +401,7 @@ describe("checkFilePermissions - parent directories", () => {
         const entries = goodEntries(501);
         entries["/keys"] = file(0o600, 501);
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).rejects.toThrowError(
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).rejects.toThrowError(
             /the directory holding the private key is not a directory: \/keys/,
         );
     });
@@ -418,7 +411,7 @@ describe("checkFilePermissions - parent directories", () => {
         entries["/keys"] = dir(0o750, 501);
         entries["/cfg"] = dir(0o755, 501);
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
     });
 
     it("a root-owned parent is accepted for a non-root euid (packaged /etc layout)", async () => {
@@ -426,7 +419,7 @@ describe("checkFilePermissions - parent directories", () => {
         entries["/cfg"] = dir(0o755, 0);
         entries["/keys"] = dir(0o755, 0);
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
+        await expect(checkAll(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
     });
 });
 
@@ -482,14 +475,14 @@ describe("checkFilePermissions - logging.file", () => {
             createFile: async () => {},
             euid: 501,
         };
-        await expect(checkFilePermissions(baseInput([EXPLICIT], null), deps)).resolves.toBeUndefined();
+        await expect(checkAll(baseInput([EXPLICIT], null), deps)).resolves.toBeUndefined();
         expect(statted).not.toContain(LOG_PATH);
         expect(statted).not.toContain("/var/log/backupkit");
     });
 
     it("an absent log file with a sane directory passes and is NEVER created", async () => {
         const { deps, created } = makeDeps(501, goodEntries(501));
-        await expect(checkFilePermissions(baseInput([EXPLICIT], LOG_PATH), deps)).resolves.toBeUndefined();
+        await expect(checkAll(baseInput([EXPLICIT], LOG_PATH), deps)).resolves.toBeUndefined();
         expect(created).toEqual([]);
     });
 
@@ -500,14 +493,14 @@ describe("checkFilePermissions - logging.file", () => {
         const entries = goodEntries(501);
         entries[LOG_PATH] = file(0o640, 501);
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT], LOG_PATH), deps)).resolves.toBeUndefined();
+        await expect(checkAll(baseInput([EXPLICIT], LOG_PATH), deps)).resolves.toBeUndefined();
     });
 
     it("an existing root-owned 0600 log file passes for a non-root euid", async () => {
         const entries = goodEntries(501);
         entries[LOG_PATH] = file(0o600, 0);
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT], LOG_PATH), deps)).resolves.toBeUndefined();
+        await expect(checkAll(baseInput([EXPLICIT], LOG_PATH), deps)).resolves.toBeUndefined();
     });
 
     // backupkit CREATES this file 0600 and then appends target names, remote
@@ -522,7 +515,7 @@ describe("checkFilePermissions - logging.file", () => {
         const entries = goodEntries(501);
         entries[LOG_PATH] = info;
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT], LOG_PATH), deps)).rejects.toThrowError(
+        await expect(checkAll(baseInput([EXPLICIT], LOG_PATH), deps)).rejects.toThrowError(
             /log file .* is group\/other-accessible/,
         );
     });
@@ -548,6 +541,6 @@ describe("checkFilePermissions - logging.file", () => {
             entries[path] = info;
         }
         const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT], LOG_PATH), deps)).rejects.toThrowError(message);
+        await expect(checkAll(baseInput([EXPLICIT], LOG_PATH), deps)).rejects.toThrowError(message);
     });
 });

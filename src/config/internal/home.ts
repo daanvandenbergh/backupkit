@@ -9,6 +9,13 @@
  * never a value the rest of the codebase can encounter.
  */
 
+/**
+ * What ssh replaces inside the path of a key or of a known_hosts file: tokens
+ * such as `%h`, and environment variables. `%%` would escape the first; nothing
+ * escapes the second.
+ */
+export const SSH_EXPANDS = /%|\$\{/;
+
 /** The outcome of one expansion: the expanded path, or the reason it cannot be expanded. */
 export type HomeExpansion = { path: string } | { error: string };
 

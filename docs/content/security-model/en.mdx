@@ -129,21 +129,21 @@ Where the pin is stored depends on the remote:
 - **Explicit remotes** use a dedicated known_hosts file, `<configDir>/known_hosts` by default (change it with `knownHostsFile`). Backupkit creates it `0600` if it is missing.
 - **Alias remotes** use your own known_hosts, exactly as `ssh <alias>` would, so backupkit and interactive ssh never disagree about a host.
 
-A *changed* host key - the classic man-in-the-middle signal - is fatal everywhere and is never removed automatically. The error names the file to edit by hand once you have verified the host yourself.
+A *changed* host key - the classic man-in-the-middle signal - is fatal everywhere and is never removed automatically. The error names the file, and the line in it, to delete by hand once you have verified the host yourself. Then run `backupkit check` in a terminal to pin the new key.
 
 ## Permissions are checked before anything talks to the network
 
-Backupkit runs a permission preflight and refuses to continue on a mode that is too open. It always checks the files it owns:
+Backupkit runs a permission preflight and refuses to continue on a mode that is too open. These concern every backup, so a problem with one of them stops everything:
 
 - the config file, and every file it pulls in with [`include`](/configuration/#including-other-files) - not group- or other-writable, owned by your effective uid or by root;
 - the state and runtime directories - `0700`, owned by your euid or root, created that way when missing;
 - `logging.file` when you set one - a regular file, not group- or other-writable, owned by your euid or root, and no looser than `0640`.
 
-Every one of those is judged through its **containing directory** as well: a writable or foreign-owned parent lets any local user swap the file out whatever its own mode says.
+Every file on this page is judged through its **containing directory** as well: a writable or foreign-owned parent lets any local user swap the file out whatever its own mode says.
 
 A **local destination root** gets the same check - it has to exist, not be group- or other-writable, and be owned by your euid or root, its containing directory included - but per target, before every use. One that fails is never written to and fails only its own target, so an unplugged disk does not stop the other backups. `backupkit check` reports it.
 
-For each **explicit** remote it also checks the private key and any `file:` passphrase file (no group or other bits, owned by your euid or root), the `.pub` sidecar if there is one, and the dedicated known_hosts file.
+For each **explicit** remote it checks the private key and any `file:` passphrase file (no group or other bits, owned by your euid or root), the `.pub` sidecar if there is one, and the dedicated known_hosts file. A problem with one of these fails the targets of that remote only, still before anything connects to it. A remote that no enabled target uses is looked at only when you name one of its targets, and by `backupkit check`, which shows the problem without failing.
 
 **Alias** remotes add nothing to that list. The `ssh_config` files and the keys they name are ssh's own territory, and ssh already refuses a world-readable key. Skipping ssh's files is not a reason to skip backupkit's own.
 
@@ -153,7 +153,7 @@ The *mode* check (no group or other access) always runs - it is what keeps other
 
 Passphrases never appear in a config value, an environment variable, argv, or a log. There are exactly two ways one is ever carried: ssh-add's own terminal prompt (`passphrase: "prompt"` - and any encrypted key when a terminal is present, declared or not), or a `0600` askpass file (`passphrase: "file:/abs/path"`). An alias remote cannot carry a passphrase at all - the field is not part of its shape.
 
-**The service never carries one.** `backupkit daemon` refuses to start if any configured key is passphrase-protected, so an unattended backupkit only ever holds keys that need no secret to unlock. Encrypted keys belong to the mode you [run yourself](/run-it-yourself/): `backupkit start` runs the same scheduler in your session and can prompt. See [a service cannot hold an encrypted key](/daemon-setup/#a-service-cannot-hold-an-encrypted-key).
+**The service never carries one.** `backupkit daemon` refuses to start if the key of an enabled target is passphrase-protected, so an unattended backupkit only ever holds keys that need no secret to unlock. Encrypted keys belong to the mode you [run yourself](/run-it-yourself/): `backupkit start` runs the same scheduler in your session and can prompt. See [a service cannot hold an encrypted key](/daemon-setup/#a-service-cannot-hold-an-encrypted-key).
 
 ## Harden the archive filesystem
 

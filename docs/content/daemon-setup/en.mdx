@@ -74,11 +74,13 @@ The unit names the `node` binary it runs, because the OS starts it without your 
 
 ## A service cannot hold an encrypted key
 
-**The service takes only keys with no passphrase.** `backupkit daemon` - the loop the unit runs - checks every configured key before it starts anything, and if any of them is passphrase-protected it exits with an error naming the key and its remote. It does not come up half-working.
+**The service takes only keys with no passphrase.** `backupkit daemon` - the loop the unit runs - checks the key of every enabled target before it starts anything, and if any of them is passphrase-protected it exits with an error naming the key and its remote. It does not come up half-working.
 
 That is a property of services, not a policy choice. Unlocking a key needs a terminal to type the passphrase on, and a launchd job or systemd unit has none. The alternative - the passphrase in a file beside the key, readable by the same process that reads the key - buys no secrecy over an unencrypted key while adding a second secret to lose. So the choice is made explicitly rather than papered over.
 
-A key counts as protected when its remote declares a `passphrase` (`"file:/..."` or `"prompt"`) **or** when the key file itself turns out to be encrypted, whatever the config claims.
+What counts is the key file itself, whatever the config claims: a `passphrase` left on a remote whose key has none does no harm.
+
+This is the only problem with a key that stops the service. A key that is missing, damaged, or readable by others fails the targets of its remote and no other; `backupkit status` says why, and the next attempt looks again.
 
 Two ways forward:
 
@@ -197,7 +199,7 @@ After a crash or a reboot the daemon rebuilds its picture of the world from the 
 - resumes an in-progress `.partial` snapshot instead of starting over, where [that is safe](/retention/#what-a-failed-run-leaves-behind) - checking every file in it against the source again;
 - re-derives each target's failure counters from the run reports;
 - retakes any destination lock it can prove the killed run was holding;
-- re-adds every key to its agent;
+- re-adds the keys that its enabled targets need to its agent;
 - runs **one** catch-up run no matter how many windows were missed.
 
 The lock records are the one thing not derived from the run reports: they sit in `<stateDir>/locks`, one small file per lock currently held, written when a run takes a lock and deleted when the server has confirmed that it is gone. A file still there after a crash is how the daemon knows a lock is its own. It retakes it only once it can also see that the process that held it is gone - same machine, and a pid that is no longer running - so a lock held by a backupkit that is still alive is never touched, however long its backup takes. For other machines, which cannot look up that process, a running backup refreshes its lock every hour.
@@ -219,7 +221,7 @@ ERROR NOT BACKED UP, failed 3 times in a row, next try in 1h - last successful b
 
 The first two are **warnings**: a failure with a retry already scheduled needs nobody's attention. The **third** in a row is an **error**, and so is any failure of a target that has no successful backup on record at all. While the target stays overdue the error is repeated every 6 hours, so a log you only glance at still shows it. A backup that exists ends all of this, whoever made it: when the next look at the archive finds this window's snapshot there - from a `backupkit run` in another terminal, from another host, or from the "failed" run itself, whose connection dropped after the last step - the failures before it are forgotten and `status` stops reporting them. Clearing the backoff logs nothing: it happens after `backup finished` has already reported the success, so a line there would only make a healthy target's last log entry look like a problem.
 
-To try a target again without waiting, name it: `backupkit run web`. A scheduler that is waiting notices the backup and goes on with the next window. An SSH key that could not be loaded is tried again by every attempt too, so an ssh-agent that was slow while the machine started does not need a restart.
+To try a target again without waiting, name it: `backupkit run web`. A scheduler that is waiting notices the backup and goes on with the next window. An SSH key that could not be loaded is tried again by every attempt too, and its file is looked at again, so neither a slow ssh-agent nor a key file you just repaired needs a restart.
 
 Service-level restarts stay paced at 15 seconds independently of this.
 

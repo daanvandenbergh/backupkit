@@ -7,7 +7,7 @@
  */
 
 import { exec, minimalEnv, type ExecResult } from "../exec/exec.js";
-import { SshError } from "../shared/errors.js";
+import { describeError, SshError } from "../shared/errors.js";
 import { formatDuration } from "../shared/format.js";
 import type { Logger } from "../shared/logger.js";
 import { CONTROL_RETRY_POLICY, withTransientRetry, type RetryPolicy } from "../shared/retry.js";
@@ -17,6 +17,7 @@ import {
     describeTransientSshStderr,
     isPermanentSshStderr,
     matchPermanentSshPattern,
+    offendingKey,
     SSH_NO_ANSWER_MESSAGE,
     sshStderrTail,
 } from "./classify.js";
@@ -121,6 +122,9 @@ export interface RunRemoteOptions {
     signal?: AbortSignal;
 }
 
+/** How the message for a host key that is not in known_hosts goes on after the name of the server. */
+const NOT_PINNED = "'s host key is not pinned yet";
+
 /**
  * The actionable failure message for an ssh transport error, shaped by the
  * matched permanent pattern (spec section 4's messages) or the transient
@@ -156,21 +160,37 @@ async function sshFailureMessage(
                 `Fix: make "ssh ${dest}" work with no prompt as uid ${euid}`
             );
         }
-        return `${dest} refused the SSH key ${remote.identityFile}. Fix: backupkit check`;
+        // Not "ssh-copy-id": for a push that gives the key a whole shell on the
+        // archive server, which the line `check` prints does not.
+        return (
+            `${dest} refused the SSH key ${remote.identityFile}. Fix: authorize ${remote.identityFile}.pub for ${remote.user} on ` +
+            "that server (in authorized_keys) - for a push target, with the line that backupkit check prints"
+        );
     }
     if (pattern === "host-key-verification") {
-        return `${dest}'s host key is not pinned yet. Fix: run backupkit check in a terminal to pin it`;
+        return `${dest}${NOT_PINNED}. Fix: run backupkit check in a terminal to pin it`;
     }
     if (pattern === "host-key-changed") {
-        const where = remote.kind === "alias" ? "your known_hosts" : remote.knownHostsFile;
+        const known = offendingKey(tail);
+        const file = remote.kind === "alias" ? "your known_hosts" : remote.knownHostsFile;
+        const where = known === null ? `its old key from ${file}` : `line ${known.line} of ${known.file}`;
         return (
-            `${dest}'s host key CHANGED - this can be a man-in-the-middle. ` +
-            `Fix: verify the host, then edit ${where} by hand (backupkit never removes a pinned key for you)`
+            `${dest}'s host key CHANGED - this can be a man-in-the-middle. Fix: find out from the server itself whether it ` +
+            `has a new key. If it has, delete ${where} by hand, then run backupkit check in a terminal to pin the new one`
         );
     }
     const cause = describeTransientSshStderr(tail);
-    const why = cause ?? SSH_NO_ANSWER_MESSAGE;
-    return `${dest}: ${why}${tail === "" ? "" : ` (ssh said: ${tail})`}`;
+    if (cause !== null) {
+        return `${dest}: ${cause} (ssh said: ${tail})`;
+    }
+    if (tail !== "") {
+        return `${dest}: ssh failed (ssh said: ${tail})`;
+    }
+    // At LogLevel=ERROR ssh says nothing when the two sides have no algorithm
+    // in common, or when a connection that was up goes dead. "The host is
+    // offline" was a guess, and wrong about a server that had just answered.
+    const by = remote.kind === "alias" ? "" : ` -p ${remote.port} -i ${remote.identityFile} -o UserKnownHostsFile=${remote.knownHostsFile}`;
+    return `${dest}: ssh failed and did not say why. To see why, run: ${options.sshBin} -v${by} ${dest}`;
 }
 
 /**
@@ -232,6 +252,35 @@ export async function runRemote(
         `ssh ${remote.name}`,
         options.signal,
     );
+}
+
+/**
+ * `runRemote` with a person at the terminal: a new host key is accepted, and
+ * then the command runs again in the way of every backup. Only the second time
+ * tells whether the key was saved. With `UserKnownHostsFile /dev/null` in
+ * ssh_config it is not, so `check` passed and every backup after it failed.
+ */
+export async function runRemotePinning(
+    remote: ResolvedRemote,
+    argv: readonly string[],
+    options: Omit<RunRemoteOptions, "context">,
+): Promise<ExecResult> {
+    await runRemote(remote, argv, { ...options, context: "interactive" });
+    try {
+        return await runRemote(remote, argv, { ...options, context: "unattended" });
+    } catch (error) {
+        if (!describeError(error).includes(NOT_PINNED)) {
+            throw error;
+        }
+        const fix =
+            remote.kind === "alias"
+                ? `give Host ${remote.alias} in ssh_config a UserKnownHostsFile that is a real file, not /dev/null`
+                : `make sure that you may write to ${remote.knownHostsFile}`;
+        throw new SshError(
+            `${sshDestination(remote)}'s host key was accepted, but ssh did not save it, so every backup would refuse this ` +
+                `server. Fix: ${fix}, then run backupkit check in a terminal again`,
+        );
+    }
 }
 
 /** Options for one `resolveAlias` invocation. */

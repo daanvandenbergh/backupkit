@@ -102,7 +102,7 @@ A minimal pull target:
 
 The file is JSONC, so `//` and `/* */` comments and a trailing comma are fine. A duplicate key is an error rather than a silently overwritten target, and so is a key the schema does not know - a typo'd field is never quietly ignored.
 
-That `identityFile` has to exist before the next step: backupkit checks key permissions before it opens a single connection, and a missing key stops `check` cold. Make one and put its public half on the remote:
+That `identityFile` has to exist before the next step: backupkit checks a key before it connects with it, and `check` reports a missing one. Make one and put its public half on the remote:
 
 ```bash
 sudo mkdir -p /etc/backupkit/keys
@@ -111,6 +111,12 @@ sudo ssh-copy-id -i /etc/backupkit/keys/example_ed25519.pub backup-reader@10.0.0
 ```
 
 The key must be mode `0600` and owned by you or root - `ssh-keygen` writes it that way, and `check` tells you the exact `chmod` if it is not.
+
+The `destination` has to exist too. Backupkit never creates it: when it is not there, the disk may simply not be mounted, and the backup would fill the system disk instead.
+
+```bash
+sudo mkdir -p /srv/backups/var-www
+```
 
 See the [Configuration Reference](/configuration/) for every field, and [Push vs Pull](/push-vs-pull/) for why pull is the default.
 
@@ -124,7 +130,7 @@ sudo backupkit check
 
 It validates the config, checks your local `rsync` version against the 3.2.5 floor (and every remote's), confirms `ssh` runs, loads your keys, and opens a test connection to each remote. On a terminal it also records the host key of any remote you have not connected to before. For push targets it prints the `authorized_keys` jail line to install on the archive server - unless that target sets `"jail": false`, which gets a warning instead.
 
-Fix whatever it reports and run it again until it is clean. It exits `2` on a config error and `1` if any check fails - an unusable local `rsync` or `ssh`, a key that will not load, or an unreachable remote.
+Fix whatever it reports and run it again until it is clean. It exits `2` on a config error and `1` if any check fails - an unusable local `rsync` or `ssh`, a key that will not load, a remote that cannot be used, or a destination folder that is not in order.
 
 Its last lines are the fork in the road - the two ways to schedule *this* config, with the `--config` path already filled in where one is needed, and the service line replaced by `NOT POSSIBLE` (naming the key) when a passphrase-protected key rules it out.
 
@@ -156,7 +162,7 @@ This is where the two tracks part. Both run the same scheduler - one snapshot pe
 backupkit start
 ```
 
-It unlocks every key into backupkit's ssh-agent (prompting once per key file), schedules until Ctrl-C, and dies with the process. Add `--force` to back up every target once immediately and then schedule.
+It unlocks the keys that its enabled targets need into backupkit's ssh-agent (prompting once per key file), schedules until Ctrl-C, and dies with the process. Add `--force` to back up every target once immediately and then schedule.
 
 **[Run it as a service](/daemon-setup/)** - as root, under systemd or launchd, surviving logout and reboot. Only for keys with no passphrase:
 

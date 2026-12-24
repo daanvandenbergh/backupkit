@@ -13,8 +13,8 @@
  *    overrides" the natural spelling.
  * 2. **Objects merge, everything else replaces.** `remotes`, `targets` and a
  *    single target's `rsync`/`schedule`/`retention` merge key by key, so an
- *    override file can change one field of one target. An array (`exclude`,
- *    `extraArgs`) or a scalar replaces wholesale - a merge that appended would
+ *    override file can change one field of one target. An array (`exclude`)
+ *    or a scalar replaces wholesale - a merge that appended would
  *    make an inherited exclude impossible to remove.
  *
  * Merging happens on the NODE tree, not on validated config, so every rule the

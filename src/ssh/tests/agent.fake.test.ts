@@ -1,7 +1,10 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { exec } from "../../exec/exec.js";
 import { Logger } from "../../shared/logger.js";
 import type { ResolvedRemote } from "../../shared/types.js";
 import { agentSocketPath, ensureAgent, loadKeys, type AgentDeps } from "../agent.js";
@@ -10,6 +13,9 @@ import { FakeBinDir, type FakeCallBehavior } from "./fake-bin.js";
 
 /** Silent logger for the suites. */
 const log = new Logger({ level: "debug", stdout: { write() {} }, stderr: { write() {} } });
+
+/** What `ssh-keygen -y -P ""` answers for a key that has a passphrase. */
+const LOCKED: FakeCallBehavior = { exit: 255, stderr: 'Load key "k": incorrect passphrase supplied to decrypt private key' };
 
 /** An explicit remote over the given key/passphrase fixture paths. */
 function explicitRemote(identityFile: string, passphrase: { kind: "file" | "prompt"; value: string } | null): ResolvedRemote {
@@ -25,6 +31,25 @@ function explicitRemote(identityFile: string, passphrase: { kind: "file" | "prom
         knownHostsFile: "/tmp/unused_known_hosts",
     };
 }
+
+// ssh-add asks again for as long as the passphrase is wrong, and the helper went
+// on giving the same one until the time limit: "did not answer within 10000ms".
+describe("the askpass helper", () => {
+    it("gives the passphrase once, and says that it is wrong instead of giving it again", async () => {
+        const dir = await mkdtemp(join(tmpdir(), "backupkit-askpass-"));
+        const file = join(dir, "key.pass");
+        await writeFile(file, "s3cret\n", { mode: 0o600 });
+        const env = { PATH: "/usr/bin:/bin", BACKUPKIT_PASSPHRASE_FILE: file };
+        const ask = (prompt: string) => exec("/bin/sh", [askpassScriptPath(), prompt], { env, timeoutMs: 5000 });
+        expect(await ask("Enter passphrase for /keys/id: ")).toMatchObject({ exitCode: 0, stdout: "s3cret\n" });
+        expect(await ask("Bad passphrase, try again for /keys/id: ")).toMatchObject({
+            exitCode: 1,
+            stdout: "",
+            stderr: `the passphrase in ${file} is wrong\n`,
+        });
+        await rm(dir, { recursive: true });
+    });
+});
 
 describe("ssh agent lifecycle (fake binaries)", () => {
     let fake: FakeBinDir;
@@ -69,13 +94,28 @@ describe("ssh agent lifecycle (fake binaries)", () => {
     it("spawns ssh-agent -a <sock> when the probe cannot connect, removing the stale socket", async () => {
         const sock = agentSocketPath(runtimeDir);
         await writeFile(sock, "stale");
-        await ensureAgent(deps({ "ssh-add": [{ exit: 2 }], "ssh-agent": [{ exit: 0 }] }));
+        await ensureAgent(deps({ "ssh-add": [{ exit: 2 }], "ssh-agent": [{ exit: 1, stderr: "File exists" }, { exit: 0 }] }));
         const calls = await fake.calls();
         expect(calls.map((c) => [c.bin, ...c.argv])).toEqual([
             ["ssh-add", "-l"],
             ["ssh-agent", "-a", sock],
+            ["ssh-add", "-l"],
+            ["ssh-agent", "-a", sock],
         ]);
         await expect(stat(sock)).rejects.toThrow();
+    });
+
+    // Two `backupkit run` in one crontab line each, after a reboot: the second
+    // failed with "cannot bind to path ...: File exists", or took the socket
+    // away from the first.
+    it("shares the agent that another backupkit started between the probe and the start", async () => {
+        const sock = agentSocketPath(runtimeDir);
+        await writeFile(sock, "theirs");
+        await expect(
+            ensureAgent(deps({ "ssh-add": [{ exit: 2 }, { exit: 1 }], "ssh-agent": [{ exit: 1, stderr: "File exists" }] })),
+        ).resolves.toBe(sock);
+        expect((await fake.calls()).map((c) => c.bin)).toEqual(["ssh-add", "ssh-agent", "ssh-add"]);
+        await expect(stat(sock)).resolves.toBeDefined();
     });
 
     it("surfaces an ssh-agent spawn failure with its stderr", async () => {
@@ -148,7 +188,7 @@ describe("ssh agent lifecycle (fake binaries)", () => {
         const passFile = join(fake.dir, "key.pass");
         await loadKeys([explicitRemote(keyPath, { kind: "file", value: passFile })], deps({
             "ssh-add": [{ exit: 0 }, { exit: 1 }, { exit: 0 }],
-            "ssh-keygen": [{ exit: 0, stdout: "256 SHA256:BBBB c (ED25519)\n" }],
+            "ssh-keygen": [{ exit: 0, stdout: "256 SHA256:BBBB c (ED25519)\n" }, LOCKED],
         }));
         const calls = await fake.calls();
         const add = calls.at(-1);
@@ -166,7 +206,7 @@ describe("ssh agent lifecycle (fake binaries)", () => {
         await writeFile(pubPath, "ssh-ed25519 CCCC c\n", { mode: 0o644 });
         const { failures } = await loadKeys([explicitRemote(keyPath, { kind: "prompt", value: "" })], deps({
             "ssh-add": [{ exit: 0 }, { exit: 1 }],
-            "ssh-keygen": [{ exit: 0, stdout: "256 SHA256:CCCC c (ED25519)\n" }],
+            "ssh-keygen": [{ exit: 0, stdout: "256 SHA256:CCCC c (ED25519)\n" }, LOCKED],
         }));
         expect(failures.get("example")).toMatch(
             /is encrypted and not loaded; run "backupkit check" in a terminal, then restart the service/,
@@ -190,6 +230,7 @@ describe("ssh agent lifecycle (fake binaries)", () => {
             "ssh-add": [{ exit: 0 }, { exit: 1 }, { exit: 0 }],
             "ssh-keygen": [
                 { exit: 0, stdout: "256 SHA256:FFFF c (ED25519)\n" },
+                LOCKED,
                 { exit: 0, stdout: "256 SHA256:GGGG c (ED25519)\n" },
                 { exit: 0, stdout: "ssh-ed25519 GGGG c\n" },
             ],
@@ -208,7 +249,7 @@ describe("ssh agent lifecycle (fake binaries)", () => {
         await writeFile(pubPath, "ssh-ed25519 HHHH c\n", { mode: 0o644 });
         const { failures } = await loadKeys([first, second], deps({
             "ssh-add": [{ exit: 0 }, { exit: 1 }],
-            "ssh-keygen": [{ exit: 0, stdout: "256 SHA256:HHHH c (ED25519)\n" }],
+            "ssh-keygen": [{ exit: 0, stdout: "256 SHA256:HHHH c (ED25519)\n" }, LOCKED],
         }));
         expect([...failures.keys()].sort()).toEqual(["example", "other"]);
     });
@@ -264,17 +305,47 @@ describe("ssh agent lifecycle (fake binaries)", () => {
     it("encrypted key with a missing .pub fails unattended, pointing at backupkit check", async () => {
         const { failures } = await loadKeys([explicitRemote(keyPath, { kind: "file", value: join(fake.dir, "p") })], deps({
             "ssh-add": [{ exit: 0 }, { exit: 1 }],
+            "ssh-keygen": [LOCKED],
         }));
-        expect(failures.get("example")).toMatch(/backupkit check/);
-        expect((await fake.calls()).filter((c) => c.bin === "ssh-keygen")).toEqual([]);
+        expect(failures.get("example")).toMatch(/is encrypted and has no .*\.pub sidecar; run "backupkit check"/);
+        expect((await fake.calls()).filter((c) => c.bin === "ssh-add" && c.argv[0] !== "-l")).toEqual([]);
     });
 
     it("a key that needs a passphrase but configures none is an actionable per-remote failure", async () => {
         const { failures } = await loadKeys([explicitRemote(keyPath, null)], deps({
             "ssh-add": [{ exit: 0 }, { exit: 1 }],
-            "ssh-keygen": [{ exit: 1, stderr: "incorrect passphrase supplied" }],
+            "ssh-keygen": [LOCKED],
         }));
-        expect(failures.get("example")).toMatch(/configure "passphrase"/);
+        expect(failures.get("example")).toMatch(/is encrypted but remote "example" configures no passphrase; add "passphrase"/);
+    });
+
+    // Every key that ssh-keygen could not read was called encrypted: people went
+    // looking for a passphrase that a damaged file never had.
+    it.each([
+        ["no passphrase", null],
+        ["a passphrase", { kind: "prompt", value: "" } as const],
+    ])("a key that is damaged is called that, declared with %s", async (_label, passphrase) => {
+        await writeFile(pubPath, "ssh-ed25519 IIII c\n", { mode: 0o644 });
+        const { failures } = await loadKeys([explicitRemote(keyPath, passphrase)], deps(
+            {
+                "ssh-add": [{ exit: 0 }, { exit: 1 }],
+                "ssh-keygen": [{ stdout: "256 SHA256:IIII c (ED25519)\n" }, { exit: 255, stderr: `Load key "${keyPath}": invalid format` }],
+            },
+            { hasTty: true },
+        ));
+        expect(failures.get("example")).toBe(`key ${keyPath} cannot be read: Load key "${keyPath}": invalid format`);
+        // And nobody is asked for a passphrase it does not have.
+        expect((await fake.calls()).filter((c) => c.bin === "ssh-add" && c.argv[0] !== "-l")).toEqual([]);
+    });
+
+    it("a declared passphrase that the key does not need is not asked for", async () => {
+        await writeFile(pubPath, "ssh-ed25519 JJJJ c\n", { mode: 0o644 });
+        const { failures } = await loadKeys([explicitRemote(keyPath, { kind: "prompt", value: "" })], deps({
+            "ssh-add": [{ exit: 0 }, { exit: 1 }, { exit: 0 }],
+            "ssh-keygen": [{ stdout: "256 SHA256:JJJJ c (ED25519)\n" }, { stdout: "ssh-ed25519 JJJJ c\n" }],
+        }));
+        expect(failures.size).toBe(0);
+        expect((await fake.calls()).at(-1)).toMatchObject({ bin: "ssh-add", argv: [keyPath] });
     });
 
     // A service (launchd/systemd) has no terminal, so an encrypted key can
@@ -288,10 +359,24 @@ describe("ssh agent lifecycle (fake binaries)", () => {
             ["a file passphrase", { kind: "file", value: "/tmp/pass" } as const],
         ])("throws for %s, before any agent is started", async (_label, passphrase) => {
             await expect(
-                loadKeys([explicitRemote(keyPath, passphrase)], deps({}, { serviceMode: true })),
+                loadKeys([explicitRemote(keyPath, passphrase)], deps({ "ssh-keygen": [LOCKED] }, { serviceMode: true })),
             ).rejects.toThrowError(/passphrase-protected keys are not supported.*backupkit start/s);
-            // Nothing spawned at all: the refusal precedes ensureAgent.
-            expect(await fake.calls()).toEqual([]);
+            // Only the key was looked at: the refusal precedes ensureAgent.
+            expect((await fake.calls()).map((c) => c.bin)).toEqual(["ssh-keygen"]);
+        });
+
+        // One damaged file kept the service, and every other target with it,
+        // from starting, under the name of a passphrase.
+        it.each([
+            ["a key that cannot be read", null, { exit: 255, stderr: 'Load key "/keys/my-passphrase-key": invalid format' }],
+            ["a declared passphrase on a key without one", { kind: "file", value: "/tmp/pass" } as const, { stdout: "ssh-ed25519 KKKK c\n" }],
+        ])("does not refuse the service for %s", async (_label, passphrase, probe) => {
+            await writeFile(pubPath, "ssh-ed25519 KKKK c\n", { mode: 0o644 });
+            const { failures } = await loadKeys([explicitRemote(keyPath, passphrase)], deps(
+                { "ssh-add": [{ exit: 0 }, { exit: 1 }, { exit: 0 }], "ssh-keygen": [probe, { stdout: "256 SHA256:KKKK c (ED25519)\n" }, probe] },
+                { serviceMode: true },
+            ));
+            expect([...failures.keys()]).toEqual("exit" in probe ? ["example"] : []);
         });
 
         it("throws for an ENCRYPTED key whose remote declares no passphrase", async () => {
@@ -307,7 +392,7 @@ describe("ssh agent lifecycle (fake binaries)", () => {
         it("names every offending key and its remote", async () => {
             const error = await loadKeys(
                 [explicitRemote(keyPath, { kind: "prompt", value: "" })],
-                deps({}, { serviceMode: true }),
+                deps({ "ssh-keygen": [LOCKED] }, { serviceMode: true }),
             ).then(
                 () => null,
                 (e: unknown) => e as Error,
@@ -369,27 +454,61 @@ describe("ssh agent lifecycle (fake binaries)", () => {
             expect(addCalls.map((c) => c.argv)).toEqual([[keyPath]]);
         });
 
-        it("generates a missing .pub through the same prompt", async () => {
-            await loadKeys(
-                [explicitRemote(keyPath, null)],
+        // ssh-keygen asked for the passphrase to write the .pub, and then
+        // ssh-add asked for it again.
+        it("takes a missing .pub from the agent, so that there is one prompt", async () => {
+            const blob = Buffer.from("our public key");
+            const print = `SHA256:${createHash("sha256").update(blob).digest("base64").replace(/=+$/, "")}`;
+            const ours = `ssh-ed25519 ${blob.toString("base64")} us@here`;
+            await loadKeys([explicitRemote(keyPath, null)], deps(
+                {
+                    "ssh-add": [{ exit: 0 }, { exit: 1 }, { exit: 0 }, { stdout: `ssh-ed25519 ${Buffer.from("another").toString("base64")} x\n${ours}\n` }],
+                    "ssh-keygen": [LOCKED, { stdout: `256 ${print} us@here (ED25519)\n` }],
+                },
+                { hasTty: true },
+            ));
+            expect(await readFile(pubPath, "utf8")).toBe(`${ours}\n`);
+            expect((await fake.calls()).map((c) => [c.bin, ...c.argv]).slice(2)).toEqual([
+                ["ssh-keygen", "-y", "-P", "", "-f", keyPath],
+                ["ssh-add", keyPath],
+                ["ssh-keygen", "-lf", keyPath],
+                ["ssh-add", "-L"],
+            ]);
+        });
+
+        // This prompt was cut off after the time limit of a tool, 10 seconds.
+        it("asks ssh-keygen for the .pub of an older key format, for as long as the person needs", async () => {
+            await loadKeys([explicitRemote(keyPath, null)], deps(
+                {
+                    "ssh-add": [{ exit: 0 }, { exit: 1 }, { exit: 0 }, { stdout: "ssh-rsa AAAA x\n" }],
+                    "ssh-keygen": [LOCKED, { exit: 255, stderr: "k is not a key file." }, { stdout: "ssh-rsa UUUU c\n", sleepMs: 7000 }],
+                },
+                { hasTty: true, timeoutMs: 6000 },
+            ));
+            expect(await readFile(pubPath, "utf8")).toBe("ssh-rsa UUUU c\n");
+            // The plain `-y -f` form (no -P ""): ssh-keygen prompts on /dev/tty for that.
+            expect((await fake.calls()).at(-1)?.argv).toEqual(["-y", "-f", keyPath]);
+        });
+
+        it("a stop ends the prompt: no key has failed, and the next one is not asked for", async () => {
+            await writeFile(pubPath, "ssh-ed25519 VVVV c\n", { mode: 0o644 });
+            const stop = new AbortController();
+            const next = { ...explicitRemote(`${keyPath}2`, null), name: "next" } as ResolvedRemote;
+            const pending = loadKeys(
+                [explicitRemote(keyPath, { kind: "prompt", value: "" }), next],
                 deps(
                     {
-                        "ssh-add": [{ exit: 0 }, { exit: 1 }, { exit: 0 }],
-                        "ssh-keygen": [
-                            { exit: 1, stderr: "incorrect passphrase supplied" },
-                            { exit: 0, stdout: "ssh-ed25519 UUUU c\n" },
-                            { exit: 0, stdout: "256 SHA256:UUUU c (ED25519)\n" },
-                        ],
+                        "ssh-add": [{ exit: 0 }, { exit: 1 }, { sleepMs: 60_000 }],
+                        "ssh-keygen": [{ stdout: "256 SHA256:VVVV c (ED25519)\n" }, LOCKED],
                     },
-                    { hasTty: true },
+                    { hasTty: true, signal: stop.signal },
                 ),
             );
-            expect(await readFile(pubPath, "utf8")).toBe("ssh-ed25519 UUUU c\n");
-            // The interactive regeneration is the plain `-y -f` form (no -P ""):
-            // that is the invocation ssh-keygen prompts on /dev/tty for.
-            const keygen = (await fake.calls()).filter((c) => c.bin === "ssh-keygen").map((c) => c.argv);
-            expect(keygen).toContainEqual(["-y", "-f", keyPath]);
-        });
+            await vi.waitFor(async () => expect((await fake.calls()).at(-1)?.argv).toEqual([keyPath]), { timeout: 20_000 });
+            stop.abort();
+            expect((await pending).failures.size).toBe(0);
+            expect((await fake.calls()).at(-1)?.argv).toEqual([keyPath]);
+        }, 30_000);
     });
 
     it("dedupes remotes sharing one identityFile: the key is primed once", async () => {

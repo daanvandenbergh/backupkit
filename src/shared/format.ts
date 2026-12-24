@@ -98,12 +98,17 @@ export function parseMinFree(text: string): MinFree | null {
 }
 
 /**
- * Whether a bwlimit token matches the rsync-compatible grammar: a bare number
- * (KiB/s) or a number with a K/M/G suffix. The validated token is passed to
- * rsync verbatim as one `--bwlimit=<v>` argv element.
+ * Whether rsync takes a bwlimit token: a bare number (KiB/s) or a number with a
+ * K/M/G suffix, passed on verbatim as one `--bwlimit=<v>` argv element. "0" is
+ * no limit. Below 512 bytes a second rsync refuses it, so every run failed; from
+ * 2 TiB on it overflows into some other limit, which can be a very slow one.
  */
 export function isValidBwlimit(text: string): boolean {
-    return BWLIMIT_REGEX.test(text);
+    if (!BWLIMIT_REGEX.test(text)) {
+        return false;
+    }
+    const bytes = parseSize(/[KMG]$/.test(text) ? text : `${text}K`) as number;
+    return bytes === 0 || (bytes >= 512 && bytes <= 1024 ** 4);
 }
 
 /** Binary byte-unit labels, ascending. */
