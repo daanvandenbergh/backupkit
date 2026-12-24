@@ -231,6 +231,8 @@ export interface TransferResult {
     skippedCount: number;
     /** How many more are missing because the destination disk gave two files the same name; see `mergedNames`. */
     mergedNames: number;
+    /** How many files and folders of the source are in the copy, the top folder included; null when rsync did not say. */
+    stored: number | null;
     /** Every source path that is known not to be in the copy, for `verifyTransfer`. */
     leftOut: string[];
     /** Whether the copy (a mirror) still holds files the source no longer has, also for `verifyTransfer`. */
@@ -607,6 +609,7 @@ export async function runTransfer(params: {
             skippedFiles: [...notIntact, ...skipped.map((entry) => entry.path)].slice(0, SKIPPED_FILES_CAP),
             skippedCount: notIntact.length + skipped.length,
             mergedNames: merged,
+            stored: stats === null || stats.entries === 0 ? null : stats.entries - absent - merged,
             leftOut: [...leftOut, ...vanished, ...uncopied.unreadable, ...uncopied.vanished],
             extrasLeft: params.staging === undefined && (undeleted !== undefined || nothingDeleted),
             fakeSuper,

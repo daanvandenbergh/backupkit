@@ -55,11 +55,16 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
         interfere: Interference = (_call, run) => run(),
         rsyncOptions: Partial<ResolvedTarget["rsync"]> = {},
         options: TargetRunOptions = {},
+        attempts = 1,
     ): Promise<TargetRunReport> {
         clock += 86_400_000;
         const { log } = captureLogger("error");
         let calls = 0;
         const execFn = (bin: string, args: readonly string[], options?: ExecOptions): Promise<ExecResult> => {
+            // The look a resumed run takes at its source first is not a pass.
+            if (args.includes("--dry-run") && !args.includes("--checksum")) {
+                return exec(bin, args, options);
+            }
             calls += 1;
             return interfere(calls, () => exec(bin, args, options));
         };
@@ -68,7 +73,7 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
             destination: archive,
             src: { kind: "local", path: src },
             dst: { kind: "local", path: archive },
-            retry: { attempts: 1 },
+            retry: { attempts },
             rsync: { ...makeTarget().rsync, ...rsyncOptions },
         });
         return runTarget(target, {
@@ -533,6 +538,90 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
         const names = await complete();
         expect(names).toHaveLength(1);
         expect(await contents(names[0])).toEqual(GOOD);
+    });
+
+    // Nothing to compare with yet, and what the first run had sent was deleted.
+    it("an empty source does not empty an unfinished first backup", async () => {
+        await dieHalfway();
+        const [partial] = await readdir(archive);
+        await rename(src, `${src}.away`);
+        await mkdir(src);
+        const report = await backup();
+        expect(report).toMatchObject({ status: "failed", reason: "content-collapse", error: expect.stringContaining("an unfinished backup of it has files") });
+        expect(await complete()).toEqual([]);
+        const [kept] = await readdir(archive);
+        expect(kept).not.toBe(partial);
+        expect(await readdir(join(archive, kept))).toEqual(["a", "b", "c"]);
+        // The disk is back.
+        await rm(src, { recursive: true });
+        await rename(`${src}.away`, src);
+        expect((await backup()).status).toBe("success");
+        expect(await contents((await complete())[0])).toEqual(GOOD);
+    });
+
+    it("an empty source is not saved either when its disk goes between two passes of the first run", async () => {
+        const report = await backup(
+            async (call, run) => {
+                const result = await run();
+                if (call > 1) {
+                    return result;
+                }
+                await rm(src, { recursive: true });
+                await mkdir(src);
+                return { ...result, exitCode: 12, stdout: "" };
+            },
+            {},
+            {},
+            2,
+        );
+        expect(report).toMatchObject({ status: "failed", reason: "content-collapse" });
+        expect(await complete()).toEqual([]);
+    });
+
+    it.each([1, 3])("a source of %i files that nobody may read is a failure, not an empty snapshot", async (files) => {
+        await rm(src, { recursive: true });
+        await mkdir(src);
+        const names = ["x", "y", "z"].slice(0, files);
+        for (const name of names) {
+            await writeFile(join(src, name), "good", { mode: 0o000 });
+        }
+        const report = await backup();
+        expect(report.status).toBe("failed");
+        expect(report.error).toMatch(/^nothing could be copied: .*\/x.* - nothing was saved$/);
+        expect(report.skippedFiles).toHaveLength(files);
+        expect(await complete()).toEqual([]);
+        // One of them can be read: that is a backup, with something missing.
+        await writeFile(join(src, "readable"), "good");
+        expect((await backup()).status).toBe("warning");
+    });
+
+    // As a warning it counted as the last backup, and the empty copy was then
+    // taken for an unmounted disk by every run after the permissions were fixed.
+    it("a mirror whose source nobody may read is a failure, until somebody may", async () => {
+        await rm(src, { recursive: true });
+        await mkdir(src);
+        await writeFile(join(src, "dump.sql"), "good", { mode: 0o000 });
+        const report = await mirror();
+        expect(report).toMatchObject({ status: "failed", error: expect.stringMatching(/^nothing could be copied: .*dump\.sql.* - the copy was not updated$/) });
+        await chmod(join(src, "dump.sql"), 0o600);
+        expect((await mirror()).status).toBe("success");
+        expect(await readFile(join(archive, "dump.sql"), "utf8")).toBe("good");
+    });
+
+    // It is left out of the last pass, whose count then says the source is empty.
+    it("a source of one file that cannot be copied intact is not called empty", async () => {
+        await rm(src, { recursive: true });
+        await mkdir(src);
+        await writeFile(join(src, "db"), "good");
+        await backup();
+        await writeFile(join(src, "db"), "changed");
+        const report = await backup(async (call, run) => {
+            const result = await run();
+            return call > 1 ? result : { ...result, exitCode: 23, stderr: "ERROR: db failed verification -- update retained.\n" };
+        });
+        expect(report).toMatchObject({ status: "failed", reason: null });
+        expect(report.error).toContain("nothing could be copied: ");
+        expect(await complete()).toHaveLength(1);
     });
 
     it.each(["plain.db", "odd [name]*?\\.db", "sub/caf\u00e9.db"])(

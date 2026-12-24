@@ -2,9 +2,8 @@
  * Lifecycle-verb tables against fake systemctl/launchctl (no real process is
  * ever spawned; the fake exec records argv): root refusal, install writing
  * the unit + reload/enable, idempotent start/stop messages, not-installed
- * exit 1 naming `service install`, macOS bootstrap/bootout/kickstart forms
- * and newsyslog handling, and `service status` merging the unit header with
- * the engine's rows.
+ * exit 1 naming `service install`, macOS bootstrap/bootout/kickstart forms,
+ * and `service status` merging the unit header with the engine's rows.
  */
 
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -18,7 +17,6 @@ import {
     hasAliasRemote,
     LAUNCHD_PLIST_PATH,
     launchdPlist,
-    NEWSYSLOG_CONF,
     NEWSYSLOG_CONF_PATH,
     readWritePathsOf,
     serviceNode,
@@ -45,7 +43,7 @@ function defaultConfig(): ResolvedConfig {
 function installedFiles(platform: string, config: ResolvedConfig = defaultConfig()): Record<string, string> {
     const base = { nodeBin: "/usr/bin/node", cliPath: "/opt/backupkit/dist/cli/main.js", configPath: config.configPath };
     if (platform === "darwin") {
-        return { [LAUNCHD_PLIST_PATH]: launchdPlist(base), [NEWSYSLOG_CONF_PATH]: NEWSYSLOG_CONF };
+        return { [LAUNCHD_PLIST_PATH]: launchdPlist(base) };
     }
     return {
         [SYSTEMD_UNIT_PATH]: systemdUnit({
@@ -418,11 +416,11 @@ describe("macOS lifecycle", () => {
         result: makeExecResult({ exitCode: 113, stderr: "Could not find service" }),
     });
 
-    it("install writes the plist and newsyslog conf, and only asks launchctl whether it runs", async () => {
-        const h = fakeDeps({ platform: "darwin", execResults: [notLoaded()] });
+    it("install writes the plist, removes the rotation rule of 2.5.0, and only asks launchctl whether it runs", async () => {
+        const h = fakeDeps({ platform: "darwin", files: { [NEWSYSLOG_CONF_PATH]: "conf" }, execResults: [notLoaded()] });
         expect(await main(["service", "install"], h.deps)).toBe(0);
         expect(h.fileMap.get(LAUNCHD_PLIST_PATH)).toContain("<key>KeepAlive</key>");
-        expect(h.fileMap.get(NEWSYSLOG_CONF_PATH)).toBe("/var/log/backupkit/*.log  root:wheel  640  5  10240  *  J\n");
+        expect(h.fileMap.has(NEWSYSLOG_CONF_PATH)).toBe(false);
         expect(h.execCalls.map((call) => [call.bin, call.args[0]])).toEqual([["launchctl", "print"]]);
         expect(h.out).toEqual(["Service installed. Start it with: sudo backupkit service start"]);
     });
@@ -471,7 +469,7 @@ describe("macOS lifecycle", () => {
         ]);
     });
 
-    it("uninstall removes the plist and the newsyslog conf", async () => {
+    it("uninstall removes the plist and the rotation rule of 2.5.0", async () => {
         const h = fakeDeps({
             platform: "darwin",
             files: { [LAUNCHD_PLIST_PATH]: "plist", [NEWSYSLOG_CONF_PATH]: "conf" },

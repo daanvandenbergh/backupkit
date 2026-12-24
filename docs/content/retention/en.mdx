@@ -43,8 +43,8 @@ rsync also reports "some files were not transferred" for very different situatio
 | A file kept changing, or the disk failed to read it, on both of rsync's tries | Removes the damaged copy, saves the rest, and names the file in a warning |
 | Files were deleted from the source while the backup ran | Runs one more pass, then saves the snapshot as a success |
 | The source is missing, cannot be listed, or lost more than half its files mid-run (an unplugged disk) | Fails, saves nothing |
-| The source is **empty** while the backup before it was not | Fails, saves nothing, also with `--force` - that is what an unmounted disk looks like. With no earlier backup to compare with, it is saved as a warning |
-| The **archive** folder does not exist (its disk is not mounted) | Fails, saves nothing, and never creates the folder - `--force` does not either |
+| The source is **empty** while the backup before it was not | Fails, saves nothing, also with `--force` - that is what an unmounted disk looks like. With no earlier backup to compare with, finished or unfinished, it is saved as a warning |
+| The source has files, but **none** of them could be copied | Fails, saves nothing |
 | The **archive** is empty while this target was backed up before (its disk is not mounted, or `destination` was changed) | Fails, saves nothing. `backupkit run <target> --force` starts a new archive there |
 | The archive directory does not exist (any more) | Fails, saves nothing, also with `--force`. Backupkit never creates it: in the place of an ejected disk that would be a directory on the system disk |
 | The destination cannot store a name or a link (exFAT, some SMB shares), or a path is too long for rsync | Saves the snapshot without it, as a warning that names it |

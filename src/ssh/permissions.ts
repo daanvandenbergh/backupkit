@@ -183,9 +183,9 @@ async function checkParentDir(path: string, label: string, deps: PermissionDeps)
  * that.
  *
  * The 0640 floor (`mode & 0o037`), not the 0600 of `checkPrivateFile`: the
- * sink CREATES this file 0600, but macOS rotation recreates it as
- * `root:wheel 640` (`NEWSYSLOG_CONF`), so a 0600 floor would fail every
- * preflight after the first rotation. Anything looser is not acceptable either -
+ * sink CREATES this file 0600, but rotation tools (newsyslog, logrotate)
+ * commonly recreate a log as 640, so a 0600 floor would fail every preflight
+ * after the first rotation. Anything looser is not acceptable either -
  * accepting a pre-existing 0644 log and appending to it forever published every
  * target name, remote name, jail root and private-key path in it to every local
  * user, while backupkit's own creation mode said the opposite.

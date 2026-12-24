@@ -35,7 +35,7 @@ sudo backupkit service start
 sudo backupkit service status
 ```
 
-`service install` writes the OS unit, enables it on systemd, writes a newsyslog rotation rule on macOS, and ends by naming the command that starts it.
+`service install` writes the OS unit, enables it on systemd, and ends by naming the command that starts it.
 
 ### After an upgrade
 
@@ -138,8 +138,8 @@ Mind the order in that second case: `/etc/backupkit/` is probed **before** `~/.b
 
 | Verb | What it does |
 | --- | --- |
-| `install` | Write the unit (plus enable on systemd, plus a newsyslog conf on macOS) |
-| `uninstall` | Stop the unit, disable it on systemd, and remove the unit definition (plus the newsyslog conf on macOS). State directories, log directories, and log files are left alone |
+| `install` | Write the unit (plus enable on systemd) |
+| `uninstall` | Stop the unit, disable it on systemd, and remove the unit definition. State directories, log directories, and log files are left alone |
 | `start` | Start the unit. Already up? `Service is already running.` and exit 0 |
 | `stop` | Stop the unit. Already down? `Service is already stopped.` and exit 0 |
 | `restart` | Restart the running unit |
@@ -178,7 +178,7 @@ backupkit logs -f         # follow until Ctrl-C
 backupkit logs -n 500     # last 500 lines
 ```
 
-On macOS the log directory `/var/log/backupkit` is `0750 root:wheel` and newsyslog keeps the files themselves at `640`, so read them with `sudo backupkit logs`.
+On macOS the log directory `/var/log/backupkit` is `0750 root:wheel`, so read them with `sudo backupkit logs`.
 
 If there is no log source yet it distinguishes the two reasons: no unit installed (it names the command that registers one), or a unit that has written nothing yet (it points at `backupkit service status`, since the usual cause is a daemon failing to start). Either way it exits 1. There is no `--json`, because journald already offers `-o json`.
 
@@ -274,7 +274,15 @@ A failing target's `nextDueAt` in `backupkit status` already includes any active
 
 The logger never rotates anything; rotation belongs to the platform.
 
-On Linux that is journald. On macOS, `service install` writes `/etc/newsyslog.d/backupkit.conf` - rotate at 10 MiB, keep 5, compressed - and `uninstall` removes it.
+On Linux that is journald. On macOS nothing rotates the two files in `/var/log/backupkit`. They grow by a few lines per backup, and you can empty one at any time, also while the service runs:
+
+```bash
+sudo sh -c ': > /var/log/backupkit/backupkit.log'
+```
+
+Do not point `newsyslog` or another tool that renames files at them. launchd keeps them open, so the service would go on writing to the renamed file and the new one would stay empty until the next `service restart`. Version 2.5.0 and older installed such a rule, `/etc/newsyslog.d/backupkit.conf`, which never took effect; `service install` and `service uninstall` remove it.
+
+A [`logging.file`](/configuration/) of your own is opened again for every line, so any rotation tool can handle it.
 
 ## Related
 

@@ -1,8 +1,7 @@
 /**
  * Service-unit file generation (pure string builders, spec sections 4 and 6):
  * the hardened systemd unit with its restart stanzas and conditional alias
- * `ReadOnlyPaths`, the launchd plist with crash-only KeepAlive, and the
- * newsyslog rotation line. All paths the units reference are constants here
+ * `ReadOnlyPaths`, and the launchd plist with crash-only KeepAlive. All paths the units reference are constants here
  * so install and uninstall can never drift apart.
  */
 
@@ -21,7 +20,12 @@ export const LAUNCHD_LABEL = "com.daanvandenbergh.backupkit";
 /** Where the launchd plist is installed. */
 export const LAUNCHD_PLIST_PATH = `/Library/LaunchDaemons/${LAUNCHD_LABEL}.plist`;
 
-/** Where the newsyslog rotation config is installed (macOS). */
+/**
+ * The newsyslog rule that versions up to 2.5.0 installed on macOS; only removed
+ * now. It never rotated anything (newsyslog reads `*.log` as a file name unless
+ * the `G` flag is there), and one that works would lose lines: launchd keeps the
+ * file open, so the daemon goes on writing to the one that was moved away.
+ */
 export const NEWSYSLOG_CONF_PATH = "/etc/newsyslog.d/backupkit.conf";
 
 /** The launchd log directory (created 0750 by install). */
@@ -32,9 +36,6 @@ export const MACOS_LOG_FILES: readonly string[] = [
     `${MACOS_LOG_DIR}/backupkit.log`,
     `${MACOS_LOG_DIR}/backupkit.err.log`,
 ];
-
-/** The newsyslog rotation line: rotate at 10 MiB, keep 5, compressed. */
-export const NEWSYSLOG_CONF = "/var/log/backupkit/*.log  root:wheel  640  5  10240  *  J\n";
 
 /**
  * The runtime-directory NAME under /run, for `RuntimeDirectory=`. systemd

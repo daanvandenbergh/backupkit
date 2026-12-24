@@ -222,18 +222,35 @@ function collapseAgainst(
 /**
  * Why this source must not become a snapshot, or null: it holds NOTHING while
  * backups of it exist - unless the last one was empty too, which is a source
- * that simply has no files yet. rsync exits 0 on the bare mount point of an unplugged
+ * that simply has no files yet. An unfinished first backup counts (`unfinished`:
+ * how many files of it this run would delete): it was emptied, and an empty
+ * snapshot became the first one. rsync exits 0 on the bare mount point of an unplugged
  * disk, and the empty snapshot that made was worse than none - `restore latest`
  * picks it, and the next run has nothing to hard-link against and sends
  * everything again. A source that merely shrank is still saved (flagged, with
  * retention off): deleting a big folder is ordinary, and refusing it would stop
  * the backups of everything else.
  */
-function emptySource(files: number, newest: string | null, previous: RunStats | null): string | null {
+function emptySource(files: number, newest: string | null, previous: RunStats | null, unfinished = 0): string | null {
     // rsync counts the source directory itself, so an empty one is 1.
     const hadFiles = previous === null ? newest !== null : previous.totalFiles > 1;
-    return hadFiles && files <= 1
-        ? "the source is EMPTY while there are earlier backups of it - is its disk mounted? Nothing was saved"
+    if (files > 1 || !(hadFiles || unfinished > 0)) {
+        return null;
+    }
+    const earlier = hadFiles ? "there are earlier backups of it" : "an unfinished backup of it has files";
+    return `the source is EMPTY while ${earlier} - is its disk mounted? Nothing was saved`;
+}
+
+/**
+ * Why a finished transfer is no backup, or null: not one of the files it found
+ * could be copied. As a warning it counted as the last successful backup, an
+ * empty snapshot became `latest`, and the empty copy of a mirror looked like an
+ * unmounted disk to every later run.
+ */
+function nothingCopied(result: TransferResult, kept: string): string | null {
+    const lost = result.skippedCount;
+    return lost > 0 && result.stored !== null && result.stored <= 1
+        ? `nothing could be copied: ${result.skippedFiles.slice(0, 3).join(", ")}${lost > 3 ? ` and ${lost - 3} more` : ""} - ${kept}`
         : null;
 }
 
@@ -482,6 +499,12 @@ export async function runMirror(
             }
         }
 
+        const nothing = nothingCopied(result, "the copy was not updated");
+        if (nothing !== null) {
+            logRunFailure(deps, new Error(nothing), nothing, start);
+            return report("failed", null, nothing);
+        }
+
         const done = report(result.status, null, null);
         const deleted = result.stats?.deletedFiles ?? 0;
         logFinished(
@@ -713,18 +736,23 @@ export async function runTarget(
                 return report("success", "dry-run", null);
             }
 
-            // Disk guard (skipped entirely when minFree is false).
-            let estimatedDelta: number | null = null;
-            if (target.minFree !== null) {
-                const estimated = await deps.estimate({ rsyncBin: deps.rsyncBin, spec, log: deps.log, env: deps.env, execFn: execWithSignal });
-                estimatedDelta = estimated.totalTransferredSize;
-                // Here too, not only after the transfer: a transfer from an
-                // empty source first deletes what an interrupted run had sent.
-                const empty = emptySource(estimated.totalFiles, newest, await deps.previousStats());
+            // For the disk guard, and for a run that has something to lose: a
+            // transfer from an empty source first deletes what an interrupted
+            // run had sent, so after the transfer is too late to look.
+            const estimated =
+                target.minFree === null && !resumed
+                    ? null
+                    : await deps.estimate({ rsyncBin: deps.rsyncBin, spec, log: deps.log, env: deps.env, execFn: execWithSignal });
+            if (estimated !== null) {
+                const empty = emptySource(estimated.totalFiles, newest, await deps.previousStats(), resumed ? estimated.deletedFiles : 0);
                 if (empty !== null) {
                     logRunFailure(deps, new Error(empty), empty, start);
                     return report("failed", "content-collapse", empty);
                 }
+            }
+
+            // Disk guard (skipped entirely when minFree is false).
+            if (target.minFree !== null && estimated !== null) {
                 // Through the STORE, like every other archive-filesystem fact
                 // this pipeline reads: that is what puts it behind the shutdown
                 // signal and the truncated-output refusal. The engine used to
@@ -735,7 +763,7 @@ export async function runTarget(
                     deps.log.warn("cannot read the filesystem size - ignoring the minFree percentage this run");
                 }
                 const decision = evaluateDiskGuard({
-                    deltaBytes: estimatedDelta,
+                    deltaBytes: estimated.totalTransferredSize,
                     // The dry-run's transferred-file count = the files that need
                     // a NEW inode (unchanged files are hardlinked from
                     // --link-dest and need none).
@@ -804,10 +832,16 @@ export async function runTarget(
                           filesTransferred: result.stats.filesTransferred,
                           bytesTransferred: result.stats.totalTransferredSize,
                           totalFiles: result.stats.totalFiles,
-                          deltaBytes: estimatedDelta ?? result.stats.totalTransferredSize,
+                          deltaBytes: estimated?.totalTransferredSize ?? result.stats.totalTransferredSize,
                       };
 
-            const empty = stats === null ? null : emptySource(stats.totalFiles, newest, await deps.previousStats());
+            // Before `emptySource`: a file left out of the last pass is not in its count.
+            const nothing = nothingCopied(result, "nothing was saved");
+            if (nothing !== null) {
+                logRunFailure(deps, new Error(nothing), nothing, start);
+                return report("failed", null, nothing);
+            }
+            const empty = stats === null ? null : emptySource(stats.totalFiles, newest, await deps.previousStats(), result.stats?.deletedFiles);
             if (empty !== null) {
                 logRunFailure(deps, new Error(empty), empty, start);
                 return report("failed", "content-collapse", empty);

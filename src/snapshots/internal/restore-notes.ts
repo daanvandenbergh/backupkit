@@ -6,12 +6,15 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describeError } from "../../shared/errors.js";
 import type { Logger } from "../../shared/logger.js";
 import { isPidAlive, isPidRecycled, startTime, type StartTime } from "./lock.js";
+
+/** What a note is called. Next to `locks/` and `runs/`, not in a folder of its own: see `during`. */
+const NOTE_NAME = /^restore-.*\.json$/;
 
 /** One running restore, as written to disk. */
 interface RestoreNote extends StartTime {
@@ -23,6 +26,16 @@ interface RestoreNote extends StartTime {
     pid: number;
 }
 
+/** The note in `text`, or null when there is none in it. */
+function parseNote(text: string): RestoreNote | null {
+    try {
+        const note = JSON.parse(text) as RestoreNote | null;
+        return Number.isInteger(note?.pid) ? note : null;
+    } catch {
+        return null;
+    }
+}
+
 /**
  * The restores that are running with one state directory.
  *
@@ -31,10 +44,10 @@ interface RestoreNote extends StartTime {
  * needs a note in the archive itself, which such a restore may not write.
  */
 export class RestoreNotes {
-    /** Directory that holds one file per running restore. */
+    /** The state directory. Holds one file per running restore. */
     private readonly dir: string;
 
-    /** Keep the notes in `dir`, which is created when the first one is written. */
+    /** Keep the notes in the state directory `dir`, which has to exist. */
     constructor(dir: string) {
         this.dir = dir;
     }
@@ -43,14 +56,26 @@ export class RestoreNotes {
      * Run `restore` while a note says that `snapshot` of `target` is being read.
      * A note that cannot be written is a warning: getting the data back matters
      * more than the small chance that a backup prunes it meanwhile.
+     *
+     * A restore is often run with sudo, to get the owners back, while the
+     * backups run as the user whose state directory this is. So that user must
+     * be able to read the note, and to delete it when the restore was killed:
+     * a folder made by root stopped every prune for good. Nobody else gets at
+     * it, the state directory is private.
      */
     async during<T>(target: string, snapshot: string, log: Logger, restore: () => Promise<T>): Promise<T> {
-        const file = join(this.dir, `${randomUUID()}.json`);
+        const file = join(this.dir, `restore-${randomUUID()}.json`);
         const note: RestoreNote = { target, snapshot, pid: process.pid, ...(await startTime(process.pid)) };
         try {
-            await mkdir(this.dir, { recursive: true, mode: 0o700 });
             // tmp + rename: half a note would read as none.
-            await writeFile(`${file}.tmp`, JSON.stringify(note), { mode: 0o600 });
+            const handle = await open(`${file}.tmp`, "wx");
+            try {
+                // Whatever the umask of the one who restores is.
+                await handle.chmod(0o644);
+                await handle.writeFile(JSON.stringify(note));
+            } finally {
+                await handle.close();
+            }
             await rename(`${file}.tmp`, file);
         } catch (error) {
             log.warn(`could not note that this restore is running, so a backup that runs meanwhile may prune ${snapshot}`, {
@@ -64,21 +89,25 @@ export class RestoreNotes {
         }
     }
 
-    /** Whether a restore that is still running reads `snapshot` of `target`. Notes of processes that are gone are deleted. */
+    /**
+     * Whether a restore that is still running reads `snapshot` of `target`.
+     * Notes of processes that are gone are deleted. One that cannot be read is
+     * an error, not a no: the caller must not prune on a guess.
+     */
     async reading(target: string, snapshot: string): Promise<boolean> {
-        const names = await readdir(this.dir).catch((error: NodeJS.ErrnoException) => {
+        /** `fallback` when the file or directory is not there (any more). */
+        const unlessGone = <T>(fallback: T) => (error: NodeJS.ErrnoException): T => {
             if (error.code === "ENOENT") {
-                return [];
+                return fallback;
             }
             throw error;
-        });
+        };
+        const names = await readdir(this.dir).catch(unlessGone<string[]>([]));
         let found = false;
-        for (const name of names.filter((entry) => entry.endsWith(".json"))) {
+        for (const name of names.filter((entry) => NOTE_NAME.test(entry))) {
             const file = join(this.dir, name);
-            const note = await readFile(file, "utf8")
-                .then((text) => JSON.parse(text) as RestoreNote)
-                .catch(() => null);
-            if (note === null || !Number.isInteger(note.pid)) {
+            const note = parseNote(await readFile(file, "utf8").catch(unlessGone("")));
+            if (note === null) {
                 continue;
             }
             if (!isPidAlive(note.pid) || (await isPidRecycled(note.pid, note))) {

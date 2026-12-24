@@ -3,7 +3,7 @@
  * unit carries the exact restart stanzas and the FULL hardening block, quotes
  * ExecStart correctly, and emits ReadOnlyPaths=/root/.ssh only when an alias
  * remote is configured; the launchd plist is well-formed with crash-only
- * KeepAlive; the newsyslog line is exact.
+ * KeepAlive.
  */
 
 import { describe, expect, it } from "vitest";
@@ -14,7 +14,6 @@ import {
     launchdPlist,
     logDirOf,
     MACOS_LOG_FILES,
-    NEWSYSLOG_CONF,
     readWritePathsOf,
     systemdQuote,
     systemdUnit,
@@ -299,11 +298,7 @@ describe("launchd plist", () => {
     });
 });
 
-describe("newsyslog conf", () => {
-    it("is the exact rotation line", () => {
-        expect(NEWSYSLOG_CONF).toBe("/var/log/backupkit/*.log  root:wheel  640  5  10240  *  J\n");
-    });
-
+describe("macOS log files", () => {
     it("names the two log files logs tails", () => {
         expect(MACOS_LOG_FILES).toEqual(["/var/log/backupkit/backupkit.log", "/var/log/backupkit/backupkit.err.log"]);
     });

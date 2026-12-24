@@ -22,7 +22,6 @@ import {
     launchdPlist,
     logDirOf,
     MACOS_LOG_DIR,
-    NEWSYSLOG_CONF,
     NEWSYSLOG_CONF_PATH,
     readWritePathsOf,
     serviceNode,
@@ -155,38 +154,25 @@ function writeUnits(deps: CliDeps, config: ResolvedConfig): boolean {
     // or namespace setup fails fatally instead of the daemon creating it.
     deps.files.mkdir(config.stateDir, 0o700);
     const nodeBin = serviceNode(deps.nodeBin, deps.env.PATH).bin;
-    const desired: [string, string][] =
+    const [path, content] =
         deps.platform === "darwin"
-            ? [
-                  [
-                      LAUNCHD_PLIST_PATH,
-                      launchdPlist({ nodeBin, cliPath: deps.cliPath, configPath: config.configPath }),
-                  ],
-                  [NEWSYSLOG_CONF_PATH, NEWSYSLOG_CONF],
-              ]
+            ? [LAUNCHD_PLIST_PATH, launchdPlist({ nodeBin, cliPath: deps.cliPath, configPath: config.configPath })]
             : [
-                  [
-                      SYSTEMD_UNIT_PATH,
-                      systemdUnit({
-                          nodeBin,
-                          cliPath: deps.cliPath,
-                          configPath: config.configPath,
-                          readWritePaths: readWritePathsOf(config),
-                          aliasRemote: hasAliasRemote(config),
-                      }),
-                  ],
+                  SYSTEMD_UNIT_PATH,
+                  systemdUnit({
+                      nodeBin,
+                      cliPath: deps.cliPath,
+                      configPath: config.configPath,
+                      readWritePaths: readWritePathsOf(config),
+                      aliasRemote: hasAliasRemote(config),
+                  }),
               ];
     if (deps.platform === "darwin") {
         deps.files.mkdir(MACOS_LOG_DIR, 0o750);
+        deps.files.remove(NEWSYSLOG_CONF_PATH);
     }
-    let changed = false;
-    for (const [path, content] of desired) {
-        const current = deps.files.exists(path) ? deps.files.read(path) : null;
-        if (current !== content) {
-            changed = true;
-        }
-        deps.files.write(path, content, 0o644);
-    }
+    const changed = !deps.files.exists(path) || deps.files.read(path) !== content;
+    deps.files.write(path, content, 0o644);
     return changed;
 }
 
@@ -206,7 +192,7 @@ async function syncUnits(deps: CliDeps, configArg: string | undefined): Promise<
     return deps.platform === "darwin" ? 0 : action(deps, "systemctl", ["daemon-reload"]);
 }
 
-/** Write the unit definition (+ enable on systemd, + newsyslog conf on macOS). Idempotent: rewrite + reload. */
+/** Write the unit definition (+ enable on systemd). Idempotent: rewrite + reload. */
 async function install(deps: CliDeps, configArg?: string): Promise<number> {
     const { config } = deps.loadContext(configArg);
     writeUnits(deps, config);

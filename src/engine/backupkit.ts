@@ -406,7 +406,7 @@ export class Backupkit {
     constructor(config: ResolvedConfig, deps: BackupkitDeps = {}) {
         this.config = config;
         this.lockJournal = new LockJournal(join(config.stateDir, "locks"));
-        this.restores = new RestoreNotes(join(config.stateDir, "restores"));
+        this.restores = new RestoreNotes(config.stateDir);
         this.deps = {
             now: deps.now ?? (() => new Date()),
             env: deps.env ?? process.env,

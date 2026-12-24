@@ -478,9 +478,9 @@ describe("checkFilePermissions - logging.file", () => {
         expect(created).toEqual([]);
     });
 
-    // 0640 is the floor, not 0600, because newsyslog recreates the rotated log
-    // as `root:wheel 640` (see NEWSYSLOG_CONF) - anything stricter would fail
-    // every preflight after the first macOS rotation.
+    // 0640 is the floor, not 0600, because rotation tools commonly recreate
+    // a log as 640 - anything stricter would fail every preflight after the
+    // first rotation.
     it("an existing 0640 log file owned by euid passes", async () => {
         const entries = goodEntries(501);
         entries[LOG_PATH] = file(0o640, 501);

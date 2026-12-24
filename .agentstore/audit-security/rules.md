@@ -777,7 +777,8 @@ the sink, not the file.
 55. Everything that deletes a COMPLETE snapshot asks first whether a restore is reading it. A restore
     takes no lock - it has to work during a backup and on an archive it may not write - so pruning
     deleted the snapshot under it, and the restore came up short. The note it leaves in the state
-    directory is all there is to see it by. Notes that cannot be read stop the pruning.
+    directory is all there is to see it by. Notes that cannot be read stop the pruning, so the user
+    who prunes must be able to read AND delete one that root made: no folder of its own, mode 0644.
     ✗ `for (const name of plan.prune) await store.remove(name);`
     ✓ `if (await deps.beingRestored(name)) continue;` right before the `remove`
     ```hunt

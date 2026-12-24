@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -18,7 +18,8 @@ describe("RestoreNotes", () => {
 
     beforeEach(async () => {
         root = await mkdtemp(join(tmpdir(), "backupkit-restores-"));
-        dir = join(root, "restores");
+        dir = join(root, "state");
+        await mkdir(dir);
         lines = [];
         const sink = { write: (chunk: string) => void lines.push(chunk) };
         log = new Logger({ level: "info", stdout: sink, stderr: sink });
@@ -26,13 +27,12 @@ describe("RestoreNotes", () => {
     });
 
     afterEach(async () => {
-        await chmod(root, 0o700);
+        await chmod(dir, 0o700).catch(() => undefined);
         await rm(root, { recursive: true, force: true });
     });
 
     /** Leave a note as another process would. */
-    async function plant(note: unknown, name = "x.json"): Promise<void> {
-        await mkdir(dir, { recursive: true });
+    async function plant(note: unknown, name = "restore-x.json"): Promise<void> {
         await writeFile(join(dir, name), typeof note === "string" ? note : JSON.stringify(note));
     }
 
@@ -67,33 +67,60 @@ describe("RestoreNotes", () => {
 
     it("forgets a restore that was killed: its pid is gone, or belongs to another program by now", async () => {
         // Above every platform's highest pid.
-        await plant({ target: "web", snapshot: SNAP, pid: 2 ** 30, pidStartTime: "x" }, "dead.json");
-        await plant({ target: "web", snapshot: SNAP, pid: process.pid, pidStartTime: "Thu Jan  1 00:00:00 1970" }, "recycled.json");
+        await plant({ target: "web", snapshot: SNAP, pid: 2 ** 30, pidStartTime: "x" }, "restore-dead.json");
+        await plant({ target: "web", snapshot: SNAP, pid: process.pid, pidStartTime: "Thu Jan  1 00:00:00 1970" }, "restore-recycled.json");
         expect(await notes.reading("web", SNAP)).toBe(false);
         expect(await readdir(dir)).toEqual([]);
     });
 
     it("skips what is not a note, and does not delete it", async () => {
         await plant("{ half a no");
-        await plant("null", "null.json");
-        await plant({ target: "web", snapshot: SNAP, pid: "1" }, "pid.json");
-        await plant({ target: "web", snapshot: SNAP, pid: process.pid, pidStartTime: null }, "other.txt");
+        await plant("null", "restore-null.json");
+        await plant({ target: "web", snapshot: SNAP, pid: "1" }, "restore-pid.json");
+        await plant({ target: "web", snapshot: SNAP, pid: process.pid, pidStartTime: null }, "restore-other.txt");
+        await plant({ target: "web", snapshot: SNAP, pid: process.pid, pidStartTime: null }, "other.json");
         expect(await notes.reading("web", SNAP)).toBe(false);
-        expect(await readdir(dir)).toHaveLength(4);
+        expect(await readdir(dir)).toHaveLength(5);
     });
 
     // Getting the data back matters more than the note.
     it.skipIf(process.getuid?.() === 0)("a note that cannot be written is a warning, and the restore goes on", async () => {
-        await chmod(root, 0o500);
+        await chmod(dir, 0o500);
         expect(await notes.during("web", SNAP, log, async () => "restored")).toBe("restored");
         expect(lines).toHaveLength(1);
         expect(lines[0]).toContain(`may prune ${SNAP}`);
     });
 
+    // A restore with sudo, for a user whose own backups prune.
+    it("a note can be read by the owner of the state directory, whatever the umask is", async () => {
+        const umask = process.umask(0o077);
+        try {
+            await notes.during("web", SNAP, log, async () => {
+                const [name] = await readdir(dir);
+                expect(name).toMatch(/^restore-.*\.json$/);
+                expect((await stat(join(dir, name))).mode & 0o777).toBe(0o644);
+            });
+        } finally {
+            process.umask(umask);
+        }
+    });
+
     // Not "nothing is being restored": the caller must not prune on a guess.
-    it.skipIf(process.getuid?.() === 0)("notes that cannot be read are an error", async () => {
-        await mkdir(dir, { mode: 0o000 });
-        await expect(notes.reading("web", SNAP)).rejects.toThrow(/EACCES/);
-        await chmod(dir, 0o700);
+    describe.skipIf(process.getuid?.() === 0)("notes that cannot be read are an error", () => {
+        it("the state directory", async () => {
+            await chmod(dir, 0o000);
+            await expect(notes.reading("web", SNAP)).rejects.toThrow(/EACCES/);
+        });
+
+        it("one note", async () => {
+            await plant({ target: "web", snapshot: SNAP, pid: process.pid, pidStartTime: null });
+            await chmod(join(dir, "restore-x.json"), 0o000);
+            await expect(notes.reading("web", SNAP)).rejects.toThrow(/EACCES/);
+        });
+    });
+
+    it("no state directory: nothing is being restored", async () => {
+        await rm(dir, { recursive: true });
+        expect(await notes.reading("web", SNAP)).toBe(false);
     });
 });

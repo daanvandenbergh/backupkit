@@ -138,6 +138,8 @@ describe("runTransfer: retry wiring", () => {
             status: "success",
             stats: { filesTransferred: 12, totalFiles: 100, totalTransferredSize: 4096 },
             skippedFiles: [],
+            // A snapshot never holds extra files; `verify` reports any it finds.
+            extrasLeft: false,
         });
         expect(outcome.ok?.attempts.map((a: TransferAttempt) => a.class)).toEqual(["transient", "ok"]);
         expect(lines.filter((l) => l.includes(": retrying ("))).toHaveLength(1);
@@ -680,7 +682,8 @@ describe("runTransfer: retry wiring", () => {
             expect(failed.order).toEqual([String(exitCode), "look", String(exitCode), "look", String(exitCode)]);
 
             const recovered = await mirrored([stopped, res()]);
-            expect(recovered.outcome.ok?.status).toBe("success");
+            // `false`, or `verify` would keep quiet about files too many.
+            expect(recovered.outcome.ok).toMatchObject({ status: "success", extrasLeft: false });
         });
 
         it("a mirror says so when rsync switched off its deletions", async () => {
@@ -800,21 +803,23 @@ describe("runTransfer: retry wiring", () => {
     // Every line of rsync used to count as a file that is not there, so three
     // complaints about owners hid three merged files.
     it.each([
-        { name: "two files short", files: 5, stderr: "", merged: 2 },
-        { name: "complaints about owners explain nothing", files: 5, stderr: 'rsync: [receiver] chown "/d/a" failed: Operation not permitted (1)', merged: 2 },
+        { name: "two files short", files: 5, stderr: "", merged: 2, stored: 3 },
+        { name: "complaints about owners explain nothing", files: 5, stderr: 'rsync: [receiver] chown "/d/a" failed: Operation not permitted (1)', merged: 2, stored: 3 },
         {
             name: "one could not be opened, one could not be stored",
             files: 5,
             stderr: 'rsync: [sender] send_files failed to open "/src/x": Permission denied (13)\nrsync: [receiver] mkstemp "/d/.y.AbCdEf" failed: File name too long (63)',
             merged: 0,
+            stored: 3,
         },
         {
             name: "a folder that could not be made took an unknown number with it",
             files: 9,
             stderr: 'rsync: [generator] recv_generator: mkdir "/d/z" failed: File name too long (63)\n*** Skipping any contents from this failed directory ***',
             merged: 0,
+            stored: 8,
         },
-    ])("names the disk merged: $name", async ({ files, stderr, merged }) => {
+    ])("names the disk merged: $name", async ({ files, stderr, merged, stored }) => {
         const dir = mkdtempSync(join(tmpdir(), "backupkit-count-"));
         const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
         try {
@@ -824,7 +829,7 @@ describe("runTransfer: retry wiring", () => {
             const { fn } = queuedExec([res({ exitCode: stderr === "" ? 0 : 23, stdout, stderr })]);
             const spec: TransferSpec = { ...localSpec(), dst: { kind: "local", path: dir } };
             const { ok } = await settle(runTransfer({ rsyncBin: "/bin/rsync", spec, retryAttempts: 5, log: captureLogger().log, execFn: fn }));
-            expect(ok?.mergedNames).toBe(merged);
+            expect(ok).toMatchObject({ mergedNames: merged, stored });
         } finally {
             platform.mockRestore();
             rmSync(dir, { recursive: true });
@@ -981,6 +986,7 @@ describe("verifyTransfer", () => {
         skippedFiles: [],
         skippedCount: 0,
         mergedNames: 0,
+        stored: null,
         leftOut: [],
         extrasLeft: false,
         fakeSuper: false,
