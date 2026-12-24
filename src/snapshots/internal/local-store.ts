@@ -590,6 +590,12 @@ export class LocalSnapshotStore implements SnapshotStore {
         );
     }
 
+    /** See `SnapshotStore.isEmpty`. */
+    async isEmpty(name: string): Promise<boolean> {
+        assertSnapshotName(name);
+        return (await readdir(join(this.root, name))).length === 0;
+    }
+
     /** Free bytes on the archive filesystem via statfs (bavail * bsize). */
     async freeBytes(): Promise<number> {
         try {

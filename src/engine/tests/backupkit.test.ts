@@ -725,7 +725,7 @@ describe("Backupkit", () => {
         for (const options of [{}, { force: true }, { dryRun: true }]) {
             const [{ plan, errors }] = (await fixture.kit.prune(options)).targets;
             expect(plan.prune).toEqual([]);
-            expect(errors).toEqual([expect.stringContaining(`move that folder out of ${fixture.destination} by hand`)]);
+            expect(errors).toEqual([expect.stringContaining(`move that folder out of ${fixture.destination} by hand, then make a new backup with: backupkit run web --force`)]);
         }
         await mkdir(join(fixture.destination, "2099-01-02T000000Z"));
         expect((await fixture.kit.prune()).targets[0].errors[0]).toMatch(/2099-01-01T000000Z, 2099-01-02T000000Z\).*move those folders/);

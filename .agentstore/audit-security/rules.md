@@ -1187,17 +1187,21 @@ the sink, not the file.
     `src/snapshots/tests/lock.test.ts` ("a lock is ours only when every time in it is", "a lock that
     this very process left behind"), `src/snapshots/tests/remote-store.test.ts` ("writes each of those
     markers down before it is sent").*
-86. An archive goes by names, so whoever takes a name for a backup asks `emptySnapshots` first.
-    Version 2.5.0 saved an empty folder on every run while the source was missing. The reports of those
-    runs are read as failures, but each reader of the listing had the last word: the due check called
-    the window done, `status` gave that day as the last success, `restore latest` restored nothing with
-    exit 0, and `keepLast: 4` kept three of them and deleted three real ones.
-    ✗ `const newest = (await store.listComplete()).at(-1);`
-    ✓ `(await store.listComplete()).filter((name) => !emptySnapshots(reports).has(name)).at(-1)`
+86. An archive goes by names, so whoever takes a name for a backup asks `sourcelessSnapshots` first, and
+    whoever DELETES one of those for being empty looks inside first. Version 2.5.0 saved a snapshot on
+    every run while the disk of the source was not mounted. The reports of those runs are read as
+    failures, but each reader of the listing had the last word: the due check called the window done,
+    `status` gave that day as the last success, `restore latest` restored nothing with exit 0, and
+    `keepLast: 4` kept three of them and deleted three real ones. The first fix then deleted them all by
+    their report. One had taken over what a killed run had copied, with the only copy of a file.
+    ✗ `const newest = (await store.listComplete()).at(-1);`   / ✗ `if (sourceless.has(name)) await store.remove(name)`
+    ✓ `(await store.listComplete()).filter((name) => !sourcelessSnapshots(reports).has(name)).at(-1)`
+    ✓ `sourceless.has(name) && (await store.removeEmpty(name))`   // false, and nothing deleted, with files in it
     ```hunt
-    rg -n "listComplete\(\)|emptySnapshots\(" src/engine --glob '!**/tests/**'
-    expect: >= 15
+    rg -n "listComplete\(\)|sourcelessSnapshots\(|isEmpty\(|removeEmpty\(" src/engine --glob '!**/tests/**'
+    expect: >= 18
     witness: src/engine/internal/reports.ts
     ```
-    *graduated: `src/engine/tests/run-history.test.ts` ("an empty snapshot of 2.5.0 is no backup") and
+    *graduated: `src/engine/tests/run-history.test.ts` ("an empty snapshot of 2.5.0", "a snapshot of 2.5.0
+    with files in it is kept") and
     `src/engine/tests/target-runner.test.ts` ("the empty snapshots of version 2.5.0").*

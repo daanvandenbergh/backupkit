@@ -613,12 +613,25 @@ describe("run history", () => {
             expect((await again(fixture).status())[0]).toMatchObject({ lastSnapshot: null, lastSuccessAt: null, due: true });
         });
 
-        // Version 2.5.0 saved an empty snapshot when the source was missing. The
+        // Version 2.5.0 saved a snapshot when the source was missing, or was the
+        // empty folder that a disk leaves behind. The
         // reports are read as failures, but the archive had the last word: `run`
         // said "already backed up", and `status` gave that day as the last success.
-        it("an empty snapshot of 2.5.0 is no backup, for run, status, list, restore and prune", async () => {
-            const EMPTY = "2026-08-11T120000Z";
-            /** Three good days, then one of 2.5.0 without a source. */
+        const EMPTY = "2026-08-11T120000Z";
+        /** What 2.5.0 wrote down for a missing source, and for an empty folder in its place. */
+        const SOURCELESS: [string, Partial<TargetRunReport>][] = [
+            ["a missing source", { stats: { filesTransferred: 0, bytesTransferred: 0, totalFiles: 0, deltaBytes: 0 } }],
+            [
+                "a disk that was not mounted",
+                {
+                    stats: { filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, deltaBytes: 0 },
+                    contentCollapse: { files: 1, previousFiles: 5 },
+                },
+            ],
+        ];
+
+        it.each(SOURCELESS)("an empty snapshot of 2.5.0, of %s, is no backup, for run, status, list, restore and prune", async (_what, found) => {
+            /** Two good days, then one of 2.5.0 without a source. */
             const upgraded = async () => {
                 const fixture = await kit({ target: { retention: { keepLast: 2 } } });
                 for (const day of ["09", "10"]) {
@@ -629,8 +642,7 @@ describe("run history", () => {
                 const [good] = await readTargetReports(fixture.stateDir, "web", captureLogger().log);
                 await writeTargetReport(fixture.stateDir, {
                     ...good, runId: `${EMPTY}_web`, snapshot: EMPTY, status: "warning",
-                    startedAt: "2026-08-11T12:00:00.000Z", finishedAt: "2026-08-11T12:00:01.000Z",
-                    stats: { filesTransferred: 0, bytesTransferred: 0, totalFiles: 0, deltaBytes: 0 },
+                    startedAt: "2026-08-11T12:00:00.000Z", finishedAt: "2026-08-11T12:00:01.000Z", ...found,
                 });
                 fixture.clock.now = new Date("2026-08-11T18:00:00Z");
                 return fixture;
@@ -661,6 +673,105 @@ describe("run history", () => {
             const run = await upgraded();
             expect((await again(run).run()).targets).toMatchObject([{ status: "success", snapshot: "2026-08-11T180000Z" }]);
             expect(await readdir(run.destination)).toEqual(["2026-08-10T120000Z", "2026-08-11T180000Z"]);
+        });
+
+        // 2.5.0 took over what a killed run had copied, and saved it on the next day
+        // without looking. It was deleted as empty, with the only copy of a file.
+        it.each(SOURCELESS)("a snapshot of 2.5.0 with files in it is kept, and named, also when its run found %s", async (_what, found) => {
+            const { log, lines } = captureLogger("info");
+            const fixture = await kit({ target: { retention: { keepLast: 1 } }, deps: { logger: log } });
+            await fixture.kit.run({ force: true });
+            const [good] = await readTargetReports(fixture.stateDir, "web", captureLogger().log);
+            const real = good.snapshot as string;
+            await mkdir(join(fixture.destination, EMPTY));
+            await writeFile(join(fixture.destination, EMPTY, "thesis.txt"), "the only copy");
+            await writeTargetReport(fixture.stateDir, {
+                ...good, runId: `${EMPTY}_web`, snapshot: EMPTY, status: "warning", completeCount: 2,
+                startedAt: "2026-08-11T12:00:00.000Z", finishedAt: "2026-08-11T12:00:01.000Z", ...found,
+            });
+            fixture.clock.now = new Date("2026-08-11T18:00:00Z");
+            for (const dryRun of [true, false]) {
+                const [{ plan }] = (await fixture.kit.prune({ dryRun, force: true })).targets;
+                expect(plan).toEqual({
+                    keep: [{ name: EMPTY, reasons: ["not complete, not deleted"] }, { name: real, reasons: ["newest", "last"] }],
+                    prune: [],
+                });
+            }
+            expect((await fixture.kit.listSnapshots()).map(({ caveat }) => caveat)).toEqual([
+                null, "EMPTY or NOT complete - the source was missing or empty when it was saved",
+            ]);
+            const restored = await again(fixture, { logger: log, execFn: async () => makeExecResult() })
+                .restore({ target: "web", snapshot: "latest", output: `${fixture.destination}-out` });
+            expect(restored.snapshot).toBe(real);
+            expect(lines.join("\n")).toContain(`there is a newer snapshot than ${real}, but the source was missing or empty when it was saved, so it is no backup: ${EMPTY}`);
+            expect((await fixture.kit.run({ force: true })).targets[0]).toMatchObject({ status: "success" });
+            expect(await readdir(fixture.destination)).toEqual([EMPTY, "2026-08-11T180000Z"]);
+            expect(await readdir(join(fixture.destination, EMPTY))).toEqual(["thesis.txt"]);
+            // From now on it is an older one, and nobody asks about it.
+            lines.length = 0;
+            await again(fixture, { logger: log, execFn: async () => makeExecResult() })
+                .restore({ target: "web", snapshot: "latest", output: `${fixture.destination}-out` });
+            expect(lines.join("\n")).not.toContain("there is a newer snapshot");
+        });
+
+        it("prune --force never leaves only a snapshot without a source, and names no other backup as such", async () => {
+            const fixture = await kit({ target: { retention: { keepLast: 1 } } });
+            await fixture.kit.run({ force: true });
+            const [good] = await readTargetReports(fixture.stateDir, "web", captureLogger().log);
+            const ahead = good.snapshot as string;
+            const BEFORE = "2020-01-01T000000Z";
+            await mkdir(join(fixture.destination, BEFORE));
+            await writeTargetReport(fixture.stateDir, {
+                ...good, ...SOURCELESS[0][1], runId: `${BEFORE}_web`, snapshot: BEFORE, status: "warning",
+                startedAt: "2020-01-01T00:00:00.000Z", finishedAt: "2020-01-01T00:00:01.000Z",
+            });
+            // The clock was ahead when the only real backup was made.
+            fixture.clock.now = new Date("2020-01-02T00:00:00Z");
+            for (const dryRun of [true, false]) {
+                const [{ plan, errors }] = (await fixture.kit.prune({ dryRun, force: true })).targets;
+                expect(errors).toEqual([expect.stringContaining(`every good snapshot is dated in the future (${ahead})`)]);
+                expect(plan.prune).toEqual([]);
+                expect(plan.keep).toEqual(dryRun ? [{ name: ahead, reasons: ["future-dated"] }, { name: BEFORE, reasons: ["no other backup"] }] : []);
+            }
+            expect(await readdir(fixture.destination)).toEqual([BEFORE, ahead]);
+            // Alone, they all stay too.
+            await rm(join(fixture.destination, ahead), { recursive: true });
+            expect((await fixture.kit.prune({ force: true })).targets[0]).toMatchObject({
+                errors: [], plan: { keep: [{ name: BEFORE, reasons: ["no other backup"] }], prune: [] },
+            });
+        });
+
+        it("a mirror that somebody emptied on purpose, with --force, is no failure", async () => {
+            const fixture = await kit();
+            await fixture.kit.run();
+            const [good] = await readTargetReports(fixture.stateDir, "web", captureLogger().log);
+            const forced = { ...good, ...SOURCELESS[1][1], snapshot: null, runId: `${EMPTY}_web`, status: "warning" as const };
+            await writeTargetReport(fixture.stateDir, { ...forced, startedAt: "2026-08-11T12:00:00.000Z", finishedAt: "2026-08-11T12:00:01.000Z" });
+            expect((await readTargetReports(fixture.stateDir, "web", captureLogger().log))[0]).toMatchObject({ snapshot: null, status: "warning" });
+        });
+
+        it("a source that really is empty stays a backup", async () => {
+            const fixture = await kit({
+                deps: {
+                    transfer: async (params) => {
+                        await goodTransfer(params);
+                        return makeTransferResult({ stats: makeStats({ totalFiles: 1 }) });
+                    },
+                },
+            });
+            const [{ snapshot }] = (await fixture.kit.run()).targets;
+            expect((await again(fixture).status())[0]).toMatchObject({ lastSnapshot: snapshot, due: false });
+            expect((await again(fixture).listSnapshots())[0].caveat).toBe("EMPTY - there were no files in the source");
+        });
+
+        it("a report without a list of skipped files is read as one with none", async () => {
+            const fixture = await kit();
+            await fixture.kit.run();
+            const dir = join(fixture.stateDir, "runs", "web");
+            const [name] = await readdir(dir);
+            const { skippedFiles: _gone, ...rest } = JSON.parse(await readFile(join(dir, name), "utf8")) as TargetRunReport;
+            await writeFile(join(dir, name), JSON.stringify(rest));
+            expect((await again(fixture).listSnapshots())[0].caveat).toBeNull();
         });
 
         // `run` said "already backed up" and `status` NOT BACKED UP, advising that

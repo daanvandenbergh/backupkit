@@ -85,8 +85,8 @@ export interface TargetRunnerDeps {
      * what tells a brand-new archive from one whose disk is not mounted.
      */
     lastSuccessAt: () => Promise<Date | null>;
-    /** The snapshots in which a run of version 2.5.0 saved nothing at all (see `emptySnapshots`). */
-    emptySnapshots: () => Promise<ReadonlySet<string>>;
+    /** The snapshots that a run of version 2.5.0 saved without a source (see `sourcelessSnapshots`). */
+    sourcelessSnapshots: () => Promise<ReadonlySet<string>>;
     /**
      * Record this run before old snapshots are deleted, which can take hours. A
      * run killed in that time left no report, and with it went the only note
@@ -269,17 +269,17 @@ function nothingCopied(result: TransferResult, kept: string): string | null {
 }
 
 /**
- * `complete` without the snapshots in which version 2.5.0 saved nothing, and
- * those deleted from the archive too: once the reports that tell them apart have
- * rotated away, nobody could any more. Not when no other snapshot is left - an
- * archive that turns empty by itself looks like a disk that is not mounted.
+ * `complete` without the snapshots that version 2.5.0 saved without a source.
+ * The ones with nothing in them are deleted from the archive too: once the
+ * reports that tell them apart have rotated away, nobody could any more. Not when
+ * no other snapshot is left - an archive that turns empty by itself looks like a
+ * disk that is not mounted.
  */
-async function withoutEmpty(complete: string[], deps: TargetRunnerDeps, dryRun: boolean): Promise<string[]> {
-    const known = await deps.emptySnapshots();
-    const empty = complete.filter((name) => known.has(name));
+async function withoutSourceless(complete: string[], deps: TargetRunnerDeps, dryRun: boolean): Promise<string[]> {
+    const known = await deps.sourcelessSnapshots();
     const good = complete.filter((name) => !known.has(name));
     const removed: string[] = [];
-    for (const name of dryRun || good.length === 0 ? [] : empty) {
+    for (const name of dryRun || good.length === 0 ? [] : complete.filter((name) => known.has(name))) {
         try {
             if (await deps.store.removeEmpty(name)) {
                 removed.push(name);
@@ -291,7 +291,7 @@ async function withoutEmpty(complete: string[], deps: TargetRunnerDeps, dryRun: 
     if (removed.length > 0) {
         deps.log.info(
             `deleted ${removed.length} EMPTY snapshot${removed.length === 1 ? "" : "s"} - an older version saved ` +
-                `${removed.length === 1 ? "it" : "them"} while the source was missing`,
+                `${removed.length === 1 ? "it" : "them"} while the source was missing or empty`,
             { snapshots: removed.join(", ") },
         );
     }
@@ -299,21 +299,32 @@ async function withoutEmpty(complete: string[], deps: TargetRunnerDeps, dryRun: 
 }
 
 /**
- * The retention plan over genuinely dated names. The `empty` ones take no place
- * from a real backup, and go first - while there is a real one.
+ * The retention plan over genuinely dated names. A `sourceless` one takes no
+ * place from a real backup. With nothing in it, it is the first to go; with files
+ * in it, it stays, because they can be the only copy. All of them stay while there
+ * is no real backup. Throws when one cannot be looked into: a plan that guesses
+ * deletes the wrong ones.
  */
-export function planPruning(
+export async function planPruning(
     genuine: string[],
-    empty: ReadonlySet<string>,
+    sourceless: ReadonlySet<string>,
+    store: Pick<SnapshotStore, "isEmpty">,
     rules: ResolvedTarget["retention"],
     now: Date,
-): RetentionPlan {
-    const good = genuine.filter((name) => !empty.has(name));
-    if (good.length === 0 || good.length === genuine.length) {
-        return planRetention(genuine, rules, now);
-    }
+): Promise<RetentionPlan> {
+    const good = genuine.filter((name) => !sourceless.has(name));
     const plan = planRetention(good, rules, now);
-    return { keep: plan.keep, prune: [...genuine.filter((name) => empty.has(name)).reverse(), ...plan.prune] };
+    const keep = [...plan.keep];
+    const empty: string[] = [];
+    for (const name of genuine.filter((name) => sourceless.has(name))) {
+        if (good.length > 0 && (await store.isEmpty(name))) {
+            empty.push(name);
+        } else {
+            keep.push({ name, reasons: [good.length > 0 ? "not complete, not deleted" : "no other backup"] });
+        }
+    }
+    // Newest first, like every RetentionPlan.
+    return { keep: keep.sort((a, b) => (a.name < b.name ? 1 : -1)), prune: [...empty.reverse(), ...plan.prune] };
 }
 
 /**
@@ -716,7 +727,7 @@ export async function runTarget(
             }
 
             const listed = await deps.store.listComplete();
-            const complete = await withoutEmpty(listed, deps, options.dryRun === true);
+            const complete = await withoutSourceless(listed, deps, options.dryRun === true);
             const newest = complete.at(-1) ?? null;
 
             // The twin of `emptySource`, for the other end: retention never
@@ -752,6 +763,11 @@ export async function runTarget(
             // `newestUndeletable`); auto-ignoring it would mean auto-deleting real
             // snapshots on any machine whose clock jumps backwards.
             if (newest !== null && snapName <= newest) {
+                // Not ahead of the clock as it is NOW: another run saved it while
+                // this one was still trying to reach the archive.
+                if (newest <= formatSnapshotName(deps.now())) {
+                    return { ...report("skipped", "window", null), lastSuccessAt: (parseSnapshotName(newest) as Date).toISOString() };
+                }
                 const { future } = splitFutureSnapshots(complete, start);
                 // The remedy is part of the reason: it is all that `run` and `status` show.
                 const problem =
@@ -1046,7 +1062,7 @@ export async function runTarget(
                             `this host's clock moved back during the backup (it now reads ${formatUtc(at)}), so snapshot ages cannot be trusted`,
                         );
                     }
-                    const plan = planPruning(genuine, await deps.emptySnapshots(), target.retention, at);
+                    const plan = await planPruning(genuine, await deps.sourcelessSnapshots(), deps.store, target.retention, at);
                     if (future.length > 0) {
                         const problem = `${future.length} future-dated snapshot name${future.length === 1 ? "" : "s"} appeared - not ours; pruning them`;
                         problems.push(problem);

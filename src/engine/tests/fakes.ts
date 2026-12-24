@@ -114,8 +114,14 @@ export class FakeStore implements SnapshotStore {
         this.names = this.names.filter((entry) => entry !== name);
     }
 
-    /** Complete names with something in them, for `removeEmpty`. */
+    /** Complete names with something in them, for `removeEmpty` and `isEmpty`. */
     filled: string[] = [];
+
+    /** Whether a snapshot is not in `filled`. */
+    async isEmpty(name: string): Promise<boolean> {
+        this.calls.push(`isEmpty:${name}`);
+        return !this.filled.includes(name);
+    }
 
     /** Delete a snapshot unless it is in `filled`. */
     async removeEmpty(name: string): Promise<boolean> {

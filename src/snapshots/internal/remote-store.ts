@@ -805,13 +805,17 @@ export class RemoteSnapshotStore implements SnapshotStore {
 
     /** See `SnapshotStore.removeEmpty`. A listing that fails or is cut short throws, so only a folder seen empty is deleted. */
     async removeEmpty(name: string): Promise<boolean> {
-        assertSnapshotName(name);
-        const inside = await this.run(listArgv(posix.join(this.root, name), this.jailed), "look into an empty snapshot");
-        if (inside.stdout !== "") {
+        if (!(await this.isEmpty(name))) {
             return false;
         }
         await this.discard(name);
         return true;
+    }
+
+    /** See `SnapshotStore.isEmpty`. */
+    async isEmpty(name: string): Promise<boolean> {
+        assertSnapshotName(name);
+        return (await this.run(listArgv(posix.join(this.root, name), this.jailed), "look into a snapshot")).stdout === "";
     }
 
     /** The two phases of deleting `<name>`. */

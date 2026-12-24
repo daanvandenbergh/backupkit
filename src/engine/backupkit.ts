@@ -59,7 +59,7 @@ import {
     type DerivedBackoff,
     detectHistoryInsertion,
     acceptHistory,
-    emptySnapshots,
+    sourcelessSnapshots,
     newestHistoryMark,
     newestStats,
     readTargetReports,
@@ -866,7 +866,7 @@ export class Backupkit {
                     await this.retryKey(target);
                 }
                 const names = await this.storeFor(target, "unattended", signal).listComplete();
-                const empty = emptySnapshots(await this.reportsOf(target).catch(() => []));
+                const empty = sourcelessSnapshots(await this.reportsOf(target).catch(() => []));
                 return names.filter((name) => !empty.has(name));
             });
         } catch (error) {
@@ -916,7 +916,7 @@ export class Backupkit {
         // asked at once; a remote one is on record from its next due check on.
         if (derived.lastSuccessAt === null && target.mode !== "mirror" && target.dst.kind === "local") {
             const names = await this.storeFor(target, "unattended").listComplete().catch(() => []);
-            const empty = emptySnapshots(reports);
+            const empty = sourcelessSnapshots(reports);
             const genuine = splitFutureSnapshots(names, now).genuine.filter((name) => !empty.has(name));
             derived.lastSuccessAt = parseSnapshotName(genuine.at(-1) ?? "");
         }
@@ -1330,7 +1330,7 @@ export class Backupkit {
                     newestStats(await this.reportsOf(target)),
                 previousHistory: async () =>
                     newestHistoryMark(await this.reportsOf(target)),
-                emptySnapshots: async () => emptySnapshots(await this.reportsOf(target)),
+                sourcelessSnapshots: async () => sourcelessSnapshots(await this.reportsOf(target)),
                 lastSuccessAt: async () =>
                     (await this.historyOf(target)).lastSuccessAt,
                 // Only noted: when it fails, `persistReport` says so for the final one.
@@ -1727,10 +1727,14 @@ export class Backupkit {
             this.log.warn("cannot tell which snapshots are incomplete", { target: target.name, error: describeError(error) });
             return [];
         });
+        // Read as failures by now, but their snapshots are there.
+        const sourceless = sourcelessSnapshots(reports);
         for (const report of reports) {
             const caveat = snapshotCaveat(report);
-            const saved = report.status === "success" || report.status === "warning" || report.stats?.totalFiles === 0;
-            if (saved && report.snapshot !== null && caveat !== null) {
+            if (report.snapshot === null || caveat === null) {
+                continue;
+            }
+            if (report.status === "success" || report.status === "warning" || sourceless.has(report.snapshot)) {
                 caveats.set(report.snapshot, caveat);
             }
         }
@@ -1841,7 +1845,7 @@ export class Backupkit {
         // A name dated in the future is not the latest backup: anything that
         // can write in the archive can plant one, and an empty one "restored"
         // successfully with 0 files.
-        const empty = emptySnapshots(await this.reportsOf(target).catch(() => []));
+        const empty = sourcelessSnapshots(await this.reportsOf(target).catch(() => []));
         const newest =
             newestUndeletable(complete.filter((name) => !empty.has(name)), this.deps.now()) ??
             newestUndeletable(complete, this.deps.now());
@@ -1853,6 +1857,13 @@ export class Backupkit {
             );
         }
 
+        const passed = complete.filter((name) => name > snapshot && empty.has(name));
+        if (options.snapshot === "latest" && passed.length > 0) {
+            this.log.warn(
+                `there is a newer snapshot than ${snapshot}, but the source was missing or empty when it was saved, so it is no backup: ${passed.join(", ")}`,
+                { target: target.name },
+            );
+        }
         const caveat = (await this.caveatsFor(target)).get(snapshot);
         if (caveat !== undefined) {
             this.log.warn(`snapshot ${snapshot} is ${caveat}`, { target: target.name });
@@ -2088,7 +2099,7 @@ export class Backupkit {
         const store = this.storeFor(target, "unattended");
         const errors: string[] = [];
         const targetReports = await this.reportsOf(target);
-        const empty = emptySnapshots(targetReports);
+        const sourceless = sourcelessSnapshots(targetReports);
 
         // --dry-run is READ-ONLY, so it takes no lock: it writes nothing
         // either way, and a listing that goes stale under it can only make
@@ -2097,14 +2108,14 @@ export class Backupkit {
         // advisory estimate made it fail against a real run in flight.)
         if (options.dryRun === true) {
             const complete = await store.listComplete();
-            const refusal = this.onlyFuture(target, complete) ?? (options.force === true ? null : this.pruneRefusal(target, complete, targetReports));
+            const refusal = this.onlyFuture(target, complete, sourceless) ?? (options.force === true ? null : this.pruneRefusal(target, complete, targetReports));
             if (refusal !== null) {
                 // A refusal must still SHOW the plan: --dry-run is the review
                 // step the refusal message sends the operator to, and a
                 // refusal that also refuses to explain itself is a dead end.
                 errors.push(refusal);
             }
-            return { target: target.name, plan: this.planFor(complete, target, empty), executed: false, errors };
+            return { target: target.name, plan: await this.planFor(complete, target, sourceless, store), executed: false, errors };
         }
 
         // The DESTRUCTIVE path takes ONE listing, inside the lock, and both
@@ -2124,12 +2135,12 @@ export class Backupkit {
         // repeated bug shape.
         const plan = await store.withLock(async () => {
             const complete = await store.listComplete();
-            const refusal = this.onlyFuture(target, complete) ?? (options.force === true ? null : this.pruneRefusal(target, complete, targetReports));
+            const refusal = this.onlyFuture(target, complete, sourceless) ?? (options.force === true ? null : this.pruneRefusal(target, complete, targetReports));
             if (refusal !== null) {
                 errors.push(refusal);
                 return { keep: [], prune: [] };
             }
-            const inner = this.planFor(complete, target, empty);
+            const inner = await this.planFor(complete, target, sourceless, store);
             // There is no "would remove all snapshots" check here: the floor
             // is planRetention always claiming a "newest" plus the store's own
             // newest-complete guard (`newestUndeletable`), which no plan can
@@ -2142,7 +2153,7 @@ export class Backupkit {
                         kept.add(name);
                         continue;
                     }
-                    if (!(empty.has(name) && (await store.removeEmpty(name)))) {
+                    if (!(sourceless.has(name) && (await store.removeEmpty(name)))) {
                         await store.remove(name);
                     }
                     this.log.info(`pruned snapshot ${sanitize(name)}`, { target: target.name, snapshot: name });
@@ -2239,21 +2250,21 @@ export class Backupkit {
     }
 
     /**
-     * Why there is nothing `prune` can do for an archive whose every snapshot is
+     * Why there is nothing `prune` can do for an archive whose every backup is
      * dated in the future, with or without `--force`, or null. They may be the
      * only copy of the data, so a person has to take them away; without the
      * folder's name, `run` sent people here and `prune` said all was well.
      */
-    private onlyFuture(target: ResolvedTarget, complete: readonly string[]): string | null {
+    private onlyFuture(target: ResolvedTarget, complete: readonly string[], sourceless: ReadonlySet<string>): string | null {
         const { genuine, future } = splitFutureSnapshots(complete, this.deps.now());
-        if (genuine.length > 0 || future.length === 0) {
+        if (genuine.some((name) => !sourceless.has(name)) || future.length === 0) {
             return null;
         }
         const names = `${future.slice(0, 3).join(", ")}${future.length > 3 ? ", ..." : ""}`;
         return (
-            `every snapshot is dated in the future (${names}), and may be the only copy, so none was deleted. Check this ` +
+            `every good snapshot is dated in the future (${names}), and may be the only copy, so none was deleted. Check this ` +
             `host's clock. If it is right, move ${future.length === 1 ? "that folder" : "those folders"} out of ` +
-            `${sanitize(formatEndpoint(target.dst))} by hand - no new backup can be saved before that.`
+            `${sanitize(formatEndpoint(target.dst))} by hand, then make a new backup with: backupkit run ${target.name} --force`
         );
     }
 
@@ -2261,20 +2272,26 @@ export class Backupkit {
      * The retention plan for one target over a store listing: the policy runs on
      * the genuinely-dated names, and future-dated names are appended to the
      * prune list - but only while genuine history exists, so a target whose only
-     * snapshot is future-dated keeps it rather than losing its last copy.
+     * backup is future-dated keeps it rather than losing its last copy.
      */
-    private planFor(names: string[], target: ResolvedTarget, empty: ReadonlySet<string>): RetentionPlan {
+    private async planFor(
+        names: string[],
+        target: ResolvedTarget,
+        sourceless: ReadonlySet<string>,
+        store: SnapshotStore,
+    ): Promise<RetentionPlan> {
         const { genuine, future } = splitFutureSnapshots(names, this.deps.now());
-        const plan = planPruning(genuine, empty, target.retention, this.deps.now());
         if (future.length === 0) {
-            return plan;
+            return planPruning(genuine, sourceless, store, target.retention, this.deps.now());
         }
-        if (genuine.length === 0) {
+        if (genuine.every((name) => sourceless.has(name))) {
             // Nothing genuine to fall back on: the future-dated names may hold the
             // only copy of the data (a snapshot this host wrote while its clock was
             // wrong), so they are kept and shown as such, never pruned (`onlyFuture`).
-            return { keep: [...future].reverse().map((name) => ({ name, reasons: ["future-dated"] })), prune: [] };
+            const reasons = (name: string): string[] => [future.includes(name) ? "future-dated" : "no other backup"];
+            return { keep: [...names].reverse().map((name) => ({ name, reasons: reasons(name) })), prune: [] };
         }
+        const plan = await planPruning(genuine, sourceless, store, target.retention, this.deps.now());
         // Newest first, like every RetentionPlan: the future-dated names sort
         // after everything genuine, so they lead the list reversed.
         return { keep: plan.keep, prune: [...[...future].reverse(), ...plan.prune] };

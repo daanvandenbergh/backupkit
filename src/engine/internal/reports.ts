@@ -154,7 +154,8 @@ export async function readTargetReports(
             await rename(path, `${path}.corrupt`).catch(() => undefined);
             continue;
         }
-        reports.push(savedNothing(parsed) ? { ...parsed, status: "failed", error: NOTHING_SAVED } : parsed);
+        const report = Array.isArray(parsed.skippedFiles) ? parsed : { ...parsed, skippedFiles: [] };
+        reports.push(savedNothing(report) ? { ...report, status: "failed", error: NOTHING_SAVED } : report);
     }
     // Stable, so runs that ended in the same instant keep their start order.
     return reports.sort(
@@ -169,25 +170,39 @@ export async function readTargetReports(
 const NOTHING_SAVED = "nothing was backed up - the source was missing or empty";
 
 /**
- * Whether a report claims a backup of no files at all. rsync always counts the
- * source folder itself, so that is a source that was not there - which version
- * 2.5.0 recorded as a warning, on every run of a snapshot target, and of a
- * mirror when it ran with --force. Taken for a backup, it
+ * Whether the run of this report found no source to back up. rsync always counts
+ * the source folder itself, so 0 files is a source that was not there. A disk
+ * that is not mounted usually leaves its empty folder behind, and that counts as
+ * 1 - like a source that really is empty, which somebody may want backed up. So
+ * that one needs an earlier run that did find files. Not for a mirror: there the
+ * owner said so, with `--force`.
+ */
+function foundNoSource(report: TargetRunReport): boolean {
+    const files = report.stats?.totalFiles;
+    return files === 0 || (files === 1 && report.snapshot !== null && (report.contentCollapse ?? null) !== null);
+}
+
+/**
+ * Whether a report claims a backup although its run found no source, which
+ * version 2.5.0 recorded as a warning. Taken for a backup, it
  * showed up as the last successful one, and as the count to compare the next
  * source with: nothing is a collapse from zero, so a mirror deleted its copy.
  */
 function savedNothing(report: TargetRunReport): boolean {
-    return (report.status === "success" || report.status === "warning") && report.stats?.totalFiles === 0;
+    return (report.status === "success" || report.status === "warning") && foundNoSource(report);
 }
 
 /**
- * The snapshots that `savedNothing` runs left in the archive. An archive goes by
+ * The snapshots that version 2.5.0 saved without a source. An archive goes by
  * names, and there each of them was a good backup: `status` gave its date as the
- * last success, `restore latest` picked it, and retention kept three of them and
- * deleted three real ones.
+ * last success, and `restore latest` picked it.
+ *
+ * None of them is a backup, but that does NOT make them empty: one took over what
+ * a run that was killed half way had copied, and can have the only copy of a
+ * file. Look inside (`SnapshotStore.isEmpty`) before one is deleted for it.
  */
-export function emptySnapshots(reports: readonly TargetRunReport[]): Set<string> {
-    return new Set(reports.flatMap((report) => (report.stats?.totalFiles === 0 && report.snapshot !== null ? [report.snapshot] : [])));
+export function sourcelessSnapshots(reports: readonly TargetRunReport[]): Set<string> {
+    return new Set(reports.flatMap((report) => (foundNoSource(report) && report.snapshot !== null ? [report.snapshot] : [])));
 }
 
 /** Whether a recorded time lies further ahead of `now` than an ordinary clock correction explains. */
@@ -375,6 +390,9 @@ export function unattestedBelow(
  * finish line, `list` and `restore` alike.
  */
 export function snapshotCaveat(report: TargetRunReport): string | null {
+    if (foundNoSource(report) && report.snapshot !== null) {
+        return "EMPTY or NOT complete - the source was missing or empty when it was saved";
+    }
     const collapse = report.contentCollapse ?? null;
     if (collapse !== null) {
         return `possibly NOT complete - it has ${collapse.files ?? "an unknown number of"} files, an earlier one had ${collapse.previousFiles}`;
