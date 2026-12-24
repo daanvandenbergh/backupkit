@@ -5,7 +5,9 @@ import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { exec } from "../../exec/exec.js";
-import { hasSidecar, mergedNames, withExcludeFile, withoutSidecars } from "../internal/local-files.js";
+import { Logger } from "../../shared/logger.js";
+import { existing, hasSidecar, mergedNames, sidecarsAmong, withExcludeFile, withoutSidecars } from "../internal/local-files.js";
+import { verifyTransfer } from "../rsync.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
     const real = await importOriginal<typeof import("node:fs/promises")>();
@@ -25,13 +27,26 @@ describe("withExcludeFile", () => {
             mode: (await stat(file)).mode & 0o777,
             file,
         }));
-        expect(content.split("\0")).toEqual(["/plain", "/back\\slash", "/wild\\\\\\[1]\\*\\?", "/caf\xe9", "/new\nline", '/ "quoted" ']);
+        expect(content.split("\0")).toEqual([
+            "- /plain",
+            "- /back\\slash",
+            "- /wild\\\\\\[1]\\*\\?",
+            "- /caf\xe9",
+            "- /new\nline",
+            '- / "quoted" ',
+        ]);
         expect(mode).toBe(0o600);
         expect(existsSync(dirname(file))).toBe(false);
     });
 
     it("needs no file when there is nothing to leave out", async () => {
         expect(await withExcludeFile([], async (file) => file)).toBeUndefined();
+    });
+
+    it("protects what the copy has of the paths to keep", async () => {
+        const content = await withExcludeFile(["a"], async (file = "") => readFile(file, "latin1"), new Set(["b[1]"]));
+        expect(content.split("\0")).toEqual(["- /a", "-,sr /b\\[1]"]);
+        expect(await withExcludeFile([], async (file = "") => readFile(file, "latin1"), ["b"])).toBe("-,sr /b");
     });
 
     it("cleans up when the pass fails", async () => {
@@ -43,6 +58,20 @@ describe("withExcludeFile", () => {
         await expect(failed).rejects.toThrow("rsync died");
         expect(file).not.toBe("");
         expect(existsSync(dirname(file))).toBe(false);
+    });
+});
+
+describe("existing", () => {
+    it("finds what is there, whatever it is, by its exact bytes", async () => {
+        const dir = await mkdtemp(join(tmpdir(), "backupkit-existing-"));
+        try {
+            await writeFile(join(dir, "caf\u00e9"), "x");
+            await symlink("nowhere", join(dir, "link"));
+            await mkdir(join(dir, "sub"));
+            expect(await existing(dir, ["caf\xc3\xa9", "link", "sub", "gone", "sub/gone"])).toEqual(["caf\xc3\xa9", "link", "sub"]);
+        } finally {
+            await rm(dir, { recursive: true });
+        }
     });
 });
 
@@ -137,6 +166,44 @@ describe("mergedNames", () => {
         it("one without its `name` is a file too", async () => {
             await writeFile(join(dir, "._orphan"), "x");
             expect(await mergedNames(dir, 6)).toBe(0);
+        });
+
+        // `verify` failed on them on every run.
+        it("sidecarsAmong tells the ones macOS made from other files that are too many", async () => {
+            const extras = ["._readme", "sub/._file", "._orphan", "sub/readme", "._"];
+            expect(await sidecarsAmong(dir, extras)).toEqual(new Set(["._readme", "sub/._file"]));
+            otherDisk(false);
+            expect(await sidecarsAmong(dir, extras)).toEqual(new Set());
+            otherDisk(true);
+            pretend("linux");
+            expect(await sidecarsAmong(dir, extras)).toEqual(new Set());
+        });
+
+        it("verifyTransfer does not count them as a difference, and still finds the others", async () => {
+            const changed = await verifyTransfer({
+                rsyncBin: "/bin/rsync",
+                spec: {
+                    src: { kind: "local", path: "/src" },
+                    dst: { kind: "local", path: dir },
+                    options: { compress: false, bwlimit: null, ioTimeoutSec: 600, xattrs: false, preserveOwnership: true, preserveDevices: false, remoteRsyncBin: null },
+                    exclude: [],
+                    sshTokens: [],
+                    linkDestBase: null,
+                    fakeSuper: false,
+                },
+                transferred: { status: "success", attempts: [], stats: null, skippedFiles: [], skippedCount: 0, mergedNames: 0, stored: null, leftOut: [], extrasLeft: false, fakeSuper: false },
+                log: new Logger({ level: "error", stdout: { write() {} }, stderr: { write() {} } }),
+                execFn: async () => ({
+                    exitCode: 0,
+                    signal: null,
+                    stdout: "*deleting   ._readme\n*deleting   sub/._file\n*deleting   ._orphan\n>fc........ readme\n",
+                    stderr: "",
+                    timedOut: false,
+                    durationMs: 1,
+                    truncated: false,
+                }),
+            });
+            expect(changed).toEqual(["*deleting   ._orphan", ">fc........ readme"]);
         });
     });
 

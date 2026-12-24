@@ -72,6 +72,7 @@ describe("buildArgs: exact full-argv equality across all three modes", () => {
             "-H",
             "--numeric-ids",
             "--sparse",
+            "--no-inc-recursive",
             "--no-devices",
             "--no-specials",
             "--chmod=ug-s",
@@ -117,6 +118,7 @@ describe("buildArgs: exact full-argv equality across all three modes", () => {
             "-H",
             "--numeric-ids",
             "--sparse",
+            "--no-inc-recursive",
             "--chmod=ug-s,Du+w",
             "--delete",
             "--delete-excluded",
@@ -186,7 +188,21 @@ describe("buildArgs: a mirror", () => {
     it("reads the paths to leave out from a file, before every pattern of the user", () => {
         const args = buildArgs({ ...mirror, excludeFile: "/tmp/x/left-out" }, "transfer");
         const at = args.indexOf("--from0");
-        expect(args.slice(at, at + 3)).toEqual(["--from0", "--exclude-from=/tmp/x/left-out", "--exclude=cache/"]);
+        expect(args.slice(at, at + 3)).toEqual(["--from0", "--filter=merge /tmp/x/left-out", "--exclude=cache/"]);
+    });
+});
+
+describe("buildArgs: a file with several names", () => {
+    const spec: TransferSpec = { src: local("/s"), dst: local("/d"), options: defaultOptions(), exclude: [], sshTokens: [], linkDestBase: null, fakeSuper: false };
+
+    // Without --no-inc-recursive rsync waits for ever when one name of such a
+    // file fails. See the integration tests, which run into it.
+    it.each(["transfer", "estimate", "verify"] as const)("rsync never recurses in steps (%s)", (mode) => {
+        for (const separateLinks of [undefined, true]) {
+            const args = buildArgs({ ...spec, separateLinks }, mode);
+            expect(args).toContain("--no-inc-recursive");
+            expect(args.includes("-H")).toBe(separateLinks !== true);
+        }
     });
 });
 

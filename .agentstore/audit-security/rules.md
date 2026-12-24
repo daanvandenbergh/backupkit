@@ -628,9 +628,9 @@ the sink, not the file.
     `damagedFiles` are excluded (which deletes them), and so are the unreadable ones on a directory
     an interrupted pass wrote to. A new line goes on the allowlist only after reading what rsync
     left on disk, ANCHORED to the start of the message: an unanchored `xattr` matched a path.
-    The repeats are for a STAGING directory only. A mirror's destination is live, and repeating
-    `--delete` over a source that just lost files emptied it (measured, disk detached mid-file):
-    it fails instead, and looks at the source again (`recheck`) before every retry.
+    A mirror's destination is live, and repeating `--delete` over a source that just lost files
+    emptied it (measured, disk detached mid-file): so it looks at the source again (`recheck`)
+    before EVERY repeated pass and every retry, and fails when that look finds too little.
     ✗ `if (exitCode === 23 || exitCode === 24) { return promote("warning"); }`
     ✓ `const spoiled = exitCode === 23 ? spoiledBy(stderr) : null; if (spoiled !== null) refuse(spoiled);`
     ```hunt
@@ -900,6 +900,53 @@ the sink, not the file.
     *graduated: `src/snapshots/tests/lock.test.ts` ("keeps the form that 2.5.0 compares"),
     `src/engine/tests/reports.test.ts` ("a %s that backed up nothing at all is read as a failure").*
 
+67. Every rsync with `-H` gets `--no-inc-recursive`, dry runs too, and after a pass that gave up on a
+    file comes one WITHOUT `-H`. rsync lets the second name of a hard-linked file wait for the first.
+    When that one fails - unreadable, vanished, a read error, in a folder of the copy that nobody may
+    look into - an incremental run waited for ever: `--timeout` does not end it, the run never failed,
+    and nothing was backed up any more. The flag alone turns the hang into silence: the second name is then missing, or
+    still old, and only the first is named. A pass that treats every name as a file of its own names
+    or copies each of them.
+    ✗ `args.push("-aH")`   / ✗ `uncopied.unreadable.forEach((path) => report(path)); // all of them?`
+    ✓ `args.push("--no-inc-recursive")` in every mode; `if (links === "kept" && uncopied.hidesNames) { links = "apart"; return pass(); }`
+    ```hunt
+    rg -n "no-inc-recursive|hidesNames|separateLinks|\"apart\"|\"-H\"|\"-a\"" src --glob '!**/tests/**'
+    expect: >= 21
+    witness: src/rsync/internal/args.ts
+    ```
+    *graduated: `src/rsync/tests/rsync.integration.test.ts` ("a file with two names that changed and
+    cannot be read any more": the real rsync, with a time limit, a dry run included), `src/rsync/tests/args.test.ts` ("rsync
+    never recurses in steps"), `src/rsync/tests/run-transfer.test.ts` ("a file with
+    several names (hard links)").*
+68. What rsync SKIPS, it also leaves in the copy. A file that is a socket, a pipe or a device now is
+    only mentioned on stdout, with exit 0 - and under its name stays what was there: half a file of an
+    interrupted pass, saved in a snapshot that called itself complete, or for ever the old one in a
+    mirror. Only an exclude removes it, because of `--delete-excluded`. The other side of that: an
+    exclude for a file that merely cannot be READ deletes the last copy a mirror has of it, so there
+    the rule must hold for both sides (`-,sr`) instead.
+    ✗ `if (exitCode === 0) return "success"`   / ✗ `withExcludeFile([...unreadable], ...)` for a mirror
+    ✓ `replaced = await existing(dst.path, nonRegularPaths(stdout))`   / ✓ `withExcludeFile(gone, run, unreadable)`
+    ```hunt
+    rg -n "nonRegularPaths|replaced|withExcludeFile|-,sr" src/rsync --glob '!**/tests/**'
+    expect: >= 17
+    witness: src/rsync/rsync.ts
+    ```
+    *graduated: `src/rsync/tests/rsync.integration.test.ts` ("a file that became a pipe is not kept as
+    it was"), `src/rsync/tests/run-transfer.test.ts` ("a file that is a socket, a pipe or a device
+    now", "a mirror keeps its older version of what cannot be read").*
+69. Deleting a snapshot changes the mode of FOLDERS only, never of a file and never through a symlink.
+    A file in an old snapshot is the same inode as in the ones that stay, so `chmod -R u+w` before
+    the delete rewrites the modes of every backup that is kept. Without the chmod on folders a
+    read-only one (a Go module cache) can never be deleted, and retention frees nothing.
+    ✗ `chmod -R u+rwX <snapshot> && rm -rf <snapshot>`
+    ✓ `removeTree(root)`: `rm`, and only on EACCES `chmod(dir, 0o700)` for each real directory
+    ```hunt
+    rg -n "chmod\(|removeTree\(|\brm\(" src/snapshots/internal --glob '*.ts'
+    expect: >= 11
+    witness: src/snapshots/internal/local-store.ts
+    ```
+    *graduated: `src/snapshots/tests/local-store.test.ts` ("deletes read-only folders, also those an
+    older version left behind").*
 70. A schedule window runs from its anchor to the NEXT anchor, and only `src/shared/time.ts` decides
     which window a moment is in. Windows used to begin at midnight while the run was due from `at`:
     a daily 22:00 backup that was missed - lid shut, server down - was forgotten at 00:00, when a

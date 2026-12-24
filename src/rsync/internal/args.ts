@@ -50,10 +50,10 @@ export interface TransferSpec {
     /** Exclude patterns; each becomes one `--exclude=<p>` argv element, verbatim. */
     exclude: string[];
     /**
-     * A local file with more exclude patterns, NUL-separated, that win over
-     * `exclude`. For the paths one run leaves out: thousands of unreadable
-     * files do not fit on a command line. rsync reads it on this side only; a
-     * remote rsync never sees the option.
+     * A local file with rsync filter rules, NUL-separated, that win over
+     * `exclude` (see `withExcludeFile`). For the paths one run leaves out:
+     * thousands of unreadable files do not fit on a command line. rsync reads
+     * it on this side only; a remote rsync never sees the option.
      */
     excludeFile?: string;
     /**
@@ -69,6 +69,11 @@ export interface TransferSpec {
      * against a hostile store listing).
      */
     linkDestBase: string | null;
+    /**
+     * Copy every name of a file with several (hard links) as a file of its own.
+     * Only for a repeated pass, see `links` in `runTransfer`.
+     */
+    separateLinks?: boolean;
     /** True when the receiving side runs as non-root (spec: `process.getuid() !== 0` on the receiver): adds --fake-super. */
     fakeSuper: boolean;
     /**
@@ -115,7 +120,15 @@ function withoutTrailingSlash(formatted: string): string {
  */
 export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     const o = spec.options;
-    const args: string[] = ["-a", "-H", "--numeric-ids", "--sparse"];
+    const args: string[] = ["-a", ...(spec.separateLinks === true ? [] : ["-H"]), "--numeric-ids", "--sparse"];
+    // Without it, rsync 3.4.4 waits for ever on a file with two names when one
+    // of them fails. The other name waits for it and counts as "in progress",
+    // and nothing takes it off that count again (hard_link_check in hlink.c,
+    // recv_generator in generator.c, got_flist_entry_status in io.c); with
+    // incremental recursion rsync does not finish a directory before the count
+    // is zero. --timeout does not help: the waiting side keeps the connection
+    // alive. Dry runs too: the copy can have a folder nobody may look into.
+    args.push("--no-inc-recursive");
     if (!o.preserveDevices) {
         args.push("--no-devices", "--no-specials");
     }
@@ -173,7 +186,7 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     // First, because rsync stops at the first pattern that matches; and --from0
     // before the file, because rsync reads the file as soon as it sees the option.
     if (spec.excludeFile !== undefined) {
-        args.push("--from0", `--exclude-from=${spec.excludeFile}`);
+        args.push("--from0", `--filter=merge ${spec.excludeFile}`);
     }
     for (const pattern of spec.exclude) {
         args.push(`--exclude=${pattern}`);

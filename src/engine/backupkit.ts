@@ -1872,7 +1872,8 @@ export class Backupkit {
             async () => {
                 const result = await this.deps.execFn(
                     bin,
-                    ["-a", "--sparse", "-H", ...hardening, ...recorded, ...preview, ...remoteArgs, src, output],
+                    // Without the last one it can hang on a retry; see `buildArgs`.
+                    ["-a", "--sparse", "-H", "--no-inc-recursive", ...hardening, ...recorded, ...preview, ...remoteArgs, src, output],
                     { env, maxCapturedChars: TRANSFER_CAPTURE_CHARS },
                 );
                 // Only a dropped link is thrown here, and so retried: it goes on

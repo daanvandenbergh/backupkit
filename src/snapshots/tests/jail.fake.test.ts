@@ -70,6 +70,16 @@ const CAPTURED_ARGV: ReadonlyArray<readonly [string, string]> = [
         `rsync --server -lHogtprSe.iLsfxCIvu --delete-excluded --force --partial --ignore-errors ` +
             `--numeric-ids --info=STATS2 . <ROOT>/${SNAP}.partial`,
     ],
+    // No `i` after the dot: that is --no-inc-recursive, which every pass has
+    // now. The one without `H` copies each name of a file by itself.
+    ...["-lHogtprSze.LsfxCIvu", "-logtprSze.LsfxCIvu"].map(
+        (bundle) =>
+            [
+                `a push that reads the whole list first (${bundle})`,
+                `rsync --server ${bundle} --timeout=600 --delete-excluded --force --partial --numeric-ids ` +
+                    `--link-dest ../${BASE} --info=STATS2 . <ROOT>/${SNAP}.partial`,
+            ] as const,
+    ),
     ["restore read (--sender, complete snapshot)", `rsync --server --sender -logtpre.iLsfxCIvu --numeric-ids . <ROOT>/${BASE}/`],
 ];
 

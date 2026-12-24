@@ -7,7 +7,7 @@
  * rm), and the newest complete snapshot is never deletable (invariant 7).
  */
 
-import { lstat, mkdir, readFile, readdir, rename, rm, stat, statfs, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, readdir, rename, rm, stat, statfs, unlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 
@@ -49,6 +49,30 @@ const META_GRACE_MS = 30_000;
  * writing one archive root.
  */
 const FOREIGN_LOCK_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Delete a directory and everything in it, also the folders this user may not
+ * write to. Without root such a folder (mode 0555, a Go module cache) comes
+ * into the archive as it is when the disk has no extended attributes, and then
+ * nothing in it can be deleted: no old snapshot was ever freed.
+ */
+async function removeTree(root: string): Promise<void> {
+    const remove = () => rm(root, { recursive: true, force: true });
+    await remove().catch(async (error) => {
+        if (errnoCode(error) !== "EACCES") {
+            throw error;
+        }
+        const todo = [root];
+        for (let dir = todo.pop(); dir !== undefined; dir = todo.pop()) {
+            // Folders only: a file can share its inode with a snapshot that
+            // stays. One that cannot be changed is what the second try reports.
+            await chmod(dir, 0o700).catch(() => undefined);
+            const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+            todo.push(...entries.filter((entry) => entry.isDirectory()).map((entry) => join(dir as string, entry.name)));
+        }
+        await remove();
+    });
+}
 
 /** Throw unless `name` is a valid snapshot name (the codec form). */
 function assertSnapshotName(name: string): void {
@@ -453,9 +477,9 @@ export class LocalSnapshotStore implements SnapshotStore {
 
     /**
      * Get a partial out of the way: rename it to `.deleting`, then delete it.
-     * The rename is what matters - a directory this user may not empty (mode
-     * 0555 at the source) would otherwise stay the partial every later run
-     * resumes, fails on, and cannot delete.
+     * The rename is what matters - a directory this user may not empty would
+     * otherwise stay the partial every later run resumes, fails on, and cannot
+     * delete.
      */
     private async setAside(partial: string): Promise<void> {
         const deleting = partial.replace(/partial$/, "deleting");
@@ -465,7 +489,7 @@ export class LocalSnapshotStore implements SnapshotStore {
 
     /** Delete one leftover; a failure is reported and never stops the backup. */
     private async sweep(garbage: string): Promise<void> {
-        await rm(join(this.root, garbage), { recursive: true, force: true }).catch((error) =>
+        await removeTree(join(this.root, garbage)).catch((error) =>
             this.log.warn(`could not delete the leftover ${sanitize(garbage)}, it keeps using disk space`, {
                 error: describeError(error),
                 hint: `delete ${sanitize(join(this.root, garbage))} by hand`,
@@ -514,7 +538,7 @@ export class LocalSnapshotStore implements SnapshotStore {
         }
         const deleting = join(this.root, `${name}.deleting`);
         await rename(join(this.root, name), deleting);
-        await rm(deleting, { recursive: true, force: true });
+        await removeTree(deleting);
     }
 
     /** Free bytes on the archive filesystem via statfs (bavail * bsize). */

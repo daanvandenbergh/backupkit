@@ -9,6 +9,7 @@ import {
     isMetadataOnly,
     isNotDeleted,
     noAttributes,
+    nonRegularPaths,
     onlySidecars,
     describeRsyncStderr,
     type ExitClass,
@@ -250,6 +251,11 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
         'rsync: [sender] read errors mapping "/s/log": No message available on STREAM (96)',
         'rsync: [sender] get_xattr_data: lgetxattr("/s/./a","user.x",0) failed: Permission denied (13)',
         "filename overflows max-path len by 182: deep/deeper",
+        // The old copy could not be read to compare with, so the whole file was sent.
+        'rsync: [generator] failed to open "/d/shadow", continuing: Permission denied (13)',
+        // exFAT on a Mac: the content of such a file is there, its own attributes nobody may read.
+        'rsync: [receiver] get_xattr_names: llistxattr("/d/._x.AbCdEf",1024) failed: Operation not permitted (1)',
+        'rsync: [generator] get_xattr_names: llistxattr("/d/sub/._x",1024) failed: Operation not permitted (1)',
     ])("may: %s", (line) => {
         expect(spoiledBy(`${line}\n${SUMMARY}\n`, false)).toBeNull();
         // ssh, the remote login shell and rsync's own remarks share the stream.
@@ -289,6 +295,9 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
         'rsync: [receiver] rename "/d/.top.24TVq8" -> "top": Operation not permitted (1)',
         "rsync: [generator] delete_file: unlink(gone/x) failed: Permission denied (13)",
         "ERROR: db failed verification -- update discarded.",
+        // Half a file of an interrupted pass may still have that name.
+        "could not make way for new regular file: cur",
+        'rsync: [receiver] get_xattr_names: llistxattr("/d/x.AbCdEf",1024) failed: Operation not permitted (1)',
         "rsync: [sender] some message nobody has classified yet",
     ])("may not: %s", (line) => {
         // Found wherever it stands, behind any number of harmless ones.
@@ -305,6 +314,7 @@ describe("isNotDeleted", () => {
             "rsync: delete_file: rmdir(x) failed: Permission denied (13)",
         ]) {
             expect(isNotDeleted(line)).toBe(true);
+            expect(spoiledBy(`${line}\ncould not make way for new symlink: x`, true)).toBeNull();
             expect(spoiledBy(line, true)).toBeNull();
             expect(spoiledBy(line, false)).toBe(line);
         }
@@ -319,7 +329,7 @@ describe("uncopiedPaths", () => {
         [
             "every kind of unreadable",
             `${open}\nrsync: [sender] opendir "/s/sub" failed: Permission denied (13)\nrsync: [sender] readlink_stat("/s/c") failed: Permission denied (13)`,
-            { unreadable: ["a b", "sub", "c"] },
+            { unreadable: ["a b", "sub", "c"], unopened: ["a b"], hidesNames: true },
         ],
         // --xattrs prints the source as "/s/." and fails on the attributes first.
         [
@@ -327,24 +337,49 @@ describe("uncopiedPaths", () => {
             'rsync: [sender] get_xattr_names: llistxattr("/s/./a",1024) failed: Permission denied (13)\nrsync: [sender] get_xattr_data: lgetxattr("/s/./b","user.x",0) failed: Permission denied (13)',
             { unreadable: ["a", "b"] },
         ],
-        ["metadata lines leave nothing out", `${open}\nrsync: [sender] failed to read xattr rsync.%stat for "/s/a b": Permission denied (13)`, { unreadable: ["a b"] }],
+        ["metadata lines leave nothing out", `${open}\nrsync: [sender] failed to read xattr rsync.%stat for "/s/a b": Permission denied (13)`, { unreadable: ["a b"], unopened: ["a b"], hidesNames: true }],
         // Cut at the first quote, this was `docs/` - and all of docs was left out.
-        ["quotes in the name", 'rsync: [sender] send_files failed to open "/s/docs/"Draft".pdf": Permission denied (13)', { unreadable: ['docs/"Draft".pdf'] }],
-        ["a quote right behind a slash", 'file has vanished: "/s/docs/"x""', { vanished: ['docs/"x"'] }],
+        ["quotes in the name", 'rsync: [sender] send_files failed to open "/s/docs/"Draft".pdf": Permission denied (13)', { unreadable: ['docs/"Draft".pdf'], unopened: ['docs/"Draft".pdf'], hidesNames: true }],
+        ["a quote right behind a slash", 'file has vanished: "/s/docs/"x""', { vanished: ['docs/"x"'], hidesNames: true }],
         // Byte for byte, or the exclude does not match: é is two bytes, \351 alone is not UTF-8.
         ["an escaped name", 'rsync: [sender] opendir "/s/caf\\#303\\#251" failed: Permission denied (13)', { unreadable: ["caf\xc3\xa9"] }],
         ["a name that is not UTF-8", 'rsync: [sender] opendir "/s/caf\\#351" failed: Permission denied (13)', { unreadable: ["caf\xe9"] }],
         ["a name printed as it is", 'rsync: [sender] opendir "/s/café" failed: Permission denied (13)', { unreadable: ["caf\xc3\xa9"] }],
-        ["vanished files", `${open}\nfile has vanished: "/s/tmp/x"`, { unreadable: ["a b"], vanished: ["tmp/x"] }],
+        ["vanished files", `${open}\nfile has vanished: "/s/tmp/x"`, { unreadable: ["a b"], unopened: ["a b"], vanished: ["tmp/x"], hidesNames: true }],
         ["nothing at all", "", {}],
-        ["a file the destination cannot store", `${open}\nrsync: [receiver] mkstemp "/d/.x" failed: File name too long (63)`, { unreadable: ["a b"], unstorable: 1 }],
+        ["a directory that could not be read had nothing listed", 'rsync: [sender] opendir "/s/sub" failed: Permission denied (13)', { unreadable: ["sub"] }],
+        // The receiver names its temp file, the generator the real one.
+        [
+            "files the destination cannot store",
+            'rsync: [receiver] mkstemp "/d/sub/.x.y.AbCdEf" failed: File name too long (63)\nrsync: [generator] symlink "/d/l" -> "x" failed: Operation not supported (45)',
+            { unstorable: ["sub/x.y", "l"], hidesNames: true },
+        ],
+        [
+            "links the destination cannot store: each is named",
+            'rsync: [generator] link "/d/b" => a failed: Operation not supported (45)\nrsync: [generator] symlink "/d/l" -> "x" failed: Operation not supported (45)',
+            { unstorable: ["b", "l"] },
+        ],
+        ["one that cannot be placed at the destination still counts", 'rsync: [generator] symlink "/real/d/l" -> "x" failed: Operation not supported (45)', { unstorable: [null] }],
+        [
+            "what is harmless in the copy",
+            'rsync: [receiver] get_xattr_names: llistxattr("/d/._x.AbCdEf",1024) failed: Operation not permitted (1)\nrsync: [generator] failed to open "/d/shadow", continuing: Permission denied (13)',
+            {},
+        ],
         ["a file rsync copied a second time", 'rsync: [sender] read errors mapping "/s/log": No message available on STREAM (96)', {}],
-        ["any other line", `${open}\nrsync: [receiver] mkstemp "/d/.x" failed: Permission denied (13)`, { unreadable: ["a b"], unclear: true }],
+        ["any other line", `${open}\nrsync: [receiver] mkstemp "/d/.x" failed: Permission denied (13)`, { unreadable: ["a b"], unopened: ["a b"], hidesNames: true, unclear: true }],
         ["the destination's own directory", 'rsync: [generator] opendir "/s/sub" failed: Permission denied (13)', { unclear: true }],
         ["a path that is not in the source", 'rsync: [sender] opendir "/elsewhere" failed: Permission denied (13)', { unclear: true }],
         ["the source itself", 'rsync: [sender] opendir "/s/" failed: Permission denied (13)', { unclear: true }],
     ])("%s", (_label, stderr, expected) => {
-        expect(uncopiedPaths(stderr, "/s")).toEqual({ unreadable: [], vanished: [], unstorable: 0, unclear: false, ...expected });
+        expect(uncopiedPaths(stderr, "/s", "/d")).toEqual({
+            unreadable: [],
+            unopened: [],
+            vanished: [],
+            unstorable: [],
+            hidesNames: false,
+            unclear: false,
+            ...expected,
+        });
     });
 });
 
@@ -361,12 +396,22 @@ describe("skippedPaths", () => {
         ['rsync: [sender] get_xattr_data: lgetxattr("/s/./b","user.x",0) failed: Permission denied (13)', "/s/b", "Permission denied"],
         ['rsync: [generator] symlink "/d/l" -> "x" failed: Operation not permitted (1)', "/d/l", "Operation not permitted"],
         ["filename overflows max-path len by 182: deep/deeper", "deep/deeper", "the path is too long for rsync"],
+        ['rsync: [receiver] mkstemp "/d/.a:b.AbCdEf" failed: Invalid argument (22)', "/d/a:b", "Invalid argument"],
+        ["could not make way for new regular file: sub/cur", "sub/cur", "what has this name in the copy could not be deleted"],
     ])("%s", (line, path, reason) => {
         expect(skippedPaths(line)).toEqual([{ path, reason }]);
     });
 
     it("says nothing about metadata, or about a file rsync copied after all", () => {
         expect(skippedPaths(`rsync: [generator] failed to set times on "/d/a": Operation not permitted (1)\nrsync: [sender] read errors mapping "/s/log": x (96)\n${SUMMARY}`)).toEqual([]);
+    });
+});
+
+describe("nonRegularPaths", () => {
+    it("reads what rsync skipped, as bytes, and nothing else", () => {
+        const stdout = 'skipping non-regular file "run/a "b".sock"\nskipping non-regular file "caf\\#303\\#251"\nskipping directory x\nNumber of files: 3\n';
+        expect(nonRegularPaths(stdout)).toEqual(['run/a "b".sock', "caf\xc3\xa9"]);
+        expect(nonRegularPaths("")).toEqual([]);
     });
 });
 

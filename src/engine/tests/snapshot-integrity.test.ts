@@ -318,7 +318,7 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
             await writeFile(join(folder, "f"), "x");
         }
         expect((await mirror()).status).toBe("success");
-        // Long enough to pull the disk out: rsync reads folders as it goes.
+        // Long enough to pull the disk out.
         await writeFile(join(src, "d0003", "big"), Buffer.alloc(3 * 1024 * 1024, "B"));
         const report = await mirror(
             async (_call, run) => {
@@ -330,9 +330,10 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
             },
             { bwlimit: "2M", compress: false },
         );
-        expect(report.status).toBe("failed");
+        // rsync has the whole list by then, so nothing counts as deleted. On a
+        // slow machine it is still reading, and stops at the limit.
         const kept = (await readdir(archive)).filter((name) => existsSync(join(archive, name, "f")));
-        expect(kept.length).toBeGreaterThan(folders - 60);
+        expect(kept.length).toBeGreaterThan(report.status === "success" ? folders - 1 : folders - 60);
     }, 60_000);
 
     // One file and its directory: 2 entries became 1, which is not "less than half".
@@ -467,11 +468,13 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
             return { ...result, exitCode: 23, stderr: `${result.stderr}\nfile has vanished: "${src}/busy${call}"` };
         });
         expect(report.status).toBe("warning");
-        expect(passes).toBe(2);
+        // Without `a`, then one that copies every name of a file by itself, and
+        // one that takes back what only seemed to be gone.
+        expect(passes).toBe(4);
         const saved = await contents((await complete())[0]);
         // The half of `a` is gone. `b` became unreadable after the first pass had
         // it: whole, and nothing to report.
-        expect(saved).toEqual({ b: "good b", c: "good c", "sub/d": "good sub/d", busy0: "good busy0", busy3: "good busy3", busy4: "good busy4", busy5: "good busy5" });
+        expect(saved).toEqual({ b: "good b", c: "good c", "sub/d": "good sub/d", busy0: "good busy0", busy5: "good busy5" });
         expect(report.skippedFiles.map((path) => path.slice(src.length))).toEqual(["/a"]);
     });
 
@@ -560,6 +563,7 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
         expect(await contents((await complete())[0])).toEqual(GOOD);
     });
 
+    // Waits out the real pause before a retry.
     it("an empty source is not saved either when its disk goes between two passes of the first run", async () => {
         const report = await backup(
             async (call, run) => {
@@ -577,7 +581,7 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
         );
         expect(report).toMatchObject({ status: "failed", reason: "content-collapse" });
         expect(await complete()).toEqual([]);
-    });
+    }, 60_000);
 
     it.each([1, 3])("a source of %i files that nobody may read is a failure, not an empty snapshot", async (files) => {
         await rm(src, { recursive: true });

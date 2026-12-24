@@ -9,28 +9,35 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 /**
- * An rsync exclude pattern matching exactly one path under the transfer root.
+ * An rsync pattern matching exactly one path under the transfer root.
  * rsync reads a backslash as an escape only in a pattern that has a wildcard.
  */
-function excludeExactly(path: string): string {
+function exactly(path: string): string {
     return `/${/[*?[]/.test(path) ? path.replace(/[\\*?[]/g, "\\$&") : path}`;
 }
 
 /**
- * Run `fn` with a private file that excludes exactly `paths` - byte strings
- * relative to the source, as `classify.ts` returns them - for
- * `TransferSpec.excludeFile`, or with undefined when there are none. The file
- * is gone afterwards.
+ * Run `fn` with a private file that leaves out exactly these paths - byte
+ * strings relative to the source, as `classify.ts` returns them - for
+ * `TransferSpec.excludeFile`, or with undefined when there are none. rsync
+ * deletes what the destination has of `paths`, and keeps what it has of
+ * `keep`. The file is gone afterwards.
  *
  * A file, not arguments: a source with thousands of unreadable files made the
  * repeated pass fail with E2BIG before rsync even started, on every run.
  */
-export async function withExcludeFile<T>(paths: Iterable<string>, fn: (file?: string) => Promise<T>): Promise<T> {
-    const patterns = [...paths].map(excludeExactly);
-    return patterns.length === 0 ? fn() : withRuleFile(patterns, fn);
+export async function withExcludeFile<T>(
+    paths: Iterable<string>,
+    fn: (file?: string) => Promise<T>,
+    keep: Iterable<string> = [],
+): Promise<T> {
+    // With --delete-excluded a plain rule is one for the sending side only;
+    // "sr" makes it one for both, which protects the file at the other end.
+    const rules = [...[...paths].map((path) => `- ${exactly(path)}`), ...[...keep].map((path) => `-,sr ${exactly(path)}`)];
+    return rules.length === 0 ? fn() : withRuleFile(rules, fn);
 }
 
-/** Run `fn` with a private file of rsync rules, one per NUL-terminated byte string, that is gone afterwards. */
+/** Run `fn` with a private file of rsync filter rules, one per byte string, that is gone afterwards. */
 async function withRuleFile<T>(rules: string[], fn: (file: string) => Promise<T>): Promise<T> {
     const dir = await mkdtemp(join(tmpdir(), "backupkit-"));
     try {
@@ -40,6 +47,18 @@ async function withRuleFile<T>(rules: string[], fn: (file: string) => Promise<T>
     } finally {
         await rm(dir, { recursive: true, force: true });
     }
+}
+
+/** Those of `paths` - byte strings relative to `dir` - that exist there. */
+export async function existing(dir: string, paths: string[]): Promise<string[]> {
+    const root = Buffer.from(`${dir}/`).toString("latin1");
+    const found: string[] = [];
+    for (const path of paths) {
+        if ((await lstat(Buffer.from(root + path, "latin1")).catch(() => null)) !== null) {
+            found.push(path);
+        }
+    }
+    return found;
 }
 
 /**
@@ -64,6 +83,26 @@ async function ignoresCase(dir: string): Promise<boolean> {
  */
 export async function hasSidecar(dir: string): Promise<boolean> {
     return process.platform === "darwin" && (await lstat(join(dirname(dir), `._${basename(dir)}`)).catch(() => null)) !== null;
+}
+
+/**
+ * Whether macOS may keep attributes in `._name` files on the disk under `dir`:
+ * never on the system disk's own format, where a `._name` is a file like any other.
+ */
+async function mayHaveSidecars(dir: string): Promise<boolean> {
+    return process.platform === "darwin" && (await statfs(dir)).type !== (await statfs("/")).type;
+}
+
+/**
+ * Those of `extras` - paths that only the copy in `dir` has, as byte strings -
+ * that macOS made there itself, for the attributes of the file next to them.
+ */
+export async function sidecarsAmong(dir: string, extras: string[]): Promise<Set<string>> {
+    const owners = new Map(extras.map((path) => [path.replace(/(^|\/)\._([^/]+)$/, "$1$2"), path] as const).filter(([owner, path]) => owner !== path));
+    if (owners.size === 0 || !(await mayHaveSidecars(dir))) {
+        return new Set();
+    }
+    return new Set((await existing(dir, [...owners.keys()])).map((owner) => owners.get(owner) as string));
 }
 
 /**
@@ -110,14 +149,9 @@ export async function mergedNames(dir: string, listed: number, absent = 0): Prom
             return 0;
         }
         const { entries, sidecars } = await countEntries(dir);
-        // Files that macOS made itself hide exactly as many merged ones. The
-        // system disk's own format never needs them, so there a `._name` is a
-        // file like any other - a server that Macs save to is full of those.
-        const madeByMac =
-            mac &&
-            sidecars > 0 &&
-            (await statfs(dir)).type !== (await statfs("/")).type &&
-            (entries > listed || (await hasSidecar(dir)));
+        // Files that macOS made itself hide exactly as many merged ones - but a
+        // server that Macs save to is full of ones that came with the source.
+        const madeByMac = sidecars > 0 && (await mayHaveSidecars(dir)) && (entries > listed || (await hasSidecar(dir)));
         return Math.max(0, listed - absent - (madeByMac ? entries - sidecars : entries));
     } catch {
         // A directory in the copy that this user may not list: no count, no claim.
@@ -148,5 +182,5 @@ export async function withoutSidecars<T>(dir: string, fn: (options: string[]) =>
         own.push(...[...names].filter((name) => name.startsWith("._") && !names.has(name.slice(2))).map((name) => below + name));
         todo.push(...found.filter((entry) => entry.isDirectory()).map((entry) => `${below}${entry.name}/`));
     }
-    return withRuleFile([...own.map((path) => `+ ${excludeExactly(path)}`), "- ._*"], (file) => fn(["--from0", `--filter=merge ${file}`]));
+    return withRuleFile([...own.map((path) => `+ ${exactly(path)}`), "- ._*"], (file) => fn(["--from0", `--filter=merge ${file}`]));
 }

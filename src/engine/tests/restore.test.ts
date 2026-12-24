@@ -126,6 +126,7 @@ describe("restore", () => {
             "-a",
             "--sparse",
             "-H",
+            "--no-inc-recursive",
             "--numeric-ids",
             "--chmod=ug-s",
             "--no-devices",

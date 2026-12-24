@@ -33,15 +33,15 @@ What you get is a full, browsable copy at every timestamp, for roughly the stora
 
 Nothing you can restore from by accident. A run that fails, for any reason, leaves at most a `<timestamp>.partial` directory: it is not in `backupkit list`, `restore` refuses it, `latest` skips it, and no later snapshot hard-links against it. The next run of that target resumes it - or, when there are several, resumes the newest and deletes the others. A local archive is the exception once it holds a finished snapshot: the unfinished one shares unchanged files with it, so it is deleted and the run starts fresh, which only copies again what had changed.
 
-Resuming does not trust what is already there. rsync compares every file with the source again and replaces the half-copied ones. If a file cannot be read at that point, or no longer exists, one more pass deletes what was left of it. When backupkit cannot tell which file is affected it starts over from an empty directory - so a half-copied file is never saved as if it were whole.
+Resuming does not trust what is already there. rsync compares every file with the source again and replaces the half-copied ones. If a file cannot be read at that point, no longer exists, or has become a socket or a pipe, one more pass deletes what was left of it. When backupkit cannot tell which file is affected it starts over from an empty directory - so a half-copied file is never saved as if it were whole.
 
 rsync also reports "some files were not transferred" for very different situations, and backupkit reads which one it was:
 
 | What happened | What backupkit does |
 | --- | --- |
-| Some files could not be read (permissions) | Saves the snapshot **without** them, as a warning that names them |
+| Some files could not be read (permissions) | Goes over the source once or twice more, because rsync does not mention the other names (hard links) of such a file. Then saves the snapshot **without** them, as a warning that names them |
 | A file kept changing, or the disk failed to read it, on both of rsync's tries | Removes the damaged copy, saves the rest, and names the file in a warning |
-| Files were deleted from the source while the backup ran | Runs one more pass, then saves the snapshot as a success |
+| Files were deleted from the source while the backup ran | Runs one more pass, or up to three when files keep disappearing, then saves the snapshot as a success |
 | The source is missing, cannot be listed, or lost more than half its files mid-run (an unplugged disk) | Fails, saves nothing |
 | The source is **empty** while the backup before it was not | Fails, saves nothing, also with `--force` - that is what an unmounted disk looks like. With no earlier backup to compare with, finished or unfinished, it is saved as a warning |
 | The source has files, but **none** of them could be copied | Fails, saves nothing |

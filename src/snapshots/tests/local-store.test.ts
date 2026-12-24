@@ -1,11 +1,27 @@
 import { chmod, link, mkdir, mkdtemp, readdir, rm, stat, statfs, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SnapshotStoreError } from "../../shared/errors.js";
 import { Logger } from "../../shared/logger.js";
 import { LocalSnapshotStore } from "../internal/local-store.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+    const real = await importOriginal<typeof import("node:fs/promises")>();
+    return { ...real, rm: vi.fn(real.rm) };
+});
+
+/** Make every delete fail while `fn` runs, as for a folder that belongs to somebody else. */
+async function undeletable(fn: () => Promise<void>): Promise<void> {
+    const real = vi.mocked(rm).getMockImplementation() as typeof rm;
+    vi.mocked(rm).mockRejectedValue(Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" }));
+    try {
+        await fn();
+    } finally {
+        vi.mocked(rm).mockImplementation(real);
+    }
+}
 
 /** Silent logger for the suites. */
 const log = new Logger({ level: "error", stdout: { write() {} }, stderr: { write() {} } });
@@ -114,13 +130,8 @@ describe("LocalSnapshotStore", () => {
 
         it("a leftover that cannot be deleted does not stop the run", async () => {
             await makeDir(`${OLD}.deleting`);
-            const locked = join(root, `${OLD}.deleting`);
-            await chmod(locked, 0o500);
-            try {
-                await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: false });
-            } finally {
-                await chmod(locked, 0o700);
-            }
+            await undeletable(() => expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: false }));
+            expect(await readdir(root)).toEqual([`${OLD}.deleting`]);
         });
 
         it("discardPartial deletes exactly this run's partial, and only for a real snapshot name", async () => {
@@ -131,18 +142,13 @@ describe("LocalSnapshotStore", () => {
             await expect(store.discardPartial("../evil")).rejects.toBeInstanceOf(SnapshotStoreError);
         });
 
-        it.skipIf(process.getuid?.() === 0)("discardPartial gets a partial it cannot delete out of the way", async () => {
-            const readOnly = join(root, `${NEW}.partial`, "ro");
-            await mkdir(readOnly, { recursive: true });
-            await writeFile(join(readOnly, "x"), "x");
-            await chmod(readOnly, 0o555);
-            try {
+        it("discardPartial gets a partial it cannot delete out of the way", async () => {
+            await makeDir(`${NEW}.partial`);
+            await undeletable(async () => {
                 await store.discardPartial(NEW);
                 expect(await readdir(root)).toEqual([`${NEW}.deleting`]);
                 await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: false });
-            } finally {
-                await chmod(join(root, `${NEW}.deleting`, "ro"), 0o755);
-            }
+            });
         });
 
         it("never touches names failing the snapshot regex family", async () => {
@@ -278,18 +284,37 @@ describe("LocalSnapshotStore", () => {
         it("a delete that cannot finish leaves nothing under the snapshot's name", async () => {
             await makeDir(OLD);
             await makeDir(NEW);
-            const closed = join(root, OLD, "closed");
-            await mkdir(closed);
-            await writeFile(join(closed, "file"), "x");
-            await chmod(closed, 0o555);
-            try {
-                // Root can delete it all the same, and then there is nothing left to see.
-                await store.remove(OLD).catch(() => undefined);
-                expect(await store.listComplete()).toEqual([NEW]);
-                expect(await readdir(root)).not.toContain(OLD);
-            } finally {
-                await chmod(join(root, `${OLD}.deleting`, "closed"), 0o755).catch(() => undefined);
+            await undeletable(() => expect(store.remove(OLD)).rejects.toThrow("EACCES"));
+            expect(await store.listComplete()).toEqual([NEW]);
+            expect((await readdir(root)).sort()).toEqual([`${OLD}.deleting`, NEW]);
+        });
+
+        // Without root, and on a disk without extended attributes, a Go module
+        // cache comes in with its folders read-only. Nothing was ever freed.
+        it("deletes read-only folders, also those an older version left behind", async () => {
+            for (const name of [OLD, `${MID}.deleting`]) {
+                await makeDir(name);
+                const inner = join(root, name, "ro", "deep");
+                await mkdir(inner, { recursive: true });
+                await writeFile(join(inner, "file"), "x");
+                await symlink(tmp, join(inner, "out"));
+                await chmod(inner, 0o555);
+                await chmod(join(root, name, "ro"), 0o555);
             }
+            await makeDir(NEW);
+            // Shared with a snapshot that stays, so its mode is not ours to change.
+            const shared = join(root, NEW, "shared");
+            await writeFile(shared, "x");
+            await chmod(shared, 0o444);
+            await link(shared, join(root, OLD, "shared"));
+            await chmod(tmp, 0o755);
+
+            await store.remove(OLD);
+            await store.claimPartial("2026-08-11T031502Z");
+            expect(await readdir(root)).toEqual([NEW]);
+            expect((await stat(shared)).mode & 0o777).toBe(0o444);
+            // Never through a link out of the snapshot.
+            expect((await stat(tmp)).mode & 0o777).toBe(0o755);
         });
 
         it("refuses to delete the newest complete snapshot", async () => {
