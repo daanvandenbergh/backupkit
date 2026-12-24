@@ -20,7 +20,7 @@ import { join, posix } from "node:path";
 
 import type { ResolvedTarget } from "../../config/types.js";
 import type { ExecOptions, ExecResult } from "../../exec/exec.js";
-import { describeError, isBackupkitError, isTransientFailure, TransferError } from "../../shared/errors.js";
+import { describeError, isBackupkitError, isTransientFailure, SnapshotStoreError, TransferError } from "../../shared/errors.js";
 import type { Logger } from "../../shared/logger.js";
 import { sanitize } from "../../shared/sanitize.js";
 import { formatBytes, formatDuration, formatEndpoint, formatUtc } from "../../shared/format.js";
@@ -41,8 +41,9 @@ import {
 import { planRetention, type RetentionPlan } from "../../retention/retention.js";
 import type { SnapshotStore } from "../../snapshots/store.js";
 import { splitFutureSnapshots } from "../../snapshots/types.js";
+import type { ArchiveContents } from "./contents.js";
 import { evaluateDiskGuard } from "./disk-guard.js";
-import { detectHistoryInsertion, type HistoryMark, runIdFor, snapshotCaveat } from "./reports.js";
+import { detectHistoryInsertion, type HistoryMark, NO_FILES, runIdFor, snapshotCaveat } from "./reports.js";
 import type { RunReason, RunStats, TargetRunReport } from "../types.js";
 
 /** The exec/ spawn function shape (re-declared to avoid importing the value module). */
@@ -87,8 +88,8 @@ export interface TargetRunnerDeps {
      * what tells a brand-new archive from one whose disk is not mounted.
      */
     lastSuccessAt: () => Promise<Date | null>;
-    /** The snapshots that a run of version 2.5.0 saved without a source (see `sourcelessSnapshots`). */
-    sourcelessSnapshots: () => Promise<ReadonlySet<string>>;
+    /** Which of these snapshots in the archive are backups (`sortArchive`). */
+    sort: (names: string[]) => Promise<ArchiveContents>;
     /**
      * Record this run before old snapshots are deleted, which can take hours. A
      * run killed in that time left no report, and with it went the only note
@@ -237,8 +238,10 @@ function collapseAgainst(
 
 /**
  * Why this source must not become a snapshot, or null: it holds NOTHING while
- * backups of it exist - unless the last one was empty too, which is a source
- * that simply has no files yet. An unfinished first backup counts (`unfinished`:
+ * there are files in the archive (`hasFiles`), or in the last run on record. When
+ * there are none, it is a source that simply has no files yet. The last run alone
+ * does not say so: one empty snapshot of version 2.5.0 let in every one after it,
+ * until no real backup was left. An unfinished first backup counts (`unfinished`:
  * how many files of it this run would delete): it was emptied, and an empty
  * snapshot became the first one. rsync exits 0 on the bare mount point of an unplugged
  * disk, and the empty snapshot that made was worse than none - `restore latest`
@@ -247,9 +250,9 @@ function collapseAgainst(
  * retention off): deleting a big folder is ordinary, and refusing it would stop
  * the backups of everything else.
  */
-function emptySource(files: number, newest: string | null, previous: RunStats | null, unfinished = 0): string | null {
+function emptySource(files: number, hasFiles: boolean, previous: RunStats | null, unfinished = 0): string | null {
     // rsync counts the source directory itself, so an empty one is 1.
-    const hadFiles = previous === null ? newest !== null : previous.totalFiles > 1;
+    const hadFiles = hasFiles || (previous !== null && previous.totalFiles > 1);
     if (files > 1 || !(hadFiles || unfinished > 0)) {
         return null;
     }
@@ -342,17 +345,13 @@ function transferStats(result: TransferResult, earlier: RunStats | null, deltaBy
 }
 
 /**
- * `complete` without the snapshots that version 2.5.0 saved without a source.
- * The ones with nothing in them are deleted from the archive too: once the
- * reports that tell them apart have rotated away, nobody could any more. Not when
- * no other snapshot is left - an archive that turns empty by itself looks like a
- * disk that is not mounted.
+ * Delete the snapshots with nothing in them that are no backup. Not while there is
+ * no other: an archive that turns empty by itself looks like a disk that is not
+ * mounted. Returns whether there are files in every one that is left.
  */
-async function withoutSourceless(complete: string[], deps: TargetRunnerDeps, dryRun: boolean): Promise<string[]> {
-    const known = await deps.sourcelessSnapshots();
-    const good = complete.filter((name) => !known.has(name));
+async function deleteEmpty(contents: ArchiveContents, deps: TargetRunnerDeps): Promise<boolean> {
     const removed: string[] = [];
-    for (const name of dryRun || good.length === 0 ? [] : complete.filter((name) => known.has(name))) {
+    for (const name of contents.good.length === 0 ? [] : contents.empty) {
         try {
             if (await deps.store.removeEmpty(name)) {
                 removed.push(name);
@@ -363,41 +362,47 @@ async function withoutSourceless(complete: string[], deps: TargetRunnerDeps, dry
     }
     if (removed.length > 0) {
         deps.log.info(
-            `deleted ${removed.length} EMPTY snapshot${removed.length === 1 ? "" : "s"} - an older version saved ` +
-                `${removed.length === 1 ? "it" : "them"} while the source was missing or empty`,
+            `deleted ${removed.length} EMPTY snapshot${removed.length === 1 ? ", which was" : "s, which were"} saved while the source was missing or empty`,
             { snapshots: removed.join(", ") },
         );
     }
-    return good;
+    return removed.length === contents.empty.length && (contents.hasFiles || contents.good.length === 0);
 }
 
 /**
- * The retention plan over genuinely dated names. A `sourceless` one takes no
- * place from a real backup. With nothing in it, it is the first to go; with files
- * in it, it stays, because they can be the only copy. All of them stay while there
- * is no real backup. Throws when one cannot be looked into: a plan that guesses
- * deletes the wrong ones.
+ * The retention plan for the snapshots `names`, for `prune` and for the end of a
+ * run alike. The policy goes over the backups that are dated in the past: a name
+ * dated in the future would take the place of a real one in every tier, and one
+ * that is no backup takes no place either. Both are the first to go, but one with
+ * files that a run without a source saved stays: they can be the only copy.
+ * Without a single backup dated in the past everything stays, for the same reason.
  */
-export async function planPruning(
-    genuine: string[],
-    sourceless: ReadonlySet<string>,
-    store: Pick<SnapshotStore, "isEmpty">,
-    rules: ResolvedTarget["retention"],
-    now: Date,
-): Promise<RetentionPlan> {
-    const good = genuine.filter((name) => !sourceless.has(name));
-    const plan = planRetention(good, rules, now);
-    const keep = [...plan.keep];
-    const empty: string[] = [];
-    for (const name of genuine.filter((name) => sourceless.has(name))) {
-        if (good.length > 0 && (await store.isEmpty(name))) {
-            empty.push(name);
-        } else {
-            keep.push({ name, reasons: [good.length > 0 ? "not complete, not deleted" : "no other backup"] });
-        }
+export function planPruning(names: readonly string[], contents: ArchiveContents, rules: ResolvedTarget["retention"], now: Date): RetentionPlan {
+    const { genuine, future } = splitFutureSnapshots(names, now);
+    const good = genuine.filter((name) => contents.good.includes(name));
+    /** Entries for `keep`, all with one reason. */
+    const kept = (list: string[], reason: string): RetentionPlan["keep"] => list.map((name) => ({ name, reasons: [reason] }));
+    /** Newest first, like every RetentionPlan. */
+    const sorted = (keep: RetentionPlan["keep"]): RetentionPlan["keep"] => keep.sort((a, b) => (a.name < b.name ? 1 : -1));
+    if (good.length === 0) {
+        return { keep: sorted([...kept(future, "future-dated"), ...kept(genuine, "no other backup")]), prune: [] };
     }
-    // Newest first, like every RetentionPlan.
-    return { keep: keep.sort((a, b) => (a.name < b.name ? 1 : -1)), prune: [...empty.reverse(), ...plan.prune] };
+    const plan = planRetention(good, rules, now);
+    const leftover = names.filter((name) => contents.leftover.includes(name));
+    const garbage = [...genuine.filter((name) => contents.empty.includes(name)), ...future.filter((name) => !leftover.includes(name))];
+    return { keep: sorted([...plan.keep, ...kept(leftover, "not complete, not deleted")]), prune: [...garbage.reverse(), ...plan.prune] };
+}
+
+/**
+ * Delete one snapshot of such a plan. One that is `empty` is deleted only while it
+ * is: it can also be the newest of all, which `remove` rightly refuses.
+ */
+export async function deletePlanned(name: string, contents: ArchiveContents, store: SnapshotStore): Promise<void> {
+    if (!contents.empty.includes(name)) {
+        await store.remove(name);
+    } else if (!(await store.removeEmpty(name))) {
+        throw new SnapshotStoreError(`${name} is not empty any more`);
+    }
 }
 
 /**
@@ -776,6 +781,8 @@ export async function runTarget(
     let contentCollapse: TargetRunReport["contentCollapse"] = null;
     let historyInsertion: TargetRunReport["historyInsertion"] = null;
     let completeCount: number | null = null;
+    let lookedUpTo: string | undefined;
+    let lastBackup: Date | null = null;
 
     /** Assemble the final report from the pipeline outcome. */
     const report = (status: TargetRunReport["status"], reason: RunReason | null, error: string | null): TargetRunReport => ({
@@ -794,6 +801,9 @@ export async function runTarget(
         contentCollapse,
         historyInsertion,
         completeCount,
+        ...(lookedUpTo === undefined ? {} : { lookedUpTo }),
+        // The archive knows it, also when no report does.
+        ...(status === "failed" && lastBackup !== null ? { lastSuccessAt: lastBackup.toISOString() } : {}),
     });
 
     try {
@@ -816,8 +826,14 @@ export async function runTarget(
             }
 
             const listed = await deps.store.listComplete();
-            const complete = await withoutSourceless(listed, deps, options.dryRun === true);
+            const contents = await deps.sort(listed);
+            const complete = contents.good;
             const newest = complete.at(-1) ?? null;
+            lastBackup = parseSnapshotName(splitFutureSnapshots(complete, start).genuine.at(-1) ?? "");
+            const onlyFiles = options.dryRun !== true && (await deleteEmpty(contents, deps));
+            if (onlyFiles) {
+                lookedUpTo = listed.filter((name) => name <= snapName).at(-1);
+            }
 
             // The twin of `emptySource`, for the other end: retention never
             // deletes the newest snapshot, so an archive that has been backed up
@@ -888,13 +904,15 @@ export async function runTarget(
                     totalFiles: estimated.totalFiles,
                     deltaBytes: estimated.totalTransferredSize,
                 };
-                const empty = emptySource(estimated.totalFiles, newest, await deps.previousStats());
+                const empty = emptySource(estimated.totalFiles, contents.hasFiles, await deps.previousStats());
                 if (empty !== null) {
                     logRunFailure(deps, new Error(empty), empty, start);
                     return report("failed", "content-collapse", empty);
                 }
                 if (target.retention !== null) {
-                    const plan = planRetention(complete, target.retention, start);
+                    // With the snapshot that a real run would make.
+                    const planned = { ...contents, good: [...complete, snapName] };
+                    const plan = planPruning([...listed, snapName], planned, target.retention, start);
                     deps.log.info(`dry run: retention would prune ${plan.prune.length} snapshot${plan.prune.length === 1 ? "" : "s"}`, {
                         count: plan.prune.length,
                     });
@@ -910,7 +928,7 @@ export async function runTarget(
                     ? null
                     : await deps.estimate({ rsyncBin: deps.rsyncBin, spec, log: deps.log, env: deps.env, execFn: execWithSignal });
             if (estimated !== null) {
-                const empty = emptySource(estimated.totalFiles, newest, await deps.previousStats(), resumed ? estimated.deletedFiles : 0);
+                const empty = emptySource(estimated.totalFiles, contents.hasFiles, await deps.previousStats(), resumed ? estimated.deletedFiles : 0);
                 if (empty !== null) {
                     logRunFailure(deps, new Error(empty), empty, start);
                     return report("failed", "content-collapse", empty);
@@ -1009,7 +1027,7 @@ export async function runTarget(
                     logRunFailure(deps, new Error(nothing), nothing, start);
                     return report("failed", null, nothing);
                 }
-                const empty = stats === null ? null : emptySource(stats.totalFiles, newest, await deps.previousStats(), result.stats?.deletedFiles);
+                const empty = stats === null ? null : emptySource(stats.totalFiles, contents.hasFiles, await deps.previousStats(), result.stats?.deletedFiles);
                 if (empty !== null) {
                     logRunFailure(deps, new Error(empty), empty, start);
                     return report("failed", "content-collapse", empty);
@@ -1057,6 +1075,9 @@ export async function runTarget(
 
             // Promote: atomic rename <name>.partial -> <name>.
             await deps.store.promote(snapName);
+            if (onlyFiles && stats !== null && stats.totalFiles > 1) {
+                lookedUpTo = snapName;
+            }
             logFinished(
                 deps.log,
                 report(status, null, null),
@@ -1069,7 +1090,7 @@ export async function runTarget(
             // as in the log: `backupkit run` mutes the error lines and prints
             // the report, and showed "backed up with problems (see above)" with
             // nothing above.
-            const problems: string[] = changing === null ? [] : [changing];
+            const problems: string[] = [...(changing === null ? [] : [changing]), ...(stats !== null && stats.totalFiles <= 1 ? [NO_FILES] : [])];
             /** The report of this run as it stands. */
             const outcome = (): TargetRunReport =>
                 report(problems.length === 0 ? status : "warning", null, problems.length === 0 ? null : problems.join("; "));
@@ -1118,7 +1139,7 @@ export async function runTarget(
             try {
                 const listed = await deps.store.listComplete();
                 historyInsertion = detectHistoryInsertion(listed, await deps.previousHistory());
-                completeCount = listed.length;
+                completeCount = listed.filter((name) => name <= snapName).length;
                 completeNow = listed;
             } catch (error) {
                 // The snapshot is saved, so whatever goes wrong from here on is a
@@ -1148,13 +1169,9 @@ export async function runTarget(
             // code.
             if (target.retention !== null && completeNow !== null && contentCollapse === null && historyInsertion === null) {
                 try {
-                    // Future-dated names get exactly the treatment
-                    // `Backupkit.planFor` (the `prune` path) gives them, for the
-                    // same reason: retention selects purely on names, so a name
-                    // dated in the future occupies every bucket it touches and
-                    // pushes the GENUINE snapshots into the prune list.
-                    //
-                    // The clock-skew guard above is NOT cover for this. It reads
+                    // Names dated in the future push the GENUINE snapshots into
+                    // the prune list (`planPruning`), and the clock-skew guard
+                    // above is NOT cover for that. It reads
                     // the listing BEFORE the transfer while retention re-reads it
                     // AFTER, and the party serving the transfer is exactly the
                     // party that can plant snapshot-shaped names inside that
@@ -1162,15 +1179,14 @@ export async function runTarget(
                     // planted names took all 24 keep slots and put 30 of 31 real
                     // snapshots up for deletion.
                     //
-                    // Policy, mirroring planFor: plan over the genuine names, and
-                    // the planted ones lead the prune list. The snapshot this run
-                    // just promoted is always among the genuine ones here, so
-                    // there is history to fall back on (invariant 26).
+                    // The snapshot this run just promoted is always among the
+                    // genuine ones here, so there is history to fall back on
+                    // (invariant 26).
                     // The SAME listing the insertion check counted - re-listing
                     // here would reopen a window between the count and the plan
                     // for the very party the check exists to catch.
                     const at = deps.now();
-                    const { genuine, future } = splitFutureSnapshots(completeNow, at);
+                    const { future } = splitFutureSnapshots(completeNow, at);
                     // The one future-dated name that IS ours. Every age below is
                     // measured with the same clock, so nothing is pruned.
                     if (future.includes(snapName)) {
@@ -1178,19 +1194,22 @@ export async function runTarget(
                             `this host's clock moved back during the backup (it now reads ${formatUtc(at)}), so snapshot ages cannot be trusted`,
                         );
                     }
-                    const plan = await planPruning(genuine, await deps.sourcelessSnapshots(), deps.store, target.retention, at);
-                    if (future.length > 0) {
-                        const problem = `${future.length} future-dated snapshot name${future.length === 1 ? "" : "s"} appeared - not ours; pruning them`;
+                    // What this run saved needs no look.
+                    const now = await deps.sort(completeNow.filter((name) => name !== snapName));
+                    now.good.push(snapName);
+                    const { prune } = planPruning(completeNow, now, target.retention, at);
+                    // One with files that a run without a source saved, while the
+                    // clock was ahead: that is ours, and can be the only copy.
+                    const planted = future.filter((name) => prune.includes(name));
+                    if (planted.length > 0) {
+                        const problem = `${planted.length} future-dated snapshot name${planted.length === 1 ? "" : "s"} appeared - not ours; pruning them`;
                         problems.push(problem);
                         deps.log.error(problem, {
-                            count: future.length,
-                            futureDated: future.slice(0, 10).map(sanitize).join(", "),
+                            count: planted.length,
+                            futureDated: planted.slice(0, 10).map(sanitize).join(", "),
                             hint: "check this host's clock; if it is correct, the source planted these",
                         });
                     }
-                    // Newest first, like every RetentionPlan: the future-dated
-                    // names sort after everything genuine, so reversed they lead.
-                    const prune = [...[...future].reverse(), ...plan.prune];
                     const pruned: string[] = [];
                     if (prune.length > 0) {
                         await deps.saved(outcome());
@@ -1201,8 +1220,10 @@ export async function runTarget(
                                 deps.log.info(`not pruning ${sanitize(name)} yet - it is being restored right now`);
                                 continue;
                             }
-                            await deps.store.remove(name);
+                            await deletePlanned(name, now, deps.store);
                             pruned.push(name);
+                            // A name that appears later must not go unnoticed in the place of this one.
+                            completeCount = (completeCount ?? 0) - (name <= snapName ? 1 : 0);
                         }
                     } finally {
                         if (pruned.length > 0) {

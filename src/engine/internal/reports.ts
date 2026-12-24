@@ -42,8 +42,10 @@ export function reportDir(stateDir: string, target: string): string {
  * Persist one target run report atomically: write `<runId>.json.tmp` (0600),
  * rename over the final name, then rotate the directory down to the newest
  * 50 reports (lexical order on the runId filename = chronological). Reports
- * dated after this one ENDED were written while the clock ran ahead; they go
- * first, or they would push out every real one from here on.
+ * dated after this one ENDED were written while the clock ran ahead, or it is
+ * behind now. They are counted on their own: together with the others they would
+ * push out every real one from here on, or be pushed out. And only they tell
+ * `prune` that a snapshot dated in the future is ours, and no plant.
  */
 export async function writeTargetReport(stateDir: string, report: TargetRunReport): Promise<void> {
     const dir = reportDir(stateDir, report.target);
@@ -58,14 +60,12 @@ export async function writeTargetReport(stateDir: string, report: TargetRunRepor
     // unparseable reports grows without bound.
     const names = await readdir(dir);
     const ended = formatSnapshotName(new Date(report.finishedAt));
-    const ahead = (name: string): number => (name.slice(0, ended.length) > ended ? 0 : 1);
     for (const suffix of [".json", ".json.corrupt"]) {
-        const kept = names
-            .filter((name) => name.endsWith(suffix))
-            .sort()
-            .sort((a, b) => ahead(a) - ahead(b));
-        for (const stale of kept.slice(0, Math.max(0, kept.length - REPORTS_KEPT))) {
-            await rm(join(dir, stale), { force: true });
+        for (const ahead of [false, true]) {
+            const kept = names.filter((name) => name.endsWith(suffix) && name.slice(0, ended.length) > ended === ahead).sort();
+            for (const stale of kept.slice(0, -REPORTS_KEPT)) {
+                await rm(join(dir, stale), { force: true });
+            }
         }
     }
 }
@@ -155,10 +155,10 @@ export async function readTargetReports(
             continue;
         }
         const report = Array.isArray(parsed.skippedFiles) ? parsed : { ...parsed, skippedFiles: [] };
-        reports.push(savedNothing(report) ? { ...report, status: "failed", error: NOTHING_SAVED } : report);
+        reports.push(completed(report) && foundNoSource(report) ? { ...report, status: "failed", error: NOTHING_SAVED } : report);
     }
     // Stable, so runs that ended in the same instant keep their start order.
-    return reports.sort(
+    return (reports.some(provesFiles) ? disownEmpty(reports) : reports).sort(
         (a, b) =>
             Number(isAhead(new Date(a.finishedAt), now)) - Number(isAhead(new Date(b.finishedAt), now)) ||
             Date.parse(b.finishedAt) - Date.parse(a.finishedAt) ||
@@ -166,43 +166,57 @@ export async function readTargetReports(
     );
 }
 
-/** What a report that `savedNothing` says from now on. */
+/** What a report says from now on whose run found no source, or no files in it. */
 const NOTHING_SAVED = "nothing was backed up - the source was missing or empty";
 
 /**
- * Whether the run of this report found no source to back up. rsync always counts
- * the source folder itself, so 0 files is a source that was not there. A disk
- * that is not mounted usually leaves its empty folder behind, and that counts as
- * 1 - like a source that really is empty, which somebody may want backed up. So
- * that one needs an earlier run that did find files. Not for a mirror: there the
- * owner said so, with `--force`.
+ * Whether the run of this report found no source to back up, which version 2.5.0
+ * recorded as a warning. rsync always counts the source folder itself, so 0 files
+ * is a source that was not there. A disk that is not mounted usually leaves its
+ * empty folder behind, and that counts as 1 - like a source that really is empty,
+ * which somebody may want backed up. So that one needs an earlier run that did
+ * find files. Not for a mirror: there the owner said so, with `--force`.
  */
-function foundNoSource(report: TargetRunReport): boolean {
+export function foundNoSource(report: TargetRunReport): boolean {
     const files = report.stats?.totalFiles;
     return files === 0 || (files === 1 && report.snapshot !== null && (report.contentCollapse ?? null) !== null);
 }
 
-/**
- * Whether a report claims a backup although its run found no source, which
- * version 2.5.0 recorded as a warning. Taken for a backup, it
- * showed up as the last successful one, and as the count to compare the next
- * source with: nothing is a collapse from zero, so a mirror deleted its copy.
- */
-function savedNothing(report: TargetRunReport): boolean {
-    return (report.status === "success" || report.status === "warning") && foundNoSource(report);
+/** Whether a report claims a completed backup. */
+function completed(report: TargetRunReport): boolean {
+    return report.status === "success" || report.status === "warning";
+}
+
+/** Whether a report claims a snapshot of a source without a single file: a backup only while no other snapshot has any. */
+export function savedEmpty(report: TargetRunReport): boolean {
+    return completed(report) && report.snapshot !== null && typeof report.stats?.totalFiles === "number" && report.stats.totalFiles <= 1;
+}
+
+/** Whether a report shows by itself that there have been files in the archive. */
+function provesFiles(report: TargetRunReport): boolean {
+    return (
+        typeof report.lookedUpTo === "string" ||
+        (report.contentCollapse ?? null) !== null ||
+        (report.baselineFiles ?? 0) > 1 ||
+        (completed(report) && report.snapshot !== null && (report.stats?.totalFiles ?? 0) > 1)
+    );
 }
 
 /**
- * The snapshots that version 2.5.0 saved without a source. An archive goes by
- * names, and there each of them was a good backup: `status` gave its date as the
- * last success, and `restore latest` picked it.
- *
- * None of them is a backup, but that does NOT make them empty: one took over what
- * a run that was killed half way had copied, and can have the only copy of a
- * file. Look inside (`SnapshotStore.isEmpty`) before one is deleted for it.
+ * `reports` once it is known that the archive has files: then a run that saved an
+ * empty snapshot backed nothing up. Taken for a backup it was the last successful
+ * one, and the count to compare the next source with. Its date goes from the
+ * reports that carry it on, too.
  */
-export function sourcelessSnapshots(reports: readonly TargetRunReport[]): Set<string> {
-    return new Set(reports.flatMap((report) => (foundNoSource(report) && report.snapshot !== null ? [report.snapshot] : [])));
+export function disownEmpty(reports: readonly TargetRunReport[]): TargetRunReport[] {
+    const names = new Set(reports.filter(savedEmpty).map((report) => report.snapshot));
+    return reports.map((report) => {
+        if (savedEmpty(report)) {
+            return { ...report, status: "failed", error: NOTHING_SAVED };
+        }
+        const last = validDate(report.lastSuccessAt ?? "");
+        return last !== null && names.has(formatSnapshotName(last)) ? { ...report, lastSuccessAt: undefined } : report;
+    });
 }
 
 /** Whether a recorded time lies further ahead of `now` than an ordinary clock correction explains. */
@@ -256,7 +270,7 @@ export function newestStats(reports: readonly TargetRunReport[]): RunStats | nul
         // carries stats too, so a source that collapsed and then failed
         // verification made its own tiny count the trusted one - and the next
         // run saw no collapse and pruned the last good snapshot.
-        if (report.status !== "success" && report.status !== "warning") {
+        if (!completed(report)) {
             continue;
         }
         if (report.stats !== null && report.stats !== undefined) {
@@ -277,7 +291,7 @@ export function newestStats(reports: readonly TargetRunReport[]): RunStats | nul
  * what lets retention resume (see `newestStats`).
  */
 export function baselineToCarry(reports: readonly TargetRunReport[]): number | undefined {
-    const saved = reports.find((report) => report.status === "success" || report.status === "warning");
+    const saved = reports.find(completed);
     return (saved?.contentCollapse ?? null) === null ? newestStats(reports)?.totalFiles : undefined;
 }
 
@@ -319,9 +333,9 @@ export function newestHistoryMark(reports: readonly TargetRunReport[]): HistoryM
 
 /**
  * `backupkit prune --force` has looked at the archive and accepted what is in
- * it: put `mark` on the report whose finding keeps the insertion guard up.
- * Without this one old snapshot copied back by hand would switch retention off
- * for ever. Does nothing when the guard is not up.
+ * it: put `mark` on the report that the insertion guard goes by. Without this one
+ * old snapshot copied back by hand would switch retention off for ever, whether a
+ * run has noticed it already or only this `prune`.
  */
 export async function acceptHistory(
     stateDir: string,
@@ -329,7 +343,7 @@ export async function acceptHistory(
     mark: HistoryMark,
 ): Promise<void> {
     const report = reports.find((r) => typeof r.snapshot === "string" && typeof r.completeCount === "number");
-    if (report?.historyInsertion !== null && report?.historyInsertion !== undefined) {
+    if (report !== undefined) {
         await writeTargetReport(stateDir, { ...report, historyAccepted: mark });
     }
 }
@@ -384,6 +398,18 @@ export function unattestedBelow(
     return complete.filter((name) => name <= mark.newest && !attested.has(name));
 }
 
+/** What a backup says that has nothing in it. */
+export const NO_FILES = "there were no files in the source";
+
+/** What is known of a snapshot that a run without a source saved, before anybody has looked into it. */
+const NO_SOURCE = "EMPTY or NOT complete - the source was missing or empty when it was saved";
+
+/** What is wrong with a snapshot of each kind that is not simply a backup (`SnapshotKind`), once somebody has looked. */
+export const KIND_CAVEAT = {
+    empty: "EMPTY - there are no files in it",
+    leftover: "NOT complete - the source was missing or empty when it was saved",
+};
+
 /**
  * What is wrong with a snapshot that was saved anyway, in a few words, or null
  * when its run was clean. The one place that judgement is worded, for the
@@ -391,7 +417,7 @@ export function unattestedBelow(
  */
 export function snapshotCaveat(report: TargetRunReport): string | null {
     if (foundNoSource(report) && report.snapshot !== null) {
-        return "EMPTY or NOT complete - the source was missing or empty when it was saved";
+        return NO_SOURCE;
     }
     const collapse = report.contentCollapse ?? null;
     if (collapse !== null) {
@@ -408,7 +434,7 @@ export function snapshotCaveat(report: TargetRunReport): string | null {
     }
     // rsync counts the source directory itself.
     if (typeof report.stats?.totalFiles === "number" && report.stats.totalFiles <= 1) {
-        return "EMPTY - there were no files in the source";
+        return `EMPTY - ${NO_FILES}`;
     }
     return null;
 }

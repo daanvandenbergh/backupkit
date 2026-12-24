@@ -80,6 +80,11 @@ export interface TargetRunReport {
      */
     baselineFiles?: number;
     /**
+     * Set when this run found files in the archive, and nothing empty is left in
+     * it: every snapshot up to this name has files, so nobody has to look again.
+     */
+    lookedUpTo?: string;
+    /**
      * Set when the content-collapse tripwire fired: this snapshot holds far
      * fewer files than the previous run's, so the snapshot was promoted but
      * RETENTION WAS SKIPPED (no snapshot was pruned this run). Absent or null
@@ -128,8 +133,8 @@ export interface TargetRunReport {
         count: number;
     } | null;
     /**
-     * Set by `backupkit prune --force` on the report whose `historyInsertion`
-     * it overruled: the archive as the operator accepted it. The next run
+     * Set by `backupkit prune --force` on the newest report that has a
+     * `completeCount`: the archive as the operator accepted it. The next run
      * compares against this instead.
      */
     historyAccepted?: {

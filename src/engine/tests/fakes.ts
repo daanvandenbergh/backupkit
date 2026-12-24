@@ -18,6 +18,8 @@ import type { SnapshotStore } from "../../snapshots/store.js";
 import { newestUndeletable } from "../../snapshots/types.js";
 import type { ResolvedRemote } from "../../shared/types.js";
 import { Backupkit, type BackupkitDeps } from "../backupkit.js";
+import type { ArchiveContents } from "../internal/contents.js";
+import type { TargetRunReport } from "../types.js";
 
 /** A logger writing into an in-memory line buffer, for asserting log output. */
 export function captureLogger(level: "error" | "warn" | "info" | "debug" = "debug"): { log: Logger; lines: string[] } {
@@ -28,6 +30,30 @@ export function captureLogger(level: "error" | "warn" | "info" | "debug" = "debu
         },
     };
     return { log: new Logger({ level, stdout: stream, stderr: stream }), lines };
+}
+
+/** A minimal valid report fixture. */
+export function makeReport(overrides: Partial<TargetRunReport> = {}): TargetRunReport {
+    return {
+        runId: "2026-08-10T120000Z_web",
+        target: "web",
+        direction: "pull",
+        snapshot: "2026-08-10T120000Z",
+        status: "success",
+        reason: null,
+        startedAt: "2026-08-10T12:00:00.000Z",
+        finishedAt: "2026-08-10T12:00:41.000Z",
+        attempts: [{ exitCode: 0, class: "ok", durationMs: 41_000, stderrTail: "" }],
+        stats: { filesTransferred: 812, bytesTransferred: 10_485_760, totalFiles: 120_433, deltaBytes: 10_485_760 },
+        skippedFiles: [],
+        error: null,
+        ...overrides,
+    };
+}
+
+/** `TargetRunnerDeps.sort` for an archive in which every snapshot is a real backup. */
+export async function allGood(names: string[]): Promise<ArchiveContents> {
+    return { good: [...names], empty: [], leftover: [], hasFiles: names.length > 0 };
 }
 
 /** In-memory SnapshotStore recording every call, for pipeline state-machine tests. */

@@ -220,6 +220,11 @@ export class BackoffTracker {
         return fulfils && (unknown || current.failures > 0 || current.lastError !== null);
     }
 
+    /** Take back when the target last backed up: it is a snapshot with nothing in it. */
+    disown(target: string): void {
+        this.state.set(target, { ...(this.state.get(target) ?? NO_HISTORY), lastSuccessAt: null });
+    }
+
     /** Whether the target's failures are past the point where a retry was going to fix it: an error, no longer a warning. */
     alarming(target: string): boolean {
         const { failures, lastSuccessAt } = this.state.get(target) ?? NO_HISTORY;

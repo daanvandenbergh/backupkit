@@ -793,10 +793,10 @@ the sink, not the file.
     directory is all there is to see it by. Notes that cannot be read stop the pruning, so the user
     who prunes must be able to read AND delete one that root made: no folder of its own, mode 0644.
     ✗ `for (const name of plan.prune) await store.remove(name);`
-    ✓ `if (await deps.beingRestored(name)) continue;` right before the `remove`
+    ✓ `if (await deps.beingRestored(name)) continue;` right before `deletePlanned`
     ```hunt
-    rg -n "store\.remove\(|beingRestored|restores\.(reading|during)" src/engine --glob '!**/tests/**'
-    expect: >= 7
+    rg -n "store\.remove\(|deletePlanned\(|beingRestored|restores\.(reading|during)" src/engine --glob '!**/tests/**'
+    expect: >= 9
     witness: src/engine/internal/target-runner.ts
     ```
     *graduated: `src/engine/tests/backupkit.test.ts` ("neither prune nor the pruning after a run
@@ -912,10 +912,10 @@ the sink, not the file.
     the other way round as well: a 2.5.0 record has only the local `pidStartTime`, so one that is whole
     quarter hours off is the same process seen from another time zone (`isPidRecycled`).
     ✗ `pidStartTime: <the same moment, written differently>`
-    ✓ `{ pidStartTime, pidStartTimeUtc }`, and `savedNothing(report)` inside `readTargetReports`
+    ✓ `{ pidStartTime, pidStartTimeUtc }`, and `foundNoSource(report)` inside `readTargetReports`
     ```hunt
-    rg -n "pidStartTime|savedNothing|startTime\(" src --glob '!**/tests/**'
-    expect: >= 20
+    rg -n "pidStartTime|foundNoSource|startTime\(" src --glob '!**/tests/**'
+    expect: >= 23
     witness: src/snapshots/internal/lock.ts
     ```
     *graduated: `src/snapshots/tests/lock.test.ts` ("keeps the form that 2.5.0 compares"),
@@ -1195,23 +1195,26 @@ the sink, not the file.
     `src/snapshots/tests/lock.test.ts` ("a lock is ours only when every time in it is", "a lock that
     this very process left behind"), `src/snapshots/tests/remote-store.test.ts` ("writes each of those
     markers down before it is sent").*
-86. An archive goes by names, so whoever takes a name for a backup asks `sourcelessSnapshots` first, and
-    whoever DELETES one of those for being empty looks inside first. Version 2.5.0 saved a snapshot on
-    every run while the disk of the source was not mounted. The reports of those runs are read as
-    failures, but each reader of the listing had the last word: the due check called the window done,
-    `status` gave that day as the last success, `restore latest` restored nothing with exit 0, and
-    `keepLast: 4` kept three of them and deleted three real ones. The first fix then deleted them all by
-    their report. One had taken over what a killed run had copied, with the only copy of a file.
-    ✗ `const newest = (await store.listComplete()).at(-1);`   / ✗ `if (sourceless.has(name)) await store.remove(name)`
-    ✓ `(await store.listComplete()).filter((name) => !sourcelessSnapshots(reports).has(name)).at(-1)`
-    ✓ `sourceless.has(name) && (await store.removeEmpty(name))`   // false, and nothing deleted, with files in it
+86. An archive goes by names, so whoever takes a name for a backup asks `sortArchive` or `newestBackup`
+    first, and whoever DELETES one for being empty does it with `removeEmpty`. Version 2.5.0 saved a
+    snapshot on every run while the disk of the source was not mounted, and each reader of the listing
+    took those for backups: the due check, `status`, `restore latest`, and retention. The first fix
+    deleted them by their run report, and one had the only copy of a file in it. The second one
+    recognised them ONLY by their report. Reports rotate after 50 runs, get lost with the state
+    directory, and count one file for an empty mount point as for a source without files: then the
+    empty ones pushed out every real backup, with exit 0. A report can say that a snapshot HAS files;
+    that it has none, or that nothing is known, is a question for the archive.
+    ✗ `const newest = (await store.listComplete()).at(-1);`   / ✗ `if (reports.some(foundNoSource)) await store.remove(name)`
+    ✓ `await newestBackup(await store.listComplete(), reports, store, kinds)`
+    ✓ `contents.empty.includes(name) && (await store.removeEmpty(name))`   // false, and nothing deleted, with files in it
     ```hunt
-    rg -n "listComplete\(\)|sourcelessSnapshots\(|isEmpty\(|removeEmpty\(" src/engine --glob '!**/tests/**'
-    expect: >= 18
-    witness: src/engine/internal/reports.ts
+    rg -n "listComplete\(\)|sortArchive\(|sortFor\(|newestBackup\(|newestIn\(|isEmpty\(|removeEmpty\(" src/engine --glob '!**/tests/**'
+    expect: >= 28
+    witness: src/engine/internal/contents.ts
     ```
     *graduated: `src/engine/tests/run-history.test.ts` ("an empty snapshot of 2.5.0", "a snapshot of 2.5.0
-    with files in it is kept") and
+    with files in it is kept", "the run reports do not have to know that a snapshot is empty"),
+    `src/engine/tests/contents.test.ts` and
     `src/engine/tests/target-runner.test.ts` ("the empty snapshots of version 2.5.0").*
 87. A disk that is not the target's own is asked by another program, with a time limit, before this
     process looks at it. A network share whose server is gone never answers. The share of a target that

@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TransferSpec } from "../../rsync/rsync.js";
 import { type MirrorRunnerDeps, runMirror, runTarget } from "../internal/target-runner.js";
-import { captureLogger, FakeStore, makeExecResult, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
+import { allGood, captureLogger, FakeStore, makeExecResult, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
     const real = await importOriginal<typeof import("node:fs/promises")>();
@@ -58,7 +58,7 @@ describe.each(["snapshot", "mirror"] as const)("a disk that lists names decompos
                           store: new FakeStore(),
                           diskLowTargets: new Set(),
                           previousHistory: async () => null,
-                          sourcelessSnapshots: async () => new Set(),
+                          sort: allGood,
                           lastSuccessAt: async () => null,
                           saved: async () => undefined,
                           beingRestored: async () => false,

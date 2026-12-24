@@ -276,14 +276,14 @@ describe("Backupkit", () => {
                 deps: {
                     logger: log,
                     transfer: async (params) => {
-                        await mkdir(params.spec.dst.path, { recursive: true });
+                        await mkdir(join(params.spec.dst.path, "docs"), { recursive: true });
                         return makeTransferResult({ status: "warning", skippedFiles: ["/srv/a", "/srv/b"] });
                     },
                 },
             }),
         );
         await fixture.kit.run({ force: true });
-        await mkdir(join(fixture.destination, "2026-08-01T000000Z"));
+        await mkdir(join(fixture.destination, "2026-08-01T000000Z", "docs"), { recursive: true });
         expect((await fixture.kit.listSnapshots()).map((info) => [info.name, info.caveat])).toEqual([
             ["2026-08-01T000000Z", null],
             ["2026-08-10T120000Z", "NOT complete - missing /srv/a and 1 more"],
@@ -409,7 +409,7 @@ describe("Backupkit", () => {
         async function plantedFixture(names: string[], mark: { newest: string; count: number }) {
             const fixture = track(await makeKit({ target: { retention: { keepLast: 1 } } }));
             for (const name of names) {
-                await mkdir(join(fixture.destination, name), { recursive: true });
+                await mkdir(join(fixture.destination, name, "docs"), { recursive: true });
             }
             await writeTargetReport(fixture.stateDir, {
                 runId: `${mark.newest}_web`,
@@ -574,10 +574,10 @@ describe("Backupkit", () => {
             const kept = ["2026-08-01T000000Z", "2026-08-02T000000Z", "2026-08-03T000000Z"];
             const fixture = track(await makeKit({ target: { retention: { keepLast: 10 } } }));
             for (const name of kept.slice(1)) {
-                await mkdir(join(fixture.destination, name), { recursive: true });
+                await mkdir(join(fixture.destination, name, "docs"), { recursive: true });
             }
             await fixture.kit.run({ force: true });
-            await mkdir(join(fixture.destination, kept[0]));
+            await mkdir(join(fixture.destination, kept[0], "docs"), { recursive: true });
 
             fixture.clock.now = new Date("2026-08-10T12:01:00Z");
             expect((await fixture.kit.run({ force: true })).targets[0].historyInsertion).not.toBeNull();
@@ -600,6 +600,15 @@ describe("Backupkit", () => {
             expect(report.targets[0].executed).toBe(true);
             expect(report.targets[0].errors).toEqual([]);
             expect(existsSync(join(fixture.destination, "2026-08-02T000000Z"))).toBe(false);
+        });
+
+        // What it deletes makes room for as many plants, until the next run has counted.
+        it("counts from what a prune without --force has left", async () => {
+            const [oldest, middle, newest] = ["2026-08-01T000000Z", "2026-08-02T000000Z", "2026-08-03T000000Z"];
+            const fixture = await plantedFixture([oldest, middle, newest], { newest, count: 3 });
+            expect((await fixture.kit.prune()).targets[0].plan.prune).toEqual([middle, oldest]);
+            await mkdir(join(fixture.destination, "2026-08-02T000001Z", "docs"), { recursive: true });
+            expect((await fixture.kit.run({ force: true })).targets[0].historyInsertion).toMatchObject({ previousCount: 1, count: 2 });
         });
 
         it("prunes normally when there is no recorded run to count against", async () => {
@@ -626,7 +635,7 @@ describe("Backupkit", () => {
         // A compromised push source plants a future-dated directory in its own
         // archive root (the jail accepts the mkdir by design).
         const planted = join(fixture.destination, "2099-01-01T000000Z");
-        await mkdir(planted, { recursive: true });
+        await mkdir(join(planted, "docs"), { recursive: true });
         // The clock-skew guard still fires - a name from the future is
         // indistinguishable from a backwards clock, and refusing is right.
         fixture.clock.now = new Date("2026-08-10T12:01:00Z");
@@ -647,7 +656,7 @@ describe("Backupkit", () => {
     // were deleted, by the command the clock-skew error itself points at.
     it("prune refuses on a clock that is behind this host's own snapshots, and --force overrules", async () => {
         const fixture = track(await makeKit({ target: { retention: { keepLast: 5 } } }));
-        await mkdir(join(fixture.destination, "2026-08-01T000000Z"), { recursive: true });
+        await mkdir(join(fixture.destination, "2026-08-01T000000Z", "docs"), { recursive: true });
         for (const minute of [1, 2]) {
             fixture.clock.now = new Date(`2026-08-10T12:0${minute}:00Z`);
             await fixture.kit.run({ force: true });
@@ -675,7 +684,11 @@ describe("Backupkit", () => {
 
     // Its run can be too long ago to be on record, and "restored" was all it said.
     it("restoring an empty snapshot says so", async () => {
-        for (const files of [0, 1]) {
+        for (const [files, snapshot, said] of [
+            [0, "latest", "snapshot 2026-08-01T000000Z is EMPTY - there are no files in it"],
+            [0, "2026-08-01T000000Z", "snapshot 2026-08-01T000000Z is EMPTY, so nothing was restored"],
+            [1, "2026-08-01T000000Z", null],
+        ] as const) {
             const { log, lines } = captureLogger("warn");
             const fixture = track(
                 await makeKit({
@@ -691,8 +704,8 @@ describe("Backupkit", () => {
                 }),
             );
             await mkdir(join(fixture.destination, "2026-08-01T000000Z"));
-            await fixture.kit.restore({ target: "web", snapshot: "latest", output: `${fixture.destination}-restored` });
-            expect(lines.filter((line) => line.includes("is EMPTY, so nothing was restored"))).toHaveLength(1 - files);
+            await fixture.kit.restore({ target: "web", snapshot, output: `${fixture.destination}-restored` });
+            expect(lines).toEqual(said === null ? [] : [expect.stringContaining(said)]);
         }
     });
 

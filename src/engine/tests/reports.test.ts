@@ -23,26 +23,7 @@ import {
     writeTargetReport,
 } from "../internal/reports.js";
 import type { RunStatus, TargetRunReport } from "../types.js";
-import { captureLogger } from "./fakes.js";
-
-/** A minimal valid report fixture. */
-function makeReport(overrides: Partial<TargetRunReport> = {}): TargetRunReport {
-    return {
-        runId: "2026-08-10T120000Z_web",
-        target: "web",
-        direction: "pull",
-        snapshot: "2026-08-10T120000Z",
-        status: "success",
-        reason: null,
-        startedAt: "2026-08-10T12:00:00.000Z",
-        finishedAt: "2026-08-10T12:00:41.000Z",
-        attempts: [{ exitCode: 0, class: "ok", durationMs: 41_000, stderrTail: "" }],
-        stats: { filesTransferred: 812, bytesTransferred: 10_485_760, totalFiles: 120_433, deltaBytes: 10_485_760 },
-        skippedFiles: [],
-        error: null,
-        ...overrides,
-    };
-}
+import { captureLogger, makeReport } from "./fakes.js";
 
 /** A report list entry for the derivation tables (newest first). */
 function seq(status: RunStatus, finishedAt = "2026-08-10T12:00:41.000Z", snapshot: string | null = null): TargetRunReport {
@@ -144,12 +125,15 @@ describe("report persistence", () => {
         expect(deriveBackoff(read)).toMatchObject({ lastResult: "success", lastError: null });
     });
 
-    it("acceptHistory marks the run that raised the alarm, and writes nothing when there is none", async () => {
+    it("acceptHistory marks the run that the guard goes by, and writes nothing when there is none", async () => {
         const mark = { newest: "2026-08-10T120000Z", count: 2 };
         const clean = makeReport({ completeCount: 5 });
-        await acceptHistory(stateDir, [clean], mark);
         await acceptHistory(stateDir, [], mark);
+        await acceptHistory(stateDir, [makeReport({ status: "failed", completeCount: null })], mark);
         expect(await readTargetReports(stateDir, "web", log)).toEqual([]);
+        // Only this `prune` noticed the extra ones: no run has yet.
+        await acceptHistory(stateDir, [clean], mark);
+        expect(await readTargetReports(stateDir, "web", log)).toEqual([{ ...clean, historyAccepted: mark }]);
         const tripped = { ...clean, historyInsertion: { previousNewest: "2026-08-01T000000Z", previousCount: 1, count: 4 } };
         await acceptHistory(stateDir, [makeReport({ status: "failed" }), tripped], mark);
         expect(await readTargetReports(stateDir, "web", log)).toEqual([{ ...tripped, historyAccepted: mark }]);
@@ -177,6 +161,46 @@ describe("report persistence", () => {
         const stats = { filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, deltaBytes: 0 };
         await writeTargetReport(stateDir, makeReport({ status: "warning", stats }));
         expect((await readTargetReports(stateDir, "web", log))[0].status).toBe("warning");
+    });
+
+    // 2.5.0 saved an empty snapshot every night, and its reports look like those of a source without files.
+    describe("a backup of nothing, once it is known that the archive has files", () => {
+        const stats = { filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, deltaBytes: 0 };
+        const EMPTY = "2026-08-09T000000Z";
+        /** What is read back of the empty one, next to a newer failed run that says `over`. */
+        const beside = async (over: Partial<TargetRunReport>): Promise<TargetRunReport[]> => {
+            await writeTargetReport(stateDir, makeReport({
+                runId: `${EMPTY}_web`, snapshot: EMPTY, status: "warning", stats,
+                startedAt: "2026-08-09T00:00:00.000Z", finishedAt: "2026-08-09T00:00:41.000Z",
+            }));
+            await writeTargetReport(stateDir, makeReport({ snapshot: null, status: "failed", stats: null, ...over }));
+            return readTargetReports(stateDir, "web", log);
+        };
+
+        it.each<[string, Partial<TargetRunReport>]>([
+            ["a run looked into every snapshot", { lookedUpTo: "2026-08-08T000000Z" }],
+            ["an earlier one had more files", { contentCollapse: { files: 1, previousFiles: 9 } }],
+            ["the count of a good run was handed on", { baselineFiles: 9 }],
+            ["a later one saved files", { snapshot: "2026-08-10T120000Z", status: "success", stats: { ...stats, totalFiles: 2 } }],
+        ])("is a failure, because %s", async (_what, over) => {
+            expect((await beside(over))[1]).toMatchObject({ status: "failed", error: expect.stringContaining("the source was missing or empty") });
+        });
+
+        it.each<[string, Partial<TargetRunReport>]>([
+            ["nothing", {}],
+            ["a run that also found no files", { baselineFiles: 1 }],
+            ["a run that failed after it had seen files", { stats: { ...stats, totalFiles: 9 }, snapshot: "2026-08-10T120000Z" }],
+        ])("stays a backup beside %s", async (_what, over) => {
+            expect((await beside(over))[1].status).toBe("warning");
+        });
+
+        it("is no longer the last backup in a report that hands its date on either", async () => {
+            const [carrier] = await beside({ lookedUpTo: EMPTY, lastSuccessAt: "2026-08-09T00:00:00.000Z" });
+            expect(carrier.lastSuccessAt).toBeUndefined();
+            const real = "2026-08-01T00:00:00.000Z";
+            expect((await beside({ lookedUpTo: EMPTY, lastSuccessAt: real }))[0].lastSuccessAt).toBe(real);
+            expect((await beside({ lookedUpTo: EMPTY, lastSuccessAt: null }))[0].lastSuccessAt).toBeNull();
+        });
     });
 
     it("renames a corrupt report aside and skips it with a warn", async () => {
@@ -257,17 +281,32 @@ describe("report persistence", () => {
             expect(read.map((r) => r.startedAt.slice(0, 10))).toEqual(["2026-08-10", "2026-08-09", "2029-01-01"]);
         });
 
-        it("are the first to rotate away, never the reports being written now", async () => {
-            for (let i = 0; i < REPORTS_KEPT; i += 1) {
+        // Counted together, either the ones ahead pushed out every real one, or a
+        // few runs with a wrong clock pushed out all of them - and only those tell
+        // `prune` that a snapshot dated in the future is ours. It deleted the good ones.
+        it("rotate on their own: they push out no real one, and no real one pushes them out", async () => {
+            for (let i = 0; i < REPORTS_KEPT + 2; i += 1) {
                 await writeTargetReport(stateDir, at(new Date(Date.UTC(2029, 0, 1, i)).toISOString()));
             }
             for (let i = 0; i < 3; i += 1) {
                 await writeTargetReport(stateDir, at(new Date(Date.UTC(2026, 7, 10, i)).toISOString()));
             }
             const names = (await readdir(reportDir(stateDir, "web"))).sort();
-            expect(names).toHaveLength(REPORTS_KEPT);
             expect(names.slice(0, 3).map((name) => name.slice(0, 13))).toEqual(["2026-08-10T00", "2026-08-10T01", "2026-08-10T02"]);
-            expect(names[3].slice(0, 4)).toBe("2029");
+            expect(names.slice(3).filter((name) => name.startsWith("2029"))).toHaveLength(REPORTS_KEPT);
+            expect(names).toHaveLength(REPORTS_KEPT + 3);
+            for (let i = 3; i < REPORTS_KEPT + 3; i += 1) {
+                await writeTargetReport(stateDir, at(new Date(Date.UTC(2026, 7, 10, i)).toISOString()));
+            }
+            const later = (await readdir(reportDir(stateDir, "web"))).sort();
+            expect([later.length, later[0].slice(0, 13)]).toEqual([2 * REPORTS_KEPT, "2026-08-10T03"]);
+        });
+
+        it("do not pile up either, on a clock that jumps back again and again", async () => {
+            for (let i = REPORTS_KEPT + 5; i > 0; i -= 1) {
+                await writeTargetReport(stateDir, at(new Date(Date.UTC(2028, 0, 1, i)).toISOString()));
+            }
+            expect(await readdir(reportDir(stateDir, "web"))).toHaveLength(REPORTS_KEPT + 1);
         });
 
         it("decide nothing while there are real ones: no failure, no last success", () => {

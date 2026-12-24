@@ -7,12 +7,13 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import { LockHeldError, TransferError } from "../../shared/errors.js";
+import { LockHeldError, SshError, TransferError } from "../../shared/errors.js";
 import type { dryRunStats, runTransfer } from "../../rsync/rsync.js";
 import type { TransferResult } from "../../rsync/rsync.js";
+import { sortArchive } from "../internal/contents.js";
 import { runTarget, type TargetRunnerDeps } from "../internal/target-runner.js";
 import type { TargetRunReport } from "../types.js";
-import { captureLogger, FakeStore, makeExecResult, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
+import { allGood, captureLogger, FakeStore, makeExecResult, makeReport, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
 
 /** Fixed run instant: snapshot name "2026-08-10T120000Z". */
 const NOW = new Date("2026-08-10T12:00:00.000Z");
@@ -61,7 +62,7 @@ function makeDeps(store: FakeStore, overrides: Partial<TargetRunnerDeps> = {}): 
         diskLowTargets: new Set(),
         previousStats: async () => null,
         previousHistory: async () => null,
-        sourcelessSnapshots: async () => new Set(),
+        sort: allGood,
         lastSuccessAt: async () => null,
         saved: async () => undefined,
         beingRestored: async () => false,
@@ -190,12 +191,16 @@ describe("runTarget pipeline", () => {
     describe("the empty snapshots of version 2.5.0", () => {
         const GOOD = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
         const EMPTY = ["2026-08-08T000000Z", "2026-08-09T000000Z", "2026-08-10T000000Z"];
-        /** A store with both kinds, and deps that know which are which. */
-        const world = (names: string[], over: Partial<TargetRunnerDeps> = {}) => {
+        /** A store with both kinds; the reports say of `sourceless` that its run found no source. */
+        const world = (names: string[], over: Partial<TargetRunnerDeps> = {}, sourceless: string[] = []) => {
             const store = new FakeStore();
-            store.names = names;
+            store.names = [...names];
+            store.filled = [...GOOD];
             const { log, lines } = captureLogger("info");
-            return { store, lines, deps: makeDeps(store, { log, sourcelessSnapshots: async () => new Set(EMPTY), ...over }) };
+            const stats = { filesTransferred: 0, bytesTransferred: 0, totalFiles: 0, deltaBytes: 0 };
+            const reports = sourceless.map((snapshot) => makeReport({ snapshot, stats }));
+            const sort: TargetRunnerDeps["sort"] = (list) => sortArchive(list, reports, store, new Map());
+            return { store, lines, deps: makeDeps(store, { log, sort, ...over }) };
         };
 
         it("are deleted, take no place from a real backup, and are nothing to link against", async () => {
@@ -206,11 +211,11 @@ describe("runTarget pipeline", () => {
             expect(store.names).toEqual([...GOOD, SNAP]);
             expect(seen[0].spec.linkDestBase).toContain(GOOD[1]);
             expect(lines.filter((line) => line.includes("EMPTY"))).toEqual([
-                expect.stringContaining("deleted 3 EMPTY snapshots - an older version saved them while the source was missing"),
+                expect.stringContaining("deleted 3 EMPTY snapshots, which were saved while the source was missing or empty"),
             ]);
         });
 
-        it("are deleted also when this run fails: the reports that tell them apart rotate", async () => {
+        it("are deleted also when this run fails", async () => {
             const { store, deps } = world([...GOOD, EMPTY[0]], {
                 transfer: async () => {
                     throw new TransferError("source missing", { exitCode: 23, retriable: false, stderrTail: "" });
@@ -227,7 +232,7 @@ describe("runTarget pipeline", () => {
         });
 
         it("stay while there is no other snapshot, and the archive is not called empty", async () => {
-            const { store, deps } = world([EMPTY[0]], { lastSuccessAt: async () => new Date("2026-07-01T00:00:00Z") });
+            const { store, deps } = world([EMPTY[0]], { lastSuccessAt: async () => new Date("2026-07-01T00:00:00Z") }, EMPTY);
             const report = await runTarget(makeTarget({ retention: null }), deps);
             expect(report.status).toBe("success");
             expect(store.names).toEqual([EMPTY[0], SNAP]);
@@ -243,23 +248,107 @@ describe("runTarget pipeline", () => {
         // It can be what a killed run had copied, with the only copy of a file.
         it("one with files in it is kept, and takes no place from a real backup", async () => {
             const seen: { spec: { linkDestBase: string | null } }[] = [];
-            const { store, deps } = world([...GOOD, EMPTY[2]], { transfer: fakeTransfer(makeTransferResult(), seen as never) });
-            store.filled = [EMPTY[2]];
+            const { store, deps } = world([...GOOD, EMPTY[2]], { transfer: fakeTransfer(makeTransferResult(), seen as never) }, EMPTY);
+            store.filled.push(EMPTY[2]);
             // Of this window, and still no backup.
             expect((await runTarget(makeTarget({ retention: { keepLast: 2 } }), deps)).status).toBe("success");
             expect(seen[0].spec.linkDestBase).toContain(GOOD[1]);
             expect(store.names).toEqual([GOOD[1], EMPTY[2], SNAP]);
         });
 
-        it("one that cannot be looked into stops retention, and only that", async () => {
-            const { store, deps } = world([...GOOD, EMPTY[0]]);
-            store.removeEmpty = store.isEmpty = async () => {
+        it("one that cannot be looked into is never deleted as empty", async () => {
+            const { store, deps } = world([...GOOD, EMPTY[0]], {}, EMPTY);
+            store.isEmpty = async () => {
                 throw new Error("EACCES");
             };
-            const report = await runTarget(makeTarget({ retention: { keepLast: 1 } }), deps);
-            expect(report.status).toBe("warning");
-            expect(report.error).toContain("EACCES");
-            expect(store.names).toEqual([...GOOD, EMPTY[0], SNAP]);
+            expect((await runTarget(makeTarget({ retention: { keepLast: 1 } }), deps)).status).toBe("success");
+            expect(store.names).toEqual([EMPTY[0], SNAP]);
+        });
+
+        // A run is over in seconds, and a server that dropped the line answers nothing.
+        it("a server that is gone in the middle of the look fails the run, and nothing is deleted", async () => {
+            const { store, deps } = world([...GOOD, ...EMPTY]);
+            store.isEmpty = async () => {
+                throw new SshError("connection lost", { retriable: true });
+            };
+            expect(await runTarget(makeTarget(), deps)).toMatchObject({ status: "failed", error: expect.stringContaining("connection lost") });
+            expect(store.names).toEqual([...GOOD, ...EMPTY]);
+        });
+
+        // One empty snapshot is all the last run says, and it let in every one after it.
+        it.each([
+            ["a real backup", GOOD[0], []],
+            ["a snapshot that a run without a source saved", EMPTY[0], EMPTY],
+        ])("a source without files is refused when the only files are in %s", async (_what, only, sourceless) => {
+            const transfer = fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 1 }) }));
+            const previousStats = async () => ({ filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, deltaBytes: 0 });
+            const { store, deps } = world([only, EMPTY[1]], { transfer, previousStats }, sourceless);
+            store.filled = [only];
+            expect(await runTarget(makeTarget(), deps)).toMatchObject({
+                status: "failed", reason: "content-collapse", error: expect.stringContaining("the source is EMPTY while there are earlier backups of it"),
+            });
+            expect(store.names).not.toContain(SNAP);
+        });
+
+        it("a source that never had files is saved every time, and says so", async () => {
+            const transfer = fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 1 }) }));
+            const { store, deps } = world([EMPTY[0], EMPTY[1]], { transfer });
+            const report = await runTarget(makeTarget({ retention: { keepLast: 2 } }), deps);
+            expect(report).toMatchObject({ status: "warning", error: "there were no files in the source" });
+            expect(report.lookedUpTo).toBeUndefined();
+            expect(store.names).toEqual([EMPTY[1], SNAP]);
+        });
+
+        it("a report says up to where every snapshot has files, and only when that is so", async () => {
+            /** What a run over these snapshots notes down. */
+            const noted = async (names: string[], over: Partial<TargetRunnerDeps> = {}, sourceless: string[] = []) =>
+                (await runTarget(makeTarget(), world(names, over, sourceless).deps)).lookedUpTo;
+            const fails = { transfer: async () => { throw new TransferError("gone", { exitCode: 12, retriable: true, stderrTail: "" }); } };
+            expect(await noted([])).toBe(SNAP);
+            expect(await noted([], fails)).toBeUndefined();
+            expect(await noted(GOOD)).toBe(SNAP);
+            expect(await noted([...GOOD, EMPTY[0]], fails)).toBe(EMPTY[0]);
+            expect(await noted([EMPTY[0]])).toBeUndefined();
+            expect(await noted([EMPTY[0]], {}, EMPTY)).toBeUndefined();
+            const stuck = world([...GOOD, EMPTY[0]]);
+            stuck.store.removeEmpty = async () => false;
+            expect((await runTarget(makeTarget({ retention: null }), stuck.deps)).lookedUpTo).toBeUndefined();
+        });
+
+        it("a failed run says when the last real backup was, going by the archive", async () => {
+            const { deps } = world([...GOOD, ...EMPTY], {
+                transfer: async () => {
+                    throw new TransferError("gone", { exitCode: 12, retriable: true, stderrTail: "" });
+                },
+            });
+            expect(await runTarget(makeTarget(), deps)).toMatchObject({ status: "failed", lastSuccessAt: "2026-08-02T00:00:00.000Z" });
+        });
+
+        // The clock was ahead when 2.5.0 saved it: it is ours, and can be the only copy.
+        it("one with files in it that is dated in the future is not taken for a plant", async () => {
+            const ahead = "2027-01-01T000000Z";
+            const { store, lines, deps } = world([...GOOD, ahead], {}, [ahead]);
+            store.filled.push(ahead);
+            expect(await runTarget(makeTarget({ retention: { keepLast: 5 } }), deps)).toMatchObject({ status: "success", error: null });
+            expect([...store.names].sort()).toEqual([...GOOD, SNAP, ahead]);
+            expect(lines.join("\n")).not.toContain("not ours");
+        });
+
+        it("a dry run counts the snapshot that a real run would make", async () => {
+            const { lines, deps } = world([...GOOD, EMPTY[0]]);
+            await runTarget(makeTarget({ retention: { keepLast: 2 } }), deps, { dryRun: true });
+            expect(lines.join("\n")).toContain("retention would prune 2 snapshots");
+        });
+
+        it("a report counts the snapshots that are left", async () => {
+            const { deps } = world([...GOOD, EMPTY[0]]);
+            expect((await runTarget(makeTarget({ retention: { keepLast: 1 } }), deps)).completeCount).toBe(1);
+            const planted = world([...GOOD]);
+            planted.deps.transfer = async (...args) => {
+                planted.store.names.push("2099-01-01T000000Z");
+                return fakeTransfer(makeTransferResult())(...args);
+            };
+            expect((await runTarget(makeTarget({ retention: { keepLast: 5 } }), planted.deps)).completeCount).toBe(3);
         });
 
         it("one that cannot be deleted does not stop the backup", async () => {
@@ -924,6 +1013,7 @@ describe("runTarget pipeline", () => {
                 const report = await runTarget(
                     makeTarget(),
                     makeDeps(store, {
+                        sort: (names) => sortArchive(names, [], store, new Map()),
                         previousStats: async () => ({ filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, deltaBytes: 0 }),
                         transfer: fakeTransfer(makeTransferResult({ stats: empty })),
                     }),

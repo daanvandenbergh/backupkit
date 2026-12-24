@@ -7,7 +7,8 @@
  */
 
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -15,13 +16,14 @@ import type { ResolvedTarget } from "../../config/types.js";
 import { SshError, TransferError } from "../../shared/errors.js";
 import type { ResolvedRemote } from "../../shared/types.js";
 import { LocalSnapshotStore } from "../../snapshots/internal/local-store.js";
+import { RemoteSnapshotStore } from "../../snapshots/internal/remote-store.js";
 import type { RemoteEndpoint } from "../../ssh/reach.js";
 import { defaultPermissionDeps } from "../../ssh/permissions.js";
 import { Backupkit, type BackupkitDeps } from "../backupkit.js";
 import { readTargetReports, writeTargetReport } from "../internal/reports.js";
 import { REMIND_MS } from "../internal/scheduler.js";
 import type { TargetRunReport } from "../types.js";
-import { captureLogger, makeConfig, makeExecResult, makeKit, makeStats, makeTarget, makeTransferResult, type KitFixture } from "./fakes.js";
+import { captureLogger, makeConfig, makeExecResult, makeKit, makeReport, makeStats, makeTarget, makeTransferResult, type KitFixture } from "./fakes.js";
 
 describe("run history", () => {
     const fixtures: KitFixture[] = [];
@@ -42,12 +44,16 @@ describe("run history", () => {
 
     /** A second engine over the same directories: what a restart, or another terminal, sees. */
     function again(fixture: KitFixture, deps: Partial<BackupkitDeps> = {}, over: Partial<ResolvedTarget> = {}): Backupkit {
+        const ssh = join(fixture.root, "ssh");
         return new Backupkit(
-            makeConfig({
-                configPath: join(fixture.root, "config.jsonc"),
-                stateDir: fixture.stateDir,
-                targets: [{ ...fixture.target, ...over }],
-            }),
+            {
+                ...makeConfig({
+                    configPath: join(fixture.root, "config.jsonc"),
+                    stateDir: fixture.stateDir,
+                    targets: [{ ...fixture.target, ...over }],
+                }),
+                sshBin: existsSync(ssh) ? ssh : null,
+            },
             {
                 now: () => fixture.clock.now,
                 runtimeDir: join(fixture.root, "run"),
@@ -552,7 +558,8 @@ describe("run history", () => {
             fixture.clock.now = new Date("2026-08-10T12:10:00Z");
             const [report] = (await other.run({ force: true })).targets;
             expect(report).toMatchObject({ status: "failed", error: expect.stringContaining("cannot read the run history of web") });
-            expect(report.lastSuccessAt).toBeUndefined();
+            // The archive itself knows.
+            expect(report.lastSuccessAt).toBe("2026-08-10T12:00:00.000Z");
             expect(lines.filter((line) => line.includes("not save this run"))).toHaveLength(1);
         });
 
@@ -698,7 +705,7 @@ describe("run history", () => {
                 });
             }
             expect((await fixture.kit.listSnapshots()).map(({ caveat }) => caveat)).toEqual([
-                null, "EMPTY or NOT complete - the source was missing or empty when it was saved",
+                null, "NOT complete - the source was missing or empty when it was saved",
             ]);
             const restored = await again(fixture, { logger: log, execFn: async () => makeExecResult() })
                 .restore({ target: "web", snapshot: "latest", output: `${fixture.destination}-out` });
@@ -712,6 +719,159 @@ describe("run history", () => {
             await again(fixture, { logger: log, execFn: async () => makeExecResult() })
                 .restore({ target: "web", snapshot: "latest", output: `${fixture.destination}-out` });
             expect(lines.join("\n")).not.toContain("there is a newer snapshot");
+        });
+
+        // Every empty snapshot looked like a backup once no report spoke against it:
+        // fourteen days of them pushed out the last real one, each with exit 0.
+        describe("the run reports do not have to know that a snapshot is empty", () => {
+            const REAL = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
+            const EMPTIES = ["2026-08-07T000000Z", "2026-08-08T000000Z", "2026-08-09T000000Z"];
+            /** The report 2.5.0 wrote for `snapshot`, of a source with `files` files. */
+            const old = (snapshot: string, files: number): TargetRunReport =>
+                makeReport({
+                    snapshot, runId: `${snapshot}_web`, status: files > 1 ? "success" : "warning",
+                    stats: { filesTransferred: 0, bytesTransferred: 0, totalFiles: files, deltaBytes: 0 },
+                    startedAt: `${snapshot.slice(0, 10)}T00:00:00.000Z`, finishedAt: `${snapshot.slice(0, 10)}T00:00:01.000Z`,
+                });
+            /** Which reports are left of those days, and how. */
+            const LEFT: [string, TargetRunReport[]][] = [
+                ["all of them, of a source with one file", [...REAL.map((name) => old(name, 2)), ...EMPTIES.map((name) => old(name, 1))]],
+                ["only those of the empty ones", EMPTIES.map((name) => old(name, 1))],
+                ["none", []],
+            ];
+
+            /** An archive on this disk, or behind an ssh that runs its command here, with those snapshots and reports. */
+            async function upgraded(left: TargetRunReport[], where: "local" | "remote", deps: Partial<BackupkitDeps> = {}): Promise<{ fixture: KitFixture; archive: string }> {
+                const remote: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" };
+                const archive = await mkdtemp(join(tmpdir(), "bk-upgraded-"));
+                archives.push(archive);
+                const fixture = await kit({
+                    target: {
+                        retention: { keepLast: 3 }, destination: archive,
+                        ...(where === "local" ? { dst: { kind: "local", path: archive } } : { direction: "push", jail: false, dst: { kind: "remote", remote, path: archive } }),
+                    },
+                    ssh: 'for last; do :; done; eval "$last"',
+                    deps: { transfer: async (params) => {
+                        await mkdir(join(params.spec.dst.path, "docs"), { recursive: true });
+                        return makeTransferResult();
+                    }, ...deps },
+                });
+                for (const name of REAL) {
+                    await mkdir(join(archive, name, "docs"), { recursive: true });
+                }
+                for (const name of EMPTIES) {
+                    await mkdir(join(archive, name));
+                }
+                for (const report of left) {
+                    await writeTargetReport(fixture.stateDir, report);
+                }
+                fixture.clock.now = new Date("2026-08-09T18:00:00Z");
+                return { fixture, archive };
+            }
+            const archives: string[] = [];
+            /** The snapshots that are there. */
+            const names = async (archive: string): Promise<string[]> => (await readdir(archive)).filter((name) => name.endsWith("Z")).sort();
+            /** A source that lost its files: the disk is still away. */
+            const away: Partial<BackupkitDeps> = {
+                transfer: async (params) => {
+                    await mkdir(params.spec.dst.path, { recursive: true });
+                    return makeTransferResult({ stats: makeStats({ totalFiles: 1 }) });
+                },
+            };
+
+            afterEach(async () => {
+                for (const archive of archives.splice(0)) {
+                    await rm(archive, { recursive: true, force: true });
+                }
+            });
+
+            for (const where of ["local", "remote"] as const) {
+                it.each(LEFT)(`a run deletes the empty ones and no other, with %s left (${where})`, async (_what, left) => {
+                    const { fixture, archive } = await upgraded(left, where);
+                    expect((await fixture.kit.run()).targets).toMatchObject([{ status: "success", lookedUpTo: "2026-08-09T180000Z" }]);
+                    expect(await names(archive)).toEqual([...REAL, "2026-08-09T180000Z"]);
+                });
+
+                it.each(LEFT)(`a source that is still away is refused, and the date is that of the real one, with %s left (${where})`, async (_what, left) => {
+                    const { fixture, archive } = await upgraded(left, where, away);
+                    const real = "2026-08-02T00:00:00.000Z";
+                    expect((await fixture.kit.run()).targets).toMatchObject([{ status: "failed", reason: "content-collapse", lastSuccessAt: real }]);
+                    expect(await names(archive)).toEqual(REAL);
+                    expect((await again(fixture).status())[0]).toMatchObject({ lastSnapshot: REAL[1], lastSuccessAt: real, lastResult: "failed" });
+                });
+
+                it.each(LEFT)(`prune and restore go by what is in them, with %s left (${where})`, async (_what, left) => {
+                    const { log, lines } = captureLogger("warn");
+                    const { fixture, archive } = await upgraded(left, where, { logger: log, probeRemote: async () => "3.2.7", execFn: async () => makeExecResult() });
+                    const restored = await fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out") });
+                    expect(restored.snapshot).toBe(REAL[1]);
+                    expect(lines.join("\n")).toContain(`there is a newer snapshot than ${REAL[1]}`);
+                    for (const dryRun of [true, false]) {
+                        const [{ plan, errors }] = (await fixture.kit.prune({ dryRun })).targets;
+                        expect([plan.prune, plan.keep.map(({ name }) => name), errors]).toEqual([[...EMPTIES].reverse(), [...REAL].reverse(), []]);
+                    }
+                    expect(await names(archive)).toEqual(REAL);
+                });
+            }
+
+            it("status and list ask an archive on this disk themselves", async () => {
+                for (const [, left] of LEFT) {
+                    const { fixture } = await upgraded(left, "local");
+                    expect((await fixture.kit.status())[0]).toMatchObject({ lastSnapshot: REAL[1], due: true });
+                    expect((await again(fixture, {}, fixture.target).listSnapshots()).map(({ caveat }) => caveat)).toEqual([
+                        null, null, ...EMPTIES.map(() => "EMPTY - there are no files in it"),
+                    ]);
+                }
+            });
+
+            it("on this disk one that comes in later is found as well, and the archive wins over an older date in a report", async () => {
+                const { fixture, archive } = await upgraded(LEFT[0][1], "local");
+                await fixture.kit.run();
+                await mkdir(join(archive, "2026-08-02T060000Z"));
+                await mkdir(join(archive, "2026-08-10T060000Z"));
+                expect((await again(fixture).listSnapshots()).filter(({ caveat }) => caveat !== null).map(({ name }) => name)).toEqual([
+                    "2026-08-02T060000Z", "2026-08-10T060000Z",
+                ]);
+                const carried = { ...old("2026-08-03T000000Z", 1), snapshot: null, status: "failed" as const, lastSuccessAt: "2026-08-01T00:00:00.000Z" };
+                const lost = await upgraded([carried, old(EMPTIES[0], 1)], "local");
+                expect((await lost.fixture.kit.status())[0].lastSnapshot).toBe(REAL[1]);
+            });
+
+            // The daemon had read "last backup: yesterday" at its start, and went on writing it down.
+            it("what a daemon took for the last backup at its start is corrected", async () => {
+                const { fixture } = await upgraded(LEFT[1][1], "remote", away);
+                expect((await fixture.kit.status())[0].lastSnapshot).toBe("2026-08-09T000000Z");
+                expect((await fixture.kit.run({ force: true })).targets[0].lastSuccessAt).toBe("2026-08-02T00:00:00.000Z");
+                const [saved] = (await reports(fixture)).slice(-1);
+                expect(saved).toMatchObject({ status: "failed", lastSuccessAt: "2026-08-02T00:00:00.000Z" });
+            });
+
+            it("a date out of the archive does not end a row of failures", async () => {
+                const { log, lines } = captureLogger("warn");
+                const { fixture } = await upgraded([], "remote", { ...away, logger: log });
+                for (const hour of [18, 19, 20]) {
+                    fixture.clock.now = new Date(`2026-08-09T${hour}:00:00Z`);
+                    await fixture.kit.run({ force: true });
+                }
+                expect(lines.at(-1)).toContain("3 times in a row");
+            });
+
+            it("a server is asked about each snapshot once, also by the next process", async () => {
+                const { fixture, archive } = await upgraded([], "remote");
+                const asked = vi.spyOn(RemoteSnapshotStore.prototype, "isEmpty");
+                try {
+                    await fixture.kit.run();
+                    // Each one once, and an empty one again right before it is deleted.
+                    expect(asked.mock.calls.map(([name]) => name).sort()).toEqual([...REAL, ...EMPTIES, ...EMPTIES].sort());
+                    asked.mockClear();
+                    fixture.clock.now = new Date("2026-08-11T18:00:00Z");
+                    await again(fixture, {}, { ...fixture.target }).run();
+                    expect(asked).not.toHaveBeenCalled();
+                    expect(await names(archive)).toHaveLength(3);
+                } finally {
+                    asked.mockRestore();
+                }
+            });
         });
 
         it("prune --force never leaves only a snapshot without a source, and names no other backup as such", async () => {
@@ -761,7 +921,7 @@ describe("run history", () => {
             });
             const [{ snapshot }] = (await fixture.kit.run()).targets;
             expect((await again(fixture).status())[0]).toMatchObject({ lastSnapshot: snapshot, due: false });
-            expect((await again(fixture).listSnapshots())[0].caveat).toBe("EMPTY - there were no files in the source");
+            expect((await again(fixture).listSnapshots())[0].caveat).toBe("EMPTY - there are no files in it");
         });
 
         it("a report without a list of skipped files is read as one with none", async () => {
@@ -780,7 +940,7 @@ describe("run history", () => {
             const fixture = await kit();
             fixture.clock.now = new Date("2026-08-09T12:00:00Z");
             await fixture.kit.run();
-            await mkdir(join(fixture.destination, "2026-08-10T120000Z"));
+            await mkdir(join(fixture.destination, "2026-08-10T120000Z", "docs"), { recursive: true });
             fixture.clock.now = new Date("2026-08-10T19:00:00Z");
             const { log, lines } = captureLogger("info");
             await again(fixture, { logger: log }).run({ dryRun: true });

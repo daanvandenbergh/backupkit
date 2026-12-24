@@ -19,7 +19,7 @@ import { LocalSnapshotStore } from "../../snapshots/internal/local-store.js";
 import type { ResolvedTarget } from "../../config/types.js";
 import { runMirror, runTarget, type TargetRunOptions } from "../internal/target-runner.js";
 import type { TargetRunReport } from "../types.js";
-import { captureLogger, makeTarget } from "./fakes.js";
+import { allGood, captureLogger, makeTarget } from "./fakes.js";
 
 const rsync = await probeLocalRsync(null).catch(() => null);
 
@@ -90,7 +90,7 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
             saved: async () => undefined,
             previousStats: async () => null,
             previousHistory: async () => null,
-        sourcelessSnapshots: async () => new Set(),
+            sort: allGood,
             lastSuccessAt: async () => null,
             beingRestored: async () => false,
         }, options);
