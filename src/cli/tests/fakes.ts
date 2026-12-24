@@ -12,6 +12,7 @@ import type {
     CheckOptions,
     CheckReport,
     PruneReport,
+    RestoreOptions,
     RestoreReport,
     RunReport,
     TargetRunReport,
@@ -125,13 +126,7 @@ export class FakeEngine implements EngineLike {
     }
 
     /** Fake restore. */
-    restore(options: {
-        target: string;
-        snapshot: string;
-        output: string;
-        verify?: boolean;
-        dryRun?: boolean;
-    }): Promise<RestoreReport> {
+    restore(options: RestoreOptions): Promise<RestoreReport> {
         return this.answer("restore", options, this.restoreReport);
     }
 

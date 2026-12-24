@@ -92,7 +92,7 @@ export interface TargetRunReport {
     /**
      * On the same reports: how many files the last trusted run found in the
      * source, so that the guards that compare with it outlive that run's own
-     * report. Absent when there is none, or when a shrink has been saved since.
+     * report. Absent when there is none.
      */
     baselineFiles?: number;
     /**
@@ -369,6 +369,20 @@ export type CheckProgress =
 export interface CheckOptions {
     /** Called as each part of the report settles; see {@link CheckProgress}. */
     onProgress?: (event: CheckProgress) => void;
+}
+
+/** What `restore()` takes. */
+export interface RestoreOptions {
+    /** Name of the target to restore from. */
+    target: string;
+    /** Name of the snapshot, or `"latest"`. */
+    snapshot: string;
+    /** Where the copy goes. Must not exist yet. */
+    output: string;
+    /** Compare every restored file with the snapshot by checksum afterwards. */
+    verify?: boolean;
+    /** Only report what the copy would write. */
+    dryRun?: boolean;
 }
 
 /** The report `restore()` returns. */

@@ -46,7 +46,7 @@ import type { SnapshotStore } from "../../snapshots/store.js";
 import { splitFutureSnapshots } from "../../snapshots/types.js";
 import type { ArchiveContents } from "./contents.js";
 import { evaluateDiskGuard } from "./disk-guard.js";
-import { detectHistoryInsertion, type HistoryMark, NO_FILES, runIdFor, savedFiles, snapshotCaveat } from "./reports.js";
+import { collapseProblem, detectHistoryInsertion, type HistoryMark, NO_FILES, runIdFor, savedFiles, snapshotCaveat } from "./reports.js";
 import type { RunReason, RunStats, TargetRunReport } from "../types.js";
 
 /** The exec/ spawn function shape (re-declared to avoid importing the value module). */
@@ -286,6 +286,14 @@ const NEXT_SECOND_MS = 1100;
 /** The first five of `names`, and how many more there are. */
 function firstFew(names: string[]): string {
     return `${names.slice(0, 5).join(", ")}${names.length > 5 ? ` and ${names.length - 5} more` : ""}`;
+}
+
+/** What to do when every good snapshot of a target is dated in the `future`: nothing deletes those. */
+export function moveAway(target: ResolvedTarget, future: readonly string[]): string {
+    return (
+        `move ${future.length === 1 ? "that folder" : "those folders"} out of ${sanitize(formatEndpoint(target.dst))} by hand, ` +
+        `then make a new backup with: backupkit run ${target.name} --force`
+    );
 }
 
 /** What `checkCopy` found. */
@@ -947,13 +955,15 @@ export async function runTarget(
                 if (newest <= formatSnapshotName(deps.now())) {
                     return { ...report("skipped", "window", null), lastSuccessAt: (parseSnapshotName(newest) as Date).toISOString() };
                 }
-                const { future } = splitFutureSnapshots(complete, start);
+                const { genuine, future } = splitFutureSnapshots(complete, start);
                 // The remedy is part of the reason: it is all that `run` and `status` show.
                 const problem =
                     `this host's clock (${formatUtc(start)}) is behind the newest snapshot in the archive, ${newest}, so nothing was saved - check the clock first` +
                     (future.length === 0
                         ? ""
-                        : `; only if it is right, delete the snapshots dated in the future with \`backupkit prune ${target.name} --force\` ` +
+                        : genuine.length === 0
+                          ? `; only if it is right, ${moveAway(target, future)}`
+                          : `; only if it is right, delete the snapshots dated in the future with \`backupkit prune ${target.name} --force\` ` +
                           `(\`backupkit prune ${target.name} --dry-run\` shows them)`);
                 deps.log.error(problem, { newName: snapName, newest, futureDated: future.slice(0, 10).map(sanitize).join(", ") });
                 return report("failed", "clock-skew", problem);
@@ -1181,11 +1191,7 @@ export async function runTarget(
             // would throw it away) but retention is NOT run, so the older
             // snapshots that still hold the real history cannot be aged out.
             if (contentCollapse !== null) {
-                const problem =
-                    contentCollapse.files === null
-                        ? "could not measure this run's file count - retention skipped"
-                        : `this snapshot has ${contentCollapse.files} files where an earlier one had ` +
-                          `${contentCollapse.previousFiles} - retention skipped`;
+                const problem = collapseProblem(contentCollapse) as string;
                 problems.push(problem);
                 deps.log.error(
                     problem,

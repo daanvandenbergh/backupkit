@@ -320,10 +320,12 @@ export interface SchedulerDeps {
      * Read a target's run reports into `backoff` again. Another backupkit on
      * this host (the `run` a failure line advises) may have made the backup this
      * process still thinks is missing. Asked when a line is about to say so, on
-     * every tick that a due target waits after a failure, and before a run.
+     * every tick that a due target waits after a failure, on every tick while the
+     * last backup is dated in the future, and before a run. Resolves to the number
+     * of runs in them that are dated in the future.
      * Omitted, what this process knows is taken as it is.
      */
-    refresh?: (target: ResolvedTarget) => Promise<void>;
+    refresh?: (target: ResolvedTarget) => Promise<number>;
     /**
      * When each target was last reported as not backed up BEFORE the loop
      * started (epoch ms): the opening pass of `start --force` prints its own
@@ -354,8 +356,8 @@ export class Scheduler {
     /** Cached last-fulfilled time per target (avoids per-tick store I/O). */
     private readonly newestCache = new Map<string, Date | null>();
 
-    /** Targets whose last backup is dated in the future, as the clock was ahead when it was made, and the window in which that was last looked at. */
-    private readonly dated = new Map<string, number>();
+    /** Targets whose last backup is dated in the future, as the clock was ahead when it was made, and what was known when the archive was last asked: the window, and how many such runs the reports have. */
+    private readonly dated = new Map<string, string>();
 
     /** True once stop() was called; the loop exits at the next check. */
     private stopping = false;
@@ -429,18 +431,22 @@ export class Scheduler {
         const now = this.deps.now();
         // `prune --force` deletes such a snapshot, in another process. In the
         // window of its date this one went on believing that it had its backup, and
-        // said nothing. So the archive is asked again: once in every window until
-        // that time has come, and once then.
+        // said nothing. So the reports are read on every tick until that time has
+        // come, and the archive is asked again when one of those runs is gone from
+        // them, and once in every window.
         const ahead = [this.newestCache.get(target.name), backoff.lastSuccessFor(target.name)].some((at) => at != null && isAhead(at, now));
-        const window = ahead ? windowIndex(target.schedule, now) : undefined;
-        if (window !== this.dated.get(target.name)) {
-            if (window === undefined) {
-                this.dated.delete(target.name);
-            } else {
-                this.dated.set(target.name, window);
+        const known = this.dated.get(target.name);
+        if (ahead || known !== undefined) {
+            const runs = await this.deps.refresh?.(target);
+            const state = ahead ? `${windowIndex(target.schedule, now)}:${runs}` : undefined;
+            if (state !== known) {
+                if (state === undefined) {
+                    this.dated.delete(target.name);
+                } else {
+                    this.dated.set(target.name, state);
+                }
+                this.newestCache.delete(target.name);
             }
-            this.newestCache.delete(target.name);
-            await this.deps.refresh?.(target);
         }
         // Respect the failure backoff BEFORE any remote work. A backed-off
         // target must not be LISTED or run: the due-check listing is an ssh

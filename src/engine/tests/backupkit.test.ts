@@ -732,7 +732,6 @@ describe("Backupkit", () => {
                         logger: log,
                         execFn: async (_bin, args) => {
                             const output = args.at(-1) as string;
-                            await mkdir(output);
                             await (files === 0 ? undefined : writeFile(join(output, "a.txt"), "a"));
                             return makeExecResult();
                         },

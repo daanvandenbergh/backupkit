@@ -358,7 +358,7 @@ describe("Scheduler loop (fake timers)", () => {
         /** Seeds every target's inherited failure streak. */
         failures?: { count: number; at: Date; error: string };
         /** What reading the run reports again puts into the tracker. */
-        refresh?: (tracker: BackoffTracker) => void;
+        refresh?: (tracker: BackoffTracker) => unknown;
         /** Reported before the loop started. */
         saidAt?: ReadonlyMap<string, number>;
     }): {
@@ -388,7 +388,7 @@ describe("Scheduler loop (fake timers)", () => {
             tickMs: 30_000,
             backoff: tracker,
             reachable: params.reachable,
-            refresh: async () => params.refresh?.(tracker),
+            refresh: async () => Number(params.refresh?.(tracker) ?? 0),
             saidAt: params.saidAt,
             // `newest` stays snapshot-NAMED in these fixtures (that is what a
             // snapshot target's store answers with); the engine's own parse to a
@@ -512,6 +512,35 @@ describe("Scheduler loop (fake timers)", () => {
         expect(archive.slice(2).map((at) => at.toISOString().slice(0, 16))).toEqual([backedUpAt]);
         // Not on every tick: on a push target each of these is a connection.
         expect(asked.length).toBeLessThan(6);
+        scheduler.stop();
+        await vi.advanceTimersByTimeAsync(0);
+        await loop;
+    });
+
+    // Only the reports tell it, which cost nothing to read. Once in a window was
+    // too little: in the window of the `prune` nothing was backed up, or said.
+    it("a last backup dated in the future that another process deletes is noticed on the next tick", async () => {
+        const archive = [new Date("2026-08-09T10:00:00Z"), new Date("2026-08-10T20:00:00Z")];
+        const asked: string[] = [];
+        const { scheduler, runs } = makeLoop({
+            targets: [makeTarget({ name: "web", schedule: DAILY })],
+            lastFulfilledAt: async () => {
+                asked.push(new Date().toISOString().slice(11, 16));
+                return archive.at(-1) as Date;
+            },
+            // The last success in the reports is the real one, also while the other is there.
+            refresh: (tracker) => {
+                tracker.rehydrate("web", { ...deriveBackoff([]), lastSuccessAt: archive[0] });
+                return archive.length - 1;
+            },
+        });
+        const loop = scheduler.start();
+        await vi.advanceTimersByTimeAsync(3_600_000);
+        // Once more when the date was seen to be ahead.
+        expect([runs, asked]).toEqual([[], ["12:00", "12:00"]]);
+        archive.pop();
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect([runs, asked]).toEqual([["web"], ["12:00", "12:00", "13:00"]]);
         scheduler.stop();
         await vi.advanceTimersByTimeAsync(0);
         await loop;
@@ -1281,7 +1310,7 @@ describe("Scheduler loop (fake timers)", () => {
             tickMs: 30_000,
             backoff: tracker,
             lastFulfilledAt: async () => null,
-            refresh: async () => void (made === null || tracker.sawBackup("web", made, true)),
+            refresh: async () => Number(made !== null && tracker.sawBackup("web", made, true)),
             notDue: (target) => void told.push(target.name),
             runTarget: async () => {
                 throw new LockHeldError("another backupkit holds it");

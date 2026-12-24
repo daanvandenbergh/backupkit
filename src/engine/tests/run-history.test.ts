@@ -20,7 +20,7 @@ import { RemoteSnapshotStore } from "../../snapshots/internal/remote-store.js";
 import type { RemoteEndpoint } from "../../ssh/reach.js";
 import { defaultPermissionDeps } from "../../ssh/permissions.js";
 import { Backupkit, type BackupkitDeps } from "../backupkit.js";
-import { readTargetReports, REPORTS_KEPT, writeTargetReport } from "../internal/reports.js";
+import { forgetAhead, readTargetReports, REPORTS_KEPT, writeTargetReport } from "../internal/reports.js";
 import { REMIND_MS } from "../internal/scheduler.js";
 import type { TargetRunReport } from "../types.js";
 import { captureLogger, makeConfig, makeExecResult, makeKit, makeReport, makeStats, makeTarget, makeTransferResult, type KitFixture } from "./fakes.js";
@@ -733,6 +733,7 @@ describe("run history", () => {
             expect(await readdir(join(fixture.destination, EMPTY))).toEqual(["thesis.txt"]);
             // From now on it is an older one, and nobody asks about it.
             lines.length = 0;
+            await rm(`${fixture.destination}-out`, { recursive: true });
             await again(fixture, { logger: log, execFn: async () => makeExecResult() })
                 .restore({ target: "web", snapshot: "latest", output: `${fixture.destination}-out` });
             expect(lines.join("\n")).not.toContain("there is a newer snapshot");
@@ -1277,6 +1278,24 @@ describe("run history", () => {
                 return { status, left: (await names(fixture.destination)).length };
             }
 
+            // Fifty reports are kept. After the 50th shrunken run there was nothing
+            // left to compare with, and the good snapshots were deleted.
+            it("it stays off for as many runs as it takes, until a person has looked", async () => {
+                const fixture = await shrunk();
+                for (let run = 1; run <= 55; run += 1) {
+                    fixture.clock.now = new Date(Date.UTC(2026, 7, 5, run));
+                    const [report] = (await engine(fixture).run({ force: true })).targets;
+                    expect([report.status, report.contentCollapse]).toEqual(["warning", { previousFiles: 101, files: 21 }]);
+                }
+                expect((await names(fixture.destination)).slice(0, 2)).toEqual(["2026-08-02T120000Z", "2026-08-03T120000Z"]);
+                expect((await engine(fixture).status())[0].lastWarning).toContain("retention skipped");
+                await engine(fixture).prune();
+                expect((await engine(fixture).status())[0].lastWarning).toBeNull();
+                expect((await engine(fixture).listSnapshots()).map(({ caveat }) => caveat)).toEqual([null, null]);
+                fixture.clock.now = new Date("2026-08-09T12:00:00Z");
+                expect((await engine(fixture).run({ force: true })).targets[0]).toMatchObject({ status: "success", contentCollapse: null });
+            });
+
             // It said to run `backupkit prune`, and went on saying so for 50 runs after it.
             it.each([[{}], [{ force: true }]])("a prune (%j) accepts it, says so once, and old snapshots are deleted again", async (options) => {
                 const fixture = await shrunk();
@@ -1583,6 +1602,53 @@ describe("run history", () => {
                 consecutiveFailures: 0,
                 overdue: false,
             });
+        });
+    });
+
+    // `prune` leaves them alone when there is nothing else, and says to move them
+    // away. When their day came, their reports were the newest again.
+    describe("snapshots dated in the future that somebody moved away", () => {
+        const ahead = new Date("2026-08-20T12:00:00Z");
+
+        it("their runs are forgotten as soon as a backup succeeds", async () => {
+            const fixture = await kit();
+            fixture.clock.now = ahead;
+            await fixture.kit.run({ force: true });
+            fixture.clock.now = new Date("2026-08-10T12:00:00Z");
+            expect((await again(fixture).run({ force: true })).targets[0].reason).toBe("clock-skew");
+            const recorded = async () => (await reports(fixture)).map(({ snapshot, status }) => [snapshot, status]);
+            expect(await recorded()).toEqual([[null, "failed"], ["2026-08-20T120000Z", "success"]]);
+            await rm(join(fixture.destination, "2026-08-20T120000Z"), { recursive: true });
+            fixture.clock.now = new Date("2026-08-10T13:00:00Z");
+            await again(fixture).run({ targets: ["web"], force: true });
+            expect(await recorded()).toEqual([[null, "failed"], ["2026-08-10T130000Z", "success"]]);
+            expect((await reports(fixture))[0].lastSuccessAt ?? null).toBeNull();
+            fixture.clock.now = new Date("2026-08-20T13:00:00Z");
+            expect((await again(fixture).status())[0]).toMatchObject({ lastSnapshot: "2026-08-10T130000Z", due: true });
+        });
+
+        it("one that is still in the archive keeps its report", async () => {
+            const fixture = await kit();
+            await fixture.kit.run({ force: true });
+            const [good] = await reports(fixture);
+            const list = vi.fn(async () => ["2026-08-20T120000Z"]);
+            const over = { ...good, startedAt: ahead.toISOString(), finishedAt: ahead.toISOString() };
+            const read = [good, { ...over, snapshot: "2026-08-20T120000Z", runId: "2026-08-20T120000Z_web" }];
+            await writeTargetReport(fixture.stateDir, read[1]);
+            await forgetAhead(fixture.stateDir, read, fixture.clock.now, list);
+            expect(await reports(fixture)).toHaveLength(2);
+            // And without one, the archive is not asked: on a server that is a connection.
+            await forgetAhead(fixture.stateDir, [good], fixture.clock.now, list);
+            expect(list).toHaveBeenCalledTimes(1);
+        });
+
+        it("a mirror forgets every run that is dated ahead", async () => {
+            const fixture = await kit({ target: { mode: "mirror", retention: null } });
+            fixture.clock.now = ahead;
+            await fixture.kit.run({ force: true, targets: ["web"] });
+            fixture.clock.now = new Date("2026-08-10T12:00:00Z");
+            expect((await again(fixture).run({ force: true })).targets[0].status).toBe("success");
+            expect((await reports(fixture)).map(({ startedAt }) => startedAt)).toEqual(["2026-08-10T12:00:00.000Z"]);
         });
     });
 

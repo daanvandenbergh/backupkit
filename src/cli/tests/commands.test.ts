@@ -829,6 +829,10 @@ describe("restore", () => {
         const h = fakeDeps();
         h.engine.restoreReport = { target: "web", snapshot: "2026-08-10T031500Z", output: "/tmp/out", verified: true, plan: null };
         expect(await main(["restore", "web", "latest", "--output", "/tmp/out", "--verify"], h.deps)).toBe(0);
+        // Ctrl-C and `kill` go to the engine, which ends rsync and says what is left.
+        expect(h.stops).toHaveLength(1);
+        await h.stops[0]();
+        expect(h.engine.calls.at(-1)?.method).toBe("stop");
         expect(h.engine.calls[0]).toEqual({
             method: "restore",
             options: { target: "web", snapshot: "latest", output: "/tmp/out", verify: true, dryRun: false },

@@ -327,6 +327,7 @@ describe("restore", () => {
                     execFn: async (_bin, args) => {
                         seen.push([...args]);
                         drops -= 1;
+                        await writeFile(join(args.at(-1) as string, "half"), "x");
                         return makeExecResult(drops >= 0 ? { exitCode: 12, stderr: "rsync: connection unexpectedly closed" } : {});
                     },
                 },
@@ -355,6 +356,7 @@ describe("restore", () => {
             expect(seen[0]).toContain("--partial");
 
             drops = 9;
+            await rm(out, { recursive: true });
             const failed = await restore();
             expect(failed).toBeInstanceOf(RestoreError);
             expect(String(failed)).toContain(`whatever was copied is in ${out}; delete that before you try again`);
@@ -493,7 +495,6 @@ describe("restore", () => {
                     if (args.includes("--dry-run")) {
                         return makeExecResult({ stdout: `${differs.join("\n")}\n` });
                     }
-                    await mkdir(out);
                     await writeFile(join(out, "caf\u00e9"), "x", { mode: 0o000 });
                     await writeFile(join(out, "open"), "x");
                     return makeExecResult();
@@ -517,6 +518,103 @@ describe("restore", () => {
         await expect(
             fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out") }),
         ).rejects.toThrow(/exit 11/);
+        // Nothing was copied, so a second try needs nothing either.
+        expect(existsSync(join(fixture.root, "out"))).toBe(false);
+    });
+
+    // Each had found the path free, and rsync mixed two snapshots in it.
+    it("of two restores into one output only the first gets it", async () => {
+        let arrived = 0;
+        let release = (): void => undefined;
+        const both = new Promise<void>((resolve) => (release = resolve));
+        fixture = await makeKit({
+            deps: {
+                execFn: async (_bin, args) => {
+                    await writeFile(join(args.at(-1) as string, "a.txt"), args.at(-2) as string);
+                    await both;
+                    return makeExecResult();
+                },
+            },
+        });
+        await seedSnapshots(fixture);
+        const { kit, root, destination } = fixture;
+        const out = join(root, "out");
+        const outcomes = await Promise.all(
+            [OLD_SNAP, NEW_SNAP].map((snapshot) =>
+                kit.restore({ target: "web", snapshot, output: out }).then(({ snapshot: name }) => name, String).finally(() => {
+                    arrived += 1;
+                    release();
+                }),
+            ),
+        );
+        expect(arrived).toBe(2);
+        const winner = outcomes.find((outcome) => outcome.endsWith("Z")) as string;
+        expect(outcomes.filter((outcome) => outcome !== winner)).toEqual([expect.stringContaining(`output path ${out} already exists`)]);
+        expect(await readFile(join(out, "a.txt"), "utf8")).toBe(`${join(destination, winner)}/`);
+    });
+
+    it.skipIf(process.getuid?.() === 0)("an output that cannot be made says why", async () => {
+        fixture = await makeKit({ deps: { execFn: async () => makeExecResult() } });
+        await seedSnapshots(fixture);
+        const closed = join(fixture.root, "closed");
+        await mkdir(closed, { mode: 0o500 });
+        await expect(fixture.kit.restore({ target: "web", snapshot: "latest", output: join(closed, "out") })).rejects.toThrow(/cannot make the output folder: .*(EACCES|permission)/i);
+    });
+
+    // Ctrl-C said nothing about the half of it that was there, and a `kill` left rsync running.
+    describe("stop() ends it", () => {
+        /** Restore, stopping the moment rsync call `at` (from 0) runs, which then ends as a killed one does; `files` are there by then. */
+        async function stopped(at: number, files: number, verify = false): Promise<{ error: string; signals: boolean[]; out: string }> {
+            const signals: boolean[] = [];
+            fixture = await makeKit({
+                deps: {
+                    execFn: async (_bin, args, options) => {
+                        if (files > 0 && !args.includes("--dry-run")) {
+                            await writeFile(join(args.at(-1) as string, "a.txt"), "a");
+                        }
+                        if (signals.length === at) {
+                            await fixture?.kit.stop();
+                        }
+                        signals.push(options?.signal?.aborted === true);
+                        return signals.at(-1) === true ? makeExecResult({ exitCode: null, signal: "SIGTERM" }) : makeExecResult();
+                    },
+                },
+            });
+            await seedSnapshots(fixture);
+            const out = join(fixture.root, "out");
+            const error = await fixture.kit.restore({ target: "web", snapshot: "latest", output: out, verify }).then(() => "", String);
+            return { error, signals, out };
+        }
+
+        it("while it copies, and names the folder that is not complete", async () => {
+            const { error, signals, out } = await stopped(0, 1);
+            expect(error).toBe(`RestoreError: stopped before the restore was done - ${out} is NOT complete, so delete it before you try again`);
+            expect(signals).toEqual([true]);
+        });
+
+        it("before anything was copied, and leaves nothing", async () => {
+            const { error, out } = await stopped(0, 0);
+            expect(error).toBe("RestoreError: stopped before the restore was done - nothing was copied");
+            expect(existsSync(out)).toBe(false);
+        });
+
+        it("while it verifies, and says that everything is there", async () => {
+            const { error, signals, out } = await stopped(1, 1, true);
+            expect(error).toBe(`RestoreError: stopped before the restore was done - everything is in ${out}, but it was not checked`);
+            expect(signals).toEqual([false, true]);
+        });
+
+        it("before it began: nothing is started", async () => {
+            const seen: unknown[] = [];
+            fixture = await makeKit({ deps: { execFn: async (_bin, args) => (seen.push(args), makeExecResult()) } });
+            await seedSnapshots(fixture);
+            const running = fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out") });
+            await fixture.kit.stop();
+            await expect(running).rejects.toThrow("stopped before the restore was done - nothing was copied");
+            expect(seen).toEqual([]);
+            // And it does not stick to the next one.
+            await expect(fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out") })).resolves.toMatchObject({ snapshot: NEW_SNAP });
+        });
     });
 
     it("verify: a clean checksum pass reports verified true and never passes --delete", async () => {

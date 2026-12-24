@@ -373,7 +373,7 @@ describe("runTarget pipeline", () => {
 
     it("fails with reason clock-skew when the new name would not sort after the newest", async () => {
         const store = new FakeStore();
-        store.names = ["2026-08-11T000000Z"];
+        store.names = ["2026-08-01T000000Z", "2026-08-11T000000Z"];
         const seen: unknown[] = [];
         const report = await runTarget(makeTarget(), makeDeps(store, { transfer: fakeTransfer(makeTransferResult(), seen) }));
         expect(report.status).toBe("failed");
@@ -381,6 +381,18 @@ describe("runTarget pipeline", () => {
         expect(report.error).toContain("2026-08-11T000000Z, so nothing was saved - check the clock first; only if it is right, delete the snapshots dated in the future with `backupkit prune web --force`");
         expect(seen).toHaveLength(0);
         expect(store.calls.some((call) => call.startsWith("promote"))).toBe(false);
+    });
+
+    // `prune --force` deletes none of those: they may be the only copy.
+    it.each([
+        [["2026-08-11T000000Z"], "move that folder out of"],
+        [["2026-08-11T000000Z", "2026-08-12T000000Z"], "move those folders out of"],
+    ])("with nothing but %j it does not send people to a prune that refuses", async (names, move) => {
+        const store = new FakeStore();
+        store.names = [...names];
+        const { error } = await runTarget(makeTarget(), makeDeps(store));
+        expect(error).toContain(`only if it is right, ${move} ${makeTarget().dst.path} by hand, then make a new backup with: backupkit run web --force`);
+        expect(error).not.toContain("prune");
     });
 
     it("a snapshot that another run saved while this one was still connecting is no clock problem", async () => {

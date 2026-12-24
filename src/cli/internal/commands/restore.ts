@@ -2,7 +2,8 @@
  * The `backupkit restore` command: copy one snapshot (`latest` accepted) to a
  * non-existent output path, with an opt-in checksum verify pass, or - with
  * --dry-run - only report what that copy would write. A pure view over
- * `Backupkit.restore()`.
+ * `Backupkit.restore()`. SIGINT/SIGTERM stop it, and the error says what is left;
+ * a second signal exits 1 immediately.
  */
 
 import { formatBytes } from "../../../shared/format.js";
@@ -39,6 +40,7 @@ export async function restoreCommand(argv: string[], deps: CliDeps): Promise<num
     }
     const { config, engine } = deps.loadContext(values.config as string | undefined);
     selectTargets([positionals[0]], config);
+    deps.wireSignals(() => engine.stop());
     const report = await engine.restore({
         target: positionals[0],
         snapshot: positionals[1],

@@ -9,6 +9,7 @@ export { Backupkit } from "./engine/backupkit.js";
 export type {
     RunReport,
     TargetRunReport,
+    RestoreOptions,
     RestoreReport,
     PruneReport,
     CheckReport,

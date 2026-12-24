@@ -8,7 +8,7 @@
  */
 
 import { closeSync, constants as fsConstants, openSync, writeFileSync } from "node:fs";
-import { access, lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { access, lstat, mkdir, readdir, readFile, realpath, rmdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, posix, resolve, sep } from "node:path";
 
@@ -56,11 +56,12 @@ import { isDue } from "../shared/time.js";
 import {
     acceptHistory,
     acceptShrink,
-    baselineToCarry,
     deriveBackoff,
     type DerivedBackoff,
     detectHistoryInsertion,
     disownEmpty,
+    aheadOf,
+    forgetAhead,
     forgetReport,
     KIND_CAVEAT,
     latestBackup,
@@ -89,7 +90,7 @@ import {
     sourceProblem,
 } from "./internal/places.js";
 import { backoffUntil, BackoffTracker, isOverdue, nextDueAt, REMIND_MS, Scheduler } from "./internal/scheduler.js";
-import { deletePlanned, planPruning, runMirror, runTarget, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
+import { deletePlanned, moveAway, planPruning, runMirror, runTarget, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
 import type {
     CheckOptions,
     CheckProgress,
@@ -97,6 +98,7 @@ import type {
     JailLine,
     PruneReport,
     RemoteCheck,
+    RestoreOptions,
     RestoreReport,
     RunReason,
     RunReport,
@@ -260,6 +262,11 @@ function remoteOf(target: ResolvedTarget): ResolvedRemote | null {
         return target.dst.remote;
     }
     return null;
+}
+
+/** The error for a restore into something that is there already. */
+function outputExists(output: string): RestoreError {
+    return new RestoreError(`output path ${output} already exists - restore only writes to a fresh path`);
 }
 
 /**
@@ -1210,13 +1217,20 @@ export class Backupkit {
         try {
             const earlier = await this.reportsOf(target);
             if (report.lastSuccessAt !== undefined) {
-                report.baselineFiles = baselineToCarry(earlier, this.deps.now());
+                report.baselineFiles = newestStats(earlier, this.deps.now())?.totalFiles;
             }
             if (typeof report.completeCount !== "number") {
                 report.historyMark = newestHistoryMark(earlier) ?? undefined;
             }
             await writeTargetReport(this.config.stateDir, report);
             this.unsaved.delete(target.name);
+            if (report.status === "success" || report.status === "warning") {
+                await this.correctHistory(target, (reports) =>
+                    forgetAhead(this.config.stateDir, reports, this.deps.now(), async () =>
+                        target.mode === "mirror" ? [] : this.storeFor(target, "unattended").listComplete(),
+                    ),
+                );
+            }
         } catch (error) {
             if (!this.unsaved.has(target.name)) {
                 this.unsaved.add(target.name);
@@ -1902,6 +1916,7 @@ export class Backupkit {
                 if (!this.unsaved.has(target.name)) {
                     await this.loadBackoffState(target);
                 }
+                return aheadOf(await this.reportsOf(target).catch(() => []), this.deps.now()).length;
             },
             saidAt: this.saidAt,
             recordOutcome: async (target, status, reason, error) => {
@@ -2096,15 +2111,29 @@ export class Backupkit {
      * rsync is new enough) but rsync is passed `--dry-run`, so nothing is
      * written and the report carries the projected file count and byte size
      * instead. `verify` has nothing to verify then, so the combination is
-     * refused rather than silently ignored.
+     * refused rather than silently ignored. `stop()` ends it, and the error says
+     * what is left.
      */
-    async restore(options: {
-        target: string;
-        snapshot: string;
-        output: string;
-        verify?: boolean;
-        dryRun?: boolean;
-    }): Promise<RestoreReport> {
+    async restore(options: RestoreOptions): Promise<RestoreReport> {
+        const running = this.abortController;
+        const controller = running ?? new AbortController();
+        this.abortController = controller;
+        let left = "nothing was copied";
+        try {
+            return await this.restoreUntil(options, controller.signal, (text) => {
+                left = text;
+            });
+        } catch (error) {
+            throw controller.signal.aborted ? new RestoreError(`stopped before the restore was done - ${left}`) : error;
+        } finally {
+            if (running === null) {
+                this.abortController = null;
+            }
+        }
+    }
+
+    /** The work of `restore`, which `signal` ends. `leaves` is told what there will be when that happens, each time it changes. */
+    private async restoreUntil(options: RestoreOptions, signal: AbortSignal, leaves: (text: string) => void): Promise<RestoreReport> {
         const dryRun = options.dryRun === true;
         if (dryRun && options.verify === true) {
             throw new RestoreError("a dry run writes nothing, so there is nothing to verify - drop one of dryRun/verify");
@@ -2122,15 +2151,17 @@ export class Backupkit {
             );
         }
         await this.prepareArchives([target]);
-        await this.checkRoot(target);
-        const store = this.storeFor(target, "unattended");
+        // It does not throw for the Ctrl-C that ended its prompt.
+        signal.throwIfAborted();
+        await this.checkRoot(target, signal);
+        const store = this.storeFor(target, "unattended", signal);
         // Invariant 11: restore's rsync talks to the remote as SENDER - the
         // server-to-client-write direction the >= 3.2.5 floor exists for. Every
         // scheduled transfer gates on this probe; restore used to be the one
         // sibling entrypoint that skipped it.
         if (target.dst.kind === "remote") {
             try {
-                await this.remoteRsyncFor(target, target.dst.remote);
+                await this.remoteRsyncFor(target, target.dst.remote, signal);
             } catch (error) {
                 throw new RestoreError(
                     `remote rsync check failed for ${target.dst.remote.name} - refusing to restore: ${sanitize(
@@ -2178,7 +2209,7 @@ export class Backupkit {
             () => false,
         );
         if (exists) {
-            throw new RestoreError(`output path ${output} already exists - restore only writes to a fresh path`);
+            throw outputExists(output);
         }
         let realParent: string;
         try {
@@ -2204,8 +2235,8 @@ export class Backupkit {
 
         const copyOut = () =>
             target.dst.kind === "local"
-                ? withoutSidecars(join(target.dst.path, snapshot), (skip) => this.copyOut(target, snapshot, output, options, skip))
-                : this.copyOut(target, snapshot, output, options, []);
+                ? withoutSidecars(join(target.dst.path, snapshot), (skip) => this.copyOut(target, snapshot, output, options, skip, signal, leaves))
+                : this.copyOut(target, snapshot, output, options, [], signal, leaves);
         if (dryRun) {
             return copyOut();
         }
@@ -2225,6 +2256,8 @@ export class Backupkit {
         options: { verify?: boolean; dryRun?: boolean },
         /** The rsync options of `withoutSidecars`. */
         skip: string[],
+        signal: AbortSignal,
+        leaves: (text: string) => void,
     ): Promise<RestoreReport> {
         const dryRun = options.dryRun === true;
         // The snapshot endpoint on the destination side.
@@ -2267,7 +2300,23 @@ export class Backupkit {
         const { bin } = await this.localRsync();
         // The copy: never --delete, symlinks copied as symlinks, awaited and exit-checked.
         const preview = [dryRun ? "--dry-run" : "--partial", "--info=stats2"];
-        const unfinished = dryRun ? "" : ` - whatever was copied is in ${output}; delete that before you try again`;
+        /** The error for a copy that did not work out. A folder that is still empty goes again, so a second try needs nothing. */
+        const failure = async (text: string): Promise<RestoreError> => {
+            const nothing = dryRun || (await rmdir(output).then(() => true, () => false));
+            if (nothing) {
+                leaves("nothing was copied");
+            }
+            return new RestoreError(nothing ? text : `${text} - whatever was copied is in ${output}; delete that before you try again`);
+        };
+        if (!dryRun) {
+            // Made here and not by rsync, because only one can make it: the look at
+            // it above was some ssh round-trips ago, and two restores that both
+            // found it free mixed two snapshots in it, and both said "Restored".
+            await mkdir(output, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+                throw error.code === "EEXIST" ? outputExists(output) : new RestoreError(`cannot make the output folder: ${describeError(error)}`);
+            });
+            leaves(`${output} is NOT complete, so delete it before you try again`);
+        }
         /** Whether a pass got everything over; what only concerns macOS's own `._name` files does not count. */
         const whole = (result: ExecResult): boolean =>
             result.exitCode === 0 || (result.exitCode === 23 && !result.truncated && onlySidecars(result.stderr));
@@ -2277,7 +2326,7 @@ export class Backupkit {
                     bin,
                     // Without the last one it can hang on a retry; see `buildArgs`.
                     ["-a", "--sparse", "-H", "--no-inc-recursive", ...hardening, ...recorded, ...preview, ...remoteArgs, src, output],
-                    { env, maxCapturedChars: TRANSFER_CAPTURE_CHARS },
+                    { env, signal, maxCapturedChars: TRANSFER_CAPTURE_CHARS },
                 );
                 // Only a dropped link is thrown here, and so retried: it goes on
                 // where it stopped, where a second `restore` has to start over.
@@ -2290,8 +2339,9 @@ export class Backupkit {
             transferRetryPolicy(target.retry.attempts),
             this.log,
             "restore",
-        ).catch((error: unknown) => {
-            throw new RestoreError(`restore ${dryRun ? "dry run" : "copy"} failed: ${describeError(error)}${unfinished}`);
+            signal,
+        ).catch(async (error: unknown) => {
+            throw await failure(`restore ${dryRun ? "dry run" : "copy"} failed: ${describeError(error)}`);
         });
         let copy = await pass();
         // With --xattrs and without root, a read-only directory gets its mode
@@ -2309,8 +2359,8 @@ export class Backupkit {
             copy = await pass();
         }
         if (!whole(copy)) {
-            throw new RestoreError(
-                `restore ${dryRun ? "dry run" : "copy"} failed (rsync exit ${copy.exitCode ?? "signal"}): ${sanitize(copy.stderr).slice(-500)}${unfinished}`,
+            throw await failure(
+                `restore ${dryRun ? "dry run" : "copy"} failed (rsync exit ${copy.exitCode ?? "signal"}): ${sanitize(copy.stderr).slice(-500)}`,
             );
         }
         const stats = parseStats2(copy.stdout);
@@ -2337,10 +2387,11 @@ export class Backupkit {
         // Opt-in verify: checksum dry-run; any content-change itemize line fails.
         let verified = false;
         if (options.verify === true) {
+            leaves(`everything is in ${output}, but it was not checked`);
             const verify = await this.deps.execFn(
                 bin,
                 ["-a", "--checksum", "--dry-run", "--itemize-changes", ...hardening, ...recorded, ...remoteArgs, src, output],
-                { env },
+                { env, signal },
             );
             const changed: string[] = [];
             const closed: string[] = [];
@@ -2606,8 +2657,7 @@ export class Backupkit {
         const names = `${future.slice(0, 3).join(", ")}${future.length > 3 ? ", ..." : ""}`;
         return (
             `every good snapshot is dated in the future (${names}), and may be the only copy, so none was deleted. Check this ` +
-            `host's clock. If it is right, move ${future.length === 1 ? "that folder" : "those folders"} out of ` +
-            `${sanitize(formatEndpoint(target.dst))} by hand, then make a new backup with: backupkit run ${target.name} --force`
+            `host's clock. If it is right, ${moveAway(target, future)}`
         );
     }
 

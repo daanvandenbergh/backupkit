@@ -166,9 +166,9 @@ The snapshot itself is still stored - the data has already crossed the wire, and
 
 The baseline it compares against is the newest run that did **not** itself trip the wire. That distinction is the whole guarantee: comparing against the newest run with any stats at all would mean the collapsed run became the new normal, so the next run would compare empty against empty, see nothing wrong, and prune on schedule - the tripwire would buy exactly one interval instead of holding until a human looks.
 
-A sustained collapse therefore keeps retention off run after run. That is bounded rather than permanent: run reports rotate at 50 per target, so once every pre-collapse report has aged out the wire stops tripping on its own and scheduled retention resumes. On a weekly schedule that takes a year, so do not wait for it.
+A sustained collapse therefore keeps retention off run after run, for as long as it takes. It ends when the files are back, or when you accept the smaller source:
 
-`backupkit prune <target>` is how you say that the shrink is real - you did delete half the source, or the application moved its data directory. It never consults the tripwire, and when it succeeds, the smaller count is the new normal: it says so in one line, later runs are compared with it, and scheduled retention works again. One that is refused, or that could not delete a snapshot, accepts nothing, and neither does `--dry-run`. So do not run `prune` from a timer: it would accept every shrink before you have seen it.
+`backupkit prune <target>` is how you say that the shrink is real - you did delete half the source, or the application moved its data directory. It never consults the tripwire, and when it succeeds, the smaller count is the new normal: it says so in one line, later runs are compared with it, and scheduled retention works again. One that is refused, or that could not delete a snapshot, accepts nothing, and neither does `--dry-run`. Once it is accepted, `status` and `list` no longer warn about those snapshots. So do not run `prune` from a timer: it would accept every shrink before you have seen it.
 
 ### On a mirror it fires earlier, and refuses
 
@@ -190,7 +190,7 @@ Two guards cover the two directions a planted name can point.
 
 - **Empty**, it is deleted by the next run or `prune`, as [any empty snapshot](#what-a-failed-run-leaves-behind) is.
 - **With files in it**, whoever made it, every run fails with `clock-skew` and saves nothing, and `backupkit prune` refuses. **Check this machine's clock first.** If it is behind, set it right, and everything is as it was. Only if it is right, `backupkit prune <target> --force` deletes every snapshot dated in the future.
-- **When every snapshot is dated in the future**, none are touched, `--force` or not, and `prune` says what to do by hand if the clock is right.
+- **When every snapshot is dated in the future**, none are touched, `--force` or not. The failed run and `prune` both say what to do by hand if the clock is right: move those folders out of the archive. The first backup after that also forgets the runs that made them.
 
 One that appears while a backup is being copied is no matter of the clock, because the run looked just before. So the prune after that run deletes it, logs it at error level, and ends the run as a warning. With retention turned off for a target, it stays until the next run finds it as above.
 

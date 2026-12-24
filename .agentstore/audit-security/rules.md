@@ -499,20 +499,21 @@ the sink, not the file.
     schedule. Measured end-to-end: run 3 deleted the last two genuine snapshots and by run 7 the
     archive was two empty snapshots - i.e. invariant 27's guarantee, and the README sentence
     promising retention stays off "until you confirm the shrink is real", were both worth one
-    schedule interval. `newestStats` skips any report carrying `contentCollapse`, unless it carries
-    the trusted count itself (`baselineFiles`, invariant 48). The cost is
-    bounded rather than permanent: reports rotate at `REPORTS_KEPT`, so once every pre-collapse
-    report has aged out the wire stops tripping and scheduled retention resumes; `backupkit prune`
-    stays the operator's immediate override, and `acceptShrink` makes the smaller count the baseline.
-    It did not, so everybody who did what the message says got the same error for 50 more runs, 350
-    days on a weekly schedule. Only a `prune` that was not refused and deleted all it planned accepts
+    schedule interval. `newestStats` takes from a report carrying `contentCollapse` what it was
+    compared with (`previousFiles`), never its own count, and the count a failed run hands on
+    (`baselineFiles`, invariant 48). So nothing ends it but the files coming back or a person. It was
+    bounded by `REPORTS_KEPT` once, "so that retention can resume": for an hourly target that is two
+    days, and after a weekend every good snapshot was gone without a word. `backupkit prune`
+    is the operator's override, and `acceptShrink` makes the smaller count the baseline - also over the
+    old count that failed runs since then hand on.
+    It did not, so everybody who did what the message says got the same error again. Only a `prune` that was not refused and deleted all it planned accepts
     anything: ✗ `await acceptShrink(dir, reports)` / ✓ `if (errors.length === 0) { ... }`. Note also the asymmetry inside the comparison - NO
     BASELINE (a first run) means "nothing to compare", but NO CURRENT STATS with a baseline on
     record means the wire cannot do its job, and the destructive path used to score that as "no
     collapse" while its read-only sibling `dryRunStats` THREW on the same unparsable output. A
     hostile source picks whether its rsync emits a parsable stats block, so it picked the branch.
     *graduated: `src/engine/tests/reports.test.ts` ("newestStats - the content-collapse baseline",
-    5 rows incl. the rotation bound, and "a shrink that a person has accepted"),
+    incl. "outlives the last good report", and "a shrink that a person has accepted"),
     `src/engine/tests/run-history.test.ts` ("after a source has shrunk"), `src/engine/tests/target-runner.test.ts` ("trips when this
     run's file count cannot be measured at all, rather than pruning blind").*
 41. A planted snapshot name is not always a FUTURE-dated one. `splitFutureSnapshots` (invariant 26)
