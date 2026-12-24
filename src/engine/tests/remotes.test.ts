@@ -54,7 +54,7 @@ describe.skipIf(process.getuid?.() === 0)("the files of one remote", () => {
             deps: {
                 loadKeysFn: async (remotes) => {
                     loads.push(remotes.map((remote) => remote.name));
-                    return { sock: "/agent.sock", failures: new Map() };
+                    return { sock: remotes.length === 0 ? null : "/agent.sock", failures: new Map() };
                 },
                 probeRemote: async ({ identity }) => {
                     probed.push(identity);
