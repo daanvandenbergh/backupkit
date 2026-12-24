@@ -124,7 +124,7 @@ backupkit status         # last run, next due, lock state (pull targets), per ta
 backupkit list           # the snapshots on disk
 ```
 
-Ctrl-C stops the scheduler cleanly: it aborts the transfer in flight - that run is recorded as `aborted` - releases the destination lock, and exits 0 with `Scheduler stopped cleanly.` A second Ctrl-C exits 1 immediately, skipping the release, which leaves the destination lock behind. You do not normally have to do anything about that: the next `backupkit start` or `backupkit run` on the same machine recognises the lock as its own and retakes it. `backupkit unlock <target>` is there for when it cannot - a lock left by a run on another machine, or one whose state dir has been wiped.
+Ctrl-C stops the scheduler cleanly: it aborts the transfer in flight - that run is recorded as `aborted` - releases the destination lock, and exits 0 with `Scheduler stopped cleanly.` A second Ctrl-C exits 1 immediately, skipping the release, which leaves the destination lock behind. You do not normally have to do anything about that: the next `backupkit start` or `backupkit run` on the same machine recognises the lock as its own and retakes it. When it cannot - the lock was left by a run on another machine, or your state dir has been wiped - the lock is cleared once it is 24 hours old. `backupkit unlock <target> --force` clears it now. Make sure first that the run is really gone: `--force` removes the lock of a live backup as well.
 
 ## Surviving a logout
 
@@ -145,7 +145,7 @@ For anything that must survive a reboot on a server, install [the service](/daem
 
 ## Two people, one machine
 
-Per-user configs stay separate all the way down: each user's `stateDir`, `known_hosts`, and agent socket live under their own home, so two users can each run `backupkit start` against their own config without colliding. The destination lock is the exception - it lives in the archive itself, at `<destination>/.backupkit.lock`, so two users must not point at the same destination: while one backs up, the other's run skips the target and exits 3, which is exactly what that lock is for. A backupkit only ever retakes a lock it can prove its own run left behind, so one user's run never takes over another's. What they cannot both have is a service - there is one system unit per machine.
+Per-user configs stay separate all the way down: each user's `stateDir`, `known_hosts`, and agent socket live under their own home, so two users can each run `backupkit start` against their own config without colliding. The destination lock is the exception - it lives in the archive itself, at `<destination>/.backupkit.lock`, so two users must not point at the same destination: while one backs up, the other's run skips the target and exits 3, which is exactly what that lock is for. A run that is still going never loses its lock to the other user. One that died leaves its lock behind, and the next run of either user clears it: at once for a local destination, and for a remote one after 24 hours, when it is the other user's. What they cannot both have is a service - there is one system unit per machine.
 
 Mind the lookup order again: the moment a shared `/etc/backupkit/config.jsonc` exists it shadows every user's own file, so each of them needs `--config` or `BACKUPKIT_CONFIG`.
 

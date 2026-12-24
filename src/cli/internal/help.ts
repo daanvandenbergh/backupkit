@@ -274,7 +274,8 @@ const PAGES: Record<string, HelpPage> = {
         description:
             "Clear the destination lock of a target whose run was killed before it could release it. " +
             "A backupkit retakes a lock its OWN run left behind, so this is for the ones it cannot prove are its: " +
-            "a lock left by a run on another machine, or one whose state dir is gone.",
+            "a lock left by a run on another machine, or one whose state dir is gone. Until such a lock is 24h old it looks " +
+            "like the lock of a live backup: make sure that the run is gone, then use --force.",
         args: [targetsArg("Targets to unlock (default: all of them)")],
         options: [
             { term: "--force", text: "Clear the lock even while a LIVE backupkit holds it" },

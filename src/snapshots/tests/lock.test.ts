@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -34,7 +34,7 @@ async function waitFor(cond: () => boolean): Promise<void> {
 }
 
 /** The clock of a run that starts late enough for an unconfirmed release to have come through. */
-const later = (): Date => new Date(Date.now() + 3 * 60_000);
+const later = (): Date => new Date(Date.now() + 5 * 60_000);
 
 /** A date safely older than the unparseable-meta grace window. */
 const OLD_LOCK_TIME = new Date(Date.now() - 60 * 60 * 1000);
@@ -238,6 +238,68 @@ describe("local store lock (mkdir + meta)", () => {
         expect(ran).toBe(false);
         // The live lock was left alone.
         expect(existsSync(lockPath)).toBe(true);
+    });
+
+    // A daemon lives for weeks, and "that pid is alive" was true for as long: once it
+    // could not remove its lock, it never backed up to that disk again.
+    describe("a lock that this very process left behind", () => {
+        const kept = (): string => `${lockPath}.kept`;
+
+        /** Run once, and have the lock of that run back in its place afterwards, as on a disk that was unplugged. */
+        async function leave(): Promise<void> {
+            await store.withLock(() => rename(lockPath, kept()));
+            await rename(kept(), lockPath);
+        }
+
+        it("is retaken by its next run, also by another engine in it", async () => {
+            for (const next of [store, new LocalSnapshotStore(root, log)]) {
+                await leave();
+                await expect(next.withLock(async () => "ran")).resolves.toBe("ran");
+                expect(existsSync(lockPath)).toBe(false);
+            }
+        });
+
+        it("is cleared by `unlock` without --force", async () => {
+            await leave();
+            await expect(store.unlock(false)).resolves.toMatchObject({ status: "removed" });
+        });
+
+        it("is kept while the run that took it goes on, hour after hour", async () => {
+            vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+            try {
+                await store.withLock(async () => {
+                    const before = await readFile(join(lockPath, "meta"), "utf8");
+                    vi.advanceTimersByTime(60 * 60 * 1000);
+                    await vi.waitFor(async () => expect(await readFile(join(lockPath, "meta"), "utf8")).not.toBe(before));
+                    await expect(new LocalSnapshotStore(root, log).withLock(async () => "never")).rejects.toBeInstanceOf(LockHeldError);
+                });
+            } finally {
+                vi.useRealTimers();
+            }
+        });
+
+        // A worker thread has the same pid, and does not know what this one is doing.
+        it.each([
+            ["another thread of this process", "4a1c5c0e-0000-4000-8000-000000000000/1"],
+            ["version 2.5.0", undefined],
+            ["something else", 5],
+        ])("is left alone when it was taken by %s", async (_label, scope) => {
+            await leave();
+            const meta = JSON.parse(await readFile(join(lockPath, "meta"), "utf8")) as LockMeta;
+            await writeFile(join(lockPath, "meta"), JSON.stringify({ ...meta, scope }));
+            await expect(store.withLock(async () => "never")).rejects.toThrow(`pid ${process.pid}`);
+        });
+
+        // The line promised a retake "after 3m", by any run. For a local lock both were untrue.
+        it.skipIf(process.getuid?.() === 0)("the warning says who retakes it", async () => {
+            const lines: string[] = [];
+            const sink = { write: (text: string) => void lines.push(text) };
+            store = new LocalSnapshotStore(root, new Logger({ level: "warn", stdout: sink, stderr: sink }));
+            await store.withLock(() => chmod(root, 0o500));
+            await chmod(root, 0o700);
+            expect(lines.join("")).toContain("the next run of this process retakes it, and any run does once this process has ended");
+            await expect(store.withLock(async () => "ran")).resolves.toBe("ran");
+        });
     });
 
     it("a pre-planted symlink lock is unlinked as stale, never followed", async () => {
@@ -657,11 +719,11 @@ describe("lock journal: reclaiming a lock this process could not release", () =>
         await withLockScope(backend(), log, async () => "first", journal);
         world.failRemove = false;
         const soon = (seconds: number) => (): Date => new Date(Date.now() + seconds * 1000);
-        for (const seconds of [0, 170]) {
+        for (const seconds of [0, 290]) {
             const again = withLockScope(backend(), log, async () => "no", journal, soon(seconds));
-            await expect(again).rejects.toThrow("the server did not confirm that; retaken after 3m");
+            await expect(again).rejects.toThrow("the server did not confirm that; retaken after 5m");
         }
-        await expect(withLockScope(backend(), log, async () => "second", journal, soon(181))).resolves.toBe("second");
+        await expect(withLockScope(backend(), log, async () => "second", journal, soon(301))).resolves.toBe("second");
     });
 
     // A release failure after a SUCCESSFUL run used to be rethrown, turning a
@@ -820,6 +882,36 @@ describe("lock journal: reclaiming a lock this process could not release", () =>
                 throw new Error("no answer");
             };
             await expect(withLockScope(first, log, async () => true, journal, () => new Date(START))).rejects.toThrow("no answer");
+            expect(await attempt(backend(), journal, 15)).toBe(true);
+        });
+
+        it.each(["tryAcquire", "takeOver", "writeMeta"] as const)(
+            "is known from the start to the run after an `unlock` whose own %s got no answer",
+            async (step) => {
+                const { world, backend } = makeTokenWorld();
+                const journal = new LockJournal();
+                world.lock = step === "takeOver" ? { token: "2026-11-20T140000Z" } : null;
+                const first = backend();
+                const inspect = first.inspect.bind(first);
+                first.inspect = async () => ({ ...(await inspect()), stale: true });
+                first[step] = async () => {
+                    world.lock = { token: null };
+                    throw new Error("no answer");
+                };
+                await expect(forceUnlock(first, false, journal, () => new Date(START))).rejects.toThrow("no answer");
+                expect(await attempt(backend(), journal, 15)).toBe(true);
+            },
+        );
+
+        // This machine slept between winning the lock and marking it.
+        it("is known from the start to the run that stayed out of it itself", async () => {
+            const { backend } = makeTokenWorld();
+            const journal = new LockJournal();
+            const first = backend();
+            first.writeMeta = async () => {
+                throw new LockHeldError("this machine slept", { pid: null, hostname: null });
+            };
+            expect(await attempt(first, journal, 0)).toBe(false);
             expect(await attempt(backend(), journal, 15)).toBe(true);
         });
 
@@ -1205,6 +1297,24 @@ describe("lock journal: persisted across a restart", () => {
         expect(await readdir(dir)).toEqual([]);
     });
 
+    // Looking at the lock took four minutes on a bad line, and only then was the
+    // delete sent. It could arrive in the lock that this host had taken since.
+    it("a release that fails counts from when it failed, not from when it began", async () => {
+        const start = Date.now();
+        let clock = start;
+        const lock = backend();
+        lock.release = async () => {
+            clock += 4 * 60_000;
+            throw new Error("no answer");
+        };
+        const at = (): Date => new Date(clock);
+        await withLockScope(lock, log, async () => "ran", new LockJournal(dir), at);
+        clock = start + 6 * 60_000;
+        await expect(withLockScope(backend(), log, async () => "no", new LockJournal(dir), at)).rejects.toThrow("retaken after 5m");
+        clock = start + 9 * 60_000;
+        await expect(withLockScope(backend(), log, async () => "ran", new LockJournal(dir), at)).resolves.toBe("ran");
+    });
+
     // Killed in the middle of its release, whose delete can still be on its way.
     it("a release is recorded before it starts", async () => {
         const lock = backend();
@@ -1239,11 +1349,92 @@ describe("lock journal: persisted across a restart", () => {
         expect(await reacquire()).toBe("retaken");
     });
 
-    it("fails CLOSED on a record it cannot parse", async () => {
+    it.each([
+        ["pid", "not a number"],
+        ["others", "2026-08-10T031501Z"],
+    ])("fails CLOSED on a record it cannot parse: %s", async (field, value) => {
         await leakWith((record) => {
-            record.pid = "not a number";
+            record[field] = value;
         });
         expect(await reacquire()).toBeInstanceOf(LockHeldError);
+    });
+
+    // Our own marker can arrive a minute late, in the lock of a live backup that
+    // came after us. It sorted first there, so that lock was taken for ours.
+    describe("a lock is ours only when every time in it is", () => {
+        const KEY = "/archive/web/.backupkit.lock";
+        const [MINE, HOURLY, THEIRS] = ["2026-08-10T031500Z", "2026-08-10T041500Z", "2026-08-10T031900Z"];
+
+        /** What a fresh process of this host makes of a lock that shows `times`. */
+        const judged = ([first, ...others]: string[]) => new LockJournal(dir).holder(KEY, first, later(), others);
+
+        /** Record a run that took the lock with `marker`, signed it once more, and is over unless `running`. */
+        async function record(marker: string, hourly: string[], running = false): Promise<LockJournal> {
+            const journal = new LockJournal(dir);
+            await journal.held(KEY, marker);
+            await journal.add(KEY, marker, hourly);
+            if (!running) {
+                await journal.orphaned(KEY, new Date());
+            }
+            return journal;
+        }
+
+        it("knows it by any of them, in any order, across a restart", async () => {
+            await record(MINE, [HOURLY]);
+            for (const times of [[MINE], [MINE, HOURLY], [HOURLY, MINE], [HOURLY]]) {
+                await expect(judged(times)).resolves.toMatchObject({ gone: true });
+            }
+        });
+
+        it.each([[[MINE, THEIRS]], [[THEIRS, MINE]], [[MINE, HOURLY, THEIRS]], [[THEIRS]]])(
+            "knows nothing about one that shows somebody else's as well: %j",
+            async (times) => {
+                const journal = await record(MINE, [HOURLY]);
+                await expect(judged(times)).resolves.toBeNull();
+                await expect(journal.holder(KEY, times[0], later(), times.slice(1))).resolves.toBeNull();
+            },
+        );
+
+        it("asks the record of the other one, when that is a process of this host too", async () => {
+            const daemon = await record(MINE, []);
+            const run = await record(THEIRS, [], true);
+            await expect(daemon.holder(KEY, MINE, later(), [THEIRS])).resolves.toMatchObject({ gone: false, pid: process.pid });
+            await run.orphaned(KEY, new Date());
+            await expect(daemon.holder(KEY, MINE, later(), [THEIRS])).resolves.toMatchObject({ gone: true });
+            // The one that is done last decides how long the lock has to rest.
+            await expect(daemon.holder(KEY, MINE, new Date(), [THEIRS])).resolves.toMatchObject({ gone: false, pid: null });
+        });
+
+        it("keeps out of a lock whose holder still runs here, whatever else it shows", async () => {
+            await record(MINE, [], true);
+            await expect(judged([THEIRS, MINE])).resolves.toMatchObject({ gone: false, pid: process.pid });
+        });
+
+        // 2.5.0 did not write down what it added every hour.
+        it("goes by the first one alone for a record of version 2.5.0", async () => {
+            await record(MINE, []);
+            const file = join(dir, (await readdir(dir))[0]);
+            const { others, ...old } = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+            expect(others).toEqual([]);
+            await writeFile(file, JSON.stringify(old));
+            await expect(judged([MINE, HOURLY])).resolves.toMatchObject({ gone: true });
+            await expect(judged([THEIRS, MINE])).resolves.toBeNull();
+        });
+
+        it("adds nothing to the record of another process, and nothing twice", async () => {
+            const daemon = await record(MINE, []);
+            const run = await record(THEIRS, [], true);
+            await daemon.add(KEY, MINE, [HOURLY]);
+            await run.add(KEY, MINE, [HOURLY]);
+            await run.add(KEY, THEIRS, [THEIRS, HOURLY]);
+            await run.add(KEY, THEIRS, [HOURLY]);
+            const file = join(dir, (await readdir(dir))[0]);
+            expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({ marker: THEIRS, others: [HOURLY] });
+            expect(run.knows(KEY, THEIRS, [THEIRS, HOURLY])).toBe(true);
+            expect(run.knows(KEY, THEIRS, [THEIRS, MINE])).toBe(false);
+            expect(run.knows(KEY, MINE, [MINE])).toBe(false);
+            expect(new LockJournal().knows(KEY, MINE, [MINE])).toBe(false);
+        });
     });
 
     // Within one process life a markerless lock is provably ours, because we

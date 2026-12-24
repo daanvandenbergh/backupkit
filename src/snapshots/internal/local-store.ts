@@ -7,6 +7,7 @@
  * rm), and the newest complete snapshot is never deletable (invariant 7).
  */
 
+import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, statfs, unlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -132,6 +133,16 @@ function errnoCode(error: unknown): string | null {
         : null;
 }
 
+/**
+ * What the `scope` of every lock this copy of the module takes begins with. The
+ * pid is not enough for that: a worker thread has the same one, and a copy of
+ * this module, with a list of running scopes, of its own.
+ */
+const SCOPE_PREFIX = `${randomUUID()}/`;
+
+/** The scopes that hold a lock right now (see `LocalLockBackend.scope`), of every engine in this process. */
+const running = new Set<string>();
+
 /** Name prefix of the numbered entries that claim a stale local lock (see `LocalLockBackend.takeOver`). */
 const CLAIM_PREFIX = "takeover-";
 
@@ -156,6 +167,13 @@ class LocalLockBackend implements LockBackend {
 
     /** Every meta text this backend has written or taken over, so that it can tell its own lock from the next holder's. */
     private readonly written = new Set<string>();
+
+    /**
+     * Names this one hold of the lock in its meta. The pid alone says "still
+     * running" about a lock that a daemon could not release, because its disk was
+     * unplugged in the middle of a run: it kept itself out for as long as it lived.
+     */
+    private readonly scope = SCOPE_PREFIX + randomUUID();
 
     /** Construct the backend for one store root. */
     constructor(root: string, now: () => Date) {
@@ -188,6 +206,7 @@ class LocalLockBackend implements LockBackend {
             ...(await startTime(process.pid)),
             hostname: hostname(),
             createdAt: this.now().toISOString(),
+            scope: this.scope,
         };
         // tmp + rename: `refresh` rewrites it under a contender that may be reading.
         const path = join(this.lockPath, "meta");
@@ -197,6 +216,7 @@ class LocalLockBackend implements LockBackend {
             throw lostLock(this.lockPath);
         }
         this.written.add(text);
+        running.add(this.scope);
         await rename(`${path}.tmp`, path);
     }
 
@@ -208,8 +228,8 @@ class LocalLockBackend implements LockBackend {
     /**
      * Whether the lock shows a meta that is not ours: this machine slept, and
      * another backupkit rightly took the lock over.
-     * No readable meta is no proof of that, and leaving our own lock behind would
-     * keep this very process, which is alive, out of its archive for ever.
+     * No readable meta is no proof of that, and a lock of ours that is left behind
+     * keeps every other process out for as long as this one lives.
      */
     private async changedHands(): Promise<boolean> {
         const text = await this.metaText();
@@ -219,7 +239,8 @@ class LocalLockBackend implements LockBackend {
     /**
      * Staleness judgement: a non-directory lock path (planted symlink), an
      * unreadable/unparseable meta, a dead pid, or a live pid whose start time
-     * mismatches the recorded one (recycled pid) are all stale. A live pid
+     * mismatches the recorded one (recycled pid) are all stale. So is a lock of
+     * this very process that no run in it holds any more. A live pid
      * with a matching (or currently unverifiable) start time is live
      * contention. A lock whose meta names a DIFFERENT host, or records no start
      * time to verify, is judged on its age - see `byAge`.
@@ -254,6 +275,9 @@ class LocalLockBackend implements LockBackend {
         }
         if (!Number.isInteger(meta.pid) || meta.pid <= 0) {
             return unparseable(stats.mtimeMs, "unparseable lock meta");
+        }
+        if (typeof meta.scope === "string" && meta.scope.startsWith(SCOPE_PREFIX) && !running.has(meta.scope)) {
+            return stale("an earlier run of this process could not release it");
         }
         const holderHost = typeof meta.hostname === "string" ? sanitize(meta.hostname) : null;
         const byAge = (detail: string): LockInspection => {
@@ -294,8 +318,9 @@ class LocalLockBackend implements LockBackend {
         };
     }
 
-    /** Remove the lock, unless it changed hands. */
+    /** Remove the lock, unless it changed hands. This hold of it is over in any case. */
     async release(): Promise<void> {
+        running.delete(this.scope);
         if (!(await this.changedHands())) {
             await this.remove();
         }

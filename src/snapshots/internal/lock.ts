@@ -37,6 +37,11 @@ export interface LockMeta extends StartTime {
     hostname: string;
     /** ISO timestamp of lock acquisition. */
     createdAt: string;
+    /**
+     * Which run of which process took the lock (see `LocalLockBackend.scope`).
+     * Absent in the locks of version 2.5.0 and older.
+     */
+    scope?: string;
 }
 
 /** Outcome of inspecting a held lock for staleness. */
@@ -70,6 +75,12 @@ export interface LockInspection {
      * store's pid meta) leaves this `undefined` and keeps deciding alone.
      */
     token?: string | null;
+    /**
+     * The other times the lock shows next to `token`: its holder's hourly signs
+     * of life, or a name that somebody's late command left in it. Only who knows
+     * all of them knows whose lock it is (see `LockJournal.holder`).
+     */
+    others?: readonly string[];
     /**
      * Set when somebody has started to take over the lock AS IT IS NOW and has
      * not finished: the entry that claims it. Its owner is a moment away from
@@ -177,6 +188,11 @@ interface LockRecord extends StartTime {
     lockPath: string;
     /** The acquisition token (`LockBackend.ownerToken`) we recorded winning. */
     marker: string;
+    /**
+     * Every other time that belongs in this lock (see `LockJournal.add`). A
+     * record of version 2.5.0 has none, and says nothing about them.
+     */
+    others?: string[];
     /** Pid that won it. */
     pid: number;
     /** Host that won it - a record from any OTHER host is never actionable here. */
@@ -193,12 +209,13 @@ interface LockRecord extends StartTime {
 }
 
 /**
- * How long after a release began the server may still run it. The kernel goes on
- * sending what a killed ssh left behind for about 100 s, and that delete takes
- * whatever lock is there by then. So a release that was never confirmed keeps
- * even its own host out for this long.
+ * How long a lock that this host gave up on, or whose release was never
+ * confirmed, keeps even this host out. The kernel goes on sending what a killed
+ * ssh left behind for about 100 s. A delete takes whatever lock is there by then,
+ * and a marker makes a lock look like ours that somebody else has just made. That
+ * one needs up to three minutes more (`NEXT_STEP_MS`) to put its own next to it.
  */
-const LATE_COMMAND_MS = 3 * 60_000;
+const LATE_COMMAND_MS = 5 * 60_000;
 
 /**
  * How long ago a lock must first have been seen WITHOUT its marker before it is
@@ -255,6 +272,7 @@ function isLockRecord(value: unknown): value is LockRecord {
         typeof r.lockPath === "string" &&
         typeof r.marker === "string" &&
         typeof r.pid === "number" &&
+        (r.others === undefined || Array.isArray(r.others)) &&
         (r.pidStartTime === null || typeof r.pidStartTime === "string") &&
         typeof r.hostname === "string" &&
         typeof r.acquiredAt === "string"
@@ -262,14 +280,28 @@ function isLockRecord(value: unknown): value is LockRecord {
 }
 
 /**
+ * Those of the `times` a lock shows that `record` accounts for. A record without
+ * a list of them knows the first one only, and that one has to do for all.
+ */
+function accountedFor(record: LockRecord, times: readonly string[]): readonly string[] {
+    const { marker, others } = record;
+    if (others === undefined) {
+        return times[0] === marker ? times : [];
+    }
+    return times.filter((time) => time === marker || others.includes(time));
+}
+
+/**
  * What this process did to each lock - the client-side half of the lock's
  * identity, and the whole of `backupkit`'s answer to "is this MY leaked lock?".
  *
- * The observation it rests on: `inspect()` already reads a value that uniquely
- * identifies ONE acquisition, and used to throw it away. Only the process that
- * WON the `mkdir` ever writes a token, so "the token I now see is the token I
- * wrote and never confirmed releasing" is a proof that the lock is mine and
- * orphaned - and it can be retaken at once instead of waiting out the 24 h TTL.
+ * The observation it rests on: `inspect()` already reads values that uniquely
+ * identify ONE acquisition, and used to throw them away. Only the process that
+ * WON the `mkdir` writes its token, so "every time I now see is one I know, and I
+ * never confirmed releasing it" is a proof that the lock is mine and orphaned -
+ * and it can be retaken at once instead of waiting out the 24 h TTL. EVERY one:
+ * a command can arrive long after we gave up on it, so our token also turns up in
+ * the lock that somebody else has taken since.
  *
  * Why the identity lives HERE and not on the archive server: a lock's holder is
  * a process, and a process can only be probed from the machine it runs on. The
@@ -322,6 +354,7 @@ export class LockJournal {
         const record: LockRecord = {
             lockPath: key,
             marker,
+            others: [],
             pid: process.pid,
             ...(this.dir === null ? { pidStartTime: null } : await startTime(process.pid)),
             hostname: hostname(),
@@ -329,6 +362,36 @@ export class LockJournal {
         };
         this.records.set(key, record);
         await this.write(key, record);
+    }
+
+    /**
+     * Note further times in the lock we hold with `marker`: the ones we write
+     * every hour, BEFORE they are sent, because the answer can get lost; and
+     * those that a run which is long over has left in it with a late command.
+     */
+    async add(key: string, marker: string, times: readonly string[]): Promise<void> {
+        const own = this.records.get(key);
+        if (own?.marker !== marker) {
+            return;
+        }
+        const known = accountedFor(own, times);
+        if (known.length < times.length) {
+            own.others = [...(own.others ?? []), ...times.filter((time) => !known.includes(time))];
+            await this.update(key, own);
+        }
+    }
+
+    /** Whether every one of `times` belongs in the lock we hold with `marker`. */
+    knows(key: string, marker: string, times: readonly string[]): boolean {
+        const own = this.records.get(key);
+        return own?.marker === marker && accountedFor(own, times).length === times.length;
+    }
+
+    /** Persist a record that changed, unless another process of this host has recorded its own lock since. */
+    private async update(key: string, own: LockRecord): Promise<void> {
+        if ((await this.read(key))?.marker === own.marker) {
+            await this.write(key, own);
+        }
     }
 
     /** Persist one record, best effort (see the class doc on persistence failures). */
@@ -368,22 +431,24 @@ export class LockJournal {
             return;
         }
         own.orphanedAt = now.toISOString();
-        if ((await this.read(key))?.marker === own.marker) {
-            await this.write(key, own);
-        }
+        await this.update(key, own);
     }
 
     /**
-     * What this host knows about the holder of the lock presenting `observed`, or
-     * null when it recorded nothing about that lock. A holder that said it was
-     * done, or whose process is gone, left the lock behind for us to retake. One
-     * that still runs keeps it whatever the 24 h TTL says: stealing from a
-     * process that is still copying corrupts the snapshot it is writing.
+     * What this host knows about the holder of the lock that shows the time
+     * `observed` and those in `others`, or null when it cannot tell. A holder that
+     * said it was done, or whose process is gone, left the lock behind for us to
+     * retake. One that still runs keeps it whatever the 24 h TTL says: stealing
+     * from a process that is still copying corrupts the snapshot it is writing.
      *
-     * By marker, wherever the record is: a daemon that once failed to release a
-     * lock remembers that one, and must still see that another process of this
-     * host has taken the lock since. It went by its memory alone, took the lock
-     * from the live process, and stayed out for a day when that one was dead.
+     * By the times it shows, wherever the record is: a daemon that once failed to
+     * release a lock remembers that one, and must still see that another process
+     * of this host has taken the lock since. It went by its memory alone, took the
+     * lock from the live process, and stayed out for a day when that one was dead.
+     *
+     * And by ALL of them: one that no record accounts for is another holder's. The
+     * first one alone decided once. It was ours, arrived a minute late in the lock
+     * of a live backup, sorted before that one's own, and the lock was taken away.
      *
      * Nothing is known about a lock without a marker (null), although this
      * process may well have made it: the release whose reply was lost can have
@@ -395,20 +460,47 @@ export class LockJournal {
      * this very process remembers: a laptop can get another name together with
      * the network change that made the release fail.
      */
-    async holder(key: string, observed: string | null | undefined, now: Date): Promise<KnownHolder | null> {
+    async holder(
+        key: string,
+        observed: string | null | undefined,
+        now: Date,
+        others: readonly string[] = [],
+    ): Promise<KnownHolder | null> {
+        if (typeof observed !== "string") {
+            return null;
+        }
+        const records = [];
         const own = this.records.get(key);
-        const record = own !== undefined && own.marker === observed ? own : await this.read(key);
-        if (typeof observed !== "string" || record?.marker !== observed) {
-            return null;
+        if (own !== undefined) {
+            records.push(own);
         }
-        if (record !== own && record.hostname !== hostname()) {
-            return null;
+        const filed = await this.read(key);
+        if (filed !== null && filed.marker !== own?.marker && filed.hostname === hostname()) {
+            records.push(filed);
         }
+        let unknown: readonly string[] = [observed, ...others];
+        const holders: KnownHolder[] = [];
+        for (const record of records) {
+            const known = accountedFor(record, [observed, ...others]);
+            if (known.length > 0) {
+                unknown = unknown.filter((time) => !known.includes(time));
+                holders.push(await this.judge(record, now));
+            }
+        }
+        const running = holders.find(({ gone, pid }) => !gone && pid !== null);
+        if (running !== undefined || unknown.length > 0) {
+            return running ?? null;
+        }
+        return holders.find(({ gone }) => !gone) ?? holders[0];
+    }
+
+    /** What one record says about whoever took that lock. */
+    private async judge(record: LockRecord, now: Date): Promise<KnownHolder> {
         if (record.orphanedAt !== undefined) {
             // Negated, so that a time nobody can read does not keep us out for ever.
             const gone = !(Math.abs(now.getTime() - Date.parse(record.orphanedAt)) < LATE_COMMAND_MS);
             const wait = formatDuration(LATE_COMMAND_MS);
-            return { gone, pid: null, detail: `this machine released it, but the server did not confirm that; retaken after ${wait}` };
+            return { gone, pid: null, detail: `this machine let go of it, but the server did not confirm that; retaken after ${wait}` };
         }
         const gone = !isPidAlive(record.pid) || (await isPidRecycled(record.pid, record));
         return { gone, pid: record.pid, detail: `pid ${record.pid} on this machine, still running` };
@@ -520,7 +612,7 @@ interface Judgement {
 /** Look at the lock and judge whether its holder is gone. */
 async function inspectLock(backend: LockBackend, journal: LockJournal, where: string, now: Date): Promise<Judgement> {
     const inspection = await backend.inspect();
-    const known = await journal.holder(where, inspection.token, now);
+    const known = await journal.holder(where, inspection.token, now, inspection.others);
     if (known?.gone === false) {
         const { pid, detail } = known;
         return { inspection: { ...inspection, stale: false, pid, detail }, mine: false, gone: false };
@@ -548,17 +640,21 @@ async function staysUnmarked(backend: LockBackend, claim: string | undefined): P
 /**
  * Record and mark a lock just won. Recorded BEFORE the marker, because that
  * round trip can be lost: a lock we won and could not mark is still a lock we
- * won, and this record is what lets us say so. One that turns out to be somebody
- * else's by now is forgotten, or the next run would take it for ours.
+ * won, and this record is what lets us say so.
+ *
+ * One we have to stay out of stays on record too. It may be ours with nobody in
+ * it, when this machine slept half way; and in somebody else's the record proves
+ * nothing, because their time is in it as well.
  */
-async function mark(backend: LockBackend, journal: LockJournal, where: string): Promise<void> {
+async function mark(backend: LockBackend, journal: LockJournal, where: string, now: () => Date): Promise<void> {
     await journal.held(where, backend.ownerToken);
     await journal.forgetMarkerless(where);
     try {
         await backend.writeMeta();
     } catch (error) {
         if (error instanceof LockHeldError) {
-            await journal.released(where);
+            await journal.orphaned(where, now());
+            await journal.abandoned(where, null, now());
         }
         throw error;
     }
@@ -567,12 +663,26 @@ async function mark(backend: LockBackend, journal: LockJournal, where: string): 
 /**
  * Release a lock whose critical section is over, and forget it. What cannot be
  * released stays on record as left behind, and so does the lock of a process
- * that is killed in here.
+ * that is killed in here. The time of that is taken again after a failure: the
+ * delete can have been sent long after the release began.
  */
 async function leave(backend: LockBackend, journal: LockJournal, where: string, now: () => Date): Promise<void> {
     await journal.orphaned(where, now());
-    await backend.release();
+    try {
+        await backend.release();
+    } catch (error) {
+        await journal.orphaned(where, now());
+        throw error;
+    }
     await journal.released(where);
+}
+
+/** Note a lock that may be there without its marker, because the answer to the command that makes it got lost. */
+function noting(journal: LockJournal, where: string, now: () => Date): (error: unknown) => Promise<never> {
+    return async (error) => {
+        await journal.abandoned(where, null, now());
+        throw error;
+    };
 }
 
 /**
@@ -590,11 +700,7 @@ async function leave(backend: LockBackend, journal: LockJournal, where: string, 
  */
 async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, now: () => Date): Promise<void> {
     const where = backend.displayPath ?? backend.lockPath;
-    /** Note a lock that may be there without its marker, because the answer to the command that makes it got lost. */
-    const noted = async (error: unknown): Promise<never> => {
-        await journal.abandoned(where, null, now());
-        throw error;
-    };
+    const noted = noting(journal, where, now);
     for (let attempt = 1; !(await backend.tryAcquire().catch(noted)); attempt += 1) {
         const { inspection, mine, gone } = await inspectLock(backend, journal, where, now());
         if (inspection.absent !== undefined) {
@@ -645,7 +751,7 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, 
         break;
     }
     try {
-        await mark(backend, journal, where);
+        await mark(backend, journal, where, now);
     } catch (error) {
         // A lock that cannot be rolled back stays recorded as ours, or as one
         // without its marker, so that a later run can clear it. Not a lock that
@@ -697,25 +803,27 @@ export async function forceUnlock(
     now: () => Date = () => new Date(),
 ): Promise<UnlockOutcome> {
     const where = backend.displayPath ?? backend.lockPath;
+    const noted = noting(journal, where, now);
     // Remove a lock THIS call now holds. If that fails, `unlock` has made the
     // situation worse than it found it - so say exactly that, rather than
     // reporting a bare remote failure the operator would read as "nothing
     // happened".
     const removeOwn = async (before: string): Promise<void> => {
         try {
-            await mark(backend, journal, where);
+            await mark(backend, journal, where, now);
             await leave(backend, journal, where, now);
         } catch (error) {
             if (error instanceof LockHeldError) {
                 throw error;
             }
+            await journal.abandoned(where, null, now());
             throw new SnapshotStoreError(
                 `${before} ${where}, but probing it left a NEW lock that could not be removed: ` +
                     `${describeError(error)}. Fix: run \`backupkit unlock --force\` once the destination is reachable`,
             );
         }
     };
-    if (await backend.tryAcquire()) {
+    if (await backend.tryAcquire().catch(noted)) {
         await removeOwn("nothing was holding");
         return { status: "none" };
     }
@@ -729,7 +837,7 @@ export async function forceUnlock(
     // Without `force` this may only remove the lock it judged: a run that took
     // the stale one over a moment ago is alive.
     if (!force) {
-        if (!(await backend.takeOver())) {
+        if (!(await backend.takeOver().catch(noted))) {
             return { status: "held", detail: "another backupkit took it over just now" };
         }
         await removeOwn("a stale lock was cleared at");
@@ -751,10 +859,10 @@ export async function forceUnlock(
  * otherwise hit the stale/TTL path - which turned a promoted snapshot with
  * completed retention into a `failed` report that fed the backoff, for a
  * backup that had in fact succeeded. Two things changed that: the release is
- * now recorded in the {@link LockJournal}, so the next run of this process
- * retakes the lock instead of waiting out the TTL, and the release itself runs
- * detached from the shutdown signal, so the common cause of the failure is
- * gone. What is left is an honest error line about a lock, not a lie about a
+ * now recorded (in the {@link LockJournal}, and for a local lock in its meta), so
+ * the next run of this process retakes the lock instead of waiting out the TTL,
+ * and the release itself runs detached from the shutdown signal, so the common
+ * cause of the failure is gone. What is left is an honest error line about a lock, not a lie about a
  * backup.
  */
 export async function withLockScope<T>(
@@ -781,11 +889,14 @@ export async function withLockScope<T>(
         clearInterval(refresh);
         await refreshing;
         // A warning: nothing is lost and nobody has to act. A later run retakes
-        // the lock, and the record of it survives a restart.
+        // the lock. The record of a remote one is for every process of this host; a
+        // local one names this process, so every other leaves it alone meanwhile.
+        const retaken =
+            backend.ownerToken === undefined
+                ? "the next run of this process retakes it, and any run does once this process has ended"
+                : `the next run after ${formatDuration(LATE_COMMAND_MS)} from now retakes it`;
         await leave(backend, journal, where, now).catch((error: unknown) =>
-            log.warn(`could not release the lock ${where} - the next run after ${formatDuration(LATE_COMMAND_MS)} from now retakes it`, {
-                error: describeError(error),
-            }),
+            log.warn(`could not release the lock ${where} - ${retaken}`, { error: describeError(error) }),
         );
     }
 }

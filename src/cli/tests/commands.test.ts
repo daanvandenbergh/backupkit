@@ -886,8 +886,8 @@ describe("unlock", () => {
         expect(await main(["unlock"], h.deps)).toBe(1);
         expect(h.engine.calls[0]).toEqual({ method: "unlock", options: { targets: undefined, force: false } });
         expect(h.err[0]).toBe(
-            "Error: web is locked by a live backupkit (pid 4242 on mbprodaan). " +
-                "Stop it, or pass --force to clear the lock anyway.",
+            "Error: web is locked by a backupkit that seems to be running (pid 4242 on mbprodaan). " +
+                "Stop it, or pass --force when you are sure that it is gone.",
         );
     });
 

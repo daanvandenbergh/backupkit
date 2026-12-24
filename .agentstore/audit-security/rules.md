@@ -417,11 +417,14 @@ the sink, not the file.
     was read and carries NO token, `undefined` = the lock could not be read. Only the first is ever
     reclaimable at once, `null` (and a lock that somebody has started to take over) only after it was
     watched (see 45), and a refactor collapsing `null | undefined` into one falsy check re-opens the
-    original bug silently.
+    original bug silently. Held is not the answer to everything unknown either: an archive that
+    cannot be listed at all, or that refuses the claim on a stale lock and stays as it was, is a run
+    that FAILED. Called "held", it was skipped for ever and `status` showed no failure.
     ✗ `if (!inspection.token) { /* treat as ours */ }`     // "unreadable" reads as "no marker"
     ✓ `if (observed === undefined) { return false; }`      // unknown refuses before anything else
     *graduated: `src/snapshots/tests/remote-store.test.ts` (an unlistable lock is HELD, never
-    stolen), `src/snapshots/tests/local-store.test.ts` (a symlinked partial is discarded),
+    stolen; "a root that cannot be listed is a failure that says why"; "that takes no claim is a
+    failure"), `src/snapshots/tests/local-store.test.ts` (a symlinked partial is discarded),
     `src/snapshots/tests/lock.test.ts` ("never reclaims a lock it could not READ, even with a
     matching journal entry").*
 36. The config-trust gate precedes every spawn of a config-named binary and every privileged write
@@ -888,12 +891,13 @@ the sink, not the file.
     let a third one in next to it. A new look before a second one is not enough either: the first one
     can still be on its way, and arrive when the second has worked and somebody else is in. So after a
     delete without an answer the release only looks, and leaves what is still there to a later run. A
-    lock that shows no marker at all is left alone too. `remove` is for `unlock --force`.
+    lock that shows no marker at all is left alone too, and so is one that shows our marker next to
+    somebody else's (see 85). `remove` is for `unlock --force`.
     ✗ `runner(["rm", "-rf", "--", lockPath], { retryPolicy: { attempts: 2 } })`
     ✓ `if (await this.holds()) await this.remove()`, and after a failure `holds()` alone
     ```hunt
     rg -n "backend\.(release|remove)\(|holds\(|assertSoon\(|removeOwn|changedHands|this\.remove\(\)" src/snapshots/internal
-    expect: >= 18
+    expect: >= 19
     witness: src/snapshots/internal/remote-store.ts
     ```
     *graduated: `src/snapshots/tests/lock-takeover.test.ts` (two contenders, with a reply lost or a
@@ -1070,21 +1074,25 @@ the sink, not the file.
 77. Time passes between two commands, and a command without an answer is not over. A laptop can sleep
     for a day between winning a lock and marking it, and the server can run a command 100 s after its
     sender was killed. Both ended with two backupkits in one archive. So whoever marks a lock looks
-    afterwards whether its marker is the only one (`writeMeta`; the local one looks right before its
-    rename), marking or deleting a lock follows within `NEXT_STEP_MS` on the step it rests on
-    (`assertSoon`), the release is recorded BEFORE it starts, and for `LATE_COMMAND_MS` after that
-    not even this host retakes the lock. The times hang together: `NEXT_STEP_MS` plus those 100 s
-    has to stay below `UNMARKED_WATCH_MS`. What is left is a machine that falls asleep while the
+    afterwards whose it is by now (`writeMeta`; the local one looks right before its rename), marking,
+    entering or deleting a lock follows within `NEXT_STEP_MS` on the step it rests on (`assertSoon`),
+    the release is recorded BEFORE it starts and again when it fails, and for `LATE_COMMAND_MS` after
+    that not even this host retakes the lock. The times hang together: `NEXT_STEP_MS` plus those
+    100 s has to stay below `UNMARKED_WATCH_MS` AND below `LATE_COMMAND_MS`. That one was 3 minutes: a
+    marker of ours that came late in a lock somebody had just made passed for our own lock before the
+    holder had put its marker next to it. What is left is a machine that falls asleep while the
     delete itself is on its way; no command a jail accepts can close that.
     ✗ `await backend.writeMeta(); return fn();`   // whose lock is it by now?
-    ✓ `if (times.join() === token) { return; }`, else `lostLock`
+    ✓ our marker is the newest, no claim, `this.assertSoon(since)`: then `return`, else `lostLock`
     ```hunt
     rg -n "NEXT_STEP_MS|LATE_COMMAND_MS|UNMARKED_WATCH_MS|lostLock\(|assertSoon\(|orphaned\(" src/snapshots/internal
-    expect: >= 22
+    expect: >= 27
     witness: src/snapshots/internal/remote-store.ts
     ```
     *graduated: `src/snapshots/tests/lock-takeover.test.ts` ("one falls asleep", "one command comes
-    late", "a holder that wakes up in somebody else's lock stays out of it").*
+    late", "a marker comes late, and its host is back after 3 minutes", "a holder that wakes up in
+    somebody else's lock stays out of it"), `src/snapshots/tests/lock.test.ts` ("a release that fails
+    counts from when it failed").*
 79. A guard against an unmounted disk gives way to `override`, never to `force`. `--force` is what
     somebody types who does not want to wait, and every line about a failure advised it: after the
     guard had refused to empty a mirror, `status` said "retry now with --force", and that run emptied
@@ -1159,6 +1167,26 @@ the sink, not the file.
     ```
     *graduated: `src/engine/tests/remotes.test.ts` ("fails the targets of that remote, before any
     connection, and no other", "no verb connects to a push server with a key that is not in order").*
+85. A lock is ours only when EVERY time in it is one we know. Finding our own marker in it proves
+    nothing: the server ran that `mkdir` a minute after we had given up on it, in the lock that another
+    host had taken since. It sorted first there, so to us that lock was our own, left behind. We
+    deleted it, and renamed the `.partial` of a backup in progress away. So a run writes every marker
+    down BEFORE it sends it (`LockJournal.add`), a lock with one more is nobody's to retake
+    (`LockJournal.holder`) or to release (`holds`), and only its holder, who knows that nobody else can
+    be inside, adds a stray one to its own list. A local lock has the same question about its pid: "it
+    is alive" says nothing about the RUN that took the lock, so the meta names that as well (`scope`).
+    ✗ `if (record.marker === markers[0]) { /* ours */ }`   / ✗ `markers.includes(this.ownerToken)`
+    ✓ `accountedFor(record, times).length === times.length`
+    ```hunt
+    rg -n "accountedFor\(|\.knows\(|\.holder\(|journal\.add\(|others|ownerToken|SCOPE_PREFIX|running\." src/snapshots/internal
+    expect: >= 37
+    witness: src/snapshots/internal/lock.ts
+    ```
+    *graduated: `src/snapshots/tests/lock-takeover.test.ts` ("a marker that comes late, in somebody
+    else's lock", "a marker comes late, and its host is back after 5 minutes"),
+    `src/snapshots/tests/lock.test.ts` ("a lock is ours only when every time in it is", "a lock that
+    this very process left behind"), `src/snapshots/tests/remote-store.test.ts` ("writes each of those
+    markers down before it is sent").*
 86. An archive goes by names, so whoever takes a name for a backup asks `emptySnapshots` first.
     Version 2.5.0 saved an empty folder on every run while the source was missing. The reports of those
     runs are read as failures, but each reader of the listing had the last word: the due check called

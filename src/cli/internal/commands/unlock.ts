@@ -33,8 +33,8 @@ export async function unlockCommand(argv: string[], deps: CliDeps): Promise<numb
                 // the holder and the one flag that overrides it, because the
                 // judgement ("is that run really dead?") is his to make.
                 deps.stderr(
-                    `Error: ${row.target} is locked by a live backupkit (${row.detail}). ` +
-                        "Stop it, or pass --force to clear the lock anyway.",
+                    `Error: ${row.target} is locked by a backupkit that seems to be running (${row.detail}). ` +
+                        "Stop it, or pass --force when you are sure that it is gone.",
                 );
                 failed = true;
                 break;

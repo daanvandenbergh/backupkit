@@ -822,18 +822,22 @@ describe("RemoteSnapshotStore", () => {
             await expect(store.withLock(async () => "ran")).resolves.toBe("ran");
         });
 
+        // Nor is the lock taken in either case. But when the archive cannot be
+        // listed at all - a server without `find` - then no run ever will, and a
+        // target that is skipped for ever shows no failure in `status`.
         it.each([
-            ["cannot be listed", { exitCode: 255 }],
-            ["was cut short", { stdout: findOutput(ROOT, [OLD]), truncated: true }],
-        ])("a root that %s proves nothing: the lock stays held", async (_, root) => {
-            const { runner } = fakeRunner((argv) => {
+            ["cannot be listed is a failure that says why", { exitCode: 127, stderr: "find: command not found" }, "find: command not found"],
+            ["was cut short proves nothing: the lock stays held", { stdout: findOutput(ROOT, [OLD]), truncated: true }, "another backupkit holds"],
+        ])("a root that %s", async (_, root, message) => {
+            const { runner, calls } = fakeRunner((argv) => {
                 if ((argv[0] === "mkdir" && argv[1] === "--") || argv[1] === LOCK) {
                     return { exitCode: 1 };
                 }
                 return argv[0] === "find" ? root : {};
             });
             const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", new LockJournal());
-            await expect(store.withLock(async () => "never")).rejects.toBeInstanceOf(LockHeldError);
+            await expect(store.withLock(async () => "never")).rejects.toThrow(message);
+            expect(calls.filter((argv) => argv[0] === "rm")).toEqual([]);
         });
 
         describe("a run longer than the 24h TTL", () => {
@@ -906,6 +910,37 @@ describe("RemoteSnapshotStore", () => {
                 }
             });
 
+            // One that no record names is another holder's, so this host would wait for
+            // 24 hours before it retook a lock that it had failed to release.
+            it("writes each of those markers down before it is sent, and knows its lock by them later", async () => {
+                vi.useFakeTimers({ now: NOW });
+                try {
+                    const world = new LockWorld(ROOT, null);
+                    const journal = new LockJournal();
+                    let known = 0;
+                    let broken = true;
+                    const { runner } = fakeRunner((argv) => {
+                        const name = argv.at(-1)?.slice(LOCK.length + 1) ?? "";
+                        if (broken && argv[0] === "mkdir" && name !== "" && name !== NEW) {
+                            known += journal.knows(LOCK, NEW, [NEW, name]) ? 1 : 0;
+                            // It gets there, and we never hear of it.
+                            world.run(argv);
+                            return { exitCode: 1 };
+                        }
+                        return broken && argv[0] === "rm" ? { exitCode: 1, stderr: "rm: Input/output error" } : world.run(argv);
+                    });
+                    const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(), true, "", journal);
+                    await store.withLock(async () => void (await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000 + 1000)));
+                    expect(known).toBe(2);
+                    expect(world.markers?.size).toBe(3);
+                    broken = false;
+                    vi.setSystemTime(Date.now() + 6 * 60 * 1000);
+                    await expect(store.withLock(async () => "ran")).resolves.toBe("ran");
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
             // This machine slept for a day and somebody else rightly has the lock.
             // Signed every hour it would outlive its new holder.
             it("does not sign a lock that belongs to somebody else by now", async () => {
@@ -943,19 +978,71 @@ describe("RemoteSnapshotStore", () => {
             });
         });
 
-        it("second EEXIST after a stale removal is live contention", async () => {
-            const twentyFiveHoursAgo = "2026-08-09T021502Z";
+        // A server without `find`, or a lock folder that this user may not read. The
+        // failure said only that the lock "cannot be read back", and left it there.
+        it.each([
+            ["neither lock nor archive", true, "remote archive listing failed (exit 127)"],
+            ["the lock", false, "the lock that was just taken cannot be read back: remote lock listing failed (exit 127)"],
+        ])("%s can be listed: the failure says why, and the lock is retaken once they can", async (_label, all, message) => {
+            const world = new LockWorld(ROOT, null);
+            let blind = true;
+            let now = NOW.getTime();
             const { runner } = fakeRunner((argv) => {
-                if (argv[0] === "mkdir" && argv[1] === "--") {
-                    return { exitCode: 1 };
+                if (blind && argv[0] === "find" && (all || argv[1] === LOCK)) {
+                    return { exitCode: 127, stderr: "find: command not found" };
                 }
-                if (argv[0] === "find" && argv[1] === LOCK) {
-                    return { stdout: findOutput(LOCK, [twentyFiveHoursAgo]) };
-                }
-                return {};
+                return argv[1] === ROOT ? rootListing([OLD, ".backupkit.lock"])(argv) : world.run(argv);
             });
-            const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW);
+            const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(now), true, "", new LockJournal());
+            const error: unknown = await store.withLock(async () => "never").catch((e: unknown) => e);
+            expect(error).toBeInstanceOf(SnapshotStoreError);
+            expect((error as Error).message).toContain(message);
+            expect((error as Error).message).toContain("[the server said: find: command not found]");
+            expect(world.markers).toEqual(new Set([NEW]));
+            blind = false;
+            now += 6 * 60 * 1000;
+            await expect(store.withLock(async () => "ran")).resolves.toBe("ran");
+        });
+
+        // Another run was faster than us with the lock that we had just cleared.
+        it("second EEXIST after a stale removal is live contention", async () => {
+            const world = new LockWorld(ROOT, ["2026-08-09T021502Z"]);
+            const { runner } = fakeRunner((argv) => {
+                const answer = world.run(argv);
+                if (argv[0] === "rm") {
+                    world.markers = new Set(["2026-08-10T031501Z"]);
+                }
+                return answer;
+            });
+            const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", new LockJournal());
             await expect(store.withLock(async () => "never")).rejects.toBeInstanceOf(LockHeldError);
+            expect(world.markers).toEqual(new Set(["2026-08-10T031501Z"]));
+        });
+
+        // A crash left a lock behind, and then the archive became full or read-only.
+        // Every run said that "another backupkit took over the stale lock": a skip,
+        // for ever, and not one failure in `status`.
+        it.each([
+            ["a stale lock", ["2026-08-09T021502Z"]],
+            ["an unfinished takeover of one", ["2026-08-09T021502Z", "9026-08-09T021502Z"]],
+        ])("%s that takes no claim is a failure that says why, not a lost race", async (_label, markers) => {
+            vi.stubGlobal("setTimeout", (go: () => void) => queueMicrotask(go));
+            try {
+                const journal = new LockJournal();
+                await journal.abandoned(LOCK, null, new Date(NOW.getTime() - 60 * 60_000), markers[1]);
+                const world = new LockWorld(ROOT, markers);
+                const { runner, calls } = fakeRunner((argv) =>
+                    argv[0] === "mkdir" && argv[1] === "--" ? { exitCode: 1, stderr: "mkdir: Read-only file system" } : world.run(argv),
+                );
+                const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", journal);
+                const error: unknown = await store.withLock(async () => "never").catch((e: unknown) => e);
+                expect(error).toBeInstanceOf(SnapshotStoreError);
+                expect((error as Error).message).toContain("Read-only file system");
+                expect(calls.filter((argv) => argv[0] === "rm")).toEqual([]);
+                expect(world.markers).toEqual(new Set(markers));
+            } finally {
+                vi.unstubAllGlobals();
+            }
         });
 
         // The wedge this guards: runRemote's transport retry re-sends the whole

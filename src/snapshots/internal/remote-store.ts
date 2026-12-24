@@ -211,17 +211,39 @@ class RemoteLockBackend implements LockBackend {
     /** Why the last `tryAcquire()` did not win, in case it turns out there is no lock at all. */
     private refusal = "";
 
+    /** Why the lock could not be listed the last time that failed. */
+    private unreadable = "";
+
+    /**
+     * True from the look that showed the lock to be ours until its delete is sent.
+     * In between nobody takes it over, so whatever else turns up next to our
+     * marker is a name that somebody's late command left there.
+     */
+    private inside = false;
+
     /** Logger for a release that has to look twice or finds somebody else's lock. */
     private readonly log: Logger;
 
+    /** Where the times that belong in our lock are kept (see `LockJournal.add`). */
+    private readonly journal: LockJournal;
+
     /** Construct the backend for one remote store root. */
-    constructor(root: string, runner: RemoteRunner, log: Logger, now: () => Date, jailed: boolean, sshDestination: string) {
+    constructor(
+        root: string,
+        runner: RemoteRunner,
+        log: Logger,
+        now: () => Date,
+        jailed: boolean,
+        sshDestination: string,
+        journal: LockJournal,
+    ) {
         this.lockPath = posix.join(root, LOCK_DIR_NAME);
         this.displayPath = sshDestination === "" ? this.lockPath : `${sshDestination}:${this.lockPath}`;
         this.runner = runner;
         this.log = log;
         this.now = now;
         this.jailed = jailed;
+        this.journal = journal;
     }
 
     /**
@@ -247,30 +269,43 @@ class RemoteLockBackend implements LockBackend {
 
     /**
      * Record the acquisition time as a snapshot-named marker directory inside the
-     * lock, then look whether it is the only one there. Whoever took the lock
-     * over while this machine slept wrote its own and looks as well, so at least
-     * one of the two sees the other and stays out.
+     * lock, then look whose lock it is by now.
+     *
+     * A lock that shows a claim was taken over at some time, and whoever it was
+     * taken from may still be alive. Both write their marker and then look, so at
+     * least one of the two sees the other and stays out: ours has to be the only
+     * one. Without a claim nobody can have taken a lock from us that we made less
+     * than `NEXT_STEP_MS` ago, so a time before ours is that of a run which is
+     * over: its command arrived late. That one made us give up a run, and the lock
+     * stayed for a day. A time after ours is left to its owner, because version
+     * 2.5.0 takes a lock over without a claim.
      *
      * No `-p`: the marker of a run that is long over can still arrive, and must
      * not put a lock back. The look also settles an attempt that was sent again.
      */
     async writeMeta(): Promise<void> {
         const token = this.ownerToken ?? "";
-        this.assertSoon(parseSnapshotName(token));
+        const since = parseSnapshotName(token);
+        this.assertSoon(since);
         const result = await this.runner(["mkdir", "--", posix.join(this.lockPath, token)]);
         const markers = await this.markers();
         const times = timesOf(markers ?? []);
-        if (times.join() === token) {
+        const claimed = times.length !== markers?.length;
+        if (claimed ? times.join() === token : times.at(-1) === token) {
+            if (!claimed) {
+                this.assertSoon(since);
+            }
+            this.inside = true;
+            await this.journal.add(this.displayPath, token, times);
             return;
         }
         if (times.length > 0 || (markers === null && (await this.noLockThere()))) {
             throw lostLock(this.displayPath);
         }
-        throw new SnapshotStoreError(
-            result.exitCode === 0
-                ? "the lock that was just taken cannot be read back"
-                : remoteFailure("lock meta write", result.exitCode, result.stderr),
-        );
+        if (markers === null) {
+            throw new SnapshotStoreError(`the lock that was just taken cannot be read back: ${this.unreadable}`);
+        }
+        throw new SnapshotStoreError(remoteFailure("lock meta write", result.exitCode, result.stderr));
     }
 
     /**
@@ -279,10 +314,14 @@ class RemoteLockBackend implements LockBackend {
      * died. No `-p`: when somebody cleared the lock, this must not put one back.
      */
     async refresh(): Promise<void> {
-        if (!(await this.markers())?.includes(this.ownerToken ?? "")) {
+        const token = this.ownerToken ?? "";
+        const times = timesOf((await this.markers()) ?? []);
+        if (!times.includes(token)) {
             throw lostLock(this.displayPath);
         }
-        const result = await this.runner(["mkdir", "--", posix.join(this.lockPath, formatSnapshotName(this.now()))], NO_RETRY);
+        const name = formatSnapshotName(this.now());
+        await this.journal.add(this.displayPath, token, [...times, name]);
+        const result = await this.runner(["mkdir", "--", posix.join(this.lockPath, name)], NO_RETRY);
         if (result.exitCode !== 0) {
             throw new SnapshotStoreError(remoteFailure("lock refresh", result.exitCode, result.stderr));
         }
@@ -291,15 +330,25 @@ class RemoteLockBackend implements LockBackend {
     /** The lock's entries, times before claims and the oldest first, or null when the lock cannot be read. */
     private async markers(options?: typeof DETACHED): Promise<string[] | null> {
         const result = await this.runner(listArgv(this.lockPath, this.jailed), options);
-        return result.exitCode === 0
-            ? parseListing(result.stdout, this.jailed).filter((name) => parseSnapshotName(name) !== null).sort()
-            : null;
+        if (result.exitCode !== 0) {
+            this.unreadable = remoteFailure("lock listing", result.exitCode, result.stderr);
+            return null;
+        }
+        return parseListing(result.stdout, this.jailed).filter((name) => parseSnapshotName(name) !== null).sort();
     }
 
-    /** Whether the archive root can be listed and holds no lock directory at all. */
+    /**
+     * Asked about a lock that could not be read: whether the archive root holds no
+     * lock directory at all. Throws when that cannot be listed either. A server
+     * without `find` looked like a held lock on every run, so not one of them
+     * failed and nobody was told.
+     */
     private async noLockThere(options?: typeof DETACHED): Promise<boolean> {
         const root = await this.runner(listArgv(posix.dirname(this.lockPath), this.jailed), options);
-        return root.exitCode === 0 && !root.truncated && !parseListing(root.stdout, this.jailed).includes(LOCK_DIR_NAME);
+        if (root.exitCode !== 0) {
+            throw new SnapshotStoreError(remoteFailure("archive listing", root.exitCode, root.stderr));
+        }
+        return !root.truncated && !parseListing(root.stdout, this.jailed).includes(LOCK_DIR_NAME);
     }
 
     /**
@@ -307,8 +356,8 @@ class RemoteLockBackend implements LockBackend {
      * markers - the oldest records the acquisition and is the token, the later
      * ones are the holder's hourly sign of life. None of them within 24 h of
      * now, in EITHER direction, means stale. A lock
-     * that cannot be READ AT ALL (the `find` exits non-zero - a permission
-     * change, a transport failure, an FS error) is treated as held: "we could
+     * that cannot be READ (the `find` exits non-zero - a permission
+     * change, an FS error - while the archive itself can be listed) is treated as held: "we could
      * not read the lock" is strictly LESS information than "the lock has no
      * marker", so it must not be treated as more conclusive. Judging it stale
      * deleted a LIVE holder's lock and ran two pipelines against one archive
@@ -360,8 +409,9 @@ class RemoteLockBackend implements LockBackend {
             (name) => Math.abs(this.now().getTime() - (parseSnapshotName(name) as Date).getTime()) <= LOCK_TTL_MS,
         );
         const created = `created ${formatUtc(parseSnapshotName(times[0]) as Date)}${fresh ? "" : ", past the 24h TTL"}`;
-        const detail = claim === undefined ? created : `${created}, and another backupkit is taking it over; ${cleared}`;
-        return { stale: !fresh, pid: null, hostname: null, detail, token: times[0], claim };
+        const taking = `, and another backupkit is taking it over${fresh ? "" : `; ${cleared}`}`;
+        const detail = `${created}${claim === undefined ? "" : taking}`;
+        return { stale: !fresh, pid: null, hostname: null, detail, token: times[0], others: times.slice(1), claim };
     }
 
     /**
@@ -383,6 +433,10 @@ class RemoteLockBackend implements LockBackend {
      * deleting is the only safe answer (invariant 35). So does a lost reply to
      * the delete, which is sent once: whatever is there by now, the claim no
      * longer says it is ours.
+     *
+     * A claim that is refused in a lock that stays exactly as it was is no lost
+     * race but an archive that takes nothing: full, or read-only. It was called
+     * one, on every run, and not one run failed.
      */
     async takeOver(): Promise<boolean> {
         const seen = this.inspected;
@@ -395,7 +449,11 @@ class RemoteLockBackend implements LockBackend {
             last < first ? first : formatSnapshotName(new Date((parseSnapshotName(last) as Date).getTime() + 1000));
         const since = this.now();
         const won = await this.runner(["mkdir", "--", posix.join(this.lockPath, claim)], NO_RETRY);
-        if (won.exitCode !== 0 || (await this.markers())?.join() !== [...seen, claim].join()) {
+        const shows = (await this.markers())?.join();
+        if (won.exitCode !== 0 && shows === seen.join()) {
+            throw new SnapshotStoreError(remoteFailure("takeover of a lock that was left behind", won.exitCode, won.stderr));
+        }
+        if (won.exitCode !== 0 || shows !== [...seen, claim].join()) {
             return false;
         }
         this.assertSoon(since);
@@ -408,17 +466,19 @@ class RemoteLockBackend implements LockBackend {
     }
 
     /**
-     * Delete the lock if it still carries our marker. Detached from the shutdown
-     * signal and on its own bounded budget - see {@link DETACHED} for why the
-     * release has to outlive the stop that triggered it.
+     * Delete the lock if it is still ours. Detached from the shutdown signal and
+     * on its own bounded budget - see {@link DETACHED} for why the release has to
+     * outlive the stop that triggered it.
      */
     async release(): Promise<void> {
-        const since = this.now();
+        // A lock we never saw to be ours is only that for a moment after we made it.
+        const since = this.inside ? this.now() : parseSnapshotName(this.ownerToken ?? "");
         if (!(await this.holds())) {
             return;
         }
         try {
             this.assertSoon(since);
+            this.inside = false;
             await this.remove();
         } catch (error) {
             // It may have worked all the same, or still be on its way.
@@ -429,9 +489,12 @@ class RemoteLockBackend implements LockBackend {
     }
 
     /**
-     * Whether the lock is still ours, by our marker. Throws when nothing can tell:
-     * a lock without any time marker is one whose marker of ours got lost, or the
-     * next holder's, a moment before its own.
+     * Whether the lock is still ours: while we are inside by our marker alone, and
+     * otherwise only when every time in it is one we know. Our marker can arrive
+     * late, in the lock of whoever came after us.
+     *
+     * Throws when nothing can tell: a lock without any time marker is one whose
+     * marker of ours got lost, or the next holder's, a moment before its own.
      */
     private async holds(): Promise<boolean> {
         const markers = await withTransientRetry(() => this.markers(DETACHED), RELEASE_RETRY, this.log, "looking at the lock to release");
@@ -442,13 +505,15 @@ class RemoteLockBackend implements LockBackend {
         if (times.length === 0) {
             throw new SnapshotStoreError(
                 markers === null
-                    ? "the lock cannot be read, so it was left alone"
+                    ? `the lock cannot be read, so it was left alone: ${this.unreadable}`
                     : "the lock carries no marker that says whose it is, so it was left alone",
             );
         }
         // Any position: a clock that was set back during the run puts one of our
         // own hourly markers before it.
-        if (times.includes(this.ownerToken ?? "")) {
+        const token = this.ownerToken ?? "";
+        if (this.inside ? times.includes(token) : this.journal.knows(this.displayPath, token, times)) {
+            await this.journal.add(this.displayPath, token, times);
             return true;
         }
         this.log.warn(`the lock ${this.displayPath} belongs to another backupkit by now, so it was left alone`);
@@ -837,7 +902,7 @@ export class RemoteSnapshotStore implements SnapshotStore {
     async withLock<T>(fn: () => Promise<T>): Promise<T> {
         await this.ensureRoot();
         return withLockScope(
-            new RemoteLockBackend(this.root, this.runner, this.log, this.now, this.jailed, this.sshDestination),
+            new RemoteLockBackend(this.root, this.runner, this.log, this.now, this.jailed, this.sshDestination, this.journal),
             this.log,
             fn,
             this.journal,
@@ -849,9 +914,10 @@ export class RemoteSnapshotStore implements SnapshotStore {
     async unlock(force: boolean): Promise<UnlockOutcome> {
         await this.ensureRoot();
         return forceUnlock(
-            new RemoteLockBackend(this.root, this.runner, this.log, this.now, this.jailed, this.sshDestination),
+            new RemoteLockBackend(this.root, this.runner, this.log, this.now, this.jailed, this.sshDestination, this.journal),
             force,
             this.journal,
+            this.now,
         );
     }
 }
