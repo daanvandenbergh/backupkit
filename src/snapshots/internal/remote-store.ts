@@ -735,6 +735,22 @@ export class RemoteSnapshotStore implements SnapshotStore {
         if (newestUndeletable(complete, this.now()) === name) {
             throw new SnapshotStoreError(`refusing to delete the newest complete snapshot ${name}`);
         }
+        await this.discard(name);
+    }
+
+    /** See `SnapshotStore.removeEmpty`. A listing that fails or is cut short throws, so only a folder seen empty is deleted. */
+    async removeEmpty(name: string): Promise<boolean> {
+        assertSnapshotName(name);
+        const inside = await this.run(listArgv(posix.join(this.root, name), this.jailed), "look into an empty snapshot");
+        if (inside.stdout !== "") {
+            return false;
+        }
+        await this.discard(name);
+        return true;
+    }
+
+    /** The two phases of deleting `<name>`. */
+    private async discard(name: string): Promise<void> {
         const deleting = posix.join(this.root, `${name}.deleting`);
         await this.run(["mv", "--", posix.join(this.root, name), deleting], "delete phase 1 (rename)", NO_RETRY);
         await this.run(["rm", "-rf", "--", deleting], "delete phase 2 (recursive rm)", LONG_DELETE);

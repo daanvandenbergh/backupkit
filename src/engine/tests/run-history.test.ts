@@ -18,9 +18,10 @@ import { LocalSnapshotStore } from "../../snapshots/internal/local-store.js";
 import type { RemoteEndpoint } from "../../ssh/reach.js";
 import { defaultPermissionDeps } from "../../ssh/permissions.js";
 import { Backupkit, type BackupkitDeps } from "../backupkit.js";
+import { readTargetReports, writeTargetReport } from "../internal/reports.js";
 import { REMIND_MS } from "../internal/scheduler.js";
 import type { TargetRunReport } from "../types.js";
-import { captureLogger, makeConfig, makeKit, makeStats, makeTarget, makeTransferResult, type KitFixture } from "./fakes.js";
+import { captureLogger, makeConfig, makeExecResult, makeKit, makeStats, makeTarget, makeTransferResult, type KitFixture } from "./fakes.js";
 
 describe("run history", () => {
     const fixtures: KitFixture[] = [];
@@ -602,6 +603,56 @@ describe("run history", () => {
             expect((await again(fixture).status())[0]).toMatchObject(row);
             await rm(fixture.destination, { recursive: true });
             expect((await again(fixture).status())[0]).toMatchObject({ lastSnapshot: null, lastSuccessAt: null, due: true });
+        });
+
+        // Version 2.5.0 saved an empty snapshot when the source was missing. The
+        // reports are read as failures, but the archive had the last word: `run`
+        // said "already backed up", and `status` gave that day as the last success.
+        it("an empty snapshot of 2.5.0 is no backup, for run, status, list, restore and prune", async () => {
+            const EMPTY = "2026-08-11T120000Z";
+            /** Three good days, then one of 2.5.0 without a source. */
+            const upgraded = async () => {
+                const fixture = await kit({ target: { retention: { keepLast: 2 } } });
+                for (const day of ["09", "10"]) {
+                    fixture.clock.now = new Date(`2026-08-${day}T12:00:00Z`);
+                    await fixture.kit.run({ force: true });
+                }
+                await mkdir(join(fixture.destination, EMPTY));
+                const [good] = await readTargetReports(fixture.stateDir, "web", captureLogger().log);
+                await writeTargetReport(fixture.stateDir, {
+                    ...good, runId: `${EMPTY}_web`, snapshot: EMPTY, status: "warning",
+                    startedAt: "2026-08-11T12:00:00.000Z", finishedAt: "2026-08-11T12:00:01.000Z",
+                    stats: { filesTransferred: 0, bytesTransferred: 0, totalFiles: 0, deltaBytes: 0 },
+                });
+                fixture.clock.now = new Date("2026-08-11T18:00:00Z");
+                return fixture;
+            };
+            const read = await upgraded();
+            const last = { lastSnapshot: "2026-08-10T120000Z", lastSuccessAt: "2026-08-10T12:00:00.000Z", due: true };
+            expect((await again(read).status())[0]).toMatchObject({ ...last, lastResult: "failed", consecutiveFailures: 1 });
+            expect((await again(read).listSnapshots()).map(({ name, caveat }) => [name, caveat === null])).toEqual([
+                ["2026-08-09T120000Z", true], ["2026-08-10T120000Z", true], [EMPTY, false],
+            ]);
+            expect((await again(read, { execFn: async () => makeExecResult() }).restore({ target: "web", snapshot: "latest", output: `${read.destination}-out` })).snapshot).toBe("2026-08-10T120000Z");
+            // With no report of a success left, the archive is asked, and answers the same.
+            for (const name of await readdir(join(read.stateDir, "runs", "web"))) {
+                if (!name.includes(EMPTY)) {
+                    await rm(join(read.stateDir, "runs", "web", name));
+                }
+            }
+            expect((await again(read).status())[0]).toMatchObject(last);
+            for (const dryRun of [true, false]) {
+                const [{ plan, errors }] = (await again(read).prune({ dryRun, force: true })).targets;
+                expect([plan.prune, plan.keep.map(({ name }) => name), errors]).toEqual([
+                    [EMPTY], ["2026-08-10T120000Z", "2026-08-09T120000Z"], [],
+                ]);
+            }
+            expect(await readdir(read.destination)).toEqual(["2026-08-09T120000Z", "2026-08-10T120000Z"]);
+
+            // Due although the archive has a snapshot of this window.
+            const run = await upgraded();
+            expect((await again(run).run()).targets).toMatchObject([{ status: "success", snapshot: "2026-08-11T180000Z" }]);
+            expect(await readdir(run.destination)).toEqual(["2026-08-10T120000Z", "2026-08-11T180000Z"]);
         });
 
         // `run` said "already backed up" and `status` NOT BACKED UP, advising that

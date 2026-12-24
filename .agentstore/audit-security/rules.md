@@ -1109,3 +1109,17 @@ the sink, not the file.
     *graduated: `src/ssh/tests/permissions.test.ts` ("included config files"),
     `src/cli/tests/service.test.ts` ("refuses the same for a file that the config includes") and
     `src/config/tests/include.test.ts` ("names every file it read").*
+86. An archive goes by names, so whoever takes a name for a backup asks `emptySnapshots` first.
+    Version 2.5.0 saved an empty folder on every run while the source was missing. The reports of those
+    runs are read as failures, but each reader of the listing had the last word: the due check called
+    the window done, `status` gave that day as the last success, `restore latest` restored nothing with
+    exit 0, and `keepLast: 4` kept three of them and deleted three real ones.
+    ✗ `const newest = (await store.listComplete()).at(-1);`
+    ✓ `(await store.listComplete()).filter((name) => !emptySnapshots(reports).has(name)).at(-1)`
+    ```hunt
+    rg -n "listComplete\(\)|emptySnapshots\(" src/engine --glob '!**/tests/**'
+    expect: >= 15
+    witness: src/engine/internal/reports.ts
+    ```
+    *graduated: `src/engine/tests/run-history.test.ts` ("an empty snapshot of 2.5.0 is no backup") and
+    `src/engine/tests/target-runner.test.ts` ("the empty snapshots of version 2.5.0").*

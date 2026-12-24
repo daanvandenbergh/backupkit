@@ -235,7 +235,7 @@ persistance: NOT BACKED UP - last successful backup was 19d ago (2026-08-03T12:0
 
 A healthy target gets no block.
 
-All of it is derived from the run reports and the due calculation, so it is instant. The reports belong to the user that runs the backups: for the service, that makes it `sudo backupkit status`. A history that is there but cannot be read is an error and exit 1, never an empty table. `service status` prints the same table with a unit-state header on top.
+All of it is derived from the run reports and the due calculation, so it is instant. The reports belong to the user that runs the backups: for the service, that makes it `sudo backupkit status`. A history that is there but cannot be read is an error and exit 1, never an empty table. A single report that cannot be read, such as one left by a `sudo backupkit run`, is named in a warning, and the row goes by the others. `service status` prints the same table with a unit-state header on top.
 
 ### target
 
@@ -299,7 +299,7 @@ Restoring a mirror target is an error naming its destination: a mirror keeps one
 
 Apply retention now. `--dry-run` prints the plan - what is kept and why, then what would be deleted - and stops without deleting anything. Mirror targets are skipped: they keep no history to prune. With several targets, one that cannot be pruned now - another run holds its lock, or its server is down - is reported as an error, exit 1, and the others are still pruned. When you name a single target, a lock held by another run is exit 3, as in `run`.
 
-`prune` refuses if snapshots have appeared in the archive that no run created (see [the planted-snapshot guard](/retention/#the-planted-snapshot-guard)), because retention picks by name and a list with extra names in it would have it delete the real snapshots. Review with `--dry-run`, remove anything that is not yours, then `--force` to prune anyway and accept what is there. It also refuses when this machine's clock is behind snapshots it made itself, because it would then delete good ones as dated in the future.
+`prune` refuses if snapshots have appeared in the archive that no run created (see [the planted-snapshot guard](/retention/#the-planted-snapshot-guard)), because retention picks by name and a list with extra names in it would have it delete the real snapshots. Review with `--dry-run`, remove anything that is not yours, then `--force` to prune anyway and accept what is there. It also refuses when this machine's clock is behind snapshots it made itself, because it would then delete good ones as dated in the future. If the clock is right now and was ahead when they were made, `--force` deletes them. An archive with nothing but snapshots from the future is left alone either way: `prune` then names the folders to move away by hand.
 
 ### unlock
 

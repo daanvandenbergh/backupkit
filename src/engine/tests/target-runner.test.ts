@@ -61,6 +61,7 @@ function makeDeps(store: FakeStore, overrides: Partial<TargetRunnerDeps> = {}): 
         diskLowTargets: new Set(),
         previousStats: async () => null,
         previousHistory: async () => null,
+        emptySnapshots: async () => new Set(),
         lastSuccessAt: async () => null,
         saved: async () => undefined,
         beingRestored: async () => false,
@@ -185,6 +186,81 @@ describe("runTarget pipeline", () => {
         expect(store.names).toContain(SNAP);
     });
 
+    // Version 2.5.0 saved an empty folder on every day that the source was away.
+    describe("the empty snapshots of version 2.5.0", () => {
+        const GOOD = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
+        const EMPTY = ["2026-08-08T000000Z", "2026-08-09T000000Z", "2026-08-10T000000Z"];
+        /** A store with both kinds, and deps that know which are which. */
+        const world = (names: string[], over: Partial<TargetRunnerDeps> = {}) => {
+            const store = new FakeStore();
+            store.names = names;
+            const { log, lines } = captureLogger("info");
+            return { store, lines, deps: makeDeps(store, { log, emptySnapshots: async () => new Set(EMPTY), ...over }) };
+        };
+
+        it("are deleted, take no place from a real backup, and are nothing to link against", async () => {
+            const seen: { spec: { linkDestBase: string | null } }[] = [];
+            const { store, lines, deps } = world([...GOOD, ...EMPTY], { transfer: fakeTransfer(makeTransferResult(), seen as never) });
+            const report = await runTarget(makeTarget({ retention: { keepLast: 3 } }), deps);
+            expect(report.status).toBe("success");
+            expect(store.names).toEqual([...GOOD, SNAP]);
+            expect(seen[0].spec.linkDestBase).toContain(GOOD[1]);
+            expect(lines.filter((line) => line.includes("EMPTY"))).toEqual([
+                expect.stringContaining("deleted 3 EMPTY snapshots - an older version saved them while the source was missing"),
+            ]);
+        });
+
+        it("are deleted also when this run fails: the reports that tell them apart rotate", async () => {
+            const { store, deps } = world([...GOOD, EMPTY[0]], {
+                transfer: async () => {
+                    throw new TransferError("source missing", { exitCode: 23, retriable: false, stderrTail: "" });
+                },
+            });
+            expect((await runTarget(makeTarget(), deps)).status).toBe("failed");
+            expect(store.names).toEqual(GOOD);
+        });
+
+        it("one of this very window does not count as its backup", async () => {
+            const { store, deps } = world([GOOD[0], "2026-08-10T000000Z"]);
+            expect((await runTarget(makeTarget(), deps)).status).toBe("success");
+            expect(store.names).toEqual([GOOD[0], SNAP]);
+        });
+
+        it("stay while there is no other snapshot, and the archive is not called empty", async () => {
+            const { store, deps } = world([EMPTY[0]], { lastSuccessAt: async () => new Date("2026-07-01T00:00:00Z") });
+            const report = await runTarget(makeTarget({ retention: null }), deps);
+            expect(report.status).toBe("success");
+            expect(store.names).toEqual([EMPTY[0], SNAP]);
+            expect(store.calls.some((call) => call.startsWith("removeEmpty"))).toBe(false);
+        });
+
+        it("a dry run only leaves them out", async () => {
+            const { store, deps } = world([...GOOD, ...EMPTY]);
+            await runTarget(makeTarget(), deps, { dryRun: true });
+            expect(store.names).toEqual([...GOOD, ...EMPTY]);
+        });
+
+        it("one that has something in it goes with the next retention, before any real one", async () => {
+            const seen: { spec: { linkDestBase: string | null } }[] = [];
+            const { store, deps } = world([...GOOD, EMPTY[2]], { transfer: fakeTransfer(makeTransferResult(), seen as never) });
+            store.filled = [EMPTY[2]];
+            // Of this window, and still no backup.
+            expect((await runTarget(makeTarget({ retention: { keepLast: 3 } }), deps)).status).toBe("success");
+            expect(seen[0].spec.linkDestBase).toContain(GOOD[1]);
+            expect(store.names).toEqual([...GOOD, SNAP]);
+            expect(store.calls).toContain(`remove:${EMPTY[2]}`);
+        });
+
+        it("one that cannot be deleted does not stop the backup", async () => {
+            const { store, lines, deps } = world([...GOOD, EMPTY[0]]);
+            store.removeEmpty = async () => {
+                throw new Error("EROFS");
+            };
+            expect((await runTarget(makeTarget({ retention: null }), deps)).status).toBe("success");
+            expect(lines.some((line) => line.includes("WARN") && line.includes("could not delete the empty snapshot"))).toBe(true);
+        });
+    });
+
     it("fails with reason clock-skew when the new name would not sort after the newest", async () => {
         const store = new FakeStore();
         store.names = ["2026-08-11T000000Z"];
@@ -192,7 +268,7 @@ describe("runTarget pipeline", () => {
         const report = await runTarget(makeTarget(), makeDeps(store, { transfer: fakeTransfer(makeTransferResult(), seen) }));
         expect(report.status).toBe("failed");
         expect(report.reason).toBe("clock-skew");
-        expect(report.error).toContain("2026-08-11T000000Z");
+        expect(report.error).toContain("2026-08-11T000000Z, so nothing was saved - check the clock; if it is right, `backupkit prune web` clears");
         expect(seen).toHaveLength(0);
         expect(store.calls.some((call) => call.startsWith("promote"))).toBe(false);
     });

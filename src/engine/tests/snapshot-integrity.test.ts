@@ -90,6 +90,7 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
             saved: async () => undefined,
             previousStats: async () => null,
             previousHistory: async () => null,
+        emptySnapshots: async () => new Set(),
             lastSuccessAt: async () => null,
             beingRestored: async () => false,
         }, options);

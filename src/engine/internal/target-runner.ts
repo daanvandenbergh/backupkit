@@ -36,7 +36,7 @@ import {
     type TransferSpec,
     verifyTransfer,
 } from "../../rsync/rsync.js";
-import { planRetention } from "../../retention/retention.js";
+import { planRetention, type RetentionPlan } from "../../retention/retention.js";
 import type { SnapshotStore } from "../../snapshots/store.js";
 import { splitFutureSnapshots } from "../../snapshots/types.js";
 import { evaluateDiskGuard } from "./disk-guard.js";
@@ -85,6 +85,8 @@ export interface TargetRunnerDeps {
      * what tells a brand-new archive from one whose disk is not mounted.
      */
     lastSuccessAt: () => Promise<Date | null>;
+    /** The snapshots in which a run of version 2.5.0 saved nothing at all (see `emptySnapshots`). */
+    emptySnapshots: () => Promise<ReadonlySet<string>>;
     /**
      * Record this run before old snapshots are deleted, which can take hours. A
      * run killed in that time left no report, and with it went the only note
@@ -264,6 +266,54 @@ function nothingCopied(result: TransferResult, kept: string): string | null {
     return lost > 0 && result.stored !== null && result.stored <= 1
         ? `nothing could be copied: ${result.skippedFiles.slice(0, 3).join(", ")}${lost > 3 ? ` and ${lost - 3} more` : ""} - ${kept}`
         : null;
+}
+
+/**
+ * `complete` without the snapshots in which version 2.5.0 saved nothing, and
+ * those deleted from the archive too: once the reports that tell them apart have
+ * rotated away, nobody could any more. Not when no other snapshot is left - an
+ * archive that turns empty by itself looks like a disk that is not mounted.
+ */
+async function withoutEmpty(complete: string[], deps: TargetRunnerDeps, dryRun: boolean): Promise<string[]> {
+    const known = await deps.emptySnapshots();
+    const empty = complete.filter((name) => known.has(name));
+    const good = complete.filter((name) => !known.has(name));
+    const removed: string[] = [];
+    for (const name of dryRun || good.length === 0 ? [] : empty) {
+        try {
+            if (await deps.store.removeEmpty(name)) {
+                removed.push(name);
+            }
+        } catch (error) {
+            deps.log.warn(`could not delete the empty snapshot ${name}`, { error: describeError(error) });
+        }
+    }
+    if (removed.length > 0) {
+        deps.log.info(
+            `deleted ${removed.length} EMPTY snapshot${removed.length === 1 ? "" : "s"} - an older version saved ` +
+                `${removed.length === 1 ? "it" : "them"} while the source was missing`,
+            { snapshots: removed.join(", ") },
+        );
+    }
+    return good;
+}
+
+/**
+ * The retention plan over genuinely dated names. The `empty` ones take no place
+ * from a real backup, and go first - while there is a real one.
+ */
+export function planPruning(
+    genuine: string[],
+    empty: ReadonlySet<string>,
+    rules: ResolvedTarget["retention"],
+    now: Date,
+): RetentionPlan {
+    const good = genuine.filter((name) => !empty.has(name));
+    if (good.length === 0 || good.length === genuine.length) {
+        return planRetention(genuine, rules, now);
+    }
+    const plan = planRetention(good, rules, now);
+    return { keep: plan.keep, prune: [...genuine.filter((name) => empty.has(name)).reverse(), ...plan.prune] };
 }
 
 /**
@@ -665,7 +715,8 @@ export async function runTarget(
                 }
             }
 
-            const complete = await deps.store.listComplete();
+            const listed = await deps.store.listComplete();
+            const complete = await withoutEmpty(listed, deps, options.dryRun === true);
             const newest = complete.at(-1) ?? null;
 
             // The twin of `emptySource`, for the other end: retention never
@@ -673,7 +724,7 @@ export async function runTarget(
             // to is never empty by itself. An unmounted archive disk is - and
             // the run then made a new archive on the system disk, called it a
             // success, and `list` showed one snapshot where there had been fifty.
-            const lastSuccess = newest === null && options.override !== true ? await deps.lastSuccessAt() : null;
+            const lastSuccess = listed.length === 0 && options.override !== true ? await deps.lastSuccessAt() : null;
             if (lastSuccess !== null) {
                 const error = emptyDestination(`the archive ${sanitize(formatEndpoint(target.dst))}`, lastSuccess, target);
                 logRunFailure(deps, new Error(error), error, start);
@@ -702,19 +753,12 @@ export async function runTarget(
             // snapshots on any machine whose clock jumps backwards.
             if (newest !== null && snapName <= newest) {
                 const { future } = splitFutureSnapshots(complete, start);
-                deps.log.error(
-                    "this host's clock is behind the archive - refusing to file this backup before snapshots that already exist",
-                    {
-                        newName: snapName,
-                        newest,
-                        hint:
-                            future.length === 0
-                                ? "check this host's clock"
-                                : "check this host's clock; if it is correct these future-dated names are not ours - `backupkit prune` removes them",
-                        futureDated: future.slice(0, 10).map(sanitize).join(", "),
-                    },
-                );
-                return report("failed", "clock-skew", `new snapshot ${snapName} would sort <= newest complete ${newest}`);
+                // The remedy is part of the reason: it is all that `run` and `status` show.
+                const problem =
+                    `this host's clock (${formatUtc(start)}) is behind the newest snapshot in the archive, ${newest}, so nothing was saved - check the clock` +
+                    (future.length === 0 ? "" : `; if it is right, \`backupkit prune ${target.name}\` clears the snapshots dated in the future, or says how`);
+                deps.log.error(problem, { newName: snapName, newest, futureDated: future.slice(0, 10).map(sanitize).join(", ") });
+                return report("failed", "clock-skew", problem);
             }
 
             deps.log.info(`${startLine(target, `snapshot ${snapName}`, options)}${resumed ? " (resuming the unfinished run)" : ""}`);
@@ -1002,7 +1046,7 @@ export async function runTarget(
                             `this host's clock moved back during the backup (it now reads ${formatUtc(at)}), so snapshot ages cannot be trusted`,
                         );
                     }
-                    const plan = planRetention(genuine, target.retention, at);
+                    const plan = planPruning(genuine, await deps.emptySnapshots(), target.retention, at);
                     if (future.length > 0) {
                         const problem = `${future.length} future-dated snapshot name${future.length === 1 ? "" : "s"} appeared - not ours; pruning them`;
                         problems.push(problem);

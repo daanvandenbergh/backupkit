@@ -672,6 +672,29 @@ describe("Backupkit", () => {
         expect(report.snapshot).toBe("2026-08-01T000000Z");
     });
 
+    // Its run can be too long ago to be on record, and "restored" was all it said.
+    it("restoring an empty snapshot says so", async () => {
+        for (const files of [0, 1]) {
+            const { log, lines } = captureLogger("warn");
+            const fixture = track(
+                await makeKit({
+                    deps: {
+                        logger: log,
+                        execFn: async (_bin, args) => {
+                            const output = args.at(-1) as string;
+                            await mkdir(output);
+                            await (files === 0 ? undefined : writeFile(join(output, "a.txt"), "a"));
+                            return makeExecResult();
+                        },
+                    },
+                }),
+            );
+            await mkdir(join(fixture.destination, "2026-08-01T000000Z"));
+            await fixture.kit.restore({ target: "web", snapshot: "latest", output: `${fixture.destination}-restored` });
+            expect(lines.filter((line) => line.includes("is EMPTY, so nothing was restored"))).toHaveLength(1 - files);
+        }
+    });
+
     it("an archive that is suddenly empty fails the run; --force starts a new one", async () => {
         const fixture = track(await makeKit({}));
         await fixture.kit.run({ force: true });
@@ -697,8 +720,14 @@ describe("Backupkit", () => {
         const fixture = track(await makeKit({ target: { retention: { keepLast: 1 } } }));
         const planted = join(fixture.destination, "2099-01-01T000000Z");
         await mkdir(planted, { recursive: true });
-        const report = await fixture.kit.prune();
-        expect(report.targets[0].plan.prune).toEqual([]);
+        // The failed run sends people here, so "nothing to prune" is no answer.
+        for (const options of [{}, { force: true }, { dryRun: true }]) {
+            const [{ plan, errors }] = (await fixture.kit.prune(options)).targets;
+            expect(plan.prune).toEqual([]);
+            expect(errors).toEqual([expect.stringContaining(`move that folder out of ${fixture.destination} by hand`)]);
+        }
+        await mkdir(join(fixture.destination, "2099-01-02T000000Z"));
+        expect((await fixture.kit.prune()).targets[0].errors[0]).toMatch(/2099-01-01T000000Z, 2099-01-02T000000Z\).*move those folders/);
         expect(existsSync(planted)).toBe(true);
     });
 

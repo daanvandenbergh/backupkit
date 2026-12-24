@@ -284,6 +284,14 @@ describe("Linux lifecycle", () => {
         expect(h.out[0]).toBe("Service: running (pid 1234)");
         expect(h.out[1]).toContain("TARGET");
         expect(h.out[2]).toContain("web");
+        // Somebody else sees their own history: "never", under a service that works.
+        const user = fakeDeps({ euid: 501, files: installedFiles("linux") });
+        user.engine.statusRows = h.engine.statusRows;
+        expect(await main(["service", "status"], user.deps)).toBe(0);
+        expect(user.out[1]).toBe(`This table is from ${defaultConfig().stateDir}. For what the service did, run: sudo backupkit service status`);
+        const none = fakeDeps({ euid: 501 });
+        expect(await main(["service", "status"], none.deps)).toBe(0);
+        expect(none.out.join("\n")).not.toContain("This table is from");
     });
 });
 

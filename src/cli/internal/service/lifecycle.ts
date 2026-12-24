@@ -426,7 +426,11 @@ async function statusHeader(deps: CliDeps): Promise<string> {
 /** Unit-state header merged with the engine's per-target status table. */
 async function status(deps: CliDeps, configArg?: string): Promise<number> {
     deps.stdout(await statusHeader(deps));
-    const { engine } = deps.loadContext(configArg);
+    const { config, engine } = deps.loadContext(configArg);
+    if (deps.euid !== 0 && isInstalled(deps)) {
+        // The table goes by one user's run history, and the service has root's.
+        deps.stdout(`This table is from ${config.stateDir}. For what the service did, run: sudo backupkit service status`);
+    }
     for (const line of formatStatusRows(await engine.status())) {
         deps.stdout(line);
     }

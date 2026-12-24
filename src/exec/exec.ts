@@ -172,6 +172,10 @@ export function exec(bin: string, args: readonly string[], options: ExecOptions 
         const settle = (exitCode: number | null, exitSignal: NodeJS.Signals | null): void => {
             cleanup();
             if (drainTimer !== null) clearTimeout(drainTimer);
+            // A grandchild that outlives it (what ssh starts for a ProxyCommand)
+            // holds the other end, and an open pipe keeps this process running.
+            child.stdout?.destroy();
+            child.stderr?.destroy();
             resolve({
                 exitCode,
                 signal: exitSignal,

@@ -42,6 +42,8 @@ export interface SnapshotStore {
     promote(name: string): Promise<void>;
     /** Two-phase delete: rename to `<name>.deleting`, then recursive delete. Never the newest complete snapshot. */
     remove(name: string): Promise<void>;
+    /** Delete a complete snapshot that holds nothing at all, the newest one too. False when there is something in it, which then stays. */
+    removeEmpty(name: string): Promise<boolean>;
     /** Free bytes on the archive filesystem (statfs locally, `df -Pk --` remotely). */
     freeBytes(): Promise<number>;
     /**

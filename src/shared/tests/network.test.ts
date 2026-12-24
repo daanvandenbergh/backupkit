@@ -48,20 +48,23 @@ describe("hasNetworkLink", () => {
         ).toBe(false);
     });
 
-    // The case this rule exists for: a laptop whose Wi-Fi associated but got no
-    // configuration still has non-internal interfaces, all self-assigned. They
-    // reach nothing, so they must not read as a link.
-    it("is false when every non-loopback address is self-assigned", () => {
+    // The case this rule exists for: a laptop that is offline still has
+    // non-internal interfaces, with an fe80 address each.
+    it("is false when every non-loopback address is IPv6 link-local", () => {
         expect(
             hasNetworkLink(
                 table({
                     lo0: [{ address: "127.0.0.1", internal: true }],
-                    en0: [{ address: "169.254.31.7", internal: false }],
                     awdl0: [{ address: "fe80::9069:fcff:fedb:aa0e", internal: false }],
                     utun0: [{ address: "FE80::4A12:795C:408A:C1A8", internal: false }],
                 }),
             ),
         ).toBe(false);
+    });
+
+    // Nothing hands out an address there, and it was taken for no network at all.
+    it("is true for a NAS on a direct cable", () => {
+        expect(hasNetworkLink(table({ en5: [{ address: "169.254.31.7", internal: false }] }))).toBe(true);
     });
 
     // One real address among a pile of link-local ones is a link - this is the

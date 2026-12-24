@@ -335,6 +335,19 @@ describe("LocalSnapshotStore", () => {
             expect((await readdir(root)).sort()).toEqual(["keep-me"]);
         });
 
+        it("removeEmpty deletes an empty snapshot, the newest too, and nothing else", async () => {
+            for (const name of [OLD, MID, NEW]) {
+                await mkdir(join(root, name), { recursive: true });
+            }
+            await writeFile(join(root, MID, "a.txt"), "a");
+            await expect(store.removeEmpty(NEW)).resolves.toBe(true);
+            await expect(store.removeEmpty(MID)).resolves.toBe(false);
+            await expect(store.removeEmpty("keep-me")).rejects.toBeInstanceOf(SnapshotStoreError);
+            await expect(store.removeEmpty(NEW)).rejects.toThrow("ENOENT");
+            expect((await readdir(root)).sort()).toEqual([OLD, MID]);
+            expect(await readdir(join(root, MID))).toEqual(["a.txt"]);
+        });
+
         it("a .deleting crash artifact from a killed remove is swept by the next claimPartial", async () => {
             await makeDir(OLD);
             await makeDir(NEW);

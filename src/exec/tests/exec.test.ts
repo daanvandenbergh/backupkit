@@ -83,14 +83,23 @@ describe("exec", () => {
     }, 15_000);
 
     it("escalates to SIGKILL when the child ignores SIGTERM", async () => {
-        const result = await exec(
-            NODE,
-            ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
-            { timeoutMs: 300 },
-        );
+        // A shell: on a busy machine node was not ignoring anything yet when the time was up.
+        const result = await exec("/bin/sh", ["-c", "trap '' TERM; while :; do sleep 1; done"], { timeoutMs: 1000 });
         expect(result.timedOut).toBe(true);
         expect(result.signal).toBe("SIGKILL");
     }, 15_000);
+
+    // What ssh starts for a ProxyCommand can outlive it, and the open pipe kept
+    // backupkit running for minutes after it had said that it stopped.
+    it("lets go of a pipe that a grandchild still holds", async () => {
+        const pipes = () => process.getActiveResourcesInfo().filter((name) => name === "PipeWrap").length;
+        const before = pipes();
+        const result = await exec("/bin/sh", ["-c", "sleep 30 & echo $!"]);
+        expect(result.exitCode).toBe(0);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(pipes()).toBe(before);
+        process.kill(Number(result.stdout.trim()));
+    });
 
     it("does not set timedOut when the child finishes in time", async () => {
         const result = await exec(NODE, ["-e", "process.exit(0)"], { timeoutMs: 30_000 });

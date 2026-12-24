@@ -415,6 +415,37 @@ describe("RemoteSnapshotStore", () => {
         });
     });
 
+    describe("removeEmpty", () => {
+        it.each([true, false])("deletes the newest snapshot when the server shows nothing in it (jailed: %s)", async (jailed) => {
+            const { runner, calls } = fakeRunner();
+            await expect(new RemoteSnapshotStore(ROOT, runner, log, () => NOW, jailed).removeEmpty(NEW)).resolves.toBe(true);
+            expect(calls.slice(-3)).toEqual([
+                jailed
+                    ? ["find", `${ROOT}/${NEW}`, "-maxdepth", "1", "-mindepth", "1", "-print0"]
+                    : ["ls", "-A", "--", `${ROOT}/${NEW}`],
+                ["mv", "--", `${ROOT}/${NEW}`, `${ROOT}/${NEW}.deleting`],
+                ["rm", "-rf", "--", `${ROOT}/${NEW}.deleting`],
+            ]);
+        });
+
+        it.each([
+            ["with something in it", { stdout: `${ROOT}/${NEW}/a.txt\0` }, false],
+            ["it cannot look into", { exitCode: 1, stderr: "Permission denied" }, null],
+            ["whose listing is cut short", { stdout: "", truncated: true }, null],
+        ])("leaves a snapshot %s", async (_what, listing, answer) => {
+            const { runner, calls } = fakeRunner((argv) => (argv[0] === "find" ? listing : {}));
+            const asked = new RemoteSnapshotStore(ROOT, runner, log).removeEmpty(NEW);
+            await (answer === null ? expect(asked).rejects.toBeInstanceOf(SnapshotStoreError) : expect(asked).resolves.toBe(answer));
+            expect(calls.some((argv) => argv[0] === "mv" || argv[0] === "rm")).toBe(false);
+        });
+
+        it("refuses an invalid name before any remote command", async () => {
+            const { runner, calls } = fakeRunner();
+            await expect(new RemoteSnapshotStore(ROOT, runner, log).removeEmpty("../x")).rejects.toBeInstanceOf(SnapshotStoreError);
+            expect(calls).toEqual([]);
+        });
+    });
+
     describe("freeBytes", () => {
         /** A well-formed df -Pk output (mount point with spaces included on purpose). */
         const DF_OK = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 500000 100000 400000 21% /srv/my backups\n";

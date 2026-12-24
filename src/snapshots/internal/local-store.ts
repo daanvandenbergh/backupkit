@@ -7,7 +7,7 @@
  * rm), and the newest complete snapshot is never deletable (invariant 7).
  */
 
-import { chmod, lstat, mkdir, readFile, readdir, rename, rm, stat, statfs, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, statfs, unlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 
@@ -549,6 +549,20 @@ export class LocalSnapshotStore implements SnapshotStore {
         const deleting = join(this.root, `${name}.deleting`);
         await rename(join(this.root, name), deleting);
         await removeTree(deleting);
+    }
+
+    /** See `SnapshotStore.removeEmpty`: `rmdir` refuses a folder with anything in it. */
+    async removeEmpty(name: string): Promise<boolean> {
+        assertSnapshotName(name);
+        return rmdir(join(this.root, name)).then(
+            () => true,
+            (error: unknown) => {
+                if (["ENOTEMPTY", "EEXIST"].includes(errnoCode(error) ?? "")) {
+                    return false;
+                }
+                throw error;
+            },
+        );
     }
 
     /** Free bytes on the archive filesystem via statfs (bavail * bsize). */
