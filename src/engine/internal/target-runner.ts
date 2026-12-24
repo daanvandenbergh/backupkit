@@ -85,6 +85,12 @@ export interface TargetRunnerDeps {
      * what tells a brand-new archive from one whose disk is not mounted.
      */
     lastSuccessAt: () => Promise<Date | null>;
+    /**
+     * Record this run before old snapshots are deleted, which can take hours. A
+     * run killed in that time left no report, and with it went the only note
+     * that its snapshot is incomplete. The final report replaces this one.
+     */
+    saved: (report: TargetRunReport) => Promise<void>;
     /** Whether a restore that is running reads this snapshot, which must then not be pruned. */
     beingRestored: (snapshot: string) => Promise<boolean>;
 }
@@ -93,6 +99,12 @@ export interface TargetRunnerDeps {
 export interface TargetRunOptions {
     /** Bypass window dedup (due-ness and backoff are the caller's checks). */
     force?: boolean;
+    /**
+     * Do also what the guards against an unmounted disk refuse. Not the same as
+     * `force`: that is what somebody types who does not want to wait, and
+     * `start --force` with an unplugged source then emptied a mirror.
+     */
+    override?: boolean;
     /** Estimate only: no claim, no transfer, no promote, retention planned but not executed. */
     dryRun?: boolean;
     /** Graceful-shutdown signal: aborts the in-flight transfer; the report status becomes "aborted". */
@@ -324,7 +336,7 @@ export interface MirrorRunnerDeps {
  *
  * What it keeps is the guard that matters here: every transfer runs `--delete
  * --force`, and a mirror cannot undo one, so the collapse check runs BEFORE the
- * transfer and refuses it. `--force` is the operator's override.
+ * transfer and refuses it. `--force` with the target's name is the operator's override.
  */
 export async function runMirror(
     target: ResolvedTarget,
@@ -360,7 +372,7 @@ export async function runMirror(
         // Window dedup: this target already completed a run in the current
         // schedule bucket = idempotent skip. The snapshot pipeline asks the
         // archive listing; a mirror has none, so it asks its own run reports.
-        const last = options.force === true ? null : await deps.lastRunAt();
+        const last = options.override === true ? null : await deps.lastRunAt();
         if (options.force !== true) {
             if (last !== null && windowIndex(target.schedule, last) === windowIndex(target.schedule, start)) {
                 deps.log.debug("already backed up in this window - nothing to do", {
@@ -409,7 +421,7 @@ export async function runMirror(
         const before = await look();
         stats = before;
 
-        if (options.force !== true) {
+        if (options.override !== true) {
             contentCollapse = collapseAgainst(previous, stats);
         }
         if (contentCollapse !== null) {
@@ -417,28 +429,30 @@ export async function runMirror(
                 `the source has ${contentCollapse.files ?? "an unmeasurable number of"} files where the last run saw ` +
                     `${contentCollapse.previousFiles} - refusing to mirror`,
                 {
-                previousFiles: contentCollapse.previousFiles,
-                files: contentCollapse.files ?? "unmeasured",
-                destination: sanitize(target.destination),
-                hint:
-                    "check that the source is fully mounted and intact (a mirror deletes whatever the source no " +
-                    "longer has, and cannot undo it), then run `backupkit run --force " +
-                    `${target.name}\` to mirror it anyway`,
-            });
+                    previousFiles: contentCollapse.previousFiles,
+                    files: contentCollapse.files ?? "unmeasured",
+                    destination: sanitize(target.destination),
+                    hint:
+                        "check that the source is fully mounted and intact (a mirror deletes whatever the source no " +
+                        "longer has, and cannot undo it), then run `backupkit run --force " +
+                        `${target.name}\` to mirror it anyway`,
+                },
+            );
             // A dry run too: what a real run would do is the whole point of
             // asking, and `backupkit run` prints a refusal only from the report.
             return report(
                 "failed",
                 "content-collapse",
-                `source holds ${contentCollapse.files ?? "an unmeasurable number of"} files against ` +
-                    `${contentCollapse.previousFiles} at the last run - transfer refused; if that is right, run ` +
+                `the source holds ${contentCollapse.files ?? "an unmeasurable number of"} files against ` +
+                    `${contentCollapse.previousFiles} at the last run, and mirroring that deletes the rest of the copy - ` +
+                    "is its disk mounted? Nothing was changed; if the files really are gone, run " +
                     `\`backupkit run --force ${target.name}\``,
             );
         }
         // Not left to the comparison above: there may be nothing to compare
         // with, and a source of one file does not even halve - rsync counts the
         // directory too, so that one goes from 2 to 1.
-        if (options.force !== true && before.totalFiles <= 1) {
+        if (options.override !== true && before.totalFiles <= 1) {
             const empty =
                 "the source is EMPTY, and mirroring that deletes the whole copy - is its disk mounted? Nothing was changed; " +
                 `if it really is empty, run \`backupkit run --force ${target.name}\``;
@@ -505,7 +519,7 @@ export async function runMirror(
             return report("failed", null, nothing);
         }
 
-        const done = report(result.status, null, null);
+        const done = report(stats !== null && stats.totalFiles <= 1 ? "warning" : result.status, null, null);
         const deleted = result.stats?.deletedFiles ?? 0;
         logFinished(
             deps.log,
@@ -659,7 +673,7 @@ export async function runTarget(
             // to is never empty by itself. An unmounted archive disk is - and
             // the run then made a new archive on the system disk, called it a
             // success, and `list` showed one snapshot where there had been fifty.
-            const lastSuccess = newest === null && options.force !== true ? await deps.lastSuccessAt() : null;
+            const lastSuccess = newest === null && options.override !== true ? await deps.lastSuccessAt() : null;
             if (lastSuccess !== null) {
                 const error = emptyDestination(`the archive ${sanitize(formatEndpoint(target.dst))}`, lastSuccess, target);
                 logRunFailure(deps, new Error(error), error, start);
@@ -880,6 +894,9 @@ export async function runTarget(
             // the report, and showed "backed up with problems (see above)" with
             // nothing above.
             const problems: string[] = [];
+            /** The report of this run as it stands. */
+            const outcome = (): TargetRunReport =>
+                report(problems.length === 0 ? status : "warning", null, problems.length === 0 ? null : problems.join("; "));
 
             // Content-collapse tripwire (see COLLAPSE_FRACTION): a source that
             // presents an empty or selectively-emptied tree gets its snapshot
@@ -999,6 +1016,9 @@ export async function runTarget(
                     // names sort after everything genuine, so reversed they lead.
                     const prune = [...[...future].reverse(), ...plan.prune];
                     const pruned: string[] = [];
+                    if (prune.length > 0) {
+                        await deps.saved(outcome());
+                    }
                     try {
                         for (const name of [...prune].reverse()) {
                             if (await deps.beingRestored(name)) {
@@ -1022,7 +1042,7 @@ export async function runTarget(
                 }
             }
 
-            return problems.length === 0 ? report(status, null, null) : report("warning", null, problems.join("; "));
+            return outcome();
         };
         // A dry run writes NOTHING to the destination - no claimPartial, no
         // transfer, retention only planned - so it does NOT take the

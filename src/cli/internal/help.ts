@@ -142,10 +142,10 @@ const PAGES: Record<string, HelpPage> = {
         usage: "backupkit run [options] [TARGET...]",
         summary: "Back up due targets now, once",
         description:
-            "Back up every target that is due (or only the ones named), then exit. This is one pass, not a scheduler - use `backupkit start` or the service for that.\nExits 1 if any target that was due is not backed up, or 3 if another run holds it, and says when its last successful backup was.",
+            "Back up every target that is due (or only the ones named), then exit. This is one pass, not a scheduler - use `backupkit start` or the service for that.\nA target you name does not wait after an earlier failure.\nExits 1 if any target that was due is not backed up, or 3 if another run holds it, and says when its last successful backup was.",
         args: [targetsArg("Targets to back up (default: every due target)")],
         options: [
-            { term: "--force", text: "Back up regardless of due-ness, failure backoff, and bucket dedup" },
+            { term: "--force", text: "Back up regardless of due-ness, failure backoff, and bucket dedup; for a target you name also what the guard against an unmounted disk refuses" },
             { term: "--dry-run", text: "Write nothing: show what a transfer would do, and take no destination lock" },
             CONFIG_OPTION,
         ],

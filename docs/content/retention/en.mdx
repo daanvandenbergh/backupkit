@@ -156,7 +156,7 @@ An empty source is refused even when there is nothing to compare it with, such a
 
 It has to be that way round. A snapshot target can promote and then skip the prune, because the previous snapshots are still there to protect; a mirror deletes in place, so by the time its transfer has finished there is nothing left to protect. The typical trigger is not a hostile source at all - it is a volume that failed to mount, or a directory restored halfway.
 
-`backupkit run --force <target>` is the override here, the way `backupkit prune` is for a snapshot target: it performs the run once you have confirmed the shrink is real.
+`backupkit run --force <target>`, with the name of the target, is the override here, the way `backupkit prune` is for a snapshot target: it performs the run once you have confirmed the shrink is real.
 
 ## The planted-snapshot guard
 

@@ -30,7 +30,11 @@ export async function startCommand(argv: string[], deps: CliDeps): Promise<numbe
         return 0;
     }
     const { config, engine } = deps.loadContext(values.config as string | undefined, { longRunning: true });
-    deps.wireSignals(() => engine.stop());
+    let stopped = false;
+    deps.wireSignals(() => {
+        stopped = true;
+        return engine.stop();
+    });
     // No serviceMode: encrypted keys are prompted for here, not refused. And
     // every key must load (when a TTY is present - see `preflight`).
     await engine.preflight({ requireKeys: true });
@@ -39,7 +43,9 @@ export async function startCommand(argv: string[], deps: CliDeps): Promise<numbe
         `Scheduler started - ${enabled} of ${count(config.targets.length, "configured target")} scheduled. ` +
             "Backups run while this process stays alive; Ctrl-C stops it.",
     );
-    if (values.force === true && enabled > 0) {
+    // Ctrl-C while it was still connecting: `engine.start()` below knows about
+    // it, and the pass before it must not run first.
+    if (values.force === true && enabled > 0 && !stopped) {
         // The immediate pass must not take the scheduler down with it: a held
         // destination lock (or any other run failure) is reported here and the
         // loop starts anyway, exactly as it would have without --force.

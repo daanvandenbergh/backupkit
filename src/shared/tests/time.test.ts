@@ -239,6 +239,18 @@ describe("isDue", () => {
         }
     });
 
+    // ntp set the clock back over the start of a window, right after its backup.
+    // Due again, it failed: the new snapshot would sort before the one just made.
+    it("a backup dated a moment ahead is the one just made", () => {
+        const s = schedule({ interval: "hour" });
+        const last = utc(2026, 8, 10, 12, 0, 5);
+        expect(isDue(s, last, utc(2026, 8, 10, 11, 59, 0))).toBe(false);
+        expect(isDue(s, last, utc(2026, 8, 10, 11, 55, 5))).toBe(false);
+        // Further ahead it was made with a wrong clock.
+        expect(isDue(s, last, utc(2026, 8, 10, 11, 55, 4))).toBe(true);
+        expect(isDue(s, last, utc(2026, 8, 10, 13, 0))).toBe(true);
+    });
+
     it("a late catch-up does not cancel the same day's own run", () => {
         const s = schedule({ interval: "day", at: "22:00" });
         const catchUp = utc(2026, 8, 10, 9, 0);

@@ -209,8 +209,11 @@ describe("runMirror pipeline", () => {
         expect(report.error).toContain("backupkit run --force persistance");
         expect(lines.some((line) => line.includes("the source is EMPTY"))).toBe(true);
         expect(seen).toHaveLength(0);
-        // The operator can say that it really is empty.
-        expect((await runMirror(mirrorTarget(), deps, { dryRun, force: true })).status).toBe("success");
+        // `start --force` says "do not wait", not "it really is empty".
+        expect((await runMirror(mirrorTarget(), deps, { dryRun, force: true })).status).toBe("failed");
+        expect(seen).toHaveLength(0);
+        // The operator can say that, by naming the target.
+        expect((await runMirror(mirrorTarget(), deps, { dryRun, force: true, override: true })).status).toBe("success");
     });
 
     // The disk of the copy is not mounted: the mount point is an ordinary empty
@@ -246,6 +249,7 @@ describe("runMirror pipeline", () => {
             { name: "empty", looks: [look(9)] },
             { name: "not there at all", looks: [look(10)] },
             { name: "a dry run", looks: [look(9)], options: { dryRun: true } },
+            { name: "--force alone", looks: [look(9)], options: { force: true } },
             { name: "gone between two attempts", looks: [look(0), look(9)] },
         ])("is refused: $name", async ({ looks, options }) => {
             const { report, transfers } = await run([...looks], {}, options);
@@ -258,7 +262,7 @@ describe("runMirror pipeline", () => {
 
         it.each([
             { name: "the first run ever", looks: [look(10)], over: { lastRunAt: async () => null } },
-            { name: "--force", looks: [look(10)], options: { force: true } },
+            { name: "--force with its name", looks: [look(10)], options: { force: true, override: true } },
             { name: "something is there, though nothing of the source", looks: [look(9, 1)] },
             { name: "most of the source is new", looks: [look(8)] },
             // Nothing was ever in it: a source that has just got its first files.
@@ -307,7 +311,26 @@ describe("runMirror pipeline", () => {
         expect(lines.some((line) => line.includes("no new or changed files, 12 deleted - /Volumes/persistance now mirrors the source"))).toBe(true);
     });
 
-    it("force is the operator's override for a real shrink", async () => {
+    it("a mirror that was emptied on purpose is a warning, not a success", async () => {
+        const { log, lines } = captureLogger();
+        const emptied = makeTransferResult({ stats: makeStats({ totalFiles: 1, filesTransferred: 0, deletedFiles: 30 }) });
+        const report = await runMirror(
+            mirrorTarget(),
+            makeDeps({ log, transfer: fakeTransfer(emptied), estimate: fakeEstimate(1), previousStats: async () => previous(30) }),
+            { force: true, override: true },
+        );
+        expect(report.status).toBe("warning");
+        expect(lines.at(-1)).toContain("30 deleted, /Volumes/persistance updated, but it is EMPTY");
+    });
+
+    it("--force alone does not make a shrink real", async () => {
+        const seen: unknown[] = [];
+        const deps = makeDeps({ transfer: fakeTransfer(makeTransferResult(), seen), estimate: fakeEstimate(10), previousStats: async () => previous(100) });
+        expect(await runMirror(mirrorTarget(), deps, { force: true })).toMatchObject({ status: "failed", reason: "content-collapse" });
+        expect(seen).toHaveLength(0);
+    });
+
+    it("--force and the target's name are the operator's override for a real shrink", async () => {
         const seen: unknown[] = [];
         const report = await runMirror(
             mirrorTarget(),
@@ -316,7 +339,7 @@ describe("runMirror pipeline", () => {
                 estimate: fakeEstimate(1),
                 previousStats: async () => previous(100),
             }),
-            { force: true },
+            { force: true, override: true },
         );
         expect(report.status).toBe("success");
         expect(report.contentCollapse).toBeNull();

@@ -95,7 +95,7 @@ backupkit start      # schedule, in this terminal, until Ctrl-C
 
 **`check`** validates the config, verifies the local `rsync` version and that `ssh` runs, loads the keys, probes every remote, and - on a terminal - pins the host key of any remote you have not connected to before. It ends by naming which of the two run modes this config can use. Run it until it is clean.
 
-**`run`** is one pass, not a scheduler: it backs up every target that is due (or only the ones you name) and exits. `--force` ignores due-ness, failure backoff, and bucket dedup; `--dry-run` writes nothing and takes no lock.
+**`run`** is one pass, not a scheduler: it backs up every target that is due (or only the ones you name, which then do not wait after an earlier failure) and exits. `--force` ignores due-ness, failure backoff, and bucket dedup; `--dry-run` writes nothing and takes no lock.
 
 **`start`** is the scheduler. Everything it does - windows, catch-up, retention pruning, destination locking, the free-space guard, per-target failure backoff - is identical to the service; the differences are who runs it, where the keys come from, and one thing you do not get: nothing restarts `start` if it dies, where systemd or launchd restarts the service.
 
@@ -113,7 +113,9 @@ It prints one line on startup naming how many targets are scheduled, then logs e
 "logging": { "level": "info", "file": "/home/dan/.backupkit/backupkit.log" },
 ```
 
-A terminal that is gone or a file that cannot be written never stops a backup. When `logging.file` cannot be written - its disk is full, say - backupkit reports that once in the terminal, tries again on every line, and notes in the file how many lines are missing once it can.
+Closing the terminal stops `start` and `run` the way Ctrl-C does: the transfer ends, the lock is released, and the next run resumes it. To let one outlive its terminal, use `tmux`, or send its output elsewhere: `nohup backupkit start > /dev/null 2>&1 &`.
+
+Output that cannot be written never stops a backup. When `logging.file` cannot be written - its disk is full, say - backupkit reports that once in the terminal, tries again on every line, and notes in the file how many lines are missing once it can.
 
 From a second terminal, the read-only commands work as usual - as the **same user**, so they resolve the same `stateDir`:
 

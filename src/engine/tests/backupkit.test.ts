@@ -206,11 +206,14 @@ describe("Backupkit", () => {
         fixture.clock.now = new Date("2026-08-10T12:01:00Z");
         const waiting = (await fixture.kit.run()).targets;
         expect(waiting.map((t) => [t.status, t.reason, t.lastSuccessAt])).toEqual([["skipped", "backoff", null]]);
-        expect(waiting[0].error).toContain("waiting after 1 failure in a row, next try 2026-08-10T12:15:00Z");
+        expect(waiting[0].error).toBe(
+            "failed 1 time in a row, next try 2026-08-10T12:15:00Z, or now with `backupkit run web`; the last error: link down (exit 10)",
+        );
         // Said, not recorded: nothing ran, so there is nothing to put on record.
         expect(await readdir(join(fixture.stateDir, "runs", "web"))).toHaveLength(1);
-        // Force bypasses backoff.
-        expect((await fixture.kit.run({ force: true })).targets).toHaveLength(1);
+        // Force bypasses backoff, and so does naming the target.
+        expect((await fixture.kit.run({ force: true })).targets[0].status).toBe("failed");
+        expect((await fixture.kit.run({ targets: ["web"] })).targets[0].status).toBe("failed");
 
         // A cold instance rehydrates the same state from the reports alone.
         const cold = new Backupkit(
@@ -685,7 +688,9 @@ describe("Backupkit", () => {
         const [refused] = (await fixture.kit.run({})).targets;
         expect(refused).toMatchObject({ status: "failed", lastSuccessAt: "2026-08-10T12:00:00.000Z" });
         expect(refused.error).toContain("is its disk mounted?");
-        expect((await fixture.kit.run({ force: true })).targets[0].status).toBe("success");
+        // "Do not wait" is not "yes, start again": `start --force` says it too.
+        expect((await fixture.kit.run({ force: true })).targets[0].status).toBe("failed");
+        expect((await fixture.kit.run({ force: true, targets: ["web"] })).targets[0].status).toBe("success");
     });
 
     it("a future-dated snapshot that is the ONLY snapshot is never pruned away", async () => {

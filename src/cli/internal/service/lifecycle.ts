@@ -8,9 +8,11 @@
  */
 
 import { statSync } from "node:fs";
+import { setTimeout } from "node:timers/promises";
 
 import type { ResolvedConfig } from "../../../config/types.js";
 import { ConfigError } from "../../../shared/errors.js";
+import { sanitize } from "../../../shared/sanitize.js";
 import type { CliDeps } from "../context.js";
 import { parseFlags, UsageError } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
@@ -58,6 +60,29 @@ async function systemdActive(deps: CliDeps): Promise<boolean> {
 async function launchdLoaded(deps: CliDeps): Promise<boolean> {
     const result = await deps.execFn("launchctl", ["print", `system/${LAUNCHD_LABEL}`]);
     return result.exitCode === 0;
+}
+
+/** How often `bootout` looks whether the job is gone, and how many times: longer than the plist's `ExitTimeOut`. */
+const BOOTOUT_LOOK_MS = 500;
+const BOOTOUT_LOOKS = 120;
+
+/**
+ * Unload the launchd job and wait until it is gone. `launchctl bootout` can
+ * return - with exit 36, "in progress" - while the daemon is still ending a
+ * transfer, and a `bootstrap` at that moment fails: `restart` then left the
+ * service unloaded. launchd kills a daemon that takes longer than `ExitTimeOut`.
+ */
+async function bootout(deps: CliDeps): Promise<number> {
+    const result = await deps.execFn("launchctl", ["bootout", `system/${LAUNCHD_LABEL}`]);
+    const looks = result.exitCode === 0 || result.exitCode === 36 ? BOOTOUT_LOOKS : 0;
+    for (let look = 0; await launchdLoaded(deps); look += 1) {
+        if (look >= looks) {
+            deps.stderr(`Error: launchctl bootout failed (exit ${result.exitCode ?? "signal"}): ${sanitize(result.stderr.trim()) || "the service is still loaded"}`);
+            return 1;
+        }
+        await setTimeout(BOOTOUT_LOOK_MS);
+    }
+    return 0;
 }
 
 /** Run one OS-tool action with inherited stdio and no timeout; non-zero exit fails the verb. */
@@ -211,10 +236,12 @@ async function install(deps: CliDeps, configArg?: string): Promise<number> {
         );
     }
     const running = deps.platform === "darwin" ? await launchdLoaded(deps) : await systemdActive(deps);
+    // Without it the next verb looks for a config of its own, and may find another.
+    const flag = configArg === undefined ? "" : ` --config ${config.configPath}`;
     deps.stdout(
         running
-            ? "Service installed. It is still running as it was started before - apply this with: sudo backupkit service restart"
-            : "Service installed. Start it with: sudo backupkit service start",
+            ? `Service installed. It is still running as it was started before - apply this with: sudo backupkit service restart${flag}`
+            : `Service installed. Start it with: sudo backupkit service start${flag}`,
     );
     return 0;
 }
@@ -227,7 +254,7 @@ async function uninstall(deps: CliDeps): Promise<number> {
     }
     if (deps.platform === "darwin") {
         if (await launchdLoaded(deps)) {
-            await deps.execFn("launchctl", ["bootout", `system/${LAUNCHD_LABEL}`], { stdio: "inherit" });
+            await bootout(deps);
         }
         deps.files.remove(LAUNCHD_PLIST_PATH);
         deps.files.remove(NEWSYSLOG_CONF_PATH);
@@ -286,7 +313,7 @@ async function stop(deps: CliDeps): Promise<number> {
             deps.stdout("Service is already stopped.");
             return 0;
         }
-        const code = await action(deps, "launchctl", ["bootout", `system/${LAUNCHD_LABEL}`]);
+        const code = await bootout(deps);
         if (code === 0) {
             deps.stdout("Service stopped.");
         }
@@ -304,10 +331,11 @@ async function stop(deps: CliDeps): Promise<number> {
 }
 
 /**
- * Restart the installed unit (kickstart -k on macOS; a stopped macOS job is
- * simply started). The unit is re-derived from the config first - and on macOS
- * a CHANGED plist is reloaded with bootout+bootstrap, because launchd caches
- * the plist it bootstrapped and `kickstart -k` would re-exec the old one.
+ * Restart the installed unit (a stopped macOS job is simply started). The unit
+ * is re-derived from the config first. On macOS it is always unloaded and loaded
+ * again: launchd caches the plist it bootstrapped, and `kickstart -k` starts that
+ * one - also when it was `service install` that wrote a new one, so nobody here
+ * can tell whether it changed.
  */
 async function restart(deps: CliDeps, configArg?: string): Promise<number> {
     if (!isInstalled(deps)) {
@@ -323,18 +351,11 @@ async function restart(deps: CliDeps, configArg?: string): Promise<number> {
         if (!(await launchdLoaded(deps))) {
             return start(deps, configArg);
         }
-        if (changed) {
-            const out = await action(deps, "launchctl", ["bootout", `system/${LAUNCHD_LABEL}`]);
-            if (out !== 0) {
-                return out;
-            }
-            const code = await action(deps, "launchctl", ["bootstrap", "system", LAUNCHD_PLIST_PATH]);
-            if (code === 0) {
-                deps.stdout("Service restarted.");
-            }
-            return code;
+        const out = await bootout(deps);
+        if (out !== 0) {
+            return out;
         }
-        const code = await action(deps, "launchctl", ["kickstart", "-k", `system/${LAUNCHD_LABEL}`]);
+        const code = await action(deps, "launchctl", ["bootstrap", "system", LAUNCHD_PLIST_PATH]);
         if (code === 0) {
             deps.stdout("Service restarted.");
         }

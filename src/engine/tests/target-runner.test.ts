@@ -5,12 +5,13 @@
  * paths.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { LockHeldError, TransferError } from "../../shared/errors.js";
 import type { dryRunStats, runTransfer } from "../../rsync/rsync.js";
 import type { TransferResult } from "../../rsync/rsync.js";
 import { runTarget, type TargetRunnerDeps } from "../internal/target-runner.js";
+import type { TargetRunReport } from "../types.js";
 import { captureLogger, FakeStore, makeExecResult, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
 
 /** Fixed run instant: snapshot name "2026-08-10T120000Z". */
@@ -61,6 +62,7 @@ function makeDeps(store: FakeStore, overrides: Partial<TargetRunnerDeps> = {}): 
         previousStats: async () => null,
         previousHistory: async () => null,
         lastSuccessAt: async () => null,
+        saved: async () => undefined,
         beingRestored: async () => false,
         ...overrides,
     };
@@ -481,9 +483,10 @@ describe("runTarget pipeline", () => {
             expect(report.status).toBe("failed");
         });
 
-        it("--force starts a new archive", async () => {
+        it("--force with the target's name starts a new archive, --force alone does not", async () => {
             const store = new FakeStore();
-            const report = await runTarget(makeTarget(), makeDeps(store, { lastSuccessAt }), { force: true });
+            expect((await runTarget(makeTarget(), makeDeps(store, { lastSuccessAt }), { force: true })).status).toBe("failed");
+            const report = await runTarget(makeTarget(), makeDeps(store, { lastSuccessAt }), { force: true, override: true });
             expect(report.status).toBe("success");
             expect(store.names).toEqual([SNAP]);
         });
@@ -492,6 +495,37 @@ describe("runTarget pipeline", () => {
             const store = new FakeStore();
             store.names = ["2026-08-01T000000Z"];
             expect((await runTarget(makeTarget(), makeDeps(store, { lastSuccessAt }))).status).toBe("success");
+        });
+    });
+
+    // A power cut while old snapshots were deleted - for hours, on a slow disk -
+    // left no report, and with it went the note that the new one is incomplete.
+    describe("the run is on record before retention starts", () => {
+        it.each([
+            { name: "clean", stats: makeStats(), skipped: [], status: "success", error: null },
+            { name: "with unreadable files", stats: makeStats(), skipped: ["/srv/secret"], status: "warning", error: null },
+        ])("$name", async ({ stats, skipped, status, error }) => {
+            const store = new FakeStore();
+            store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
+            const saved: [TargetRunReport, string[]][] = [];
+            const report = await runTarget(
+                makeTarget({ retention: { keepLast: 1 } }),
+                makeDeps(store, {
+                    transfer: fakeTransfer(makeTransferResult({ stats, skippedFiles: skipped, status: status as "success" })),
+                    saved: async (early) => void saved.push([early, [...store.names]]),
+                }),
+            );
+            expect(saved).toHaveLength(1);
+            const [early, names] = saved[0];
+            expect(early).toMatchObject({ runId: report.runId, snapshot: SNAP, status, skippedFiles: skipped, error });
+            // Promoted, and nothing deleted yet.
+            expect(names).toEqual(["2026-08-01T000000Z", "2026-08-02T000000Z", SNAP]);
+        });
+
+        it("not when there is nothing to delete: the report follows at once", async () => {
+            const saved = vi.fn(async () => undefined);
+            await runTarget(makeTarget({ retention: { keepLast: 5 } }), makeDeps(new FakeStore(), { saved }));
+            expect(saved).not.toHaveBeenCalled();
         });
     });
 

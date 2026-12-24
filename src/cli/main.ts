@@ -119,6 +119,17 @@ export function defaultDeps(): CliDeps {
             };
             process.on("SIGINT", handler);
             process.on("SIGTERM", handler);
+            // The terminal was closed. Unhandled, that ended a backup halfway
+            // with its lock left behind and nothing on record. Node undoes what
+            // `nohup` does, so a run that writes to no terminal is taken for one
+            // that was started to outlive it. The shell and the kernel can both
+            // send one, so a second is not the second Ctrl-C.
+            const attached = process.stdout.isTTY || process.stderr.isTTY;
+            process.on("SIGHUP", () => {
+                if (attached && !stopping) {
+                    handler();
+                }
+            });
         },
     };
     return deps;

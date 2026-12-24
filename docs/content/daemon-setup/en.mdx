@@ -147,7 +147,7 @@ Mind the order in that second case: `/etc/backupkit/` is probed **before** `~/.b
 
 Run `start`, `stop`, or `restart` with no unit installed and it says the service is not installed, names the command that registers it, and exits 1. `uninstall` with no unit is a success instead - `Service was not installed - nothing to remove.` and exit 0.
 
-On Linux the verbs drive `systemctl`; on macOS they drive `launchctl bootstrap` / `bootout` / `kickstart`.
+On Linux the verbs drive `systemctl`; on macOS they drive `launchctl bootstrap` / `bootout`. A stop waits until the daemon has ended the backup it was in, at most 45 seconds.
 
 `service status` is the one verb that does not insist on root: anyone may see the one-line unit-state header it puts above the ordinary `status` table. The table itself comes from root's run reports, so without `sudo` the command ends there with an error saying it cannot read them. It never errors just because the unit is missing: running with its pid, installed but not running, not installed, `loaded, no process running right now` on macOS, or whatever state systemd itself reports (`failed`, `activating`) passed through verbatim.
 
@@ -159,7 +159,7 @@ Parts of the unit are derived from the config. The important one is `ReadWritePa
 
 Under `ProtectSystem=strict` the rest of the filesystem is read-only. So a unit written *before* you added a target would leave the daemon unable to write that target's archive at all.
 
-You do not have to remember this. `start` and `restart` both re-derive the unit from the current config and rewrite it when it differs, printing `Config changed since install - refreshed the service unit.` **`restart` is the verb that makes the new unit take effect** - it reloads (on macOS with `bootout` plus `bootstrap`, because `kickstart` would re-exec the cached plist). `start` against an already-running service refreshes the file on disk and then reports `Service is already running.` without reloading anything.
+You do not have to remember this. `start` and `restart` both re-derive the unit from the current config and rewrite it when it differs, printing `Config changed since install - refreshed the service unit.` **`restart` is the verb that makes the new unit take effect** - on macOS it always unloads and loads the job again (`bootout` plus `bootstrap`), because launchd would otherwise start the plist it has in memory. `start` against an already-running service refreshes the file on disk and then reports `Service is already running.` without reloading anything.
 
 So adding a target is an edit plus:
 
@@ -217,7 +217,11 @@ WARN  not backed up this time, failed 2 times in a row, next try in 30m - last s
 ERROR NOT BACKED UP, failed 3 times in a row, next try in 1h - last successful backup was 1d 2h ago (2026-08-21T02:15:00Z) target=web failures=3 ...
 ```
 
-The first two are **warnings**: a failure with a retry already scheduled needs nobody's attention. The **third** in a row is an **error**, and so is any failure of a target that has no successful backup on record at all. While the target stays overdue the error is repeated every 6 hours, so a log you only glance at still shows it. A backup that exists ends all of this, whoever made it: when the next look at the archive finds this window's snapshot there - from a `backupkit run` in another terminal, from another host, or from the "failed" run itself, whose connection dropped after the last step - the failures before it are forgotten and `status` stops reporting them. Clearing the backoff logs nothing: it happens after `backup finished` has already reported the success, so a line there would only make a healthy target's last log entry look like a problem. Service-level restarts stay paced at 15 seconds independently of this.
+The first two are **warnings**: a failure with a retry already scheduled needs nobody's attention. The **third** in a row is an **error**, and so is any failure of a target that has no successful backup on record at all. While the target stays overdue the error is repeated every 6 hours, so a log you only glance at still shows it. A backup that exists ends all of this, whoever made it: when the next look at the archive finds this window's snapshot there - from a `backupkit run` in another terminal, from another host, or from the "failed" run itself, whose connection dropped after the last step - the failures before it are forgotten and `status` stops reporting them. Clearing the backoff logs nothing: it happens after `backup finished` has already reported the success, so a line there would only make a healthy target's last log entry look like a problem.
+
+To try a target again without waiting, name it: `backupkit run web`. A scheduler that is waiting notices the backup and goes on with the next window. An SSH key that could not be loaded is tried again by every attempt too, so an ssh-agent that was slow while the machine started does not need a restart.
+
+Service-level restarts stay paced at 15 seconds independently of this.
 
 ## Reachability: the network is checked first
 

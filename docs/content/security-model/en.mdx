@@ -35,7 +35,7 @@ Backupkit watches for that. If a promoted snapshot holds fewer than **half** the
 
 `backupkit prune` never consults this tripwire, so it is your override once you have confirmed the shrink was real. See [the content-collapse tripwire](/retention/#the-content-collapse-tripwire) for what you see and what to do.
 
-A [mirror target](/configuration/#snapshot-or-mirror) gets the same check ahead of its transfer instead of after it, where it **refuses the run** rather than skipping a prune - a mirror deletes in place, so it has no earlier version to fall back on. `backupkit run --force <target>` is the override there.
+A [mirror target](/configuration/#snapshot-or-mirror) gets the same check ahead of its transfer instead of after it, where it **refuses the run** rather than skipping a prune - a mirror deletes in place, so it has no earlier version to fall back on. `backupkit run --force <target>`, with the name of the target, is the override there.
 
 A second tripwire on the same path catches the opposite trick: complete snapshots appearing *below* the previous run's newest mean names were planted rather than taken, and that also promotes, skips retention, and logs at error level, on every run until you have looked - see [the planted-snapshot guard](/retention/#the-planted-snapshot-guard).
 

@@ -991,7 +991,7 @@ the sink, not the file.
     *graduated: `src/engine/tests/run-history.test.ts` ("a destination folder that is not there") -
     expect: a refusal from run, list, prune, restore and unlock each.*
 76. A line that says a target is NOT backed up asks the run reports first, not the memory of the
-    process that prints it. The `backupkit run --force` it advises is another process: after it had
+    process that prints it. The `backupkit run` it advises is another process: after it had
     succeeded the daemon went on saying NOT BACKED UP, with the date of the day before, every 6 hours.
     Every such line of the `Scheduler` class goes through `stillBehind`.
     ✗ `log.error(`NOT BACKED UP - ${describeLastSuccess(backoff.lastSuccessFor(name), now)}`)`
@@ -1003,3 +1003,18 @@ the sink, not the file.
     ```
     *graduated: `src/engine/tests/scheduler.test.ts` ("a backup made by hand meanwhile is looked up")
     and `src/engine/tests/run-history.test.ts` ("made by hand next to a running scheduler").*
+79. A guard against an unmounted disk gives way to `override`, never to `force`. `--force` is what
+    somebody types who does not want to wait, and every line about a failure advised it: after the
+    guard had refused to empty a mirror, `status` said "retry now with --force", and that run emptied
+    the only copy. `override` is `--force` AND the target's name, and no text advises that pair
+    except the message of the guard itself.
+    ✗ `if (options.force !== true && before.totalFiles <= 1) { refuse(); }`
+    ✓ `if (options.override !== true && before.totalFiles <= 1) { refuse(); }`
+    ```hunt
+    rg -n "options\.(force|override)|run --force" src/engine src/cli --glob '!**/tests/**'
+    expect: >= 14
+    witness: src/engine/internal/target-runner.ts
+    ```
+    *graduated: `src/engine/tests/mirror-runner.test.ts` ("--force alone does not make a shrink real",
+    "refuses an empty source whatever it is compared with"), `src/engine/tests/target-runner.test.ts`
+    ("--force alone does not") and `src/cli/tests/commands.test.ts` ("explains WHY a target is failing").*

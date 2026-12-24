@@ -135,6 +135,17 @@ describe("isOverdue", () => {
 describe("BackoffTracker transitions", () => {
     const finished = new Date("2026-08-10T12:00:00Z");
 
+    it("keeps the reason of the last failure until a backup succeeds", () => {
+        const tracker = new BackoffTracker(captureLogger().log);
+        expect(tracker.lastErrorFor("web")).toBeNull();
+        tracker.record("web", "failed", finished, finished, "key refused");
+        expect(tracker.lastErrorFor("web")).toBe("key refused");
+        tracker.record("web", "failed", finished, finished, "disk full");
+        expect(tracker.lastErrorFor("web")).toBe("disk full");
+        tracker.record("web", "success", finished);
+        expect(tracker.lastErrorFor("web")).toBeNull();
+    });
+
     // Pinned: a failure dated after the tracker's own clock starts no backoff.
     beforeEach(() => {
         vi.useFakeTimers({ now: new Date("2026-08-10T13:00:00Z") });
@@ -962,6 +973,31 @@ describe("Scheduler loop (fake timers)", () => {
             });
             await runFor(scheduler, REMIND_MS);
             expect(errors(lines)).toEqual([]);
+        });
+
+        // It was read only when a line was due. A backup made by hand on Monday
+        // left the daemon waiting out Monday's failure on Tuesday morning.
+        it("a backup made by hand ends the wait: the next window runs on time", async () => {
+            let made: Date | null = null;
+            const { scheduler, runs } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: HOURLY })],
+                lastSuccessAt: LAST,
+                failures: { count: 6, at: new Date("2026-08-10T11:59:00Z"), error: "key refused" },
+                refresh: (tracker) => {
+                    if (made !== null) {
+                        tracker.rehydrate("web", { ...deriveBackoff([]), lastSuccessAt: made });
+                    }
+                },
+                lastFulfilledAt: async () => made,
+            });
+            const loop = scheduler.start();
+            await vi.advanceTimersByTimeAsync(30 * 60_000);
+            expect(runs).toEqual([]);
+            made = new Date();
+            await vi.advanceTimersByTimeAsync(3_600_000);
+            expect(runs).toContain("web");
+            scheduler.stop();
+            await loop;
         });
 
         it("a held lock is not called a missing backup when this window's was made before it", async () => {

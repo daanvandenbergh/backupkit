@@ -5,6 +5,8 @@
  * approximation. Pure: no clocks, no I/O - callers pass `now` explicitly.
  */
 
+import { CLOCK_SLACK_MS } from "./format.js";
+
 /** Schedule window unit. "month" means calendar months in UTC. */
 export type Interval = "minute" | "hour" | "day" | "week" | "month";
 
@@ -168,7 +170,14 @@ export function windowAnchor(schedule: ScheduleSpec, index: number): Date {
  * (`newest` is the parsed time of the newest complete snapshot, or null when
  * none exists). A window begins at its anchor, so one that was missed stays due
  * until the next begins. Failure backoff is the engine's, not ours.
+ *
+ * A snapshot that lies a moment ahead is the one just made, by a clock that was
+ * set back since. Called due, it became a failure: the new one would sort before it.
  */
 export function isDue(schedule: ScheduleSpec, newest: Date | null, now: Date): boolean {
+    const ahead = (newest?.getTime() ?? 0) - now.getTime();
+    if (ahead > 0 && ahead <= CLOCK_SLACK_MS) {
+        return false;
+    }
     return newest === null || windowIndex(schedule, newest) !== windowIndex(schedule, now);
 }

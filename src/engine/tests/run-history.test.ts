@@ -7,7 +7,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -198,6 +198,34 @@ describe("run history", () => {
             });
             expect((await fresh.run()).targets.map((t) => t.target)).toEqual(["web"]);
             expect((await fresh.run({ force: true })).targets.map((t) => t.target)).toEqual(["web", "api"]);
+        });
+
+        // One `ssh-add` that timed out while the machine started kept a target
+        // without backups until the daemon was restarted.
+        it("a key that could not be loaded is tried again by the next attempt", async () => {
+            const asked: string[][] = [];
+            let failure: string | null = "ssh-add timed out";
+            const remote = { kind: "explicit", name: "srv", user: "b", host: "h", port: 22, identityFile: "/k", hostKeyPolicy: "strict" };
+            const fixture = await kit({
+                target: { src: { kind: "remote", remote: remote as never, path: "/srv/data" } },
+                deps: {
+                    probeRemote: async () => "3.2.7",
+                    loadKeysFn: async (remotes) => {
+                        asked.push(remotes.map((r) => r.name));
+                        return { sock: "/s", failures: new Map(failure === null ? [] : [["srv", failure]]) };
+                    },
+                },
+            });
+            expect((await fixture.kit.run({ targets: ["web"] })).targets).toMatchObject([{ status: "failed", error: "ssh-add timed out" }]);
+            failure = "key refused";
+            expect((await fixture.kit.run({ targets: ["web"] })).targets).toMatchObject([{ status: "failed", error: "key refused" }]);
+            failure = null;
+            expect((await fixture.kit.run({ targets: ["web"] })).targets).toMatchObject([{ status: "success" }]);
+            const loads = asked.length;
+            fixture.clock.now = new Date("2026-08-11T12:00:00Z");
+            expect((await fixture.kit.run()).targets).toMatchObject([{ status: "success" }]);
+            // A loaded key is not loaded again.
+            expect(asked).toHaveLength(loads);
         });
 
         // The signal handler is wired before the pass; the first Ctrl-C was lost
@@ -439,7 +467,7 @@ describe("run history", () => {
             // Two failures now: 30 minutes, not 15 again.
             fixture.clock.now = new Date("2026-08-10T12:44:00Z");
             const [waiting] = (await fixture.kit.run()).targets;
-            expect(waiting.error).toContain("waiting after 2 failures in a row");
+            expect(waiting.error).toContain("failed 2 times in a row");
         });
     });
 
@@ -503,17 +531,30 @@ describe("run history", () => {
             expect(await reports(fixture)).toHaveLength(2);
         });
 
-        // Moving from `start` to the service changes the state dir. `run` said
-        // "already backed up" and `status` NOT BACKED UP, advising that `run`,
-        // until the next window: a month, on a monthly schedule.
-        it("with no failure before it and no report about it: status and run agree, and the log names it", async () => {
+        // Moving from `start` to the service changes the state dir, and fifty
+        // failures reported by 2.5.0 leave no date of a success.
+        it("with nothing on record, a local archive is asked itself", async () => {
             const fixture = await kit();
             await fixture.kit.run();
             await rm(join(fixture.stateDir, "runs"), { recursive: true });
+            await mkdir(join(fixture.destination, "2099-01-01T000000Z"));
+            const row = { lastSnapshot: "2026-08-10T120000Z", lastSuccessAt: "2026-08-10T12:00:00.000Z", due: false, overdue: false };
+            expect((await again(fixture).status())[0]).toMatchObject(row);
+            await rm(fixture.destination, { recursive: true });
+            expect((await again(fixture).status())[0]).toMatchObject({ lastSnapshot: null, lastSuccessAt: null, due: true });
+        });
+
+        // `run` said "already backed up" and `status` NOT BACKED UP, advising that
+        // `run`, until the next window: a month, on a monthly schedule.
+        it("made by another host, with no failure before it: status and run agree, and the log names it", async () => {
+            const fixture = await kit();
+            fixture.clock.now = new Date("2026-08-09T12:00:00Z");
+            await fixture.kit.run();
+            await mkdir(join(fixture.destination, "2026-08-10T120000Z"));
             fixture.clock.now = new Date("2026-08-10T19:00:00Z");
             const { log, lines } = captureLogger("info");
             await again(fixture, { logger: log }).run({ dryRun: true });
-            await expect(reports(fixture)).rejects.toThrow(/ENOENT/);
+            expect(await reports(fixture)).toHaveLength(1);
             const moved = again(fixture, { logger: log });
             expect((await moved.run()).targets).toEqual([]);
             expect((await moved.status())[0]).toMatchObject({
@@ -525,7 +566,26 @@ describe("run history", () => {
             expect(lines).toEqual([expect.stringContaining("already in the archive - snapshot 2026-08-10T120000Z")]);
             // Once: the next process finds it on record.
             await again(fixture, { logger: log }).run();
-            expect([lines.length, (await reports(fixture)).length]).toEqual([1, 1]);
+            expect([lines.length, (await reports(fixture)).length]).toEqual([1, 2]);
+        });
+
+        // Each hourly `run` of an evening with the server off counted as a failure,
+        // and the backup of the next day then waited for them.
+        it.each([
+            { name: "cannot be listed", away: (archive: string) => chmod(archive, 0o000) },
+            { name: "is an empty mount point", away: async (archive: string) => (await rename(archive, `${archive}.away`), mkdir(archive)) },
+            { name: "is gone", away: (archive: string) => rename(archive, `${archive}.away`) },
+        ])("nothing is due and the archive $name: nothing failed", async ({ away }) => {
+            const fixture = await kit();
+            await fixture.kit.run();
+            fixture.clock.now = new Date("2026-08-10T20:00:00Z");
+            await away(fixture.destination);
+            expect((await again(fixture).run()).targets).toEqual([]);
+            expect(await reports(fixture)).toHaveLength(1);
+            // The next day it is due, and that is a failure.
+            fixture.clock.now = new Date("2026-08-11T12:00:00Z");
+            expect((await again(fixture).run()).targets).toMatchObject([{ status: "failed", lastSuccessAt: "2026-08-10T12:00:00.000Z" }]);
+            await chmod(fixture.destination, 0o700).catch(() => undefined);
         });
 
         // The daemon had failed, the owner ran the advised `run --force`, and the

@@ -45,9 +45,11 @@ function failureNotes(rows: TargetStatus[], now: Date): string[] {
         lines.push(`  ${when}${error.length > ERROR_MAX_CHARS ? `${error.slice(0, ERROR_MAX_CHARS)}...` : error}`);
         if (row.consecutiveFailures > 0 && row.nextDueAt !== null) {
             const when = timeUntil(row.nextDueAt, now);
+            const at = `${when} (${formatUtc(new Date(row.nextDueAt))})`;
             lines.push(
-                `  ${when === "due now" ? "Another try is due now" : `Trying again ${when} (${formatUtc(new Date(row.nextDueAt))})`}; ` +
-                    `\`backupkit run --force ${row.target}\` retries it now.`,
+                row.due
+                    ? `  ${when === "due now" ? "Another try is due now" : `Trying again ${at}`}; \`backupkit run ${row.target}\` tries it now.`
+                    : `  That was an extra run: this schedule window has its backup, the next one is due ${at}.`,
             );
         }
     }

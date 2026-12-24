@@ -169,11 +169,11 @@ export class BackoffTracker {
      * ALARM_FAILURES on - or when there is no successful backup at all - it is
      * an ERROR, because the retries are plainly not working.
      */
-    record(target: string, status: RunStatus, finishedAt: Date, startedAt: Date = finishedAt): void {
+    record(target: string, status: RunStatus, finishedAt: Date, startedAt: Date = finishedAt, error: string | null = null): void {
         const current = this.state.get(target) ?? NO_HISTORY;
         if (status === "failed") {
             const failures = current.failures + 1;
-            this.state.set(target, { ...current, failures, anchor: finishedAt });
+            this.state.set(target, { ...current, failures, anchor: finishedAt, lastError: error ?? current.lastError });
             const delayMs = backoffDelayMs(failures);
             const alarm = this.alarming(target);
             this.log.failure(
@@ -227,7 +227,7 @@ export class BackoffTracker {
         return this.state.get(target)?.lastSuccessAt ?? null;
     }
 
-    /** Why a target was failing when this process started, or null. */
+    /** Why the last run of a target failed, or null. */
     lastErrorFor(target: string): string | null {
         return this.state.get(target)?.lastError ?? null;
     }
@@ -276,9 +276,9 @@ export interface SchedulerDeps {
     backoff: BackoffTracker;
     /**
      * Read a target's run reports into `backoff` again. Another backupkit on
-     * this host (the `run --force` a failure line advises) may have made the
-     * backup this process still thinks is missing. Asked only when a line is
-     * about to say so, at most once per REMIND_MS and target. Omitted, what this
+     * this host (the `run` a failure line advises) may have made the backup this
+     * process still thinks is missing. Asked when a line is about to say so, and
+     * on every tick that a due target waits after a failure. Omitted, what this
      * process knows is taken as it is.
      */
     refresh?: (target: ResolvedTarget) => Promise<void>;
@@ -388,7 +388,13 @@ export class Scheduler {
         // runTarget (as this used to) let an unreachable remote fail that
         // listing on every 30 s tick - spamming a failure and driving the
         // count to the 6 h ceiling instead of actually spacing retries out.
-        const until = backoff.untilFor(target.name);
+        let until = backoff.untilFor(target.name);
+        if (until !== null && now.getTime() < until.getTime() && isDue(target.schedule, backoff.lastSuccessFor(target.name), now)) {
+            // Somebody may have repaired it and made the backup by hand. That
+            // ends the wait, or the windows after it go by without one.
+            await this.deps.refresh?.(target);
+            until = backoff.untilFor(target.name);
+        }
         if (until !== null && now.getTime() < until.getTime()) {
             // Said at once by a freshly started process, which would otherwise
             // sit out an inherited backoff of up to 6 h in silence. Not when an

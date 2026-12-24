@@ -97,14 +97,14 @@ describe("run", () => {
             finishedAt: "f",
             targets: [
                 makeRunReport({ ...over, status: "failed", error: "key refused" }),
-                makeRunReport({ ...over, target: "db", status: "skipped", reason: "backoff", error: "waiting after 2 failures in a row" }),
+                makeRunReport({ ...over, target: "db", status: "skipped", reason: "backoff", error: "failed 2 times in a row, next try X" }),
                 makeRunReport({ ...over, target: "api", status: "aborted", reason: "aborted" }),
             ],
         };
         expect(await main(["run"], h.deps)).toBe(1);
         expect(h.out.slice(0, 3)).toEqual([
             `web: FAILED - key refused - ${sentence}`,
-            `db: Warning: NOT backed up, retry now with --force (waiting after 2 failures in a row) - ${sentence}`,
+            `db: Warning: NOT backed up, waiting after a failure (failed 2 times in a row, next try X) - ${sentence}`,
             `api: Warning: stopped before it finished, nothing was lost - ${sentence}`,
         ]);
     });
@@ -204,6 +204,7 @@ function statusRow(overrides: Partial<TargetStatus> & { target: string }): Targe
         nextDueAt: "2026-08-23T03:00:00.000Z",
         lastResult: "success",
         consecutiveFailures: 0,
+        due: false,
         overdue: false,
         lockHeld: false,
         lastError: null,
@@ -311,6 +312,7 @@ describe("schedule preview", () => {
                 lastResult: null,
                 lastSuccessAt: null,
                 consecutiveFailures: 0,
+                due: false,
                 overdue: false,
                 lockHeld: false,
                 lastError: null,
@@ -385,6 +387,19 @@ describe("start", () => {
         // It printed "Done. ." here.
         expect(h.out).toEqual([expect.stringContaining("0 of 1 configured target scheduled"), "Scheduler stopped cleanly."]);
         expect(h.engine.calls.map((call) => call.method)).not.toContain("run");
+    });
+
+    it("Ctrl-C while it is still connecting: the opening pass does not run any more", async () => {
+        const h = fakeDeps();
+        const preflight = h.engine.preflight.bind(h.engine);
+        h.engine.preflight = async (options) => {
+            await preflight(options);
+            await h.stops[0]();
+        };
+        expect(await main(["start", "--force"], h.deps)).toBe(0);
+        expect(h.engine.calls.map((call) => call.method)).not.toContain("run");
+        // It knows about the stop, and consumes it.
+        expect(h.engine.calls.at(-1)?.method).toBe("start");
     });
 
     it("says the schedule only lives as long as this process", async () => {
@@ -557,6 +572,7 @@ describe("status", () => {
                 lastResult: "failed",
                 lastSuccessAt: null,
                 consecutiveFailures: 9,
+                due: true,
                 overdue: false,
                 lockHeld: false,
                 lastError: "the destination filesystem is FULL (rsync exit 11)",
@@ -569,6 +585,7 @@ describe("status", () => {
                 lastResult: "success",
                 lastSuccessAt: null,
                 consecutiveFailures: 0,
+                due: false,
                 overdue: false,
                 lockHeld: false,
                 lastError: null,
@@ -580,8 +597,10 @@ describe("status", () => {
         // FAILED where the painter looks for it, and the last good backup first.
         expect(h.out).toContain("web: FAILED - there is NO successful backup on record, failed 9 times in a row");
         expect(h.out).toContain("  2026-08-22T16:09:15Z: the destination filesystem is FULL (rsync exit 11)");
-        // The way out is in the message, not in the docs.
-        expect(out).toContain("backupkit run --force web");
+        // The way out is in the message, not in the docs. Never `--force`: what
+        // failed may be a guard that refused to empty a mirror.
+        expect(out).toContain("; `backupkit run web` tries it now.");
+        expect(out).not.toContain("--force");
         // A healthy target gets no block - the section is for what needs doing.
         expect(out).not.toContain("db: FAILED");
     });
@@ -593,8 +612,8 @@ describe("status", () => {
         vi.setSystemTime(new Date("2026-09-10T03:00:00Z"));
         const h = fakeDeps();
         h.engine.statusRows = [
-            statusRow({ target: "web", overdue: true }),
-            statusRow({ target: "db", overdue: true, lastError: "key refused", consecutiveFailures: 2, nextDueAt: "2026-09-10T03:00:00.000Z" }),
+            statusRow({ target: "web", due: false, overdue: true }),
+            statusRow({ target: "db", due: true, overdue: true, lastError: "key refused", consecutiveFailures: 2, nextDueAt: "2026-09-10T03:00:00.000Z" }),
         ];
         expect(await main(["status"], h.deps)).toBe(0);
         expect(h.out).toContain("web: NOT BACKED UP - last successful backup was 19d ago (2026-08-22T03:00:00Z)");
@@ -603,7 +622,14 @@ describe("status", () => {
         expect(h.out.filter((line) => line.startsWith("db: "))).toEqual([
             "db: FAILED - last successful backup was 19d ago (2026-08-22T03:00:00Z), failed 2 times in a row",
         ]);
-        expect(h.out).toContain("  Another try is due now; `backupkit run --force db` retries it now.");
+        expect(h.out).toContain("  Another try is due now; `backupkit run db` tries it now.");
+    });
+
+    it("a failed extra run does not ask for another one: this window has its backup", async () => {
+        const h = fakeDeps();
+        h.engine.statusRows = [statusRow({ target: "web", lastResult: "failed", lastError: "key refused", consecutiveFailures: 1 })];
+        await main(["status"], h.deps);
+        expect(h.out.at(-1)).toMatch(/^ {2}That was an extra run: this schedule window has its backup, the next one is due .* \(2026-08-23T03:00:00Z\)\.$/);
     });
 
     it("says nothing extra when every target is healthy", async () => {
@@ -616,6 +642,7 @@ describe("status", () => {
                 lastResult: "success",
                 lastSuccessAt: null,
                 consecutiveFailures: 0,
+                due: false,
                 overdue: false,
                 lockHeld: false,
                 lastError: null,
@@ -635,12 +662,13 @@ describe("status", () => {
                 lastResult: "success",
                 lastSuccessAt: null,
                 consecutiveFailures: 0,
+                due: false,
                 overdue: false,
                 lockHeld: false,
                 lastError: null,
                 lastErrorAt: null,
             },
-            { target: "db", lastSnapshot: null, nextDueAt: null, lastResult: null, lastSuccessAt: null, consecutiveFailures: 3, overdue: false, lockHeld: true, lastError: null, lastErrorAt: null },
+            { target: "db", lastSnapshot: null, nextDueAt: null, lastResult: null, lastSuccessAt: null, consecutiveFailures: 3, due: false, overdue: false, lockHeld: true, lastError: null, lastErrorAt: null },
         ];
         expect(await main(["status"], h.deps)).toBe(0);
         expect(h.out[0]).toMatch(/^TARGET\s+LAST SNAPSHOT\s+LAST SUCCESS\s+NEXT DUE\s+LAST RESULT\s+FAILS\s+LOCK$/);
@@ -653,7 +681,7 @@ describe("status", () => {
     it("emits one JSON document with --json", async () => {
         const h = fakeDeps();
         h.engine.statusRows = [
-            { target: "web", lastSnapshot: null, nextDueAt: null, lastResult: null, lastSuccessAt: null, consecutiveFailures: 0, overdue: false, lockHeld: false, lastError: null, lastErrorAt: null },
+            { target: "web", lastSnapshot: null, nextDueAt: null, lastResult: null, lastSuccessAt: null, consecutiveFailures: 0, due: false, overdue: false, lockHeld: false, lastError: null, lastErrorAt: null },
         ];
         expect(await main(["status", "--json"], h.deps)).toBe(0);
         expect(JSON.parse(h.out.join("\n"))).toEqual(h.engine.statusRows);

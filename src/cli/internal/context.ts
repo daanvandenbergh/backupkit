@@ -382,7 +382,7 @@ const REASON_TEXT: Record<RunReason, string> = {
     "destination-unavailable": "the destination folder cannot be used",
     "content-collapse": "the source holds far fewer files than last time",
     "lock-held": "another backupkit run is already working on this target",
-    backoff: "retry now with --force",
+    backoff: "waiting after a failure",
     "due-check-failed": "could not read the archive to see whether a backup was due",
     "run-threw": "an unexpected error inside backupkit",
 };

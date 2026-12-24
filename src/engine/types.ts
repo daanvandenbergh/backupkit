@@ -345,6 +345,8 @@ export interface TargetStatus {
     lastSnapshot: string | null;
     /** ISO time the target is next due (including any active backoff delay), or null when disabled. */
     nextDueAt: string | null;
+    /** True when the current schedule window does not have its backup yet. False for a disabled target. */
+    due: boolean;
     /**
      * True when the target has been due for more than 6 hours without a backup,
      * or has never had one. A server that cannot be reached writes no report, so

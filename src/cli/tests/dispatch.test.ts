@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
 import { ConfigError, LockHeldError, SshError } from "../../shared/errors.js";
-import { isEntryPoint, main } from "../main.js";
+import { defaultDeps, isEntryPoint, main } from "../main.js";
 import { fakeDeps } from "./fakes.js";
 
 describe("bare invocation and global flags", () => {
@@ -209,6 +209,44 @@ describe("bin entry detection", () => {
             out.mockRestore();
             process.argv = argv;
             process.exitCode = exitCode;
+        }
+    });
+
+    // Closing the terminal killed `start` in the middle of a backup, with its
+    // lock left behind. Closing the one `nohup` was typed in must not stop it.
+    it.each([
+        { tty: true, stops: 1 },
+        { tty: undefined, stops: 0 },
+    ])("a hangup with a terminal: $tty stops a run $stops time(s)", ({ tty, stops }) => {
+        const signals = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
+        const before = new Map(signals.map((signal) => [signal, process.listeners(signal)]));
+        const streams = [process.stdout, process.stderr];
+        const isTTY = streams.map((stream) => stream.isTTY);
+        const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+            throw new Error(`exit ${code}`);
+        });
+        try {
+            streams.forEach((stream) => (stream.isTTY = tty as boolean));
+            const stop = vi.fn(async () => undefined);
+            defaultDeps().wireSignals(stop);
+            // The shell and the kernel each send one.
+            process.emit("SIGHUP");
+            process.emit("SIGHUP");
+            expect(stop).toHaveBeenCalledTimes(stops);
+            // Ctrl-C while it is stopping still ends it on the spot.
+            if (stops === 0) {
+                process.emit("SIGINT");
+            }
+            expect(() => process.emit("SIGINT")).toThrow("exit 1");
+            expect(stop).toHaveBeenCalledTimes(1);
+        } finally {
+            streams.forEach((stream, i) => (stream.isTTY = isTTY[i]));
+            exit.mockRestore();
+            for (const signal of signals) {
+                for (const listener of process.listeners(signal).filter((l) => !before.get(signal)?.includes(l))) {
+                    process.off(signal, listener);
+                }
+            }
         }
     });
 

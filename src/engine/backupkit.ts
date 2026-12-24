@@ -22,7 +22,7 @@ import { transferRetryPolicy, withTransientRetry } from "../shared/retry.js";
 import { sanitize } from "../shared/sanitize.js";
 import { formatSnapshotName, parseSnapshotName } from "../shared/snapshot-name.js";
 import type { Endpoint, ResolvedRemote } from "../shared/types.js";
-import { findEncryptedKeys, loadKeys } from "../ssh/agent.js";
+import { findEncryptedKeys, loadKeys, type LoadKeysResult } from "../ssh/agent.js";
 import { sshStderrTail } from "../ssh/classify.js";
 import { quoteShellArg } from "../ssh/internal/quote.js";
 import { checkDestinationRoot, checkFilePermissions, defaultPermissionDeps, type PermissionDeps } from "../ssh/permissions.js";
@@ -62,7 +62,7 @@ import {
     writeTargetReport,
 } from "./internal/reports.js";
 import { backoffUntil, BackoffTracker, isOverdue, nextDueAt, REMIND_MS, Scheduler } from "./internal/scheduler.js";
-import { runMirror, runTarget, type MirrorRunnerDeps, type TargetRunnerDeps } from "./internal/target-runner.js";
+import { runMirror, runTarget, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
 import type {
     CheckOptions,
     CheckProgress,
@@ -535,12 +535,7 @@ export class Backupkit {
         // remote whose key cannot be primed lands in keyFailures and only its
         // targets fail in the run loop - preflight still succeeds, so the daemon
         // and every other target keep running (no crash loop).
-        const keys = await this.deps.loadKeysFn(remotes, {
-            runtimeDir: this.runtimeDir,
-            log: this.log,
-            hasTty: this.deps.hasTty,
-            serviceMode,
-        });
+        const keys = await this.loadKeys(remotes, serviceMode);
         if (requireKeys && keys.failures.size > 0 && this.isInteractive()) {
             const list = [...keys.failures].map(([remote, message]) => `remote "${remote}": ${message}`).join("; ");
             throw new SshError(
@@ -552,6 +547,37 @@ export class Backupkit {
         this.keyFailures = keys.failures;
         if (requireKeys && this.isInteractive()) {
             await this.requireRemotes();
+        }
+    }
+
+    /** Load the keys of `remotes` into the agent. */
+    private loadKeys(remotes: ResolvedRemote[], serviceMode: boolean): Promise<LoadKeysResult> {
+        return this.deps.loadKeysFn(remotes, { runtimeDir: this.runtimeDir, log: this.log, hasTty: this.deps.hasTty, serviceMode });
+    }
+
+    /**
+     * Try a key again that could not be loaded before, right before this target
+     * needs it. A single `ssh-add` that timed out while the machine was starting
+     * used to keep a target without backups until the daemon was restarted, and
+     * every "next try" only repeated the stored error. Not while a person is
+     * there: they have just been asked for the passphrase.
+     */
+    private async retryKey(target: ResolvedTarget): Promise<void> {
+        const remote = remoteOf(target);
+        if (remote === null || !this.keyFailures.has(remote.name) || this.isInteractive()) {
+            return;
+        }
+        try {
+            const keys = await this.loadKeys([remote], false);
+            this.agentSock = keys.sock;
+            const failure = keys.failures.get(remote.name);
+            if (failure === undefined) {
+                this.keyFailures.delete(remote.name);
+            } else {
+                this.keyFailures.set(remote.name, failure);
+            }
+        } catch (error) {
+            this.keyFailures.set(remote.name, describeError(error));
         }
     }
 
@@ -762,19 +788,27 @@ export class Backupkit {
         if (target.mode === "mirror") {
             return (await this.historyOf(target)).lastSuccessAt;
         }
-        const silent = "the archive has still not answered";
-        try {
-            await this.audibly(target, silent, () => this.checkRoot(target));
-        } catch (error) {
-            // Its disk is away, but this window's backup was made: nothing is
-            // due, so nothing has failed either.
+        /** The backup of this window that this host has on record, or null. */
+        const onRecord = async (): Promise<Date | null> => {
             const { lastSuccessAt } = await this.historyOf(target);
-            if (!isDue(target.schedule, lastSuccessAt, this.deps.now())) {
-                return lastSuccessAt;
+            return isDue(target.schedule, lastSuccessAt, this.deps.now()) ? null : lastSuccessAt;
+        };
+        let complete: string[];
+        try {
+            complete = await this.audibly(target, "the archive has still not answered", async () => {
+                await this.checkRoot(target);
+                await this.retryKey(target);
+                return this.storeFor(target, "unattended").listComplete();
+            });
+        } catch (error) {
+            // Its disk or its server is away, but this window's backup was made:
+            // nothing is due, so nothing has failed either.
+            const made = await onRecord();
+            if (made !== null) {
+                return made;
             }
             throw error;
         }
-        const complete = await this.audibly(target, silent, () => this.storeFor(target, "unattended").listComplete());
         const newest = complete.at(-1);
         // The archive also knows the backups this host's reports do not: made by
         // another host, or older than a wiped state dir. A name dated in the
@@ -794,7 +828,8 @@ export class Backupkit {
                 await this.persistReport(target, { ...skip, lastSuccessAt: seen.toISOString() });
             }
         }
-        return newest === undefined ? null : parseSnapshotName(newest);
+        // Empty: a new archive, or the bare mount point of a disk that is away.
+        return newest === undefined ? onRecord() : parseSnapshotName(newest);
     }
 
     /** A target's run reports, newest first by this instance's clock. */
@@ -804,7 +839,16 @@ export class Backupkit {
 
     /** What a target's run reports say about its failures and its last backup. */
     private async historyOf(target: ResolvedTarget): Promise<DerivedBackoff> {
-        return deriveBackoff(await this.reportsOf(target), this.deps.now());
+        const now = this.deps.now();
+        const derived = deriveBackoff(await this.reportsOf(target), now);
+        // Fifty failures in a row leave no success among the reports that are
+        // kept, and those of 2.5.0 do not carry its date. A local archive can be
+        // asked at once; a remote one is on record from its next due check on.
+        if (derived.lastSuccessAt === null && target.mode !== "mirror" && target.dst.kind === "local") {
+            const names = await this.storeFor(target, "unattended").listComplete().catch(() => []);
+            derived.lastSuccessAt = parseSnapshotName(splitFutureSnapshots(names, now).genuine.at(-1) ?? "");
+        }
+        return derived;
     }
 
     /** Resolve target names to targets in CONFIG order; unknown names are a ConfigError listing the valid ones. */
@@ -881,7 +925,7 @@ export class Backupkit {
                 });
             }
         }
-        this.backoff.record(target.name, report.status, new Date(report.finishedAt), new Date(report.startedAt));
+        this.backoff.record(target.name, report.status, new Date(report.finishedAt), new Date(report.startedAt), report.error);
     }
 
     /**
@@ -1040,6 +1084,7 @@ export class Backupkit {
         if (remote === null) {
             return null;
         }
+        await this.retryKey(target);
         const keyFailure = this.keyFailures.get(remote.name);
         if (keyFailure !== undefined) {
             this.log.error("cannot use this backup server", {
@@ -1152,7 +1197,7 @@ export class Backupkit {
     /** Run one target now, audibly: the one entry to a run for the scheduler and for `runPass`. */
     private runOne(
         target: ResolvedTarget,
-        options: { force?: boolean; dryRun?: boolean; signal?: AbortSignal },
+        options: TargetRunOptions,
     ): Promise<TargetRunReport> {
         return this.audibly(target, "this backup is still running", () => this.attempt(target, options));
     }
@@ -1160,7 +1205,7 @@ export class Backupkit {
     /** Run one target through the pipeline, persist its report, and feed the backoff tracker. */
     private async attempt(
         target: ResolvedTarget,
-        options: { force?: boolean; dryRun?: boolean; signal?: AbortSignal },
+        options: TargetRunOptions,
     ): Promise<TargetRunReport> {
         // Disk-low damping: while the archive stayed low, the full evaluation
         // (lock, listing, dry-run estimate) re-runs at most every
@@ -1214,6 +1259,8 @@ export class Backupkit {
                     newestHistoryMark(await this.reportsOf(target)),
                 lastSuccessAt: async () =>
                     (await this.historyOf(target)).lastSuccessAt,
+                // Only noted: when it fails, `persistReport` says so for the final one.
+                saved: (saved) => writeTargetReport(this.config.stateDir, saved).catch(() => undefined),
                 beingRestored: (snapshot) => this.restores.reading(target.name, snapshot),
             };
             try {
@@ -1275,7 +1322,9 @@ export class Backupkit {
 
     /**
      * Run every due target once (or the named subset). `force` bypasses
-     * due-ness, backoff, and bucket dedup. One-shot runs are abortable:
+     * due-ness, backoff, and bucket dedup. Naming a target bypasses backoff too,
+     * and only with BOTH does a run do what the guards against an unmounted disk
+     * refuse: empty a mirror, or start a new archive. One-shot runs are abortable:
      * `stop()` aborts the in-flight target (its report lands as "aborted",
      * the rsync child gets SIGTERM) and no further target starts - the same
      * graceful-shutdown contract the daemon loop has (spec section 6). A target
@@ -1354,7 +1403,11 @@ export class Backupkit {
             }
             if (options.force !== true) {
                 await this.ensureBackoffState(target);
-                const until = this.backoff.untilFor(target.name);
+                // Somebody who names a target does not want to be told to wait.
+                // The only way around it used to be `--force`, which every line
+                // about a failure then advised - also after a guard had refused
+                // to empty a mirror, and following it did just that.
+                const until = options.targets === undefined ? this.backoff.untilFor(target.name) : null;
                 const now = this.deps.now();
                 if (until !== null && now.getTime() < until.getTime()) {
                     if (!isDue(target.schedule, this.backoff.lastSuccessFor(target.name), now)) {
@@ -1364,12 +1417,14 @@ export class Backupkit {
                     // In the report, not only in the log: left out of it, a pass
                     // whose every target was waiting out a failure ended on
                     // "every target is already backed up".
+                    const times = this.backoff.failuresFor(target.name);
+                    const cause = this.backoff.lastErrorFor(target.name);
                     const waiting = this.syntheticReport(
                         target,
                         "skipped",
                         "backoff",
-                        `waiting after ${this.backoff.failuresFor(target.name)} failure${this.backoff.failuresFor(target.name) === 1 ? "" : "s"} ` +
-                            `in a row, next try ${formatUtc(until)}`,
+                        `failed ${times} time${times === 1 ? "" : "s"} in a row, next try ${formatUtc(until)}, or now with ` +
+                            `\`backupkit run ${target.name}\`${cause === null ? "" : `; the last error: ${cause}`}`,
                     );
                     this.stampLastSuccess(waiting);
                     reports.push(waiting);
@@ -1402,7 +1457,14 @@ export class Backupkit {
                 }
             }
             try {
-                reports.push(await this.runOne(target, { force: options.force, dryRun: options.dryRun, signal }));
+                reports.push(
+                    await this.runOne(target, {
+                        force: options.force,
+                        override: options.force === true && options.targets !== undefined,
+                        dryRun: options.dryRun,
+                        signal,
+                    }),
+                );
             } catch (error) {
                 const message = describeError(error);
                 if (signal.aborted) {
@@ -1537,6 +1599,7 @@ export class Backupkit {
                 target: target.name,
                 lastSnapshot,
                 nextDueAt: target.enabled ? nextDueAt(target.schedule, newest, until, now).toISOString() : null,
+                due: target.enabled && isDue(target.schedule, newest, now),
                 overdue: target.enabled && isOverdue(target.schedule, newest, now),
                 lastResult: derived.lastResult,
                 lastSuccessAt: derived.lastSuccessAt === null ? null : derived.lastSuccessAt.toISOString(),

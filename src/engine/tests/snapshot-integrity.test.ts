@@ -87,6 +87,7 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
             estimate: dryRunStats,
             execFn,
             diskLowTargets: new Set(),
+            saved: async () => undefined,
             previousStats: async () => null,
             previousHistory: async () => null,
             lastSuccessAt: async () => null,

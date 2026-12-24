@@ -2,7 +2,7 @@
  * Lifecycle-verb tables against fake systemctl/launchctl (no real process is
  * ever spawned; the fake exec records argv): root refusal, install writing
  * the unit + reload/enable, idempotent start/stop messages, not-installed
- * exit 1 naming `service install`, macOS bootstrap/bootout/kickstart forms,
+ * exit 1 naming `service install`, macOS bootstrap/bootout forms,
  * and `service status` merging the unit header with the engine's rows.
  */
 
@@ -251,7 +251,7 @@ describe("Linux lifecycle", () => {
             ],
         });
         h.engine.statusRows = [
-            { target: "web", lastSnapshot: null, nextDueAt: null, lastResult: null, lastSuccessAt: null, consecutiveFailures: 0, overdue: false, lockHeld: false, lastError: null, lastErrorAt: null },
+            { target: "web", lastSnapshot: null, nextDueAt: null, lastResult: null, lastSuccessAt: null, consecutiveFailures: 0, due: false, overdue: false, lockHeld: false, lastError: null, lastErrorAt: null },
         ];
         expect(await main(["service", "status"], h.deps)).toBe(0);
         expect(h.out[0]).toBe("Service: running (pid 1234)");
@@ -425,6 +425,13 @@ describe("macOS lifecycle", () => {
         expect(h.out).toEqual(["Service installed. Start it with: sudo backupkit service start"]);
     });
 
+    // The bare verb looks for a config of its own, and can switch the service to it.
+    it("install --config repeats it in the next command", async () => {
+        const h = fakeDeps({ platform: "darwin", execResults: [notLoaded()] });
+        await main(["service", "install", "--config", "x.jsonc"], h.deps);
+        expect(h.out).toEqual(["Service installed. Start it with: sudo backupkit service start --config /etc/backupkit/config.jsonc"]);
+    });
+
     // After an upgrade "start" answered "already running", and the old version went on.
     it("install over a running service says to restart it", async () => {
         const h = fakeDeps({ platform: "darwin", files: installedFiles("darwin") });
@@ -450,23 +457,60 @@ describe("macOS lifecycle", () => {
         expect(warm.out).toEqual(["Service is already running."]);
     });
 
-    it("stop boots out and restart kickstarts", async () => {
-        const stop = fakeDeps({ platform: "darwin", files: installedFiles("darwin"), execResults: [loaded()] });
-        expect(await main(["service", "stop"], stop.deps)).toBe(0);
-        expect(stop.execCalls.map((call) => [call.bin, ...call.args])).toContainEqual([
+    /** A launchd that has the job loaded, and is done unloading it `slow` looks after the `bootout`. */
+    function launchd(slow = 0, exitCode = 0) {
+        const h = fakeDeps({ platform: "darwin", files: installedFiles("darwin") });
+        let left = Infinity;
+        h.deps.execFn = async (bin, args, options) => {
+            h.execCalls.push({ bin, args: [...args], options });
+            if (args[0] === "bootout") {
+                left = exitCode === 0 || exitCode === 36 ? slow : Infinity;
+                return makeExecResult({ exitCode, stderr: exitCode === 0 ? "" : `Boot-out failed: ${exitCode}` });
+            }
+            if (args[0] === "bootstrap") {
+                return makeExecResult({ exitCode: left > 0 ? 5 : 0 });
+            }
+            left -= 1;
+            return makeExecResult({ exitCode: left < 0 ? 113 : 0 });
+        };
+        const verbs = () => h.execCalls.map((call) => call.args[0]).filter((verb) => verb !== "print");
+        return { h, verbs };
+    }
+
+    it("stop unloads the job", async () => {
+        const { h } = launchd();
+        expect(await main(["service", "stop"], h.deps)).toBe(0);
+        expect(h.execCalls.map((call) => [call.bin, ...call.args])).toContainEqual([
             "launchctl",
             "bootout",
             "system/com.daanvandenbergh.backupkit",
         ]);
+        expect(h.out).toEqual(["Service stopped."]);
+    });
 
-        const restart = fakeDeps({ platform: "darwin", files: installedFiles("darwin"), execResults: [loaded()] });
-        expect(await main(["service", "restart"], restart.deps)).toBe(0);
-        expect(restart.execCalls.map((call) => [call.bin, ...call.args])).toContainEqual([
-            "launchctl",
-            "kickstart",
-            "-k",
-            "system/com.daanvandenbergh.backupkit",
-        ]);
+    // `kickstart -k` starts the plist launchd has in memory. After the advised
+    // `install` and `restart` that was still the old one, with the old node path.
+    it("restart always loads the plist again, also when it finds nothing changed", async () => {
+        const { h, verbs } = launchd();
+        expect(await main(["service", "restart"], h.deps)).toBe(0);
+        expect(verbs()).toEqual(["bootout", "bootstrap"]);
+        expect(h.out).toEqual(["Service restarted."]);
+    });
+
+    // launchctl answers "in progress" while the daemon ends a transfer. Taken
+    // for an error, it left the service unloaded.
+    it.each([0, 36])("restart waits until the old daemon is gone (bootout exits %i)", async (exitCode) => {
+        const { h, verbs } = launchd(2, exitCode);
+        expect(await main(["service", "restart"], h.deps)).toBe(0);
+        expect(verbs()).toEqual(["bootout", "bootstrap"]);
+        expect(h.err).toEqual([]);
+    });
+
+    it.each(["stop", "restart"])("%s: a bootout that is refused fails at once", async (verb) => {
+        const { h, verbs } = launchd(0, 1);
+        expect(await main(["service", verb], h.deps)).toBe(1);
+        expect(verbs()).toEqual(["bootout"]);
+        expect(h.err).toEqual(["Error: launchctl bootout failed (exit 1): Boot-out failed: 1"]);
     });
 
     it("uninstall removes the plist and the rotation rule of 2.5.0", async () => {
