@@ -192,7 +192,8 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
 
 - **Rule in play:** invariant 85 (a lock is ours only when every time in it is one we know).
 - **What is accepted.** A marker counts whole seconds and carries no identity, so such two holds look
-  the same to `LockJournal`.
+  the same to `LockJournal`. For two hosts that second is the one of their own clocks: with one clock
+  nine minutes behind, two holds nine minutes apart can carry the same marker as well.
 - **Why it is not fixed.** A jail accepts only names that look like a time.
 - **Compensating controls.** `mkdir` lets one of them win, so it takes a lost answer or a crash as well.
   Two processes of one host are told apart by their pid.

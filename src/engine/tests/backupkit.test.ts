@@ -444,6 +444,8 @@ describe("Backupkit", () => {
 
             expect(report.targets[0].executed).toBe(false);
             expect(report.targets[0].errors[0]).toContain("2 snapshot(s) appeared at or below");
+            // Without its name it prunes every other target as well.
+            expect(report.targets[0].errors[0]).toMatch(/`backupkit prune web --dry-run`.*`backupkit prune web --force`/);
             // Every name still on disk - including the real history prune would
             // otherwise have deleted to make room for the plants.
             for (const name of REAL_PLUS_PLANTS) {

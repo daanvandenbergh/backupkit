@@ -217,8 +217,9 @@ export function systemdUnit(options: SystemdUnitOptions): string {
         "RestartSec=15",
         "KillSignal=SIGTERM",
         // A stop has to fit the SIGTERMed rsync reaching SIGKILL (~10 s, see
-        // exec/) PLUS the destination lock's detached release (~15 s on a
-        // dead link, see DETACHED in snapshots/internal/remote-store.ts).
+        // exec/) PLUS the destination lock's detached release (7 s for each of
+        // its commands once a stop has come, ~15 s on a dead link, see
+        // STOP_GRACE_MS in snapshots/store.ts).
         // 30 s did not, and being SIGKILLed here is exactly how a lock gets
         // left on the archive for the full 24 h TTL. Raising this is why an
         // existing install must re-run `backupkit service install`.

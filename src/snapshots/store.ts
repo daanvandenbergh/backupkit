@@ -7,7 +7,9 @@
  * newest-snapshot invariant.
  */
 
-import { SnapshotStoreError } from "../shared/errors.js";
+import type { ExecResult } from "../exec/exec.js";
+import { SnapshotStoreError, SshError } from "../shared/errors.js";
+import { formatDuration } from "../shared/format.js";
 import type { Logger } from "../shared/logger.js";
 import type { RetryPolicy } from "../shared/retry.js";
 import type { Endpoint } from "../shared/types.js";
@@ -150,6 +152,44 @@ export interface SnapshotStoreDeps {
 }
 
 /**
+ * How long a command that gives a lock back (`detach`) may still take once this
+ * process has to stop. It was given to every one of them, also without a stop:
+ * the server then had 7 seconds to log somebody in, and one that needed longer
+ * never got its lock deleted.
+ */
+const STOP_GRACE_MS = 7000;
+
+/**
+ * Run `op` with a signal that fires `STOP_GRACE_MS` after `stop` does, or after
+ * now when that has happened already.
+ */
+async function pastStop<T>(stop: AbortSignal, op: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const over = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    /** Start counting. */
+    const count = (): void => {
+        timer = setTimeout(() => over.abort(), STOP_GRACE_MS);
+    };
+    if (stop.aborted) {
+        count();
+    } else {
+        stop.addEventListener("abort", count, { once: true });
+    }
+    try {
+        return await op(over.signal);
+    } catch (error) {
+        if (!over.signal.aborted) {
+            throw error;
+        }
+        // The server is not to blame, and may well be a slow one.
+        throw new SshError(`backupkit had to stop, and waited only ${formatDuration(STOP_GRACE_MS)} more for the server`, { retriable: true });
+    } finally {
+        clearTimeout(timer);
+        stop.removeEventListener("abort", count);
+    }
+}
+
+/**
  * Open the snapshot store for one target: the local fs implementation when the
  * destination endpoint is local (pull mode), the jailed-remote-command
  * implementation when it is remote (push mode). The store root IS the target's
@@ -160,7 +200,7 @@ export interface SnapshotStoreDeps {
 export function openStore(target: StoreTarget, deps: SnapshotStoreDeps): SnapshotStore {
     const now = deps.now ?? (() => new Date());
     if (target.dst.kind === "local") {
-        return new LocalSnapshotStore(target.dst.path, deps.log, now);
+        return new LocalSnapshotStore(target.dst.path, deps.log, now, target.name);
     }
     const ssh = deps.ssh;
     if (ssh === undefined) {
@@ -178,23 +218,28 @@ export function openStore(target: StoreTarget, deps: SnapshotStoreDeps): Snapsho
         // one whose job is to run during the shutdown. Handing it to the lock
         // release meant `exec` SIGTERMed it on sight and the retry refused to
         // re-send it, so every graceful stop mid-run leaked the destination
-        // lock. A detached call is bounded by its own `timeoutMs` instead.
-        (argv, callOptions) =>
-            runRemote(remote, argv, {
-                sshBin: ssh.sshBin,
-                context: ssh.context,
-                authSock: ssh.authSock,
-                env: ssh.env,
-                retryPolicy: callOptions?.retryPolicy ?? ssh.retryPolicy,
-                timeoutMs: callOptions?.timeoutMs,
-                signal: callOptions?.detach === true ? undefined : ssh.signal,
-                log: deps.log,
-            }),
+        // lock. A detached call gets a moment more instead (`pastStop`).
+        (argv, callOptions) => {
+            /** The command, killed by `signal`. */
+            const run = (signal: AbortSignal | undefined): Promise<ExecResult> =>
+                runRemote(remote, argv, {
+                    sshBin: ssh.sshBin,
+                    context: ssh.context,
+                    authSock: ssh.authSock,
+                    env: ssh.env,
+                    retryPolicy: callOptions?.retryPolicy ?? ssh.retryPolicy,
+                    timeoutMs: callOptions?.timeoutMs,
+                    signal,
+                    log: deps.log,
+                });
+            return callOptions?.detach === true && ssh.signal !== undefined ? pastStop(ssh.signal, run) : run(ssh.signal);
+        },
         deps.log,
         now,
         target.jail,
         // Every lock message then names the machine the lock is actually on.
         sshDestination(remote),
         deps.lockJournal,
+        target.name,
     );
 }

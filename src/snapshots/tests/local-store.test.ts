@@ -1,4 +1,5 @@
-import { chmod, link, mkdir, mkdtemp, readdir, rm, stat, statfs, symlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, link, mkdir, mkdtemp, readdir, rm, stat, statfs, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -158,6 +159,34 @@ describe("LocalSnapshotStore", () => {
             await makeDir(".hidden");
             await store.claimPartial(NEW);
             expect((await readdir(root)).sort()).toEqual([".hidden", "junk.deleting", "junk.partial", "legacy-1700000000"]);
+        });
+
+        // A backupkit that was killed while it asked the disk for the time left its
+        // folder in the archive, and nothing ever deleted one.
+        it("sweeps the empty folders of a lock that was looked at a day ago, and nothing else", async () => {
+            const day = 24 * 60 * 60_000;
+            /** Make a folder that is `days` old, or a file in it as well. */
+            const plant = async (name: string, days: number, filled = false): Promise<string> => {
+                const at = new Date(Date.now() - days * day);
+                await mkdir(join(root, name), { recursive: true });
+                if (filled) {
+                    await writeFile(join(root, name, "file"), "data");
+                }
+                await utimes(join(root, name), at, at);
+                return name;
+            };
+            await plant(`.backupkit.lock.${randomUUID()}`, 1.1);
+            const kept = [
+                await plant(`.backupkit.lock.${randomUUID()}`, 0.9),
+                await plant(`.backupkit.lock.${randomUUID()}`, -2),
+                await plant(`.backupkit.lock.${randomUUID()}`, 30, true),
+                await plant(".backupkit.lock.old", 30),
+                await plant(`my.backupkit.lock.${randomUUID()}`, 30),
+                await plant(`.backupkit.lock.${randomUUID()}.bak`, 30),
+                await plant(".backupkit.lock", 30),
+            ];
+            await store.claimPartial(NEW);
+            expect((await readdir(root)).sort()).toEqual(kept.sort());
         });
 
         it("rejects an invalid new name", async () => {

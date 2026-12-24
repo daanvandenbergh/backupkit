@@ -1428,6 +1428,19 @@ export class Backupkit {
         return this.audibly(target, "this backup is still running", () => this.attempt(target, options));
     }
 
+    /**
+     * Nothing keeps this target from its backups (any more): the next lock or full
+     * disk that does is a new episode, with a report and an error of its own. Also
+     * when it is not due, because somebody else made the backup it was kept from.
+     * Left set by that, a dead lock blocked the windows after it without a report,
+     * and `status` went on saying `success`.
+     */
+    private unblocked(target: ResolvedTarget): void {
+        this.lockHeldSince.delete(target.name);
+        this.diskLowCheckedAt.delete(target.name);
+        this.diskLowTargets.delete(target.name);
+    }
+
     /** Run one target through the pipeline, persist its report, and feed the backoff tracker. */
     private async attempt(
         target: ResolvedTarget,
@@ -1536,11 +1549,7 @@ export class Backupkit {
         if (report.status === "skipped" && report.reason === "disk-low") {
             this.diskLowCheckedAt.set(target.name, { at: this.deps.now().getTime(), error: report.error });
         } else {
-            this.diskLowCheckedAt.delete(target.name);
-            // Any other outcome ends the episode, so the next one is announced
-            // again. Left set by a window somebody else fulfilled, it made the
-            // following one skip without a word.
-            this.diskLowTargets.delete(target.name);
+            this.unblocked(target);
         }
 
         // A repeat disk-low skip is not persisted: one report per episode keeps
@@ -1689,6 +1698,7 @@ export class Backupkit {
                     continue;
                 }
                 if (!isDue(target.schedule, newest, now)) {
+                    this.unblocked(target);
                     continue;
                 }
             }
@@ -1766,6 +1776,7 @@ export class Backupkit {
             lastFulfilledAt: (target) => this.lastFulfilledAt(target, signal),
             runTarget: (target) => this.runOne(target, { signal }),
             reachable: (target) => this.reachTarget(target),
+            notDue: (target) => this.unblocked(target),
             // Not while the history cannot be written: the failures since then
             // are in memory only (see `persistReport`).
             refresh: async (target) => {
@@ -2437,8 +2448,8 @@ export class Backupkit {
                 ? ""
                 : ` Not created by any recorded run (best effort - reports rotate): ` +
                   `${suspects.slice(0, 10).map(sanitize).join(", ")}.`) +
-            ` Review with \`backupkit prune --dry-run\`, remove anything that is not yours, then re-run ` +
-            `with --force to prune anyway.`
+            ` Review with \`backupkit prune ${target.name} --dry-run\`, remove anything that is not yours, then prune ` +
+            `anyway with \`backupkit prune ${target.name} --force\`.`
         );
     }
 

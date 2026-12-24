@@ -1037,7 +1037,11 @@ describe("RemoteSnapshotStore", () => {
             ["a stale lock", ["2026-08-09T021502Z"]],
             ["an unfinished takeover of one", ["2026-08-09T021502Z", "9026-08-09T021502Z"]],
         ])("%s that takes no claim is a failure that says why, not a lost race", async (_label, markers) => {
-            vi.stubGlobal("setTimeout", (go: () => void) => queueMicrotask(go));
+            let waited = 0;
+            vi.stubGlobal("setTimeout", (go: () => void, ms: number) => {
+                waited += ms;
+                queueMicrotask(go);
+            });
             try {
                 const journal = new LockJournal();
                 await journal.abandoned(LOCK, null, new Date(NOW.getTime() - 60 * 60_000), markers[1]);
@@ -1045,7 +1049,7 @@ describe("RemoteSnapshotStore", () => {
                 const { runner, calls } = fakeRunner((argv) =>
                     argv[0] === "mkdir" && argv[1] === "--" ? { exitCode: 1, stderr: "mkdir: Read-only file system" } : world.run(argv),
                 );
-                const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", journal);
+                const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(NOW.getTime() + waited), true, "", journal);
                 const error: unknown = await store.withLock(async () => "never").catch((e: unknown) => e);
                 expect(error).toBeInstanceOf(SnapshotStoreError);
                 expect((error as Error).message).toContain("Read-only file system");
@@ -1112,13 +1116,15 @@ describe("RemoteSnapshotStore", () => {
         // it on sight and the retry refused to re-send it, so every graceful
         // stop mid-run left the lock on the archive for the full 24 h TTL.
         it("runs the lock release detached from the shutdown signal, and nothing else", async () => {
-            const { runner, calls, detached, timeouts } = lockRunner();
+            const { runner, calls, detached, policies, timeouts } = lockRunner();
             const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW);
             await store.withLock(async () => undefined);
             const release = calls.map((_, index) => index).filter((index) => detached[index]);
             expect(release.map((index) => calls[index].slice(0, 2))).toEqual([["find", LOCK], ["rm", "-rf"]]);
-            // Bounded by its own clock instead, well inside the service's stop timeout.
-            expect(release.map((index) => timeouts[index])).toEqual([7000, 7000]);
+            // Bounded when there is a stop only (see `store.test.ts`): a budget of its
+            // own was too short for a slow server, whose lock was then never deleted.
+            expect(release.map((index) => timeouts[index])).toEqual([undefined, undefined]);
+            expect(release.map((index) => policies[index])).toEqual([NO_RETRY_POLICY, NO_RETRY_POLICY]);
         });
 
         it("releases the lock when fn throws, and rethrows fn's error", async () => {

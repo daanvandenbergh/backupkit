@@ -1,10 +1,23 @@
-import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Logger } from "../../shared/logger.js";
 import { RestoreNotes } from "../internal/restore-notes.js";
+
+/** The pid namespace this process is in, or null on a machine that has none. */
+const here = vi.hoisted(() => ({ namespace: null as string | null }));
+vi.mock("node:fs/promises", async (original) => {
+    const real = await original<typeof import("node:fs/promises")>();
+    const readlink = async (): Promise<string> => {
+        if (here.namespace === null) {
+            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        }
+        return here.namespace;
+    };
+    return { ...real, readlink };
+});
 
 const SNAP = "2026-08-01T000000Z";
 const OTHER = "2026-08-02T000000Z";
@@ -27,6 +40,7 @@ describe("RestoreNotes", () => {
     });
 
     afterEach(async () => {
+        here.namespace = null;
         await chmod(dir, 0o700).catch(() => undefined);
         await rm(root, { recursive: true, force: true });
     });
@@ -71,6 +85,27 @@ describe("RestoreNotes", () => {
         await plant({ target: "web", snapshot: SNAP, pid: process.pid, pidStartTime: "Thu Jan  1 00:00:00 1970" }, "restore-recycled.json");
         expect(await notes.reading("web", SNAP)).toBe(false);
         expect(await readdir(dir)).toEqual([]);
+    });
+
+    // The pid of a restore in one container is dead in the next one, whose backup
+    // then deleted the snapshot that was being restored.
+    it("a restore in another container is running for as long as a week, whatever its pid says here", async () => {
+        const file = join(dir, "restore-x.json");
+        await plant({ target: "web", snapshot: SNAP, pid: 2 ** 30, pidStartTime: "x", pidNamespace: "pid:[1]" });
+        const day = 24 * 60 * 60_000;
+        for (const [namespace, days] of [["pid:[2]", 0], [null, 0], ["pid:[2]", 6.9]] as const) {
+            here.namespace = namespace;
+            await utimes(file, new Date(), new Date(Date.now() - days * day));
+            expect(await notes.reading("web", SNAP)).toBe(true);
+            expect(await notes.reading("web", OTHER)).toBe(false);
+        }
+        await utimes(file, new Date(), new Date(Date.now() - 7.1 * day));
+        expect(await notes.reading("web", SNAP)).toBe(false);
+        expect(await readdir(dir)).toEqual([]);
+        // In its own container the pid does say something.
+        here.namespace = "pid:[1]";
+        await plant({ target: "web", snapshot: SNAP, pid: 2 ** 30, pidStartTime: "x", pidNamespace: "pid:[1]" });
+        expect(await notes.reading("web", SNAP)).toBe(false);
     });
 
     it("skips what is not a note, and does not delete it", async () => {

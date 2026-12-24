@@ -884,7 +884,7 @@ export async function runTarget(
                 return report("failed", "clock-skew", problem);
             }
 
-            deps.log.info(`${startLine(target, `snapshot ${snapName}`, options)}${resumed ? " (resuming the unfinished run)" : ""}`);
+            const starting = `${startLine(target, `snapshot ${snapName}`, options)}${resumed ? " (resuming the unfinished run)" : ""}`;
 
             // Every child in the pipeline - estimate, transfer, verify - gets the
             // engine's shutdown signal, so graceful stop SIGTERMs whichever rsync
@@ -899,6 +899,7 @@ export async function runTarget(
 
             // Dry-run: estimate only - no claim, no transfer, no writes; retention planned, not executed.
             if (options.dryRun === true) {
+                deps.log.info(starting);
                 const estimated = await deps.estimate({ rsyncBin: deps.rsyncBin, spec, log: deps.log, env: deps.env, execFn: execWithSignal });
                 stats = {
                     filesTransferred: 0,
@@ -996,6 +997,9 @@ export async function runTarget(
                 }
             }
 
+            // Not before the guards: the daemon announced a backup every five
+            // minutes to a disk that had been full for a day.
+            deps.log.info(starting);
             snapshot = snapName;
 
             // Transfer with the retry loop, aborting on the engine's shutdown signal.
@@ -1114,7 +1118,7 @@ export async function runTarget(
                     {
                         previousFiles: contentCollapse.previousFiles,
                         files: contentCollapse.files ?? "unmeasured",
-                        hint: "verify the source, then run `backupkit prune` once you are satisfied the shrink is real",
+                        hint: `verify the source, then run \`backupkit prune ${target.name}\` once you are satisfied the shrink is real`,
                     },
                 );
             }
@@ -1154,7 +1158,8 @@ export async function runTarget(
                 const added = historyInsertion.count - historyInsertion.previousCount;
                 const problem = `${added} older snapshot${added === 1 ? "" : "s"} appeared that this backupkit did not make - retention skipped`;
                 const hint =
-                    "the source may have planted them. Review with `backupkit prune --dry-run`, delete what is not yours, or accept them with `backupkit prune --force`";
+                    `the source may have planted them. Review with \`backupkit prune ${target.name} --dry-run\`, delete what is not yours, ` +
+                    `or accept them with \`backupkit prune ${target.name} --force\``;
                 problems.push(`${problem}; ${hint}`);
                 deps.log.error(problem, {
                     previousNewest: sanitize(historyInsertion.previousNewest),

@@ -44,7 +44,9 @@ const CLAIM_FLOOR = "9000-01-01T000000Z";
  * step may follow: marking it, or deleting it. Nobody else takes such a lock over
  * in less than five minutes (`UNMARKED_WATCH_MS`), and that step itself can take
  * almost two to arrive (`LATE_COMMAND_MS`). Only a machine that fell asleep, or a
- * connection that hung for minutes, needs longer.
+ * connection that hung for minutes, needs longer. A delete can take a minute more
+ * than that, because it is waited for so long: a claim is not passed over in less
+ * than fifteen, and a release writes down when it was sent.
  */
 const NEXT_STEP_MS = 3 * 60_000;
 
@@ -60,8 +62,8 @@ const LOCK_TTL_MS = 24 * 60 * 60 * 1000;
  * mutating command below passes {@link NO_RETRY_POLICY} through it - see that
  * constant for why re-sending a mutation is unsafe.
  *
- * `options.detach` runs the command WITHOUT the store's shutdown signal, and
- * `options.timeoutMs` bounds it instead - see {@link DETACHED}.
+ * `options.detach` lets the command go on for a moment after a stop, where every
+ * other one is killed at once - see {@link DETACHED}.
  */
 export type RemoteRunner = (
     argv: readonly string[],
@@ -82,8 +84,8 @@ const NO_RETRY = { retryPolicy: NO_RETRY_POLICY } as const;
 const LONG_DELETE = { timeoutMs: 6 * 60 * 60 * 1000, retryPolicy: NO_RETRY_POLICY } as const;
 
 /**
- * Per-call options for deleting a lock: run it detached from the store's
- * shutdown signal, on a hard time budget of its own.
+ * Per-call options for deleting a lock: the shutdown signal does not kill it, but
+ * leaves it a few seconds (`STOP_GRACE_MS` in `store.ts`).
  *
  * The release is the one command whose entire job is to run DURING a shutdown.
  * Handing it the shutdown signal made every graceful stop leak the lock: `exec`
@@ -92,19 +94,22 @@ const LONG_DELETE = { timeoutMs: 6 * 60 * 60 * 1000, retryPolicy: NO_RETRY_POLIC
  * ZERO attempts and the target was then blocked until the 24 h TTL - on a
  * `systemctl restart` during any push snapshot run.
  *
- * Detaching does not weaken invariant 22 (a stop must stay bounded): the budget
- * below is what bounds it, and it is bounded HARDER than the signal path was.
- * 2 attempts x 7 s + one 1 s backoff = ~15 s on a dead link, against the unit's
+ * Detaching does not weaken invariant 22 (a stop must stay bounded): 2 attempts x
+ * 7 s + one 1 s backoff = ~15 s on a dead link, against the unit's
  * `TimeoutStopSec` (45 s) and the ~10 s the SIGTERMed rsync needs to reach
  * SIGKILL. The default control policy would have allowed 3 x 60 s = 186 s here,
  * which is its own way to be SIGKILLed while holding the lock.
+ *
+ * Without a stop it gets the 60 s of every other command. It had those 7 s then
+ * too, and a server that needs longer than that to log somebody in got one
+ * backup: its lock was never released, and never taken over either.
  *
  * The delete is sent ONCE, whatever comes back. The first one can have worked
  * while its reply got lost, or reach the server a minute after we stopped waiting
  * for it, and a second one then deletes the lock another backupkit took in
  * between. Only the look before it is repeated (`RELEASE_RETRY`).
  */
-const DETACHED = { detach: true, timeoutMs: 7000, retryPolicy: NO_RETRY_POLICY } as const;
+const DETACHED = { detach: true, retryPolicy: NO_RETRY_POLICY } as const;
 
 /** How often a release looks at the lock before it gives up; see {@link DETACHED}. */
 const RELEASE_RETRY: RetryPolicy = { attempts: 2, baseDelayMs: 1000, capMs: 1000 };
@@ -228,6 +233,9 @@ class RemoteLockBackend implements LockBackend {
     /** Where the times that belong in our lock are kept (see `LockJournal.add`). */
     private readonly journal: LockJournal;
 
+    /** Name of the target, for the command in a message. */
+    private readonly target: string;
+
     /** Construct the backend for one remote store root. */
     constructor(
         root: string,
@@ -237,6 +245,7 @@ class RemoteLockBackend implements LockBackend {
         jailed: boolean,
         sshDestination: string,
         journal: LockJournal,
+        target: string,
     ) {
         this.lockPath = posix.join(root, LOCK_DIR_NAME);
         this.displayPath = sshDestination === "" ? this.lockPath : `${sshDestination}:${this.lockPath}`;
@@ -245,6 +254,7 @@ class RemoteLockBackend implements LockBackend {
         this.now = now;
         this.jailed = jailed;
         this.journal = journal;
+        this.target = target;
     }
 
     /**
@@ -389,7 +399,7 @@ class RemoteLockBackend implements LockBackend {
             // No lock to read is not an unreadable lock: the `mkdir` was
             // refused for a reason of its own (full disk, read-only archive).
             if (await this.noLockThere()) {
-                return { stale: true, pid: null, hostname: null, detail: "no lock", token: null, absent: this.refusal };
+                return { stale: true, pid: null, hostname: null, detail: "no lock", token: null, absent: new SnapshotStoreError(this.refusal) };
             }
             // `token` stays UNDEFINED here, and that is load-bearing: it is the
             // difference between "the lock has no marker" (null) and "we could
@@ -453,15 +463,18 @@ class RemoteLockBackend implements LockBackend {
      *
      * A lock past its TTL costs one look more, at the snapshots: when they are
      * dated in the future as well it is our clock that is wrong, and the lock can
-     * be one of a live backup (`clockIsBehind`).
+     * be one of a live backup (`clockIsBehind`). Not one that is `mine`: with a
+     * folder dated in the future in the archive, a lock of our own that was left
+     * behind a day ago stopped every run, and the `prune` that deletes the folder.
      */
-    async takeOver(): Promise<boolean> {
+    async takeOver(mine: boolean): Promise<boolean> {
         const seen = this.inspected;
         if (seen === undefined) {
             return false;
         }
         const times = timesOf(seen);
-        const behind = times.length === 0 || this.isFresh(times) ? null : clockIsBehind((await this.archive()).names, this.now());
+        const byAge = !mine && times.length > 0 && !this.isFresh(times);
+        const behind = byAge ? clockIsBehind((await this.archive()).names, this.now(), this.target) : null;
         if (behind !== null) {
             throw new LockHeldError(`the lock ${this.displayPath} was left alone: ${behind}`, { pid: null, hostname: null });
         }
@@ -488,9 +501,8 @@ class RemoteLockBackend implements LockBackend {
     }
 
     /**
-     * Delete the lock if it is still ours. Detached from the shutdown signal and
-     * on its own bounded budget - see {@link DETACHED} for why the release has to
-     * outlive the stop that triggered it.
+     * Delete the lock if it is still ours. Detached from the shutdown signal - see
+     * {@link DETACHED} for why the release has to outlive the stop that triggered it.
      */
     async release(): Promise<void> {
         // A lock we never saw to be ours is only that for a moment after we made it.
@@ -501,6 +513,9 @@ class RemoteLockBackend implements LockBackend {
         try {
             this.assertSoon(since);
             this.inside = false;
+            // From here on the delete can arrive, also when this process is killed. The
+            // looks before it can have taken two minutes of the five that this host waits.
+            await this.journal.orphaned(this.displayPath, this.ownerToken, this.now());
             await this.remove();
         } catch (error) {
             // It may have worked all the same, or still be on its way.
@@ -601,6 +616,9 @@ export class RemoteSnapshotStore implements SnapshotStore {
     /** What this process did to this root's lock - see {@link LockJournal}. */
     private readonly journal: LockJournal;
 
+    /** Name of the target, for the commands in messages. */
+    private readonly target: string;
+
     /** Whether `mkdir -p -- <root>` has succeeded this process (idempotent, so a lost race just re-runs it). */
     private rootEnsured = false;
 
@@ -613,6 +631,7 @@ export class RemoteSnapshotStore implements SnapshotStore {
         jailed = true,
         sshDestination = "",
         journal: LockJournal = processLocks,
+        target = "<target>",
     ) {
         this.root = root;
         this.runner = runner;
@@ -621,6 +640,7 @@ export class RemoteSnapshotStore implements SnapshotStore {
         this.jailed = jailed;
         this.sshDestination = sshDestination;
         this.journal = journal;
+        this.target = target;
     }
 
     /**
@@ -928,7 +948,7 @@ export class RemoteSnapshotStore implements SnapshotStore {
     async withLock<T>(fn: () => Promise<T>): Promise<T> {
         await this.ensureRoot();
         return withLockScope(
-            new RemoteLockBackend(this.root, this.runner, this.log, this.now, this.jailed, this.sshDestination, this.journal),
+            new RemoteLockBackend(this.root, this.runner, this.log, this.now, this.jailed, this.sshDestination, this.journal, this.target),
             this.log,
             fn,
             this.journal,
@@ -940,7 +960,7 @@ export class RemoteSnapshotStore implements SnapshotStore {
     async unlock(force: boolean): Promise<UnlockOutcome> {
         await this.ensureRoot();
         return forceUnlock(
-            new RemoteLockBackend(this.root, this.runner, this.log, this.now, this.jailed, this.sshDestination, this.journal),
+            new RemoteLockBackend(this.root, this.runner, this.log, this.now, this.jailed, this.sshDestination, this.journal, this.target),
             force,
             this.journal,
             this.now,

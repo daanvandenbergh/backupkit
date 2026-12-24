@@ -265,6 +265,15 @@ describe("runRemote (fake ssh)", () => {
         expect(Date.now() - started).toBeLessThan(10_000);
     });
 
+    // ssh gives up on a host that does not answer after 15 seconds, and says so
+    // itself. A server that was only slow was reported as offline.
+    it("does not call a host offline that it had a connection with", async () => {
+        const slow = { timeoutMs: 15_100, retryPolicy: { attempts: 1, baseDelayMs: 1, capMs: 2 } };
+        const error: unknown = await runRemote(EXPLICIT, ["true"], options([{ sleepMs: 60_000 }], slow)).catch((e: unknown) => e);
+        expect(String(error)).toMatch(/gave up after .*: the host did not finish in time - it is very slow or busy, or the connection to it was lost$/);
+        expect(String(error)).not.toContain("offline");
+    }, 30_000);
+
     it("a NUL/newline argv element is rejected by the quoter before anything spawns", async () => {
         await expect(runRemote(EXPLICIT, ["rm", "-rf", "--", "/srv/x\ny"], options([{ exit: 0 }]))).rejects.toSatisfy(
             (error: unknown) => isBackupkitError(error) && error.code === "ssh",

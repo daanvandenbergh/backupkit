@@ -1191,6 +1191,44 @@ describe("Scheduler loop (fake timers)", () => {
         expect(lines.filter((line) => line.includes("destination lock cleared"))).toHaveLength(1);
     });
 
+    // The other run made the backup, so nothing came through this loop that ended
+    // the episode. The lock of a dead host at the next window was then no news: no
+    // warning, no error after ten minutes, and six hours of silence.
+    it("a lock that somebody else's backup ended is news again at the next window", async () => {
+        const told: string[] = [];
+        const { log, lines } = captureLogger("info");
+        const tracker = new BackoffTracker(log);
+        let made: Date | null = null;
+        const scheduler = new Scheduler({
+            targets: [makeTarget({ name: "web", schedule: HOURLY })],
+            log,
+            now: () => new Date(),
+            tickMs: 30_000,
+            backoff: tracker,
+            lastFulfilledAt: async () => null,
+            refresh: async () => void (made === null || tracker.sawBackup("web", made, true)),
+            notDue: (target) => void told.push(target.name),
+            runTarget: async () => {
+                throw new LockHeldError("another backupkit holds it");
+            },
+            recordOutcome: async () => undefined,
+        });
+        const count = (text: string): number => lines.filter((line) => line.includes(text)).length;
+        const loop = scheduler.start();
+        await vi.advanceTimersByTimeAsync(15 * 60_000);
+        expect([count("the archive is locked"), count("NOT BACKED UP")]).toEqual([1, 1]);
+        expect(told).toEqual([]);
+        made = new Date();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(told).toEqual(["web"]);
+        await vi.advanceTimersByTimeAsync(60 * 60_000);
+        scheduler.stop();
+        await loop;
+        expect([count("the archive is locked"), count("NOT BACKED UP")]).toEqual([2, 2]);
+        // It was not seen to be free, so nothing says that it is.
+        expect(count("destination lock cleared")).toBe(0);
+    });
+
     it("a lock-held throw stays a warn-and-skip: no failure report, no backoff", async () => {
         const target = makeTarget({ name: "web", schedule: HOURLY });
         const { scheduler, tracker, recorded } = makeLoop({

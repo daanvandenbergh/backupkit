@@ -95,13 +95,21 @@ export type TransientSshCause = "no-network" | "dns" | "refused" | "unanswered" 
 
 /**
  * The message for a connection that never got an answer. Shared by the
- * exit-255 "Connection timed out" case and the exec-level timeout, which are
- * one event seen a layer apart (ssh gave up, or backupkit gave up on ssh).
+ * exit-255 "Connection timed out" case and an exec-level timeout that is over
+ * sooner than that, which are one event seen a layer apart (ssh gave up, or
+ * backupkit gave up on ssh).
  * It deliberately refuses to pick a side: from this machine an offline host
  * and a dead local link are genuinely indistinguishable, and claiming
  * otherwise is what sends a reader to reboot a server that was never down.
  */
 export const SSH_NO_ANSWER_MESSAGE = "no answer - the host is offline, or this machine cannot reach it";
+
+/**
+ * The message for a command that was given up on long after ssh itself gives up
+ * on a host that does not answer. So there was a connection, and a reader who is
+ * told that the host is offline looks for something that is not wrong.
+ */
+export const SSH_TOO_SLOW_MESSAGE = "the host did not finish in time - it is very slow or busy, or the connection to it was lost";
 
 /** The plain-language meaning of each transient cause. */
 const TRANSIENT_CAUSE_MESSAGE: Record<TransientSshCause, string> = {

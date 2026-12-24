@@ -34,7 +34,7 @@ export async function unlockCommand(argv: string[], deps: CliDeps): Promise<numb
                 // judgement ("is that run really dead?") is his to make.
                 deps.stderr(
                     `Error: ${row.target} is locked by a backupkit that seems to be running (${row.detail}). ` +
-                        "Stop it, or pass --force when you are sure that it is gone.",
+                        `Stop it, or clear the lock with \`backupkit unlock ${row.target} --force\` when you are sure that it is gone.`,
                 );
                 failed = true;
                 break;

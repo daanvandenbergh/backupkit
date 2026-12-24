@@ -420,6 +420,8 @@ describe("runTarget pipeline", () => {
         // Second shortfall run: same state, no second error line.
         await runTarget(target, deps);
         expect(lines.filter((line) => line.includes("ERROR") && line.includes("not enough free disk space"))).toHaveLength(1);
+        // The daemon does this every five minutes, and announced a backup each time.
+        expect(lines.filter((line) => line.includes("backing up"))).toEqual([]);
 
         // Recovery clears the sticky state.
         store.free = Number.MAX_SAFE_INTEGER;
@@ -427,6 +429,7 @@ describe("runTarget pipeline", () => {
         expect(healed.status).toBe("success");
         expect(diskLow.has("web")).toBe(false);
         expect(lines.some((line) => line.includes("disk space recovered"))).toBe(true);
+        expect(lines.filter((line) => line.includes("backing up"))).toHaveLength(1);
     });
 
     it("disk guard disabled (minFree null): the estimator is never called", async () => {
@@ -850,6 +853,8 @@ describe("runTarget pipeline", () => {
             expect(store.names).toContain(SNAP);
             expect(store.calls.filter((call) => call.startsWith("remove:"))).toEqual([]);
             expect(lines.some((line) => line.includes("ERROR") && line.includes("where an earlier one had"))).toBe(true);
+            // Without its name it prunes every other target as well.
+            expect(lines.join("")).toContain("run `backupkit prune web` once");
             expect(report.error).toContain("where an earlier one had");
         });
 
@@ -955,7 +960,9 @@ describe("runTarget pipeline", () => {
             expect(lines.some((line) => line.includes("ERROR") && line.includes("2 older snapshots appeared"))).toBe(true);
             // `backupkit run` mutes the error lines: the report has to say it.
             expect(report.error).toContain("2 older snapshots appeared that this backupkit did not make - retention skipped");
-            expect(report.error).toContain("backupkit prune --force");
+            // Without its name it prunes every other target as well.
+            expect(report.error).toContain("`backupkit prune web --dry-run`");
+            expect(report.error).toContain("`backupkit prune web --force`");
         });
 
         it("records how much history existed, so the next run has a baseline to count against", async () => {

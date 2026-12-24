@@ -92,7 +92,7 @@ Its parent directory does have to exist, and that parent must not resolve inside
 
 ## Restoring while backups run
 
-A restore does not wait for a running backup, and a backup does not wait for a restore. While a restore runs, neither the pruning after a backup nor `backupkit prune` deletes the snapshot it reads. Backupkit remembers which snapshots are being restored in its `stateDir`, so it cannot see a restore that runs on another machine or with another `stateDir`: do not prune while one of those reads an old snapshot.
+A restore does not wait for a running backup, and a backup does not wait for a restore. While a restore runs, neither the pruning after a backup nor `backupkit prune` deletes the snapshot it reads. Backupkit remembers which snapshots are being restored in its `stateDir`, so it cannot see a restore that runs on another machine or with another `stateDir`: do not prune while one of those reads an old snapshot. A restore in another container that shares the `stateDir` is seen, but not whether it is still running, so one that was killed there keeps its snapshot for a week.
 
 ## Verify the copy
 

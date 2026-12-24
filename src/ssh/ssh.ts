@@ -19,6 +19,7 @@ import {
     matchPermanentSshPattern,
     offendingKey,
     SSH_NO_ANSWER_MESSAGE,
+    SSH_TOO_SLOW_MESSAGE,
     sshStderrTail,
 } from "./classify.js";
 import { diagnoseAliasAuth } from "./internal/keydiag.js";
@@ -31,6 +32,9 @@ import { bareShellArg, quoteShellArg } from "./internal/quote.js";
  * third value - `StrictHostKeyChecking=no` is unrepresentable.
  */
 export type SshContext = "unattended" | "interactive";
+
+/** After how many seconds without an answer ssh gives up on a host. */
+const CONNECT_TIMEOUT_S = 15;
 
 /**
  * Build the complete ssh option argv for one remote (spec section 4) - the
@@ -60,7 +64,7 @@ export function sshArgs(remote: ResolvedRemote, context: SshContext): string[] {
     const strict = context === "interactive" ? "accept-new" : "yes";
     const baseline = [
         "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=15",
+        "-o", `ConnectTimeout=${CONNECT_TIMEOUT_S}`,
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=4",
         "-o", `StrictHostKeyChecking=${strict}`,
@@ -229,10 +233,9 @@ export async function runRemote(
             });
             if (result.timedOut) {
                 const waitedMs = options.timeoutMs ?? 60_000;
-                throw new SshError(
-                    `ssh ${dest} gave up after ${formatDuration(waitedMs)}: ${SSH_NO_ANSWER_MESSAGE}`,
-                    { retriable: true },
-                );
+                // By then ssh itself has said so when nobody was there to answer.
+                const why = waitedMs > 1000 * CONNECT_TIMEOUT_S ? SSH_TOO_SLOW_MESSAGE : SSH_NO_ANSWER_MESSAGE;
+                throw new SshError(`ssh ${dest} gave up after ${formatDuration(waitedMs)}: ${why}`, { retriable: true });
             }
             if (result.exitCode === null) {
                 throw new SshError(`ssh ${dest} was killed by signal ${result.signal ?? "unknown"}`, {

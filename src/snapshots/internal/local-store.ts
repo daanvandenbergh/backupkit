@@ -21,6 +21,7 @@ import { newestUndeletable } from "../types.js";
 import {
     clockIsBehind,
     forceUnlock,
+    isElsewhere,
     isPidAlive,
     isPidRecycled,
     lostLock,
@@ -161,6 +162,12 @@ const running = new Set<string>();
 /** Name prefix of the numbered entries that claim a stale local lock (see `LocalLockBackend.takeOver`). */
 const CLAIM_PREFIX = "takeover-";
 
+/** A folder that `LocalLockBackend.diskNow` made, with nothing but such a name. */
+const PROBE_NAME = /^\.backupkit\.lock\.[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/** How old such a folder is when whoever made it is surely gone. It is there for a few milliseconds. */
+const PROBE_LEFT_MS = 24 * 60 * 60_000;
+
 /**
  * Local lock primitives: atomic `fs.mkdir` (fails EEXIST on a pre-planted
  * symlink too), a JSON meta file written 0600, and pid-liveness plus
@@ -193,10 +200,14 @@ class LocalLockBackend implements LockBackend {
      */
     private readonly scope = SCOPE_PREFIX + randomUUID();
 
+    /** Name of the target, for the commands in messages. */
+    private readonly target: string;
+
     /** Construct the backend for one store root. */
-    constructor(root: string, now: () => Date) {
+    constructor(root: string, now: () => Date, target: string) {
         this.lockPath = join(root, LOCK_DIR_NAME);
         this.now = now;
+        this.target = target;
     }
 
     /** Atomically create the lock directory; false on EEXIST. */
@@ -216,7 +227,8 @@ class LocalLockBackend implements LockBackend {
      * Write the holder meta file (0600) inside the lock directory, unless
      * the lock is somebody else's by now: 30 seconds without a meta make it
      * free for the taking, and this process can have been suspended for longer.
-     * That is looked up last, right before the rename.
+     * That is looked up last, right before the rename. Whoever took it can be done
+     * with it too, and then the lock is gone. Not so when the whole archive is.
      */
     async writeMeta(): Promise<void> {
         const meta: LockMeta = {
@@ -232,13 +244,20 @@ class LocalLockBackend implements LockBackend {
         const path = join(this.lockPath, "meta");
         const tmp = `${path}.${randomUUID()}`;
         const text = JSON.stringify(meta);
-        await writeFile(tmp, text, { mode: 0o600 });
-        if (await this.changedHands()) {
-            throw lostLock(this.lockPath);
+        try {
+            await writeFile(tmp, text, { mode: 0o600 });
+            if (await this.changedHands()) {
+                throw lostLock(this.lockPath);
+            }
+            this.written.add(text);
+            running.add(this.scope);
+            await rename(tmp, path);
+        } catch (error) {
+            if (errnoCode(error) === "ENOENT" && (await stat(dirname(this.lockPath)).catch(() => null)) !== null) {
+                throw lostLock(this.lockPath);
+            }
+            throw error;
         }
-        this.written.add(text);
-        running.add(this.scope);
-        await rename(tmp, path);
     }
 
     /** Move `createdAt` to now, for a contender on another host that has only the TTL to go by. */
@@ -273,18 +292,20 @@ class LocalLockBackend implements LockBackend {
         const stale = (detail: string): LockInspection => ({ stale: true, pid: null, hostname: null, detail });
         // A lock with missing/unparseable meta is stale - unless it is younger
         // than the grace window, in which case its creator may simply not have
-        // written the meta yet and the lock is assumed held.
+        // written the meta yet and the lock is assumed held. Math.abs: one dated in
+        // the future, by a clock that was ahead, was young until that date.
         const unparseable = async (mtimeMs: number, detail: string): Promise<LockInspection> =>
-            (await this.diskNow()) - mtimeMs < META_GRACE_MS
+            Math.abs((await this.diskNow()) - mtimeMs) < META_GRACE_MS
                 ? { stale: false, pid: null, hostname: null, detail: `${detail} (young lock, assuming held)` }
                 : stale(detail);
         let stats;
         try {
             stats = await lstat(this.lockPath);
         } catch {
-            // The lock vanished between mkdir and inspect: the re-attempt settles it.
+            // Released between the mkdir and this look. No stale lock: a warning
+            // said that one was removed, after every backup that ended just then.
             this.inspected = null;
-            return stale("lock disappeared");
+            return { ...stale("lock disappeared"), absent: lostLock(this.lockPath) };
         }
         const text = await this.metaText();
         this.inspected = { ino: stats.ino, directory: stats.isDirectory(), mtimeMs: stats.mtimeMs, meta: text };
@@ -298,7 +319,7 @@ class LocalLockBackend implements LockBackend {
             (error: unknown) => errnoCode(error) === "EACCES",
         );
         if (denied) {
-            const whose = `taken by another user, uid ${stats.uid}; if that run is gone, that user or root can clear the lock with \`backupkit unlock\``;
+            const whose = `taken by another user, uid ${stats.uid}; if that run is gone, that user or root can clear the lock with \`backupkit unlock ${this.target}\``;
             return { stale: false, pid: null, hostname: null, detail: whose };
         }
         let meta: LockMeta;
@@ -320,7 +341,7 @@ class LocalLockBackend implements LockBackend {
             // Math.abs: a future-dated meta (the holder's clock is wrong) must
             // not make the TTL unreachable and the lock permanent.
             const expired = Math.abs(ageMs) > FOREIGN_LOCK_TTL_MS;
-            const behind = expired ? clockIsBehind(await readdir(dirname(this.lockPath)), new Date()) : null;
+            const behind = expired ? clockIsBehind(await readdir(dirname(this.lockPath)), new Date(), this.target) : null;
             return expired && behind === null
                 ? stale(`${detail}, past the 24h TTL`)
                 : { stale: false, pid: meta.pid, hostname: holderHost, detail: behind === null ? detail : `${detail}; ${behind}` };
@@ -331,9 +352,13 @@ class LocalLockBackend implements LockBackend {
         // or recycled here, and declaring its lock stale removes it - after
         // which claimPartial reaps that host's in-flight (or finished-but-
         // unpromoted) snapshot. A foreign holder is therefore judged on time
-        // alone, with the same 24 h TTL the remote backend uses.
+        // alone, with the same 24 h TTL the remote backend uses. Two containers
+        // can have one hostname, so the name being ours is not enough.
         if (holderHost !== null && holderHost !== hostname()) {
             return byAge(`held by pid ${meta.pid} on another host (${holderHost})`);
+        }
+        if (await isElsewhere(meta)) {
+            return byAge(`held by pid ${meta.pid} in another container`);
         }
         if (!isPidAlive(meta.pid)) {
             return stale(`holder pid ${meta.pid} is dead`);
@@ -402,7 +427,8 @@ class LocalLockBackend implements LockBackend {
         try {
             await mkdir(probe);
             const { mtimeMs } = await lstat(probe);
-            await rmdir(probe);
+            // What is left behind here is swept later (`PROBE_NAME`).
+            await rmdir(probe).catch(() => undefined);
             return mtimeMs;
         } catch {
             return Date.now();
@@ -437,7 +463,7 @@ class LocalLockBackend implements LockBackend {
             const last = await this.lastClaim();
             if (last > 0) {
                 const { mtimeMs } = await lstat(join(this.lockPath, `${CLAIM_PREFIX}${last}`));
-                if ((await this.diskNow()) - mtimeMs < META_GRACE_MS) {
+                if (Math.abs((await this.diskNow()) - mtimeMs) < META_GRACE_MS) {
                     return false;
                 }
             }
@@ -472,11 +498,15 @@ export class LocalSnapshotStore implements SnapshotStore {
     /** Clock, injectable for tests. */
     private readonly now: () => Date;
 
+    /** Name of the target, for the commands in messages. */
+    private readonly target: string;
+
     /** Construct a store over one archive root. */
-    constructor(root: string, log: Logger, now: () => Date = () => new Date()) {
+    constructor(root: string, log: Logger, now: () => Date = () => new Date(), target = "<target>") {
         this.root = root;
         this.log = log;
         this.now = now;
+        this.target = target;
     }
 
     /** All entry names in the root, or [] when the root does not exist yet. */
@@ -500,7 +530,8 @@ export class LocalSnapshotStore implements SnapshotStore {
      * Sweep every `.deleting` entry (crash artifacts of a two-phase delete),
      * delete all but the newest `.partial`, and rename that survivor to
      * `<newName>.partial` for this run to resume into. Names failing the
-     * snapshot regex family are never touched.
+     * snapshot regex family are never touched, but for the empty folders of
+     * backupkits that were killed while they asked the disk for the time.
      *
      * A survivor that is a SYMLINK, or that contains ANY multiply-linked entry,
      * is discarded instead of resumed (security invariant 7: a snapshot is
@@ -523,6 +554,13 @@ export class LocalSnapshotStore implements SnapshotStore {
         // the remote store): it is reported on every run until it is removed.
         for (const garbage of [...entries.filter(isDeletingName), ...partials.slice(0, -1)]) {
             await this.sweep(garbage);
+        }
+        for (const probe of entries.filter((name) => PROBE_NAME.test(name)).map((name) => join(this.root, name))) {
+            const { mtimeMs } = await lstat(probe).catch(() => ({ mtimeMs: Infinity }));
+            if (Date.now() - mtimeMs > PROBE_LEFT_MS) {
+                // `rmdir` only: with anything in it, it is not ours.
+                await rmdir(probe).catch(() => undefined);
+            }
         }
         const keep = partials.at(-1);
         if (keep === undefined) {
@@ -712,12 +750,12 @@ export class LocalSnapshotStore implements SnapshotStore {
     /** Run `fn` under the store-root lock (structural release; spec section 6). */
     async withLock<T>(fn: () => Promise<T>): Promise<T> {
         await this.requireRoot();
-        return withLockScope(new LocalLockBackend(this.root, this.now), this.log, fn);
+        return withLockScope(new LocalLockBackend(this.root, this.now, this.target), this.log, fn);
     }
 
     /** Clear a leaked lock; a live one is reported and left alone without `force`. */
     async unlock(force: boolean): Promise<UnlockOutcome> {
         await this.requireRoot();
-        return forceUnlock(new LocalLockBackend(this.root, this.now), force);
+        return forceUnlock(new LocalLockBackend(this.root, this.now, this.target), force);
     }
 }

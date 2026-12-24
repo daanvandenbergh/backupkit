@@ -6,15 +6,22 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { open, readdir, readFile, rename, rm } from "node:fs/promises";
+import { open, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describeError } from "../../shared/errors.js";
 import type { Logger } from "../../shared/logger.js";
-import { isPidAlive, isPidRecycled, startTime, type StartTime } from "./lock.js";
+import { isElsewhere, isPidAlive, isPidRecycled, startTime, type StartTime } from "./lock.js";
 
 /** What a note is called. Next to `locks/` and `runs/`, not in a folder of its own: see `during`. */
 const NOTE_NAME = /^restore-.*\.json$/;
+
+/**
+ * How long a restore in another container counts as running. Nobody here can see
+ * whether it still is, and it does not refresh its note. Too long costs the space
+ * of one old snapshot for a week, too short the files that are being restored.
+ */
+const ELSEWHERE_MS = 7 * 24 * 60 * 60_000;
 
 /** One running restore, as written to disk. */
 interface RestoreNote extends StartTime {
@@ -92,7 +99,9 @@ export class RestoreNotes {
     /**
      * Whether a restore that is still running reads `snapshot` of `target`.
      * Notes of processes that are gone are deleted. One that cannot be read is
-     * an error, not a no: the caller must not prune on a guess.
+     * an error, not a no: the caller must not prune on a guess. The pid of one in
+     * another container (`isElsewhere`) says nothing here, so that note counts for
+     * a week.
      */
     async reading(target: string, snapshot: string): Promise<boolean> {
         /** `fallback` when the file or directory is not there (any more). */
@@ -110,7 +119,10 @@ export class RestoreNotes {
             if (note === null) {
                 continue;
             }
-            if (!isPidAlive(note.pid) || (await isPidRecycled(note.pid, note))) {
+            const over = (await isElsewhere(note))
+                ? Date.now() - (await stat(file).then(({ mtimeMs }) => mtimeMs, unlessGone(0))) > ELSEWHERE_MS
+                : !isPidAlive(note.pid) || (await isPidRecycled(note.pid, note));
+            if (over) {
                 await rm(file, { force: true }).catch(() => undefined);
             } else if (note.target === target && note.snapshot === snapshot) {
                 found = true;

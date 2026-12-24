@@ -93,12 +93,31 @@ const WATCH_LOOKS = 30;
 /** Time between two of those looks. */
 const LOOK_MS = 10_000;
 
+/** A look that took longer than this makes the contender start its watch over. */
+const LONGEST_LOOK_MS = 2 * 60_000;
+
 /** How long after it was sent the server may still run a command: what TCP goes on sending for a killed ssh. */
 const LATE_MS = 100_000;
 
-/** Take every wait out: whatever a contender waits for, it goes on in the next round of promise callbacks. */
+/** How long the contenders of this test have waited between two looks, for the clock of whoever has no `race`. */
+let waited = 0;
+
+/** Called with the length of every such wait that is skipped. */
+let onWait = (_ms: number): void => undefined;
+
+/**
+ * Take every wait out: whatever a contender waits for, it goes on in the next
+ * round of promise callbacks. The clock moves on by a wait between two looks.
+ */
 function skipWaits(): void {
-    vi.stubGlobal("setTimeout", (go: () => void) => queueMicrotask(go));
+    waited = 0;
+    onWait = (ms) => void (waited += ms);
+    vi.stubGlobal("setTimeout", (go: () => void, ms = 0) => {
+        if (ms >= LOOK_MS) {
+            onWait(ms);
+        }
+        queueMicrotask(go);
+    });
 }
 
 /** What can go wrong in one race. */
@@ -163,9 +182,9 @@ async function race(world: LockWorld, journals: LockJournal[], order: number[], 
             deliverLate();
         }
     };
+    onWait = pass;
     const contenders = journals.map(async (journal, me) => {
         let looks = 0;
-        let lookedAt = 0;
         const turn = (): Promise<void> => new Promise((resolve) => (waiting[me] = resolve));
         const serve = (argv: readonly string[]): object => {
             const name = argv.at(-1)?.slice(LOCK.length + 1) ?? "";
@@ -183,13 +202,10 @@ async function race(world: LockWorld, journals: LockJournal[], order: number[], 
             // Of the looks at an abandoned lock only the first and the last two can
             // meet the other contender in every order; 30 each would never end.
             // Two, because what turns up right before the last one is brand new.
-            if (looks > 1) {
-                pass(LOOK_MS);
-                if (looks < WATCH_LOOKS) {
-                    lookedAt = clock;
-                    return reply(world.run(argv));
-                }
+            if (looks > 1 && looks < WATCH_LOOKS) {
+                return reply(world.run(argv));
             }
+            const asked = clock;
             for (let attempt = options?.retryPolicy?.attempts ?? 3; ; ) {
                 // A look that comes late changes nothing, so only the rest can.
                 const can = trouble.late === true ? argv[0] !== "find" && argv.at(-1)?.startsWith(LOCK) : trouble.lost;
@@ -203,10 +219,9 @@ async function race(world: LockWorld, journals: LockJournal[], order: number[], 
                 if (argv[0] !== "find" || argv[1] !== ROOT) {
                     await turn();
                 }
-                if (looks > 0) {
+                if (looks > 1 && clock - asked > LONGEST_LOOK_MS) {
                     // An answer that took this long makes it the first look of a new watch.
-                    looks = looks > 1 && clock - lookedAt > 3 * LOOK_MS ? 1 : looks;
-                    lookedAt = clock;
+                    looks = 1;
                 }
                 if (!fails) {
                     return answer;
@@ -397,7 +412,7 @@ describe("the claim on a remote lock", () => {
             calls.push(argv.join(" "));
             return reply(world.run(argv));
         };
-        return { calls, store: new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", journal) };
+        return { calls, store: new RemoteSnapshotStore(ROOT, runner, log, () => new Date(NOW.getTime() + waited), true, "", journal, "web") };
     }
 
     it("is one mkdir in the lock itself, checked, before anything is deleted", async () => {
@@ -442,6 +457,8 @@ describe("the claim on a remote lock", () => {
                 const error: unknown = await attempt.catch((e: unknown) => e);
                 expect(error).toBeInstanceOf(LockHeldError);
                 expect(String(error)).toContain(`clock is behind the newest snapshot there, ${snapshot}`);
+                // Without a name it would clear the lock of every other target as well.
+                expect(String(error)).toContain("clear the lock with `backupkit unlock web --force`");
             }
             expect(world.markers).toEqual(new Set([live]));
             expect(calls.some((call) => call.startsWith("rm"))).toBe(false);
@@ -449,13 +466,37 @@ describe("the claim on a remote lock", () => {
         }
     });
 
+    // It is on record as our own, so its age is not what says that nobody is in it.
+    // With one folder dated in the future in the archive every run was refused, and
+    // so was the `prune` that would have deleted that folder.
+    it("on a lock of our own does not ask whose clock is wrong", async () => {
+        for (const take of ["run", "unlock"]) {
+            const world = new LockWorld(ROOT, [STALE]);
+            const journal = new LockJournal();
+            await journal.held(LOCK, STALE);
+            await journal.orphaned(LOCK, STALE, new Date(NOW.getTime() - 60 * 60_000));
+            const { store } = open(world, journal);
+            const listing = store as unknown as { runner: RemoteRunner };
+            const run = listing.runner;
+            listing.runner = async (argv, options) => {
+                const answer = await run(argv, options);
+                return argv[1] === ROOT ? { ...answer, stdout: `${ROOT}/.backupkit.lock\0${ROOT}/2026-08-12T030000Z\0` } : answer;
+            };
+            await (take === "run"
+                ? expect(store.withLock(async () => "ran")).resolves.toBe("ran")
+                : expect(store.unlock(false)).resolves.toMatchObject({ status: "removed" }));
+            expect(world.markers).toBeNull();
+        }
+    });
+
     it("a lock without a marker is kept and marked, not replaced", async () => {
         const world = new LockWorld(ROOT, []);
         const { calls, store } = open(world, await watched());
         await store.withLock(async () => {
-            expect(world.markers).toEqual(new Set(["9000-01-01T000000Z", "2026-08-10T031502Z"]));
+            // Five minutes later: that is how long it was watched.
+            expect(world.markers).toEqual(new Set(["9000-01-01T000000Z", "2026-08-10T032002Z"]));
             // To everybody else this is a live lock, named by its holder's own marker.
-            await expect(open(world).store.withLock(async () => "no")).rejects.toThrow("created 2026-08-10T03:15:02Z");
+            await expect(open(world).store.withLock(async () => "no")).rejects.toThrow("created 2026-08-10T03:20:02Z");
         });
         expect(calls.filter((call) => call.startsWith("rm"))).toEqual([`rm -rf -- ${LOCK}`]);
     });
@@ -482,7 +523,7 @@ describe("the claim on a remote lock", () => {
             looks += argv[1] === LOCK ? 1 : 0;
             return reply(argv[1] === LOCK && looks > 1 ? { exitCode: 255 } : world.run(argv));
         };
-        const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", new LockJournal());
+        const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(NOW.getTime() + waited), true, "", new LockJournal());
         await expect(store.withLock(async () => "no")).rejects.toBeInstanceOf(LockHeldError);
         expect(world.markers).toEqual(new Set([STALE, "9026-08-01T000000Z"]));
     });
@@ -500,7 +541,7 @@ describe("the claim on a remote lock", () => {
         const world = new LockWorld(ROOT, [STALE, "9026-08-01T000000Z"]);
         const journal = new LockJournal();
         let now = NOW.getTime();
-        const store = new RemoteSnapshotStore(ROOT, async (argv) => reply(world.run(argv)), log, () => new Date(now), true, "", journal);
+        const store = new RemoteSnapshotStore(ROOT, async (argv) => reply(world.run(argv)), log, () => new Date(now + waited), true, "", journal);
         await expect(store.withLock(async () => "no")).rejects.toThrow("another backupkit is taking it over; a run 15 minutes from now");
         now += 15 * 60_000;
         await expect(store.withLock(async () => "ran")).resolves.toBe("ran");
@@ -581,7 +622,7 @@ describe("the release of a remote lock", () => {
         };
         const sink = { write: (text: string) => void lines.push(text) };
         const loud = new Logger({ level: "warn", stdout: sink, stderr: sink });
-        const store = new RemoteSnapshotStore(ROOT, runner, loud, () => NOW, true, "", new LockJournal());
+        const store = new RemoteSnapshotStore(ROOT, runner, loud, () => new Date(NOW.getTime() + waited), true, "", new LockJournal());
         return { world, lines, calls, store };
     }
 
@@ -661,7 +702,7 @@ describe("the release of a remote lock", () => {
             }
             return answer;
         };
-        const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(now), true, "", new LockJournal());
+        const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(now + waited), true, "", new LockJournal());
         await store.withLock(async () => void (done = true));
         expect(world.markers).toEqual(new Set([THEIRS]));
     });
@@ -688,6 +729,31 @@ describe("the release of a remote lock", () => {
         expect(world.markers).toBeNull();
     });
 
+    // Killed while the delete was under way. It can still arrive for two minutes, and
+    // the five that this host stays out were counted from before the look, which
+    // had taken most of those.
+    it("says when the delete was sent, not when the release began", async () => {
+        const dir = await mkdtemp(join(tmpdir(), "backupkit-release-"));
+        try {
+            const world = new LockWorld(ROOT, null);
+            let now = NOW.getTime();
+            let leaving = false;
+            let recorded = "";
+            const runner: RemoteRunner = async (argv) => {
+                now += leaving ? 50_000 : 0;
+                if (argv[0] === "rm") {
+                    recorded = await readFile(join(dir, (await readdir(dir))[0]), "utf8");
+                }
+                return reply(world.run(argv));
+            };
+            const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(now), true, "", new LockJournal(dir));
+            await store.withLock(async () => void (leaving = true));
+            expect((JSON.parse(recorded) as { orphanedAt: string }).orphanedAt).toBe(new Date(NOW.getTime() + 50_000).toISOString());
+        } finally {
+            await rm(dir, { recursive: true, force: true });
+        }
+    });
+
     // Without a marker nothing tells it from the next holder's lock, a moment
     // before that one's marker. So it is left, and the next run knows of it.
     it("leaves a lock whose marker could not be written, and the next run clears it", async () => {
@@ -696,8 +762,8 @@ describe("the release of a remote lock", () => {
             let full = true;
             let now = NOW.getTime();
             const runner: RemoteRunner = async (argv) =>
-                reply(full && argv.at(-1) === `${LOCK}/${MINE}` ? { exitCode: 1, stderr: "mkdir: No space left on device" } : world.run(argv));
-            const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(now), true, "", await watched());
+                reply(full && argv.at(-1)?.startsWith(`${LOCK}/2026-`) === true ? { exitCode: 1, stderr: "mkdir: No space left on device" } : world.run(argv));
+            const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(now + waited), true, "", await watched());
             await expect(store.withLock(async () => "no")).rejects.toThrow("No space left on device");
             expect(world.markers).not.toBeNull();
             full = false;
@@ -727,7 +793,7 @@ describe("the release of a remote lock", () => {
                 }
                 return answer;
             };
-            const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(now), true, "", journal);
+            const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(now + waited), true, "", journal);
             await expect(store.withLock(async () => "no")).rejects.toThrow(slept === 0 ? "at the same moment" : "this machine slept");
             expect(world.markers?.has(MINE)).toBe(slept === 0);
             expect(world.markers?.has(THEIRS)).toBe(true);
@@ -751,7 +817,7 @@ describe("the release of a remote lock", () => {
             }
             return reply(world.run(argv));
         };
-        const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(now), true, "", journal);
+        const store = new RemoteSnapshotStore(ROOT, runner, log, () => new Date(now + waited), true, "", journal);
         await expect(store.withLock(async () => "no")).rejects.toThrow("the connection dropped");
         world.markers?.add(MINE);
         down = false;
@@ -788,7 +854,7 @@ describe("a marker that comes late, in somebody else's lock", () => {
         const sink = { write: (text: string) => void lines.push(text) };
         const loud = new Logger({ level: "warn", stdout: sink, stderr: sink });
         const runner: RemoteRunner = async (argv) => reply(before(argv) ?? world.run(argv));
-        return { lines, store: new RemoteSnapshotStore(ROOT, runner, loud, () => new Date(now), true, "", new LockJournal(stateDir)) };
+        return { lines, store: new RemoteSnapshotStore(ROOT, runner, loud, () => new Date(now + waited), true, "", new LockJournal(stateDir)) };
     }
 
     /** Whether `argv` makes the marker `name`. */
@@ -882,13 +948,13 @@ describe("a marker that comes late, in somebody else's lock", () => {
         const journal = new LockJournal(dir);
         await journal.abandoned(LOCK, null, new Date(now - 60 * 60_000));
         const { store } = open((argv) => {
-            if (marks(argv, MINE)) {
+            if (marks(argv, formatSnapshotName(new Date(now + waited)))) {
                 world.markers?.add(STRAY);
             }
             return undefined;
         });
         await expect(store.withLock(async () => "no")).rejects.toThrow("at the same moment");
-        expect(world.markers).toEqual(new Set(["9000-01-01T000000Z", STRAY, MINE]));
+        expect(world.markers).toEqual(new Set(["9000-01-01T000000Z", STRAY, formatSnapshotName(new Date(now + waited))]));
     });
 
     // Version 2.5.0 deletes a lock without claiming it first, and then marks its own.

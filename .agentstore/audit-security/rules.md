@@ -214,9 +214,16 @@ even when nothing visibly fails.
     argument: an archive-filesystem fact belongs on `SnapshotStore` (`totalBytes()` beside
     `freeBytes()`), because a query that lives outside the interface is a query the chokepoint
     cannot guard. A NEW engine-side `runRemote` call site re-opens this.
+    The one command that outlives the signal, the delete of a lock, gets `STOP_GRACE_MS` more, counted
+    from the STOP. Those 7 seconds were its time limit always, also without a stop: on a server that
+    needed longer to log somebody in no lock was ever released, and none was ever taken over, so such a
+    target got one backup and never another.
+    ✗ `const DETACHED = { detach: true, timeoutMs: 7000 }`   // a short limit for every release
+    ✓ `detach ? pastStop(ssh.signal, send) : send(ssh.signal)`   // short only once a stop has come
     *graduated: `src/shared/tests/retry.test.ts` ("an abort mid-backoff wakes the
     sleep immediately"), `src/snapshots/tests/remote-store.test.ts` ("aborts an in-flight store
-    command when the shutdown signal fires"), `src/engine/tests/target-runner.test.ts` ("the disk
+    command when the shutdown signal fires"), `src/snapshots/tests/store.test.ts` ("the release of a
+    lock, and a stop"), `src/engine/tests/target-runner.test.ts` ("the disk
     guard reads the archive's total size THROUGH the store, not around it") - expect: the store
     call log carries `totalBytes` and it sits after `lock`.*
 23. The jail's `rm -rf` branch uses a NARROWER path policy than every other verb. `mkdir`, `find`
@@ -270,7 +277,9 @@ even when nothing visibly fails.
     snapshot, since it might be the sole copy. Do NOT solve this by excluding future names from
     the newest computation: a backwards clock makes real snapshots look future-dated, and that
     would auto-prune real data. And before a lock past its TTL is taken over, they say that OUR
-    clock is wrong, to which every live lock looks out of date (`clockIsBehind`).
+    clock is wrong, to which every live lock looks out of date (`clockIsBehind`). That is asked only
+    where age is the ONLY evidence: a lock of our own is retaken whatever the archive says about the
+    clock, or one snapshot from the future blocks a target on a lock that nobody holds.
     *graduated: `src/snapshots/tests/remote-store.test.ts` (future
     marker is stale), `src/engine/tests/backupkit.test.ts` ("a future-dated snapshot fails the
     run, is pruned by prune, and the target then runs again", "...that is the ONLY snapshot is
@@ -601,7 +610,7 @@ the sink, not the file.
     lock may be retaken ONLY on evidence this process can verify itself - the acquisition token it
     wrote, plus, for a persisted record, `hostname() === record.hostname` AND a dead-or-recycled
     pid. A pid probe proves nothing about another machine's process table (a shared state dir, two
-    containers with separate pid namespaces), and identity written where a push client could forge
+    containers with separate pid namespaces, also with the SAME hostname: `isElsewhere`), and identity written where a push client could forge
     it is an attacker-controlled input to a decision whose wrong answer is two pipelines over one
     archive root.
     A lock with NO marker is the one case with nothing to verify, and "held forever" was its answer
@@ -613,7 +622,10 @@ the sink, not the file.
     decides whether watching is worth five minutes, and one is enough: asking for five of them cost a
     daily cron job five backups. A takeover that nobody finishes (`LockInspection.claim`) goes the
     same way. In a gap of more than 30 s between two looks all of that can happen, so it starts the
-    watch over, for three times the five minutes at most.
+    watch over, for fifteen minutes by the clock at most. The gap runs from the end of one look to the
+    start of the next: with the look itself counted in, a server that needed 21 s for an answer started
+    every watch over, and the target was blocked for ever. And the five minutes count to the START of
+    the last look, because what came after it was not seen.
     The same holds for AGE. A TTL judges a holder nobody can ask, so the holder has to keep saying it is
     alive (`refresh`, hourly) and a holder on THIS host is asked instead (`LockJournal.holder`): a
     first upload longer than 24 h used to lose its lock to the next `backupkit run`, which promoted
@@ -621,11 +633,17 @@ the sink, not the file.
     compared in UTC, or a laptop that changes time zone declares its own running backup dead. What
     the host knows is looked up by the marker the lock SHOWS, in memory and in the record alike: a
     daemon that went by its memory of an older lock took the current one from a live process.
+    A record says "this lock was ours" only when it was. `unlock --force` wrote one for the lock of
+    another host it had tried to delete; the delete never arrived, and five minutes later this host took
+    that lock, "its own", from a running backup. Such a record is `forced`: it only makes this host wait.
     ✗ `signal: ssh.signal` on the release   /  ✗ reclaim on `record.pid` alone, or on hostname alone
-    ✓ `signal: detach ? undefined : ssh.signal`  /  ✓ same host AND (!isPidAlive || start mismatch)
+    ✓ `pastStop(ssh.signal, send)`  /  ✓ same host, same container AND (!isPidAlive || start mismatch)
+    ✗ `if (at - lastLookStarted > LONGEST_GAP) since = at`   // the answer took that long, nobody slept
+    ✗ `await journal.held(where, marker, others)` for a lock that `unlock --force` found
+    ✓ `await journal.held(where, marker, others, !mine)`
     ```hunt
-    rg -n "detach|DETACHED_RELEASE|ssh.signal|isPidAlive|isPidRecycled|\.holder\(|refresh|hostname\(\)|ownerToken" src/snapshots src/engine/backupkit.ts
-    expect: >= 20
+    rg -n "detach|pastStop|ssh.signal|isPidAlive|isPidRecycled|isElsewhere|\.holder\(|journal\.held\(|refresh|hostname\(\)|ownerToken" src/snapshots/*.ts src/snapshots/internal src/engine/backupkit.ts
+    expect: >= 64
     witness: src/snapshots/internal/lock.ts
     ```
     *graduated: `src/snapshots/tests/remote-store.test.ts` ("runs the lock release detached from the
@@ -634,7 +652,10 @@ the sink, not the file.
     markerless lock across a restart; "is retired by the first run 15 minutes after another one
     saw it"; "a daemon that remembers an older lock"; "a lock past the 24h TTL": "is not taken
     from a process that is still running on this machine"; "on a machine that moved to another
-    time zone"), `src/cli/tests/units.test.ts` (`TimeoutStopSec=45`, `ExitTimeOut` 45).*
+    time zone"; "never retakes a lock recorded by another container of the same name, unless its run
+    said that it was done"), `src/snapshots/tests/local-store.test.ts` ("never steals the lock of
+    another container with the same hostname"), `src/snapshots/tests/lock-takeover.test.ts` ("counts to
+    the start of the last look, not to its end"), `src/cli/tests/units.test.ts` (`TimeoutStopSec=45`, `ExitTimeOut` 45).*
 46. An rsync exit code is never enough to PROMOTE a snapshot; its stderr decides, by ALLOWLIST.
     Exit 23 is one code for "one file was unreadable", "the source was not there", "the disk was
     full" and "this file is damaged at the destination"; exit 24 is one code for "a temp file went
@@ -673,13 +694,16 @@ the sink, not the file.
     ✓ `remind every REMIND_MS: "NOT BACKED UP - ${describeLastSuccess(at, now)}"`
     ✗ `log.warn("locked"); alertedAt.set(name, now)`   // a warning put the next ERROR off by 6 h, each time
     ✓ `said(name, false)`   // a warning starts the reminder clock, it never restarts it
+    ✗ `if (!due) continue;`   // backed up by somebody else: the next lock is then no news any more
+    ✓ `if (!due) { this.lockHeld.delete(name); deps.notDue?.(name); continue; }`
     ```hunt
     rg -n "REMIND_MS|describeLastSuccess|NOT BACKED UP" src/engine src/cli/internal src/shared
     expect: >= 12
     witness: src/engine/internal/scheduler.ts
     ```
     *graduated: `src/engine/tests/scheduler.test.ts` (one reminder row per blocking condition,
-    incl. "a run that never ends is reported while it hangs").*
+    incl. "a run that never ends is reported while it hangs"), `src/engine/tests/run-history.test.ts`
+    ("a lock that somebody else's backup ended is news again at the next window").*
 48. A mirror's `--delete` is bounded by what was SEEN right before it, and never leaves a stand-in
     for the only copy. Four ways it silently destroyed that copy, all measured on rsync 3.4.4:
     `--partial` replaced the old file with half of the new one when the service was stopped; a
@@ -799,8 +823,12 @@ the sink, not the file.
     deleted the snapshot under it, and the restore came up short. The note it leaves in the state
     directory is all there is to see it by. Notes that cannot be read stop the pruning, so the user
     who prunes must be able to read AND delete one that root made: no folder of its own, mode 0644.
+    A note from another container (`isElsewhere`) names a pid that says nothing here, so it counts for
+    a week: by its pid, a restore that was running looked dead and lost its snapshot.
     ✗ `for (const name of plan.prune) await store.remove(name);`
     ✓ `if (await deps.beingRestored(name)) continue;` right before `deletePlanned`
+    ✗ `if (!isPidAlive(note.pid)) await rm(path);`   // whose pid?
+    ✓ `isElsewhere(note) ? age < ELSEWHERE_MS : isPidAlive(note.pid)`
     ```hunt
     rg -n "store\.remove\(|deletePlanned\(|beingRestored|restores\.(reading|during)" src/engine --glob '!**/tests/**'
     expect: >= 9
@@ -870,6 +898,10 @@ the sink, not the file.
     newest entry, so the second of two processes that both knew a dead run's lock as their own saw the
     first one's claim, took the next name, and both had won. Locally the age of a claim is measured by
     the clock of the disk (`diskNow`), and whoever has no meta in the lock yet gives way to a later claim.
+    The empty folder that this clock is read from is deleted with `rmdir` only, also when a day later
+    another run sweeps up the one of a run that was killed: a name alone does not say what is in it. And
+    a lock that is gone when its meta is to be written was taken by somebody else (`lostLock`): that is
+    a skip, never a failed backup.
     ✗ `if (sameAsInspected) await this.remove()`, or a claim one second after the claim that is there
     ✓ `mkdir -- <lock>/9026-...` won, listing equals `[...seen, claim]`, and only then `remove()`
     ```hunt
@@ -903,6 +935,7 @@ the sink, not the file.
     somebody else's (see 85). `remove` is for `unlock --force`.
     ✗ `runner(["rm", "-rf", "--", lockPath], { retryPolicy: { attempts: 2 } })`
     ✓ `if (await this.holds()) await this.remove()`, and after a failure `holds()` alone
+    Sent once, it needs the time of any other command: see 22.
     ```hunt
     rg -n "backend\.(release|remove)\(|holds\(|assertSoon\(|removeOwn|changedHands|this\.remove\(\)" src/snapshots/internal
     expect: >= 19
@@ -1089,21 +1122,25 @@ the sink, not the file.
     100 s has to stay below `UNMARKED_WATCH_MS` AND below `LATE_COMMAND_MS`. That one was 3 minutes: a
     marker of ours that came late in a lock somebody had just made passed for our own lock before the
     holder had put its marker next to it. The clock is read AFTER a look, which a machine can sleep
-    through, and one that was set back starts the wait over. `unlock --force` records its delete like any
-    release. What is left is a machine that falls asleep while the delete itself is on its way, or a
+    through, and one that was set back starts the wait over. The wait counts from when the delete was
+    SENT, not from when the release began: the looks before it can take minutes. `unlock --force` records
+    its delete like any release, but as `forced` (see 45). What is left is a machine that falls asleep while the delete itself is on its way, or a
     local process that is suspended for over 30 s between its last look and the rename or delete; no
     command a jail accepts can close that.
     ✗ `await backend.writeMeta(); return fn();`   // whose lock is it by now?
     ✓ our marker is the newest, no claim, `this.assertSoon(since)`: then `return`, else `lostLock`
+    ✗ `await journal.orphaned(...); if (await this.holds()) await this.remove();`   // two slow looks later
+    ✓ `if (await this.holds()) { await journal.orphaned(...); await this.remove(); }`
     ```hunt
     rg -n "NEXT_STEP_MS|LATE_COMMAND_MS|UNMARKED_WATCH_MS|lostLock\(|assertSoon\(|orphaned\(" src/snapshots/internal
-    expect: >= 31
+    expect: >= 34
     witness: src/snapshots/internal/remote-store.ts
     ```
     *graduated: `src/snapshots/tests/lock-takeover.test.ts` ("one falls asleep", "one command comes
     late", "a marker comes late, and its host is back after 3 minutes", "a holder that wakes up in
     somebody else's lock stays out of it"), `src/snapshots/tests/lock.test.ts` ("a release that fails
-    counts from when it failed").*
+    counts from when it failed"), `src/snapshots/tests/remote-store.test.ts` ("says when the delete was
+    sent, not when the release began").*
 79. A guard against an unmounted disk gives way to `override`, never to `force`. `--force` is what
     somebody types who does not want to wait, and every line about a failure advised it: after the
     guard had refused to empty a mirror, `status` said "retry now with --force", and that run emptied
@@ -1201,7 +1238,7 @@ the sink, not the file.
     ✓ `accountedFor(record, times).length === times.length`
     ```hunt
     rg -n "accountedFor\(|\.knows\(|\.holder\(|journal\.add\(|others|ownerToken|SCOPE_PREFIX|running\." src/snapshots/internal
-    expect: >= 45
+    expect: >= 47
     witness: src/snapshots/internal/lock.ts
     ```
     *graduated: `src/snapshots/tests/lock-takeover.test.ts` ("a marker that comes late, in somebody
@@ -1387,3 +1424,18 @@ the sink, not the file.
     witness: src/rsync/rsync.ts
     ```
     *graduated: `src/rsync/tests/run-transfer.test.ts` ("a disk that takes two folders for one").*
+97. A command that a message advises names the target it is for. Without a name it means EVERY target:
+    the lock of one target said "clear it with `backupkit unlock --force`", and whoever did that also
+    deleted the lock of the target that was being backed up at that moment, and two backupkits wrote
+    into its archive. `prune --force` accepts planted snapshots everywhere in the same way. The one
+    exception is `run --force`: a name next to it also gives up the guard of rule 79, so a text that is
+    not about that guard leaves the name out.
+    ✗ `clear the lock with \`backupkit unlock --force\``
+    ✓ `clear the lock with \`backupkit unlock ${target} --force\``
+    ```hunt
+    rg -n 'backupkit (unlock|prune|run)\b.*[`"]' src --glob '!**/tests/**' --glob '!src/cli/internal/help.ts'
+    expect: >= 47
+    witness: src/snapshots/internal/lock.ts
+    ```
+    *graduated: `src/snapshots/tests/store.test.ts` ("the command that a store advises names its
+    target").*

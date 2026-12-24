@@ -318,17 +318,21 @@ Each target's archive root is locked for the length of a run, and the release is
 
 Two things defeat that, and backupkit recovers from both by itself:
 
-- **The release could not run.** Releasing a remote lock is itself an ssh command, so a link that dies mid-run takes the release with it. backupkit remembers the lock it took, so its next run on that target retakes it, with no command from you. Only in the first five minutes it does not: the release may still be on its way to the server, and would delete the new lock instead. `run` and `unlock` then say that no backup is running, and from when on the next run takes the lock back. Wait for that, and do not use `--force`. The memory outlives a restart too: it is kept under the state dir, and a daemon that was killed while holding a lock retakes it when it comes back, once it can see that the process that held it is really gone.
+- **The release could not run.** Releasing a remote lock is itself an ssh command, so a link that dies mid-run takes the release with it. backupkit remembers the lock it took, so its next run on that target retakes it, with no command from you. Only in the first five minutes it does not: the release may still be on its way to the server, and would delete the new lock instead. `run` and `unlock` then say that no backup is running, and from when on the next run takes the lock back. Wait for that, and do not use `--force`. Stopping backupkit while it waits for a slow server gives the release seven more seconds, and the lock can stay behind in the same way. The memory outlives a restart too: it is kept under the state dir, and a daemon that was killed while holding a lock retakes it when it comes back, once it can see that the process that held it is really gone. In a container it cannot always see that: a container that was started again does not know the processes of the one before it, even with the same hostname, so a lock that was held when the old one was killed waits for the 24 hours below.
 - **The holder died, or its disk went away.** A **local** lock records its holder's pid, so the next run sees the process is gone and takes it over. A scheduler that could not remove its own lock, because the disk was unplugged in the middle of a run, takes it over on its next run.
 
-What is left for this verb is a lock backupkit cannot prove is its own: one left by a run on **another machine**, or one whose state dir was wiped. A running backup refreshes its lock every hour, and a lock that was not refreshed for 24 hours is cleared by the next run. Until then it looks like the lock of a live backup, and a plain `unlock` refuses to remove it. A machine whose clock is behind the newest snapshot in the archive cannot tell how old a lock is, so it leaves the lock alone and tells you to check the clock. If you do not want to wait, make sure that the run is really gone and use `--force`:
+What is left for this verb is a lock backupkit cannot prove is its own: one left by a run on **another machine**, or one whose state dir was wiped. A running backup refreshes its lock every hour, and a lock that was not refreshed for 24 hours is cleared by the next run. Until then it looks like the lock of a live backup, and a plain `unlock` refuses to remove it. A machine whose clock is behind the newest snapshot in the archive cannot tell how old a lock is, so it leaves the lock alone and tells you to check the clock. Its own lock it takes back all the same, because it does not go by age there. If you do not want to wait, make sure that the run is really gone and use `--force`:
 
 ```bash
 backupkit unlock persistance --force    # that run is gone, do not wait 24 hours
 backupkit unlock                        # every target, but only locks whose run is provably gone
 ```
 
-A remote lock interrupted between the lock and its timestamp marker carries no timestamp to expire by, and the same goes for a takeover that was interrupted. The first run that finds such a lock skips the target. A run at least 15 minutes later watches it for five minutes - up to fifteen over a link that loses answers - and clears it if nothing happens to it, so a daily `backupkit run` misses one backup at most.
+Give the target a name with `--force`: without one it clears the lock of **every** target, also of the one that is being backed up right now.
+
+When the server does not answer an `unlock --force`, its delete can still arrive. This machine then leaves the lock alone for five minutes and says so. If the lock is still there after that, it counts as the lock of a running backup, because nothing has shown that it was not one.
+
+A remote lock interrupted between the lock and its timestamp marker carries no timestamp to expire by, and the same goes for a takeover that was interrupted. The first run that finds such a lock skips the target. A run at least 15 minutes later watches it for five minutes - up to about fifteen when the server is slow or the link loses answers - and clears it if nothing happens to it, so a daily `backupkit run` misses one backup at most.
 
 Each target reports one line: `no lock held`, `lock cleared (...)`, or a refusal.
 
@@ -403,7 +407,7 @@ The **target leads**, so several targets running at once stay readable as a flus
 2026-08-23T08:30:03Z photos: Success: backup finished in 3s, 12 files copied (4.1 MiB) - saved as snapshot 2026-08-23T083000Z
 2026-08-23T08:30:04Z mail: Error: backup FAILED and will not fix itself - the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /keys/archive
 2026-08-23T08:30:04Z mail: Error: NOT BACKED UP, failed 3 times in a row, next try in 1h - last successful backup was 27d ago (2026-07-27T08:30:00Z)
-2026-08-23T08:30:09Z docs: Error: this snapshot has 3 files where an earlier one had 40000 - retention skipped. Fix: verify the source, then run `backupkit prune` once you are satisfied the shrink is real
+2026-08-23T08:30:09Z docs: Error: this snapshot has 3 files where an earlier one had 40000 - retention skipped. Fix: verify the source, then run `backupkit prune docs` once you are satisfied the shrink is real
 ```
 
 **A backup that did not happen always says when the last one did.** That is the line to look for: a schedule can fail for weeks while the terminal keeps scrolling, and "failed" alone does not tell you whether you are an hour behind or a month. As long as a target is overdue and blocked - failing, server unreachable, destination locked, disk full - it is repeated every 6 hours in red.

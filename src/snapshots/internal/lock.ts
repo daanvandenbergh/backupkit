@@ -20,7 +20,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readlink, rename, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 
@@ -91,13 +91,13 @@ export interface LockInspection {
      */
     claim?: string;
     /**
-     * Set when there is no lock at all although creating one failed: the words
-     * for why it could not be created. A full disk, a read-only archive and a
-     * missing permission make the lock `mkdir` fail exactly like a held lock
-     * does, and were reported as "another backupkit holds" one - for ever, and
-     * without a single failed run in `status`.
+     * Set when there is no lock at all although creating one failed: what the
+     * attempt ends with if that stays so. On a server a full disk, a read-only
+     * archive and a missing permission make the lock `mkdir` fail exactly like a
+     * held lock does, and were reported as "another backupkit holds" one - for
+     * ever, and without a single failed run in `status`.
      */
-    absent?: string;
+    absent?: Error;
 }
 
 /**
@@ -159,8 +159,12 @@ export interface LockBackend {
      * three processes on one machine). So the takeover starts with a `mkdir` of
      * one fixed name INSIDE the judged lock, which only one contender can win,
      * and nobody deletes anything before winning it.
+     *
+     * `mine` says that this host's own records show whose lock it is, and that
+     * nobody is behind it any more. Its age proves nothing then, and does not have
+     * to: a clock that cannot tell it (`clockIsBehind`) is no reason to refuse.
      */
-    takeOver(): Promise<boolean>;
+    takeOver(mine: boolean): Promise<boolean>;
     /**
      * Say again that the holder is alive, so the 24 h TTL counts from now. Must
      * fail - never create anything - when the lock is gone.
@@ -207,6 +211,13 @@ interface LockRecord extends StartTime {
      * this machine out for that long.
      */
     orphanedAt?: string;
+    /**
+     * Set when the record is only about the delete of an `unlock --force` on this
+     * host, sent at `orphanedAt`, and the lock was somebody else's. That a person
+     * wanted it gone does not say that its backup is over: with the connection
+     * lost, five minutes later the next run here took the lock of a live one.
+     */
+    forced?: true;
 }
 
 /**
@@ -246,6 +257,14 @@ const UNMARKED_WATCH_MS = 5 * 60_000;
 /** Time between two looks of {@link staysUnmarked}; also how long it can hold up a stop. */
 const UNMARKED_LOOK_MS = 10_000;
 
+/**
+ * How long one look of {@link staysUnmarked} may take. A server can need most of
+ * a minute for every command, or lose the first try, and is watched all the same.
+ * What happens during a look is not seen, so by the end this can be another lock
+ * without a marker: whoever marks that one then looks whose it is (`writeMeta`).
+ */
+const LONGEST_LOOK_MS = 2 * 60_000;
+
 /** The first sighting of a lock without its marker. Persisted, so that daily one-shot runs know of it too. */
 interface MarkerlessRecord {
     /** ISO time of that sighting. */
@@ -265,6 +284,8 @@ interface KnownHolder {
      * retakes the lock. Only meaningful while it is not `gone`.
      */
     detail: string;
+    /** Whether this is no holder at all, but the delete of an `unlock --force` that can still arrive (`LockRecord.forced`). */
+    forced: boolean;
 }
 
 /** True when `value` has the shape of a {@link LockRecord} read back from disk. */
@@ -357,11 +378,11 @@ export class LockJournal {
 
     /**
      * Record winning `key` with `marker`, or a lock that shows `others` as well
-     * and that `unlock --force` is about to delete. A backend with no token
-     * (the local store, whose lock carries a real holder identity already) is
-     * not journalled at all.
+     * and that `unlock --force` is about to delete: `forced` when it is not one
+     * of this host's own. A backend with no token (the local store, whose lock
+     * carries a real holder identity already) is not journalled at all.
      */
-    async held(key: string, marker: string | undefined, others: readonly string[] = []): Promise<void> {
+    async held(key: string, marker: string | undefined, others: readonly string[] = [], forced = false): Promise<void> {
         if (marker === undefined) {
             return;
         }
@@ -373,6 +394,7 @@ export class LockJournal {
             ...(this.dir === null ? { pidStartTime: null } : await startTime(process.pid)),
             hostname: hostname(),
             acquiredAt: new Date().toISOString(),
+            ...(forced ? { forced } : {}),
         };
         this.records.set(key, record);
         await this.write(key, record);
@@ -477,9 +499,11 @@ export class LockJournal {
      * marker. Nor about one that could not be read (`undefined`, invariant 35).
      * And a record of another host counts as none: a shared state dir must not
      * let this host probe another host's process table - the exact inversion
-     * `LocalLockBackend.inspect` refuses for a foreign holder. Not so for what
-     * this very process remembers: a laptop can get another name together with
-     * the network change that made the release fail.
+     * `LocalLockBackend.inspect` refuses for a foreign holder. Nor does one of
+     * another container that shares our name count (`isElsewhere`), unless its
+     * run said itself that it was done, which takes no look at a pid. Not so for
+     * what this very process remembers: a laptop can get another name together
+     * with the network change that made the release fail.
      */
     async holder(
         key: string,
@@ -496,27 +520,39 @@ export class LockJournal {
             records.push(own);
         }
         const filed = await this.read(key);
-        if (filed !== null && !sameHold(filed, own) && filed.hostname === hostname()) {
+        if (
+            filed !== null &&
+            !sameHold(filed, own) &&
+            filed.hostname === hostname() &&
+            (filed.orphanedAt !== undefined || !(await isElsewhere(filed)))
+        ) {
             records.push(filed);
         }
         let unknown: readonly string[] = [observed, ...others];
         const holders: KnownHolder[] = [];
         for (const record of records) {
             const known = accountedFor(record, [observed, ...others]);
-            if (known.length > 0) {
+            const holder = known.length > 0 ? await this.judge(key, record, now) : null;
+            if (holder !== null) {
                 unknown = unknown.filter((time) => !known.includes(time));
-                holders.push(await this.judge(key, record, now));
+                holders.push(holder);
             }
         }
         const running = holders.find(({ gone, pid }) => !gone && pid !== null);
         if (running !== undefined || unknown.length > 0) {
             return running ?? null;
         }
-        return holders.find(({ gone }) => !gone) ?? holders[0];
+        const resting = holders.filter(({ gone }) => !gone);
+        return resting.find(({ forced }) => forced) ?? resting[0] ?? holders[0];
     }
 
-    /** What one record says about whoever took that lock. */
-    private async judge(key: string, record: LockRecord, now: Date): Promise<KnownHolder> {
+    /**
+     * What one record says about whoever took that lock. Null for one of an
+     * `unlock --force` whose delete can not arrive any more: the lock is still
+     * there, and whose it is was never known.
+     */
+    private async judge(key: string, record: LockRecord, now: Date): Promise<KnownHolder | null> {
+        const forced = record.forced === true;
         if (record.orphanedAt !== undefined) {
             if (now.getTime() < Date.parse(record.orphanedAt)) {
                 // The clock was set back, so nobody knows how long ago that was: count from now.
@@ -526,10 +562,10 @@ export class LockJournal {
             const free = Date.parse(record.orphanedAt) + LATE_COMMAND_MS;
             // Negated, so that a time nobody can read does not keep us out for ever.
             const gone = !(now.getTime() < free);
-            return { gone, pid: null, detail: gone ? "" : formatUtc(new Date(free)) };
+            return gone && forced ? null : { gone, pid: null, detail: gone ? "" : formatUtc(new Date(free)), forced };
         }
         const gone = !isPidAlive(record.pid) || (await isPidRecycled(record.pid, record));
-        return { gone, pid: record.pid, detail: `pid ${record.pid} on this machine, still running` };
+        return gone && forced ? null : { gone, pid: record.pid, detail: `pid ${record.pid} on this machine, still running`, forced: false };
     }
 
     /**
@@ -631,6 +667,8 @@ interface Judgement {
     inspection: LockInspection;
     /** Whether this host's own run left the lock behind. */
     mine: boolean;
+    /** Whether only an `unlock --force` of this host, whose delete can still arrive, keeps it out (see `LockRecord.forced`). */
+    forced: boolean;
     /** Whether its holder is gone. The lock may be taken then, unless somebody else is doing that already (`LockInspection.claim`). */
     gone: boolean;
 }
@@ -644,22 +682,26 @@ async function inspectLock(backend: LockBackend, journal: LockJournal, where: st
     const inspection = await backend.inspect();
     const known = await journal.holder(where, inspection.token, now(), inspection.others);
     if (known?.gone === false) {
-        const { pid, detail } = known;
-        return { inspection: { ...inspection, stale: false, pid, detail }, mine: pid === null, gone: false };
+        const { pid, detail, forced } = known;
+        return { inspection: { ...inspection, stale: false, pid, detail }, mine: pid === null && !forced, forced, gone: false };
     }
-    return { inspection, mine: known !== null, gone: inspection.stale || known !== null };
+    return { inspection, mine: known !== null, forced: false, gone: inspection.stale || known !== null };
 }
 
 /**
  * What an attempt ends with on a lock that this host let go of a moment ago,
  * without a word from the server (`LATE_COMMAND_MS`). Nobody is running, and
  * whoever is told to use `--force` gets a new lock that the old delete can still
- * take away. `from` is when the wait is over.
+ * take away. `from` is when the wait is over. After an `unlock --force` (`forced`)
+ * nobody knows whether a backup is running, so it must not say that none is.
  */
-function notConfirmed(where: string, from: string): LockHeldError {
+function notConfirmed(where: string, from: string, forced: boolean): LockHeldError {
     return new LockHeldError(
-        `no backup is running, but the server did not confirm that the lock ${where} of the last one is gone. ` +
-            `Nothing to do: the next run from ${from} on takes it back by itself, ${formatDuration(LATE_COMMAND_MS)} after the last try to delete it`,
+        forced
+            ? `the server did not confirm that \`unlock --force\` deleted the lock ${where}, and that delete can still arrive. ` +
+              `This machine leaves the lock alone until ${from}. One that is still there after that counts as the lock of a running backup`
+            : `no backup is running, but the server did not confirm that the lock ${where} of the last one is gone. ` +
+              `Nothing to do: the next run from ${from} on takes it back by itself, ${formatDuration(LATE_COMMAND_MS)} after the last try to delete it`,
         { pid: null, hostname: null },
     );
 }
@@ -669,15 +711,17 @@ function notConfirmed(where: string, from: string): LockHeldError {
  * when it can. A machine that starts with a clock days behind (one without a
  * battery for it, before NTP) finds every live lock out of date. The archive
  * shows that: its snapshots are dated in the future as well. `names` are the
- * entries of the archive root.
+ * entries of the archive root. `target` is the one that it is the archive of:
+ * `unlock --force` without a name clears the lock of every target, also of the one
+ * that is being backed up right now.
  */
-export function clockIsBehind(names: readonly string[], now: Date): string | null {
+export function clockIsBehind(names: readonly string[], now: Date, target: string): string | null {
     const newest = splitFutureSnapshots(names, now).future.sort().at(-1);
     // Without the time of now: the daemon says the same thing twice only when it changes.
     return newest === undefined
         ? null
         : `this machine's clock is behind the newest snapshot there, ${newest}, so it cannot tell how old the lock is. ` +
-              "Check the clock; only if it is right, clear the lock with `backupkit unlock --force`";
+              `Check the clock; only if it is right, clear the lock with \`backupkit unlock ${target} --force\``;
 }
 
 /**
@@ -685,26 +729,37 @@ export function clockIsBehind(names: readonly string[], now: Date): string | nul
  * holder could need to write one, looking all the time. `claim` is the
  * unfinished takeover it showed (`LockInspection.claim`), if any.
  *
- * All locks without a marker look the same. In a minute without a look (an
- * answer that got lost, a machine that slept) another host can clear this one,
- * use it and make the next, so then the time starts over - twice at most, or a
- * link that is always that slow would hold up the run for ever.
+ * All locks without a marker look the same. In a minute without a look (a
+ * machine that slept, a look that got no answer twice) another host can clear this
+ * one, use it and make the next, so then the time starts over. The time a look
+ * itself takes is no such gap: on a server that needs 20 seconds for a command
+ * every look was one, and the lock stayed for ever.
+ *
+ * It ends after three times the five minutes at most. By the clock, because no
+ * other target is backed up meanwhile, and 90 looks took 84 minutes there.
  */
 async function staysUnmarked(backend: LockBackend, claim: string | undefined, now: () => Date): Promise<boolean> {
     let last = now().getTime();
-    let waited = 0;
-    for (let total = 0; total < 3 * UNMARKED_WATCH_MS && waited < UNMARKED_WATCH_MS; total += UNMARKED_LOOK_MS) {
+    let since = last;
+    for (let total = 0; total < 3 * UNMARKED_WATCH_MS; ) {
         await new Promise((resolve) => setTimeout(resolve, UNMARKED_LOOK_MS));
+        const asked = now().getTime();
         const seen = await backend.inspect();
         // A lock that is gone reads as stale.
         if (seen.claim !== claim || (claim === undefined && (seen.token !== null || seen.stale))) {
             return false;
         }
         const at = now().getTime();
-        waited = Math.abs(at - last) > 3 * UNMARKED_LOOK_MS ? 0 : waited + UNMARKED_LOOK_MS;
+        if (Math.abs(asked - last) > 3 * UNMARKED_LOOK_MS || Math.abs(at - asked) > LONGEST_LOOK_MS) {
+            since = at;
+        } else if (asked - since >= UNMARKED_WATCH_MS) {
+            // Counted to when it was asked: the server can have looked at once, and the answer come late.
+            return true;
+        }
+        total += Math.max(Math.abs(at - last), UNMARKED_LOOK_MS);
         last = at;
     }
-    return waited >= UNMARKED_WATCH_MS;
+    return false;
 }
 
 /**
@@ -772,7 +827,7 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, 
     const where = backend.displayPath ?? backend.lockPath;
     const noted = noting(journal, where, now);
     for (let attempt = 1; !(await backend.tryAcquire().catch(noted)); attempt += 1) {
-        const { inspection, mine, gone } = await inspectLock(backend, journal, where, now);
+        const { inspection, mine, forced, gone } = await inspectLock(backend, journal, where, now);
         if (inspection.absent !== undefined) {
             // Released between the `mkdir` and the look, or never creatable:
             // trying again tells the two apart. Three times, because another
@@ -781,7 +836,7 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, 
             if (attempt < 3) {
                 continue;
             }
-            throw new SnapshotStoreError(inspection.absent);
+            throw inspection.absent;
         }
         const { claim, token } = inspection;
         // Whoever made this lock, or is taking it over, may be about to say so.
@@ -795,8 +850,8 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, 
             }
         }
         if (unmarked ? !abandoned : !gone) {
-            if (mine && !gone) {
-                throw notConfirmed(where, inspection.detail);
+            if ((mine || forced) && !gone) {
+                throw notConfirmed(where, inspection.detail, forced);
             }
             const suffix = inspection.detail === "" ? "" : ` (${inspection.detail})`;
             throw new LockHeldError(`another backupkit holds ${where}${suffix}`, {
@@ -804,7 +859,7 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, 
                 hostname: inspection.hostname,
             });
         }
-        if (!(await backend.takeOver().catch(noted))) {
+        if (!(await backend.takeOver(mine).catch(noted))) {
             // Another contender was faster, so what sits there now is a LIVE
             // lock. Losing is a skip - the scheduler treats `lock-held` as "try
             // again next tick".
@@ -900,12 +955,12 @@ export async function forceUnlock(
         await removeOwn("nothing was holding");
         return { status: "none" };
     }
-    const { inspection, mine, gone } = await inspectLock(backend, journal, where, now);
+    const { inspection, mine, forced, gone } = await inspectLock(backend, journal, where, now);
     if (inspection.absent !== undefined) {
         return { status: "none" };
     }
-    if (!force && mine && !gone) {
-        throw notConfirmed(where, inspection.detail);
+    if (!force && (mine || forced) && !gone) {
+        throw notConfirmed(where, inspection.detail, forced);
     }
     if (!force && (!gone || inspection.claim !== undefined)) {
         return { status: "held", detail: inspection.detail };
@@ -913,7 +968,7 @@ export async function forceUnlock(
     // Without `force` this may only remove the lock it judged: a run that took
     // the stale one over a moment ago is alive.
     if (!force) {
-        if (!(await backend.takeOver().catch(noted))) {
+        if (!(await backend.takeOver(mine).catch(noted))) {
             return { status: "held", detail: "another backupkit took it over just now" };
         }
         await removeOwn("a stale lock was cleared at");
@@ -921,9 +976,10 @@ export async function forceUnlock(
     }
     // This delete can stay without an answer and arrive later, like that of any
     // release: on record it keeps this host out for as long. A process of this
-    // host that is still inside keeps the record it has.
+    // host that is still inside keeps the record it has. That the lock is OURS is
+    // on record only when it was before: see `LockRecord.forced`.
     const marker = inspection.pid === null ? (inspection.token ?? undefined) : undefined;
-    await journal.held(where, marker, inspection.others);
+    await journal.held(where, marker, inspection.others, !mine);
     await journal.orphaned(where, marker, now());
     try {
         await backend.remove();
@@ -933,8 +989,8 @@ export async function forceUnlock(
     }
     await journal.released(where, marker);
     await journal.forgetMarkerless(where);
-    const early = `it was of a run that is over, whose own delete can still arrive until ${inspection.detail}: start the next run after that`;
-    return { status: "removed", detail: mine && !gone ? early : inspection.detail };
+    const early = `${forced ? "an earlier delete" : "it was of a run that is over, whose own delete"} can still arrive until ${inspection.detail}: start the next run after that`;
+    return { status: "removed", detail: (mine || forced) && !gone ? early : inspection.detail };
 }
 
 /**
@@ -989,7 +1045,7 @@ export async function withLockScope<T>(
     }
 }
 
-/** When a process started, as it is recorded next to its pid. */
+/** When a process started, as it is recorded next to its pid, and where that pid is one. */
 export interface StartTime {
     /**
      * The form versions up to 2.5.0 record and compare: on macOS `ps`'s time in
@@ -1000,13 +1056,39 @@ export interface StartTime {
     pidStartTime: string | null;
     /** The same moment in UTC, which a laptop that changes time zone does not move. Absent on Linux and in older records. */
     pidStartTimeUtc?: string | null;
+    /**
+     * The pid namespace of the process that wrote the record. Every container
+     * counts its pids for itself, and two of one compose file can have the same
+     * hostname: the pid of one looked dead in the other, which then took its live
+     * lock. Linux only; absent elsewhere, when it cannot be read, and in records of
+     * version 2.5.0, which are judged by their hostname alone.
+     */
+    pidNamespace?: string;
+}
+
+/** The pid namespace of this process, or undefined where there is none or it cannot be read. */
+async function pidNamespace(): Promise<string | undefined> {
+    try {
+        return await readlink("/proc/self/ns/pid");
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * Whether the pid in a record is one of another container's processes, so that
+ * looking it up here says nothing. One that names a namespace while we cannot
+ * read ours counts as such: unknown is not the same.
+ */
+export async function isElsewhere(recorded: StartTime): Promise<boolean> {
+    return recorded.pidNamespace !== undefined && recorded.pidNamespace !== (await pidNamespace());
 }
 
 /**
  * The OS-reported start time of a local pid, used to detect a recycled pid:
  * Linux reads field 22 of `/proc/<pid>/stat` (parsed after the last ")" so a
  * hostile comm name cannot shift fields); everywhere else it is `ps -p <pid> -o
- * lstart=`. Null when undeterminable.
+ * lstart=`. Null when undeterminable. With the namespace that the pid is one of.
  */
 export async function startTime(pid: number): Promise<StartTime> {
     if (process.platform === "linux") {
@@ -1018,9 +1100,9 @@ export async function startTime(pid: number): Promise<StartTime> {
                 .trim()
                 .split(/\s+/);
             // Field 1 is the pid and field 2 the comm; fields[0] is field 3, so field 22 is fields[19].
-            return { pidStartTime: fields[19] ?? null };
+            return { pidStartTime: fields[19] ?? null, pidNamespace: await pidNamespace() };
         } catch {
-            return { pidStartTime: null };
+            return { pidStartTime: null, pidNamespace: await pidNamespace() };
         }
     }
     const [pidStartTime, pidStartTimeUtc] = await Promise.all([

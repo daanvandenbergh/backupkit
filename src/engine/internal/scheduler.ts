@@ -286,6 +286,8 @@ export interface SchedulerDeps {
      * reports the loop itself produces.
      */
     lastFulfilledAt: (target: ResolvedTarget) => Promise<Date | null>;
+    /** Told when somebody else turns out to have made the backup of this window, so that `runTarget` is not called. */
+    notDue?: (target: ResolvedTarget) => void;
     /**
      * Persist a report for a target whose run left no report of its own, and
      * feed the backoff tracker with it. Used by BOTH failure paths in the tick -
@@ -478,7 +480,10 @@ export class Scheduler {
             this.newestCache.set(target.name, newest);
         }
         if (!isDue(target.schedule, newest, now)) {
+            // Whatever kept it from this backup is over, and the next time is news.
             this.alertedAt.delete(target.name);
+            this.lockHeld.delete(target.name);
+            this.deps.notDue?.(target);
             return;
         }
         try {

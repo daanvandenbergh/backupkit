@@ -1251,6 +1251,65 @@ describe("run history", () => {
         expect(announced()).toBe(2);
     });
 
+    // The backup it was kept from was made by somebody else, so no run of ours ended
+    // the episode. The next lock, or full disk, then left no report at all, and
+    // `status` went on saying `success` with 0 failures.
+    describe.each([
+        ["lock-held", "the archive is locked"],
+        ["disk-low", "not enough free disk space"],
+    ] as const)("an episode of %s that ended with somebody else's backup", (reason, line) => {
+        it.each(["one-shot runs of one process", "the daemon"])("is over, so the next one is on record too: %s", async (who) => {
+            const { log, lines } = captureLogger("info");
+            const fixture = await kit({
+                target: reason === "disk-low" ? { minFree: { kind: "bytes", bytes: Number.MAX_SAFE_INTEGER } } : {},
+                deps: { logger: log, tickMs: 5 },
+            });
+            if (reason === "lock-held") {
+                const lock = join(fixture.destination, ".backupkit.lock");
+                await mkdir(lock);
+                const meta = { pid: 7, pidStartTime: "x", hostname: "another-host", createdAt: new Date().toISOString() };
+                await writeFile(join(lock, "meta"), JSON.stringify(meta));
+            }
+            const daemon = who === "the daemon" ? fixture.kit.start() : null;
+            const state = fixture.kit as unknown as { lockHeldSince: Map<string, number>; diskLowTargets: Set<string> };
+            /** Whether the engine takes the target for blocked. */
+            const blocked = (): boolean => state.lockHeldSince.has("web") || state.diskLowTargets.has("web");
+            /** Wait until `count` reports say that this kept the target from its backup. */
+            const recorded = (count: number): Promise<void> =>
+                vi.waitFor(
+                    async () => expect((await reports(fixture)).filter((report) => report.reason === reason)).toHaveLength(count),
+                    { timeout: 5000 },
+                );
+            try {
+                if (daemon === null) {
+                    await fixture.kit.run();
+                }
+                await recorded(1);
+
+                const at = "2026-08-10T12:01:00.000Z";
+                fixture.clock.now = new Date("2026-08-10T12:06:00Z");
+                await writeTargetReport(fixture.stateDir, makeReport({ runId: "2026-08-10T120100Z_web", snapshot: "2026-08-10T120100Z", startedAt: at, finishedAt: at }));
+                await mkdir(join(fixture.destination, "2026-08-10T120100Z"));
+                await writeFile(join(fixture.destination, "2026-08-10T120100Z", "a.txt"), "alpha\n");
+                if (daemon === null) {
+                    expect((await fixture.kit.run()).targets).toEqual([]);
+                }
+                await vi.waitFor(() => expect(blocked()).toBe(false), { timeout: 5000 });
+
+                fixture.clock.now = new Date("2026-08-11T00:00:00Z");
+                if (daemon === null) {
+                    await fixture.kit.run();
+                }
+                await recorded(2);
+                expect(lines.filter((text) => text.includes(line))).toHaveLength(2);
+                expect((await fixture.kit.status())[0]).toMatchObject({ lastResult: "skipped" });
+            } finally {
+                await fixture.kit.stop();
+                await daemon;
+            }
+        });
+    });
+
     describe("the backup server's address", () => {
         const remote: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "srv", alias: "myserver" };
 
