@@ -59,6 +59,17 @@ const CAPTURED_ARGV: ReadonlyArray<readonly [string, string]> = [
         `rsync --server -nlHogDtprcSe.iLsfxCIvu --log-format=%i --timeout=600 --delete-excluded --force --partial ` +
             `--numeric-ids --info=STATS2 . <ROOT>/${SNAP}.partial`,
     ],
+    // No --timeout: rsync is silent while it reads, and 10 minutes are one big file.
+    [
+        "verify without --timeout",
+        `rsync --server -nlHogtprcSe.iLsfxCIvu --log-format=%i --delete-excluded --force --partial ` +
+            `--numeric-ids --info=STATS2 . <ROOT>/${SNAP}.partial`,
+    ],
+    [
+        "the pass that deletes in spite of read errors",
+        `rsync --server -lHogtprSe.iLsfxCIvu --delete-excluded --force --partial --ignore-errors ` +
+            `--numeric-ids --info=STATS2 . <ROOT>/${SNAP}.partial`,
+    ],
     ["restore read (--sender, complete snapshot)", `rsync --server --sender -logtpre.iLsfxCIvu --numeric-ids . <ROOT>/${BASE}/`],
 ];
 

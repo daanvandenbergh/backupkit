@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { isPermanentSshStderr } from "../../ssh/classify.js";
 import {
+    changedPath,
     classifyExit,
     damagedFiles,
     deletionsStopped,
     deletionSwitchedOff,
+    isMetadataOnly,
     isNotDeleted,
+    noAttributes,
+    onlySidecars,
     describeRsyncStderr,
     type ExitClass,
     extraPath,
@@ -333,14 +337,14 @@ describe("uncopiedPaths", () => {
         ["a name printed as it is", 'rsync: [sender] opendir "/s/café" failed: Permission denied (13)', { unreadable: ["caf\xc3\xa9"] }],
         ["vanished files", `${open}\nfile has vanished: "/s/tmp/x"`, { unreadable: ["a b"], vanished: ["tmp/x"] }],
         ["nothing at all", "", {}],
-        ["a file the destination cannot store", `${open}\nrsync: [receiver] mkstemp "/d/.x" failed: File name too long (63)`, { unreadable: ["a b"] }],
+        ["a file the destination cannot store", `${open}\nrsync: [receiver] mkstemp "/d/.x" failed: File name too long (63)`, { unreadable: ["a b"], unstorable: 1 }],
         ["a file rsync copied a second time", 'rsync: [sender] read errors mapping "/s/log": No message available on STREAM (96)', {}],
         ["any other line", `${open}\nrsync: [receiver] mkstemp "/d/.x" failed: Permission denied (13)`, { unreadable: ["a b"], unclear: true }],
         ["the destination's own directory", 'rsync: [generator] opendir "/s/sub" failed: Permission denied (13)', { unclear: true }],
         ["a path that is not in the source", 'rsync: [sender] opendir "/elsewhere" failed: Permission denied (13)', { unclear: true }],
         ["the source itself", 'rsync: [sender] opendir "/s/" failed: Permission denied (13)', { unclear: true }],
     ])("%s", (_label, stderr, expected) => {
-        expect(uncopiedPaths(stderr, "/s")).toEqual({ unreadable: [], vanished: [], unclear: false, ...expected });
+        expect(uncopiedPaths(stderr, "/s")).toEqual({ unreadable: [], vanished: [], unstorable: 0, unclear: false, ...expected });
     });
 });
 
@@ -428,5 +432,54 @@ describe("sawVanished", () => {
         expect(sawVanished('a\nfile has vanished: "/s/x"\n')).toBe(true);
         expect(sawVanished('directory has vanished: "/s/d"')).toBe(true);
         expect(sawVanished("rsync warning: some files vanished before they could be transferred (code 24)")).toBe(false);
+    });
+});
+
+// Lines measured on rsync 3.4.4 with an exFAT disk on macOS.
+describe("attributes that macOS keeps in `._name` files", () => {
+    const names = 'rsync: [sender] get_xattr_names: llistxattr("/Volumes/x/s/sub/._a b",1024) failed: Operation not permitted (1)';
+    const stat = 'rsync: [sender] failed to read xattr rsync.%stat for "/Volumes/x/s/._a": Operation not permitted (1)';
+    const code = "rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1356) [sender=3.4.4]";
+
+    it.each([
+        ["only those", `${names}\n${stat}\n${code}`, true],
+        ["a file with such a name that could not be read", `${names}\nrsync: [sender] send_files failed to open "/s/._a": Permission denied (13)`, false],
+        ["the attributes of an ordinary file", names.replace("._a b", "a b"), false],
+        ["an ordinary file in a directory with such a name", names.replace("sub/._a b", "._sub/a"), false],
+        ["no reason at all", code, false],
+        ["nothing", "", false],
+    ])("%s -> harmless: %#", (_label, stderr, harmless) => {
+        expect(onlySidecars(stderr)).toBe(harmless);
+    });
+
+    it("says nothing about the files themselves, so it is no reason for a warning", () => {
+        expect(isMetadataOnly(stat)).toBe(false);
+        expect(isMetadataOnly(stat.replace("._a", "a"))).toBe(true);
+    });
+});
+
+describe("noAttributes", () => {
+    it.each([
+        ['rsync: [receiver] failed to write xattr rsync.%stat for "/d/a": Operation not supported (45)', true],
+        ['rsync: [generator] failed to write xattr user.rsync.%stat for "/d/a": Operation not supported (95)', true],
+        // One file that may not have them, on a disk that does.
+        ['rsync: [receiver] failed to write xattr rsync.%stat for "/d/._a": Operation not permitted (1)', false],
+        ['rsync: [receiver] mkstemp "/d/.failed to write xattr.x" failed: Operation not supported (45)', false],
+        ["", false],
+    ])("%s -> %s", (stderr, expected) => {
+        expect(noAttributes(stderr)).toBe(expected);
+    });
+});
+
+describe("changedPath", () => {
+    it.each([
+        [">fc.t...... sub/a b", "sub/a b"],
+        ["<fcst...... caf\\#303\\#251", "caf\xc3\xa9"],
+        [">f+++++++++ new", "new"],
+        ["*deleting   old", null],
+        [".d..t...... ./", null],
+        ["cL+++++++++ l -> x", null],
+    ])("%s -> %s", (line, path) => {
+        expect(changedPath(line)).toBe(path);
     });
 });

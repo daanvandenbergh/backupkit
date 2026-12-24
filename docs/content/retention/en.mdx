@@ -33,7 +33,7 @@ What you get is a full, browsable copy at every timestamp, for roughly the stora
 
 Nothing you can restore from by accident. A run that fails, for any reason, leaves at most a `<timestamp>.partial` directory: it is not in `backupkit list`, `restore` refuses it, `latest` skips it, and no later snapshot hard-links against it. The next run of that target resumes it - or, when there are several, resumes the newest and deletes the others. A local archive is the exception once it holds a finished snapshot: the unfinished one shares unchanged files with it, so it is deleted and the run starts fresh, which only copies again what had changed.
 
-Resuming does not trust what is already there. rsync compares every file with the source again and replaces the half-copied ones. If a file cannot be read at that point, what was left of it is deleted, and when backupkit cannot tell which file is affected it starts over from an empty directory - so a half-copied file is never saved as if it were whole.
+Resuming does not trust what is already there. rsync compares every file with the source again and replaces the half-copied ones. If a file cannot be read at that point, or no longer exists, one more pass deletes what was left of it. When backupkit cannot tell which file is affected it starts over from an empty directory - so a half-copied file is never saved as if it were whole.
 
 rsync also reports "some files were not transferred" for very different situations, and backupkit reads which one it was:
 
@@ -45,22 +45,31 @@ rsync also reports "some files were not transferred" for very different situatio
 | The source is missing, cannot be listed, or lost more than half its files mid-run (an unplugged disk) | Fails, saves nothing |
 | The source is **empty** while the backup before it was not | Fails, saves nothing, also with `--force` - that is what an unmounted disk looks like. With no earlier backup to compare with, it is saved as a warning |
 | The **archive** is empty while this target was backed up before (its disk is not mounted, or `destination` was changed) | Fails, saves nothing. `backupkit run <target> --force` starts a new archive there |
+| The archive directory does not exist (any more) | Fails, saves nothing, also with `--force`. Backupkit never creates it: in the place of an ejected disk that would be a directory on the system disk |
 | The destination cannot store a name or a link (exFAT, some SMB shares), or a path is too long for rsync | Saves the snapshot without it, as a warning that names it |
-| The destination disk treats `README` and `readme` as one name (any ordinary Mac volume, exFAT) and the source has both | Saves the snapshot with one of the two, as a warning that says how many files are missing. See [below](#files-that-differ-only-in-upper-and-lower-case) |
+| The destination disk treats two names in the source as one, such as `README` and `readme` (any ordinary Mac volume, exFAT) | Saves the snapshot with one of the two, as a warning that says how many files are missing. See [below](#names-that-a-disk-treats-as-the-same) |
+| The archive disk has no extended attributes, and backupkit runs without root | Saves the snapshot with every file, as a warning that the owners are not in it |
 | The destination could not write something else - full disk, refused rename | Fails, saves nothing |
 | Any message backupkit does not recognise, or none that says what is missing | Fails, saves nothing, and quotes the message |
 
 `backupkit list` marks a snapshot that was saved with something missing. Two things it cannot promise: a file that is being written to while it is copied is saved as it was at that moment, so back up a database from its own dump; and nothing re-reads old snapshots to detect a disk that has gone bad since. [`rsync.verify`](/configuration/#rsync-tuning) compares every file by checksum before a snapshot is saved.
 
-### Files that differ only in upper and lower case
+### Names that a disk treats as the same
 
-A Linux source can hold `README` and `readme` side by side. A normal Mac volume, an exFAT drive and most SMB shares cannot: the second file replaces the first, and rsync does not notice. Backupkit compares what rsync says it copied with what is on the disk, and marks such a backup as not complete. It can say how many files are missing, not which; this lists them on the source:
+A Linux source can hold two files side by side that another disk cannot. The second one then replaces the first, and rsync does not notice. There are two kinds:
+
+- **Upper and lower case**: `README` and `readme`. A normal Mac volume, an exFAT drive and most SMB shares take them for one name.
+- **How an accent is written**: `é` can be one character, or an `e` with an accent added to it. They look the same. Every disk formatted by macOS takes them for one name, also a case-sensitive one.
+
+Backupkit compares what rsync says it copied with what is on the disk, and marks such a backup as not complete. It can say how many files are missing, not which; this lists them on the source, if it has Python 3:
 
 ```bash
-cd /var/www && find . | sort -f | uniq -di
+cd /var/www && find . \
+    | python3 -c 'import sys, unicodedata; sys.stdout.writelines(unicodedata.normalize("NFC", line) for line in sys.stdin)' \
+    | sort -f | uniq -di
 ```
 
-The fix is a destination that keeps upper and lower case apart, such as a case-sensitive APFS volume or disk image. This check only runs when the backup is on the machine that runs backupkit. With `rsync.verify` on, such a source fails the check instead of being saved.
+Renaming one of each pair always helps. For upper and lower case, so does a destination that keeps them apart, such as a case-sensitive APFS volume or disk image. For accents that takes a disk that macOS did not format, on a Linux server for example. This check only runs when the backup is on the machine that runs backupkit. With `rsync.verify` on, such a source fails the check instead of being saved.
 
 Version 2.5.0 and older could save a snapshot in the situations marked "saves nothing" above. Those snapshots are not re-checked; `backupkit restore <target> <snapshot> --output <path>` and a look at the result is the way to be sure of one you depend on.
 
@@ -122,7 +131,7 @@ backupkit prune --dry-run    # print the plan and stop
 
 `--dry-run` shows which rule claims each snapshot and which ones would go, so you can confirm a policy before it deletes anything.
 
-Pruning runs under the snapshot store lock, and deletion happens in two phases, so a prune interrupted halfway never leaves a half-deleted snapshot behind.
+Pruning runs under the snapshot store lock, and deletion happens in two phases, so a prune interrupted halfway never leaves a half-deleted snapshot behind. A snapshot that is [being restored](/restore/#restoring-while-backups-run) is left alone until a later prune.
 
 ## The content-collapse tripwire
 

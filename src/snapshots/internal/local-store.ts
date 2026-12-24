@@ -354,13 +354,13 @@ export class LocalSnapshotStore implements SnapshotStore {
      * (same size and mtime, different mode or uid) `chmod`/`chown` THROUGH the
      * link and mutate the already-promoted snapshot. Discarding fails safe and
      * is nearly free: a fresh transfer re-links the unchanged files from
-     * `--link-dest` locally and only re-sends the delta. A first-ever partial
-     * (no previous snapshot, so no links) still resumes - the case where a
-     * resume actually saves a large transfer.
+     * `--link-dest` locally and only re-sends the delta. While the archive holds
+     * no complete snapshot there is nothing to mutate, so then the partial is
+     * always resumed: a link in it is one of the SOURCE's own, and looking for
+     * those made a first backup with a single hard link start over on every run.
      */
     async claimPartial(newName: string): Promise<{ resumed: boolean }> {
         assertSnapshotName(newName);
-        await mkdir(this.root, { recursive: true });
         const entries = await this.entries();
         const partials = entries.filter(isPartialName).sort();
         // Garbage that will not go away must not stop the backup (same rule as
@@ -394,7 +394,8 @@ export class LocalSnapshotStore implements SnapshotStore {
             await rm(keepPath, { force: true });
             return { resumed: false };
         }
-        if (await hasMultiplyLinkedEntry(keepPath)) {
+        const history = entries.some((name) => parseSnapshotName(name) !== null);
+        if (history && (await hasMultiplyLinkedEntry(keepPath))) {
             this.log.warn(
                 `discarding the unfinished snapshot ${sanitize(keep)} - it shares files with a completed one, and resuming it could corrupt that backup; starting fresh`,
                 { unfinished: keep },
@@ -517,15 +518,30 @@ export class LocalSnapshotStore implements SnapshotStore {
         return stats.ffree;
     }
 
+    /**
+     * Throw unless the archive root is there. It is never created: the preflight
+     * requires it, so when it is missing later its disk was ejected, and a new
+     * directory in that place is one on the system disk.
+     */
+    private async requireRoot(): Promise<void> {
+        await stat(this.root).catch((error) => {
+            throw new SnapshotStoreError(
+                errnoCode(error) === "ENOENT"
+                    ? `the archive ${sanitize(this.root)} does not exist - is its disk mounted?`
+                    : `cannot open the archive ${sanitize(this.root)}: ${describeError(error)}`,
+            );
+        });
+    }
+
     /** Run `fn` under the store-root lock (structural release; spec section 6). */
     async withLock<T>(fn: () => Promise<T>): Promise<T> {
-        await mkdir(this.root, { recursive: true });
+        await this.requireRoot();
         return withLockScope(new LocalLockBackend(this.root, this.now), this.log, fn);
     }
 
     /** Clear a leaked lock; a live one is reported and left alone without `force`. */
     async unlock(force: boolean): Promise<UnlockOutcome> {
-        await mkdir(this.root, { recursive: true });
+        await this.requireRoot();
         return forceUnlock(new LocalLockBackend(this.root, this.now), force);
     }
 }

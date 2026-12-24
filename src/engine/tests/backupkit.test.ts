@@ -365,6 +365,41 @@ describe("Backupkit", () => {
         expect(existsSync(join(fixture.destination, "2026-08-03T000000Z"))).toBe(true);
     });
 
+    // It was deleted from under the restore, which then came up short.
+    it("neither prune nor the pruning after a run touches a snapshot that is being restored", async () => {
+        const [old, reading, newest] = ["2026-08-01T000000Z", "2026-08-02T000000Z", "2026-08-03T000000Z"];
+        let whileRestoring: () => Promise<void> = async () => undefined;
+        const { log, lines } = captureLogger("info");
+        const fixture = track(
+            await makeKit({
+                target: { retention: { keepLast: 1 } },
+                deps: {
+                    logger: log,
+                    execFn: async () => {
+                        await whileRestoring();
+                        return makeExecResult();
+                    },
+                },
+            }),
+        );
+        for (const name of [old, reading, newest]) {
+            await mkdir(join(fixture.destination, name), { recursive: true });
+        }
+        const there = async (): Promise<string[]> => (await readdir(fixture.destination)).filter((name) => name.endsWith("Z")).sort();
+        const seen: unknown[] = [];
+        whileRestoring = async () => {
+            seen.push((await fixture.kit.prune()).targets[0].plan.prune, await there());
+            seen.push((await fixture.kit.run({ force: true })).targets[0].status, await there());
+        };
+        await fixture.kit.restore({ target: "web", snapshot: reading, output: join(fixture.root, "out") });
+        const made = "2026-08-10T120000Z";
+        expect(seen).toEqual([[old], [reading, newest], "success", [reading, made]]);
+        expect(lines.filter((line) => line.includes(`not pruning ${reading} yet - it is being restored right now`))).toHaveLength(2);
+        // And it goes as soon as the restore is done.
+        expect((await fixture.kit.prune()).targets[0].plan.prune).toEqual([reading]);
+        expect(await there()).toEqual([made]);
+    });
+
     // Retention selects on names, so anything that can create a snapshot-shaped
     // directory steers what prune keeps. The future-dated guard cannot see a
     // plant whose timestamp the planter chose to put in the PAST - and dating one
@@ -644,6 +679,14 @@ describe("Backupkit", () => {
         await fixture.kit.run({ force: true });
         await rm(fixture.destination, { recursive: true });
         fixture.clock.now = new Date("2026-08-20T12:00:00Z");
+        // Not even with --force: that would start it on the system disk.
+        for (const force of [false, true]) {
+            const [missing] = (await fixture.kit.run({ force })).targets;
+            expect(missing.status).toBe("failed");
+            expect(existsSync(fixture.destination)).toBe(false);
+        }
+        await mkdir(fixture.destination, { mode: 0o700 });
+        fixture.clock.now = new Date("2026-08-30T12:00:00Z");
         const [refused] = (await fixture.kit.run({})).targets;
         expect(refused).toMatchObject({ status: "failed", lastSuccessAt: "2026-08-10T12:00:00.000Z" });
         expect(refused.error).toContain("is its disk mounted?");

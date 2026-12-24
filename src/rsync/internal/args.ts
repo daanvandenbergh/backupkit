@@ -22,7 +22,7 @@ export interface TransferOptions {
     compress: boolean;
     /** Validated --bwlimit token passed verbatim, or null for unlimited. */
     bwlimit: string | null;
-    /** rsync --timeout seconds. */
+    /** rsync --timeout seconds; not used for a verify pass (see `buildArgs`). */
     ioTimeoutSec: number;
     /** --xattrs. */
     xattrs: boolean;
@@ -79,6 +79,13 @@ export interface TransferSpec {
         /** The most entries the transfer may delete from it; see `deletionLimit` in the engine. */
         maxDelete: number;
     };
+    /**
+     * Delete what the source no longer has even when part of the source could
+     * not be read (`--ignore-errors`). rsync then sees an unreadable folder as
+     * an empty one, so this is only for a repeated pass over a staging
+     * directory; see `leftovers` in `runTransfer`.
+     */
+    ignoreErrors?: boolean;
 }
 
 /** Argv flavor: "estimate" = transfer + --dry-run; "verify" = transfer + --dry-run --checksum --itemize-changes. */
@@ -132,6 +139,9 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     // it is what "the destination IS the tree" already promises. rsync folds
     // --delete into it on the wire (see the jail parity fixtures).
     args.push("--delete", "--delete-excluded", "--force");
+    if (spec.ignoreErrors === true) {
+        args.push("--ignore-errors");
+    }
     // --partial keeps a half-copied file under its real name when the transfer
     // is interrupted. In a `.partial` that is what makes a resume cheap. In a
     // mirror it REPLACES the good old copy, the only one there is, with half of
@@ -141,7 +151,12 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     } else if (mode === "transfer") {
         args.push(`--max-delete=${spec.mirror.maxDelete}`);
     }
-    args.push(`--timeout=${o.ioTimeoutSec}`);
+    // rsync sends nothing while it computes checksums, a whole file at a time,
+    // so the timeout ended every verify pass over a file that takes longer than
+    // that to read, on every run. A dead link still ends: ssh notices by itself.
+    if (mode !== "verify") {
+        args.push(`--timeout=${o.ioTimeoutSec}`);
+    }
     args.push("--info=stats2");
     if (!o.preserveOwnership) {
         args.push("--no-owner", "--no-group");

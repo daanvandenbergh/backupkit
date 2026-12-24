@@ -694,45 +694,93 @@ the sink, not the file.
     restore without the option hands those stand-ins back and exits 0. The option is for the
     ARCHIVE side only - `-M--super` / `-M--no-super` turns it off for the output - and belongs in the
     copy AND the verify argv, or the check compares stand-ins with stand-ins and passes. A mirror is
-    never read back through a restore, so it must not be written that way at all.
+    never read back through a restore, so it must not be written that way at all. A disk that refuses
+    the attribute keeps the stand-ins and loses what they stand for: the pass is run once more without
+    the option, for the rest of the run, and the check after it follows (`TransferResult.fakeSuper`).
     ✗ `rsync -a <archive>/ <output>`   / ✗ `fakeSuper: dst.kind === "local" && !root` for a mirror
     ✓ `rsync -a --fake-super -M--no-super <archive>/ <output>`
     ```hunt
     rg -n "fake-super|fakeSuper|M--super|M--no-super" src --glob '!**/tests/**'
-    expect: >= 8
+    expect: >= 27
     witness: src/engine/backupkit.ts
     ```
     *graduated: `src/engine/tests/restore.test.ts` ("gives back the real modes and symlinks",
     "asks for the recorded owners and modes"), `src/engine/tests/mirror-runner.test.ts` ("never uses
-    --fake-super").*
+    --fake-super"), `src/rsync/tests/run-transfer.test.ts` ("a disk that has no extended attributes").*
 51. A verify pass that printed no differences has proven something only if it FINISHED. Its verdict
     needs all four: a promotable exit code, output that was not truncated, no file it could not
     read, and no difference. A pass whose link dropped prints no change lines either. What the
     transfer already reported as missing is left out of it, or one unreadable file together with
-    `verify` means that no backup is ever saved.
+    `verify` means that no backup is ever saved. It runs without `--timeout`: rsync is silent while it
+    reads a file, so one that takes longer ended every check.
     ✗ `const ok = changedLines.length === 0;`
     ✓ `verifyTransfer(...)`, which rejects when the comparison did not finish
     ```hunt
     rg -n "verifyTransfer|uncheckedBy|\"verify\"|verify-failed" src/rsync src/engine --glob '!**/tests/**'
-    expect: >= 9
+    expect: >= 20
     witness: src/rsync/rsync.ts
     ```
     *graduated: `src/rsync/tests/run-transfer.test.ts` ("verifyTransfer", expect: >= 5 rows of an
     unfinished pass without a change line), `src/engine/tests/snapshot-integrity.test.ts` ("verify
     checks everything but what could not be read").*
 52. rsync exiting 0 does not mean that every file is on the disk. A destination that ignores case
-    keeps one of `README` and `readme`, and rsync counts both. The disk is the only witness, so a
-    finished LOCAL copy is counted against rsync's own `entries` - only on a disk that ignores case,
-    and any error there claims nothing rather than failing a good backup.
-    ✗ `status: exitCode === 0 ? "success" : ...`
-    ✓ `merged = await mergedNames(dst.path, stats.entries - absent)` and `merged > 0` is a warning
+    keeps one of `README` and `readme`, macOS does the same to the two ways to write an accent on
+    EVERY disk it formats, and rsync counts both. The disk is the only witness, so a finished LOCAL
+    copy is counted against rsync's own `entries`, a RESTORE included - always on a Mac, elsewhere on
+    a disk that ignores case - and any error there claims nothing rather than failing a good backup.
+    Both numbers must count the same things: macOS's own `._name` files on a disk without attributes,
+    and lines of rsync that are about attributes only, each hid as many merged files.
+    ✗ `status: exitCode === 0 ? "success" : ...`   / ✗ `absent = lines.filter((l) => l.startsWith("rsync: ")).length`
+    ✓ `merged = await mergedNames(dst.path, stats.entries, absent)` and `merged > 0` is a warning
     ```hunt
     rg -n "mergedNames|ignoresCase|countEntries|entries" src/rsync src/engine --glob '!**/tests/**'
-    expect: >= 12
+    expect: >= 33
     witness: src/rsync/internal/local-files.ts
     ```
     *graduated: `src/rsync/tests/local-files.test.ts` ("mergedNames"),
-    `src/engine/tests/snapshot-integrity.test.ts` ("a file the disk merged into another one").*
+    `src/engine/tests/snapshot-integrity.test.ts` ("a file the disk merged into another one"),
+    `src/engine/tests/restore.test.ts` ("a disk that merges names fails the restore").*
+53. What an interrupted pass left half-copied is gone after ONE complete pass that deleted, plus one
+    pass without the names the first reported as not copied - and not before. "Deleted" is the part
+    that fails silently: a read error makes rsync skip every deletion, and only stdout says so. Asking
+    for more (a pass that loses nothing) is no safer and never ends on a machine in use: the first
+    backup was thrown away on every run.
+    ✗ `if (exitCode === 24) leftovers = false;`   / ✗ `if (lost.length > 0) return pass(); // until none are`
+    ✓ `leftovers = undeleted ? leftovers : "left out"; sweeping = true; return pass();`
+    ```hunt
+    rg -n "leftovers|sweeping|ignoreErrors|deletionSwitchedOff" src/rsync --glob '!**/tests/**'
+    expect: >= 26
+    witness: src/rsync/rsync.ts
+    ```
+    *graduated: `src/rsync/tests/run-transfer.test.ts` ("leftovers of an interrupted pass never end
+    up in a snapshot"), `src/engine/tests/snapshot-integrity.test.ts` ("a busy source", "every pass
+    finds another folder it may not list").*
+54. The place of a disk that is not mounted looks like an ordinary directory, or like one that is
+    still to be made. Nothing may create an archive root, and a mirror that filled its destination
+    before is refused when that is empty now (`emptyDestination`), `--force` aside - or the backup
+    goes to the system disk and is reported as a success while the real copy grows old.
+    ✗ `await mkdir(this.root, { recursive: true })`   / ✗ `stats.filesTransferred > 0 ? "success" : ...`
+    ✓ `await this.requireRoot()`   / ✓ `createdFiles >= entries - 1 && deletedFiles === 0` refuses
+    ```hunt
+    rg -n "mkdir\(|requireRoot|emptyDestination|emptyCopy|createdFiles" src/snapshots/internal/local-store.ts src/engine --glob '!**/tests/**'
+    expect: >= 15
+    witness: src/snapshots/internal/local-store.ts
+    ```
+    *graduated: `src/snapshots/tests/local-store.test.ts` ("never creates the archive root"),
+    `src/engine/tests/mirror-runner.test.ts` ("a copy that is suddenly empty").*
+55. Everything that deletes a COMPLETE snapshot asks first whether a restore is reading it. A restore
+    takes no lock - it has to work during a backup and on an archive it may not write - so pruning
+    deleted the snapshot under it, and the restore came up short. The note it leaves in the state
+    directory is all there is to see it by. Notes that cannot be read stop the pruning.
+    ✗ `for (const name of plan.prune) await store.remove(name);`
+    ✓ `if (await deps.beingRestored(name)) continue;` right before the `remove`
+    ```hunt
+    rg -n "store\.remove\(|beingRestored|restores\.(reading|during)" src/engine --glob '!**/tests/**'
+    expect: >= 7
+    witness: src/engine/internal/target-runner.ts
+    ```
+    *graduated: `src/engine/tests/backupkit.test.ts` ("neither prune nor the pruning after a run
+    touches a snapshot that is being restored"), `src/snapshots/tests/restore-notes.test.ts`.*
 60. "Empty" and "refused" at the ARCHIVE end are never read as "new" and "busy". Both failed green.
     `mkdir -p` recreates the archive root on the system disk when the real disk is not mounted, so
     the run made a second archive there and called it a success; and a lock `mkdir` that fails for

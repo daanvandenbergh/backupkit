@@ -8,7 +8,7 @@
  */
 
 import { closeSync, constants as fsConstants, openSync, writeSync } from "node:fs";
-import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { access, lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, posix, resolve, sep } from "node:path";
 
@@ -28,9 +28,23 @@ import { quoteShellArg } from "../ssh/internal/quote.js";
 import { checkFilePermissions, defaultPermissionDeps, type PermissionDeps } from "../ssh/permissions.js";
 import { reachRemote, remoteEndpoint, type ReachResult, type RemoteEndpoint } from "../ssh/reach.js";
 import { resolveAlias, runRemote, sshArgs, type SshContext } from "../ssh/ssh.js";
-import { classifyExit, dryRunStats, parseStats2, probeLocalRsync, probeRemoteRsync, runTransfer } from "../rsync/rsync.js";
+import {
+    changedPath,
+    classifyExit,
+    dryRunStats,
+    hasSidecar,
+    MERGED_NAMES,
+    mergedNames,
+    onlySidecars,
+    parseStats2,
+    probeLocalRsync,
+    probeRemoteRsync,
+    readableName,
+    runTransfer,
+    TRANSFER_CAPTURE_CHARS,
+} from "../rsync/rsync.js";
 import { planRetention, type RetentionPlan } from "../retention/retention.js";
-import { LockJournal, openStore, type SnapshotStore } from "../snapshots/store.js";
+import { LockJournal, openStore, RestoreNotes, type SnapshotStore } from "../snapshots/store.js";
 import { newestUndeletable, splitFutureSnapshots, type SnapshotInfo } from "../snapshots/types.js";
 import { isDue } from "../shared/time.js";
 import {
@@ -300,6 +314,9 @@ export class Backupkit {
      */
     private readonly lockJournal: LockJournal;
 
+    /** The restores that are running with this state directory, so that pruning leaves their snapshots alone. */
+    private readonly restores: RestoreNotes;
+
     /** The real `logging.file` append sink, or null when file logging is off. */
     private fileSink: ((line: string) => void) | null = null;
 
@@ -374,6 +391,7 @@ export class Backupkit {
     constructor(config: ResolvedConfig, deps: BackupkitDeps = {}) {
         this.config = config;
         this.lockJournal = new LockJournal(join(config.stateDir, "locks"));
+        this.restores = new RestoreNotes(join(config.stateDir, "restores"));
         this.deps = {
             now: deps.now ?? (() => new Date()),
             env: deps.env ?? process.env,
@@ -1085,6 +1103,7 @@ export class Backupkit {
                     newestHistoryMark(await this.reportsOf(target)),
                 lastSuccessAt: async () =>
                     (await this.historyOf(target)).lastSuccessAt,
+                beingRestored: (snapshot) => this.restores.reading(target.name, snapshot),
             };
             try {
                 report = await runTarget(target, deps, options);
@@ -1577,6 +1596,18 @@ export class Backupkit {
             }
         }
 
+        const copyOut = () => this.copyOut(target, snapshot, output, options);
+        return dryRun ? copyOut() : this.restores.during(target.name, snapshot, this.log, copyOut);
+    }
+
+    /** The second half of `restore`, once everything it was asked has been found in order: copy `snapshot` to `output`, and check it. */
+    private async copyOut(
+        target: ResolvedTarget,
+        snapshot: string,
+        output: string,
+        options: { verify?: boolean; dryRun?: boolean },
+    ): Promise<RestoreReport> {
+        const dryRun = options.dryRun === true;
         // The snapshot endpoint on the destination side.
         const snapEndpoint: Endpoint =
             target.dst.kind === "local"
@@ -1614,17 +1645,28 @@ export class Backupkit {
         if (target.rsync.xattrs) {
             recorded.push("--xattrs");
         }
+        // Where macOS keeps attributes in `._name` files, rsync reads them
+        // through `name`; copied as files of their own they are litter, and
+        // every one of them fails, because nobody may read THEIR attributes.
+        // ponytail: also skips a `._name` that the source had itself - on such a
+        // disk macOS has made it the attribute file of `name` already.
+        if (target.dst.kind === "local" && (await hasSidecar(snapEndpoint.path))) {
+            recorded.push("--exclude=._*");
+        }
 
         // The copy: never --delete, symlinks copied as symlinks, awaited and exit-checked.
         const { bin } = await this.localRsync();
-        const preview = dryRun ? ["--dry-run", "--info=stats2"] : ["--partial"];
+        const preview = [dryRun ? "--dry-run" : "--partial", "--info=stats2"];
         const unfinished = dryRun ? "" : ` - whatever was copied is in ${output}; delete that before you try again`;
-        const copy = await withTransientRetry(
+        /** Whether a pass got everything over; what only concerns macOS's own `._name` files does not count. */
+        const whole = (result: ExecResult): boolean =>
+            result.exitCode === 0 || (result.exitCode === 23 && !result.truncated && onlySidecars(result.stderr));
+        const pass = () => withTransientRetry(
             async () => {
                 const result = await this.deps.execFn(
                     bin,
                     ["-a", "--sparse", "-H", ...hardening, ...recorded, ...preview, ...remoteArgs, src, output],
-                    { env },
+                    { env, maxCapturedChars: TRANSFER_CAPTURE_CHARS },
                 );
                 // Only a dropped link is thrown here, and so retried: it goes on
                 // where it stopped, where a second `restore` has to start over.
@@ -1640,13 +1682,20 @@ export class Backupkit {
         ).catch((error: unknown) => {
             throw new RestoreError(`restore ${dryRun ? "dry run" : "copy"} failed: ${describeError(error)}${unfinished}`);
         });
-        if (copy.exitCode !== 0) {
+        let copy = await pass();
+        // With --xattrs and without root, a read-only directory gets its mode
+        // before its files, which then cannot be written. A second pass finds
+        // the directory there and gets them in.
+        if (copy.exitCode === 23 && !whole(copy) && !dryRun) {
+            copy = await pass();
+        }
+        if (!whole(copy)) {
             throw new RestoreError(
                 `restore ${dryRun ? "dry run" : "copy"} failed (rsync exit ${copy.exitCode ?? "signal"}): ${sanitize(copy.stderr).slice(-500)}${unfinished}`,
             );
         }
+        const stats = parseStats2(copy.stdout);
         if (dryRun) {
-            const stats = parseStats2(copy.stdout);
             return {
                 target: target.name,
                 snapshot,
@@ -1654,6 +1703,16 @@ export class Backupkit {
                 verified: false,
                 plan: stats === null ? null : { files: stats.filesTransferred, bytes: stats.totalTransferredSize },
             };
+        }
+
+        // The disk restored TO can merge names just like the one of a backup.
+        const merged = stats === null ? 0 : await mergedNames(output, stats.entries);
+        if (merged > 0) {
+            throw new RestoreError(
+                `${merged} name${merged === 1 ? "" : "s"} of snapshot ${snapshot} could not be restored: ${MERGED_NAMES}, and the snapshot has ` +
+                    `such names. Everything else is in ${output}. To get all of them, restore to a disk that keeps them apart: a case-sensitive ` +
+                    "one, or for accents one that is not formatted by macOS",
+            );
         }
 
         // Opt-in verify: checksum dry-run; any content-change itemize line fails.
@@ -1664,11 +1723,23 @@ export class Backupkit {
                 ["-a", "--checksum", "--dry-run", "--itemize-changes", ...hardening, ...recorded, ...remoteArgs, src, output],
                 { env },
             );
-            const changed = verify.stdout
-                .split("\n")
-                .map((line) => line.trim())
-                .filter((line) => line !== "" && /^[<>ch*]/.test(line));
-            if ((verify.exitCode !== 0 && verify.exitCode !== 24) || verify.truncated || changed.length > 0) {
+            const changed: string[] = [];
+            const closed: string[] = [];
+            for (const line of verify.stdout.split("\n").filter((entry) => /^[<>ch*]/.test(entry))) {
+                // Mode 0000: a file its own owner may not read back looks
+                // different to rsync, which could not open it either.
+                const path = changedPath(line);
+                const restored = Buffer.from(join(Buffer.from(output).toString("latin1"), path ?? ""), "latin1");
+                const code = path === null ? null : await access(restored, fsConstants.R_OK).then(() => null, (error) => error.code as string);
+                (code === "EACCES" ? closed : changed).push(code === "EACCES" ? sanitize(readableName(path as string)) : line.trim());
+            }
+            if (closed.length > 0) {
+                this.log.warn(
+                    `${closed.length} restored file${closed.length === 1 ? "" : "s"} could not be checked, because you may not read ` +
+                        `${closed.length === 1 ? "it" : "them"}: ${closed.slice(0, 5).join(", ")}${closed.length > 5 ? ", ..." : ""}`,
+                );
+            }
+            if ((!whole(verify) && verify.exitCode !== 24) || verify.truncated || changed.length > 0) {
                 throw new RestoreError(
                     `restore verify found differences (exit ${verify.exitCode ?? "signal"})` +
                         (changed.length === 0 ? "" : `: ${changed.slice(0, 20).map(sanitize).join(", ")}`),
@@ -1764,8 +1835,14 @@ export class Backupkit {
             // is planRetention always claiming a "newest" plus the store's own
             // newest-complete guard (`newestUndeletable`), which no plan can
             // talk past. A `keep.length === 0` test was unreachable code.
+            const spared = new Set<string>();
             for (const name of [...inner.prune].reverse()) {
                 try {
+                    if (await this.restores.reading(target.name, name)) {
+                        this.log.info(`not pruning ${sanitize(name)} yet - it is being restored right now`, { target: target.name });
+                        spared.add(name);
+                        continue;
+                    }
                     await store.remove(name);
                     this.log.info(`pruned snapshot ${sanitize(name)}`, { target: target.name, snapshot: name });
                 } catch (error) {
@@ -1779,7 +1856,7 @@ export class Backupkit {
                     await acceptHistory(this.config.stateDir, targetReports, { newest, count: left.length });
                 }
             }
-            return inner;
+            return { ...inner, prune: inner.prune.filter((name) => !spared.has(name)) };
         });
         return { target: target.name, plan, executed: plan.prune.length > 0, errors };
     }

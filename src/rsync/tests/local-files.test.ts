@@ -1,10 +1,21 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, stat, statfs, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { basename, dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { mergedNames, withExcludeFile } from "../internal/local-files.js";
+import { exec } from "../../exec/exec.js";
+import { hasSidecar, mergedNames, withExcludeFile } from "../internal/local-files.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+    const real = await importOriginal<typeof import("node:fs/promises")>();
+    return { ...real, lstat: vi.fn(real.lstat), statfs: vi.fn(real.statfs) };
+});
+
+/** Run the rest of a test as if on `platform`. */
+function pretend(platform: NodeJS.Platform): void {
+    vi.spyOn(process, "platform", "get").mockReturnValue(platform);
+}
 
 describe("withExcludeFile", () => {
     it("writes one pattern per path, byte for byte, and escapes only where rsync reads escapes", async () => {
@@ -50,13 +61,96 @@ describe("mergedNames", () => {
     });
 
     afterEach(async () => {
+        vi.restoreAllMocks();
+        vi.mocked(statfs).mockReset();
+        vi.mocked(lstat).mockReset();
         await rm(dir, { recursive: true, force: true });
     });
 
     it("counts what rsync says it wrote and the disk does not have", async () => {
         // The directory itself, readme, sub, sub/file, sub/link.
+        pretend("linux");
         expect(await mergedNames(dir, 5)).toBe(0);
         expect(await mergedNames(dir, 7)).toBe(ignoresCase ? 2 : 0);
+    });
+
+    // Every Mac volume takes the two ways to write an accent for one name, also
+    // the ones that keep README and readme apart.
+    it("on a Mac it counts whatever the disk does with case", async () => {
+        // A disk that keeps case apart: README is not there.
+        vi.mocked(lstat).mockImplementation(((path: string) =>
+            path.endsWith("README") ? Promise.reject(new Error("ENOENT")) : stat(path)) as unknown as typeof lstat);
+        pretend("linux");
+        expect(await mergedNames(dir, 7)).toBe(0);
+        pretend("darwin");
+        expect(await mergedNames(dir, 7)).toBe(2);
+    });
+
+    it("does not count what rsync said it left out, nor what it never copies", async () => {
+        pretend("darwin");
+        expect(await mergedNames(dir, 7, 2)).toBe(0);
+        expect(await mergedNames(dir, 7, 3)).toBe(0);
+        // A pipe is not among the entries rsync says it copied, so it must not hide a merged name.
+        expect((await exec("mkfifo", [join(dir, "pipe")])).exitCode).toBe(0);
+        expect(await mergedNames(dir, 6)).toBe(1);
+    });
+
+    describe("on a disk where macOS keeps attributes in `._name` files", () => {
+        /** Pretend that the disk of the copy is another kind than the system disk, or the same. */
+        const otherDisk = (other: boolean): void => {
+            vi.mocked(statfs).mockImplementation((async (path: string) => ({ type: path === "/" || !other ? 26 : 24 })) as unknown as typeof statfs);
+        };
+
+        beforeEach(async () => {
+            pretend("darwin");
+            otherDisk(true);
+            for (const name of ["._readme", "._sub", "sub/._file"]) {
+                await writeFile(join(dir, name), "x");
+            }
+        });
+
+        afterEach(async () => {
+            await rm(join(dirname(dir), `._${basename(dir)}`), { force: true });
+        });
+
+        it("they do not hide the names that were merged", async () => {
+            await writeFile(join(dirname(dir), `._${basename(dir)}`), "x");
+            expect(await hasSidecar(dir)).toBe(true);
+            expect(await mergedNames(dir, 7)).toBe(2);
+            expect(await mergedNames(dir, 5)).toBe(0);
+            // More were merged than macOS added, so the count alone does not show that it did.
+            expect(await mergedNames(dir, 9)).toBe(4);
+        });
+
+        it("nor when the directory itself has none, but there are more files than were copied", async () => {
+            expect(await hasSidecar(dir)).toBe(false);
+            expect(await mergedNames(dir, 6)).toBe(1);
+        });
+
+        // Eight entries, as many as were copied: the source had them itself.
+        it("a `._name` that came from the source is a file like any other", async () => {
+            expect(await mergedNames(dir, 8)).toBe(0);
+            otherDisk(false);
+            expect(await mergedNames(dir, 7)).toBe(0);
+        });
+
+        it("one without its `name` is a file too", async () => {
+            await writeFile(join(dir, "._orphan"), "x");
+            expect(await mergedNames(dir, 6)).toBe(0);
+        });
+    });
+
+    it("only a Mac makes them", async () => {
+        const beside = join(dirname(dir), `._${basename(dir)}`);
+        await writeFile(beside, "x");
+        try {
+            pretend("linux");
+            expect(await hasSidecar(dir)).toBe(false);
+            pretend("darwin");
+            expect(await hasSidecar(dir)).toBe(true);
+        } finally {
+            await rm(beside);
+        }
     });
 
     it("never claims a loss from an entry too many", async () => {

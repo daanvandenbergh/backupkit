@@ -120,7 +120,7 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
 ## A6. A promoted snapshot is as good as one rsync pass, not as a verified one
 
 - **Rule in play:** invariants 7 and 46 (what may carry a complete snapshot name).
-- **What is accepted.** Four narrow gaps between "rsync finished cleanly" and "every byte is right":
+- **What is accepted.** Five narrow gaps between "rsync finished cleanly" and "every byte is right":
   1. rsync decides a file is unchanged on size + mtime. A half-copied leftover of an interrupted run
      would pass for the finished file only if it had the full size AND its mtime fell in the same
      second as the source's.
@@ -130,12 +130,16 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
   3. A `kill -9` of backupkit can orphan its rsync, which keeps writing while the next run resumes.
   4. Nothing is fsynced before the rename, so a power cut on the archive host can lose the newest
      snapshot's data after it got its name.
+  5. When ONE name of a hard-linked group is replaced in the source while rsync is copying the group,
+     `rsync -H` can store the new content under the group's other names as well. If the size is the
+     same too, later runs see nothing to correct.
 - **Why it is not fixed.** 1 and 2 disappear by never resuming, and on the flaky link this package is
   used on, 73 of 93 completed full snapshots needed a resume or a retry: without it there would have
-  been no backup at all. 3 and 4 need a process supervisor and a server-side command the deployed
-  jails reject.
+  been no backup at all. 5 is how rsync's `-H` works, and without `-H` hard links are stored as
+  separate files, many times the space for some sources. 3 and 4 need a process supervisor and a
+  server-side command the deployed jails reject.
 - **Compensating controls.** `rsync.verify: true` compares every file by checksum before the
-  promote and catches 1 and 3; an exit 23 on a resumed directory removes what it cannot vouch for;
+  promote and catches 1, 3 and 5; an exit 23 on a resumed directory removes what it cannot vouch for;
   the orphan dies with its ssh connection or its `--timeout`; older snapshots stay intact in every one of these cases.
 - **wrong_if:** a transfer ever runs with `--inplace` or `--append` (then a resume WOULD write into
   older snapshots' content), or a file is found in a promoted snapshot that differs from its source

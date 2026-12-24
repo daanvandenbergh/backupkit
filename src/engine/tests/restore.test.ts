@@ -133,6 +133,7 @@ describe("restore", () => {
             "--fake-super",
             process.getuid?.() === 0 ? "-M--super" : "-M--no-super",
             "--partial",
+            "--info=stats2",
             join(fixture.destination, NEW_SNAP) + "/",
             out,
         ]);
@@ -357,6 +358,135 @@ describe("restore", () => {
         } finally {
             vi.useRealTimers();
         }
+    });
+
+    /** Restore over scripted results of rsync, with the output of the first pass really there. */
+    async function scripted(results: Parameters<typeof makeExecResult>[0][], options: { verify?: boolean; dryRun?: boolean } = {}) {
+        const calls: string[][] = [];
+        const { log, lines } = captureLogger("info");
+        const kit = await makeKit({
+            deps: {
+                logger: log,
+                execFn: async (_bin, args) => {
+                    calls.push([...args]);
+                    if (!args.includes("--dry-run")) {
+                        await mkdir(args.at(-1) as string, { recursive: true });
+                        await writeFile(join(args.at(-1) as string, "a.txt"), "x");
+                    }
+                    return makeExecResult(results[Math.min(calls.length, results.length) - 1]);
+                },
+            },
+        });
+        fixture = kit;
+        await seedSnapshots(kit);
+        const outcome = await kit.kit
+            .restore({ target: "web", snapshot: "latest", output: join(kit.root, "out"), ...options })
+            .catch((error: unknown) => error);
+        return { outcome, calls, lines, out: join(kit.root, "out") };
+    }
+
+    // Without root and with --xattrs, rsync closes a read-only directory before
+    // its files are in; the next pass gets them in.
+    it("what the first pass could not write gets a second one, and only one", async () => {
+        const denied = { exitCode: 23, stderr: 'rsync: [receiver] mkstemp "/out/ro/.f.x" failed: Permission denied (13)' };
+        const fine = await scripted([denied, {}]);
+        expect(fine.outcome).toMatchObject({ snapshot: NEW_SNAP });
+        expect(fine.calls).toHaveLength(2);
+        expect(fine.calls[1]).toEqual(fine.calls[0]);
+        await rm(fixture?.root as string, { recursive: true, force: true });
+
+        const failed = await scripted([denied]);
+        expect(failed.outcome).toBeInstanceOf(RestoreError);
+        expect(failed.calls).toHaveLength(2);
+        await rm(fixture?.root as string, { recursive: true, force: true });
+
+        // A preview writes nothing a second pass could build on.
+        expect((await scripted([denied], { dryRun: true })).calls).toHaveLength(1);
+    });
+
+    describe("a snapshot whose attributes macOS keeps in `._name` files", () => {
+        const sidecar = 'rsync: [sender] get_xattr_names: llistxattr("/a/2026-08-05T000000Z/._a.txt",1024) failed: Operation not permitted (1)';
+
+        it("problems with only those are none, in the copy and in the check", async () => {
+            const { outcome, calls } = await scripted([{ exitCode: 23, stderr: sidecar }], { verify: true });
+            expect(outcome).toMatchObject({ verified: true });
+            expect(calls).toHaveLength(2);
+        });
+
+        it.each([
+            { exitCode: 23, stderr: `${sidecar}\nrsync: [sender] send_files failed to open "/a/x": Permission denied (13)` },
+            { exitCode: 23, stderr: sidecar, truncated: true },
+            { exitCode: 11, stderr: sidecar },
+        ])("anything else still fails the restore (%#)", async (result) => {
+            expect((await scripted([result])).outcome).toBeInstanceOf(RestoreError);
+        });
+
+        it.each([
+            { platform: "darwin", beside: true, excluded: true },
+            { platform: "darwin", beside: false, excluded: false },
+            { platform: "linux", beside: true, excluded: false },
+        ] as const)("they are not restored as files of their own: $excluded ($platform, one next to the snapshot: $beside)", async ({ platform, beside, excluded }) => {
+            const spy = vi.spyOn(process, "platform", "get").mockReturnValue(platform);
+            try {
+                fixture = await makeKit();
+                await seedSnapshots(fixture);
+                if (beside) {
+                    await writeFile(join(fixture.destination, `._${NEW_SNAP}`), "x");
+                }
+                await fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out"), verify: true });
+                expect(fixture.execCalls.map(({ args }) => args.includes("--exclude=._*"))).toEqual([excluded, excluded]);
+            } finally {
+                spy.mockRestore();
+            }
+        });
+    });
+
+    // rsync wrote README over readme, counted both and exited 0.
+    it("a disk that merges names fails the restore, and says how many are missing and where the rest is", async () => {
+        const spy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+        try {
+            const stats = (files: number): { stdout: string } => ({
+                stdout: `Number of files: ${files} (reg: ${files - 1}, dir: 1)\nNumber of regular files transferred: ${files - 1}\nTotal transferred file size: 9 bytes`,
+            });
+            const { outcome, out } = await scripted([stats(4)]);
+            expect(outcome).toBeInstanceOf(RestoreError);
+            expect(String(outcome)).toContain(`2 names of snapshot ${NEW_SNAP} could not be restored`);
+            expect(String(outcome)).toContain("only in upper and lower case or in how an accent is written");
+            expect(String(outcome)).toContain(`Everything else is in ${out}`);
+            await rm(fixture?.root as string, { recursive: true, force: true });
+            expect((await scripted([stats(2)])).outcome).toMatchObject({ output: expect.any(String) });
+        } finally {
+            spy.mockRestore();
+        }
+    });
+
+    // Mode 0000, like /etc/shadow on some systems: the copy is right, but its
+    // owner may not read it back, and rsync calls that a difference.
+    it.skipIf(process.getuid?.() === 0)("verify: a restored file you may not read is named as unchecked, not as different", async () => {
+        let differs = [">fc........ caf\\#303\\#251"];
+        const { log, lines } = captureLogger("info");
+        fixture = await makeKit({
+            deps: {
+                logger: log,
+                execFn: async (_bin, args) => {
+                    const out = args.at(-1) as string;
+                    if (args.includes("--dry-run")) {
+                        return makeExecResult({ stdout: `${differs.join("\n")}\n` });
+                    }
+                    await mkdir(out);
+                    await writeFile(join(out, "caf\u00e9"), "x", { mode: 0o000 });
+                    await writeFile(join(out, "open"), "x");
+                    return makeExecResult();
+                },
+            },
+        });
+        await seedSnapshots(fixture);
+        const { kit, root } = fixture;
+        const restore = (name: string) => kit.restore({ target: "web", snapshot: "latest", output: join(root, name), verify: true });
+        expect(await restore("one")).toMatchObject({ verified: true });
+        expect(lines.some((line) => line.includes("1 restored file could not be checked, because you may not read it: caf\u00e9"))).toBe(true);
+        differs = [...differs, ">fc........ open"];
+        await expect(restore("two")).rejects.toThrow(/open/);
     });
 
     it("a failing copy is a RestoreError, never a silent success", async () => {

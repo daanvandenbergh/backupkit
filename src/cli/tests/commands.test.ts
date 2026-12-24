@@ -145,12 +145,15 @@ describe("run", () => {
                 makeRunReport({ status: "warning", skippedFiles: ["/a", "/b"], skippedCount: 3000 }),
                 makeRunReport({ status: "warning", mergedNames: 1 }),
                 makeRunReport({ status: "warning", mergedNames: 2 }),
+                // A mirror still holds the file as an earlier run copied it.
+                makeRunReport({ status: "warning", snapshot: null, skippedFiles: ["/a"] }),
             ],
         };
         expect(await main(["run"], h.deps)).toBe(0);
         expect(h.out[0]).toContain("but 3000 paths could not be read, so they are not in the backup: /a and 2999 more");
-        expect(h.out[1]).toContain("but 1 name that differs from another only in upper and lower case is not in the backup");
-        expect(h.out[2]).toContain("but 2 names that differ from another only in upper and lower case are not in the backup");
+        expect(h.out[1]).toContain("but 1 name that differs from another only in upper and lower case or in how an accent is written is not in the backup");
+        expect(h.out[2]).toContain("but 2 names that differ from another only in upper and lower case or in how an accent is written are not in the backup");
+        expect(h.out[3]).toContain("but 1 path could not be read, so the copy has at most an older version: /a");
     });
 
     it("says so when nothing was due and wires signal handling to engine.stop", async () => {

@@ -349,10 +349,11 @@ export function snapshotCaveat(report: TargetRunReport): string | null {
     const merged = report.mergedNames ?? 0;
     if (report.skippedFiles.length > 0) {
         const more = (report.skippedCount ?? report.skippedFiles.length) - 1 + merged;
-        return `NOT complete - missing ${sanitize(report.skippedFiles[0])}${more === 0 ? "" : ` and ${more} more`}`;
+        // Only a mirror has no snapshot, and it keeps the copy it had of a file.
+        return `NOT ${report.snapshot === null ? "up to date - could not copy" : "complete - missing"} ${sanitize(report.skippedFiles[0])}${more === 0 ? "" : ` and ${more} more`}`;
     }
     if (merged > 0) {
-        return `NOT complete - missing ${merged} file${merged === 1 ? "" : "s"} or folders whose names differ from another one only in upper and lower case`;
+        return `NOT complete - missing ${merged} file${merged === 1 ? "" : "s"} or folders whose names differ from another one only in upper and lower case or in how an accent is written`;
     }
     // rsync counts the source directory itself.
     if (typeof report.stats?.totalFiles === "number" && report.stats.totalFiles <= 1) {

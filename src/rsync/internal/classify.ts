@@ -184,12 +184,34 @@ const CANNOT_STORE = new RegExp(
  */
 const MISREAD = /^rsync: (?:\[sender\] )?read errors mapping "(.*)"/;
 
+/**
+ * An attribute that could not be read from a `._name` file. On a disk that has
+ * no extended attributes, macOS keeps those of `name` in such a file, shows it
+ * in every listing, and lets nobody read attributes of the file itself.
+ */
+const SIDECAR =
+    /^rsync: (?:\[\w+\] )?(?:failed to (?:re-)?read xattr .* for "|get_xattr_names: llistxattr\("|get_xattr_data: lgetxattr\(")(?:.*\/)?\._[^/]*"/;
+
 /** Something at the DESTINATION that the source no longer has and rsync could not delete. */
 const NOT_DELETED = /^rsync: (\[generator\] (opendir "|delete_file: )|delete_file: )/;
 
 /** Whether an rsync stderr line reports a metadata failure, i.e. the content did arrive. */
 export function isMetadataOnly(line: string): boolean {
-    return METADATA_ONLY.test(line);
+    return METADATA_ONLY.test(line) && !SIDECAR.test(line);
+}
+
+/** Whether every problem behind an exit 23 is an unreadable attribute of one of macOS's own `._name` files: nothing is missing. */
+export function onlySidecars(stderr: string): boolean {
+    const lines = stderrLines(stderr).filter((line) => line !== "" && !line.startsWith("rsync error: "));
+    return lines.length > 0 && lines.every((line) => SIDECAR.test(line));
+}
+
+/**
+ * Whether the destination disk refused the attribute in which `--fake-super`
+ * records owners, modes and symlinks because it stores no attributes at all.
+ */
+export function noAttributes(stderr: string): boolean {
+    return stderrLines(stderr).some((line) => /^rsync: (\[\w+\] )?failed to write xattr .*: Operation not supported \(\d+\)$/.test(line));
 }
 
 /** Whether an rsync stderr line reports an extra entry left at the destination; nothing is missing from the copy. */
@@ -307,6 +329,8 @@ export interface UncopiedPaths {
     unreadable: string[];
     /** Files that were gone by the time rsync got to them. */
     vanished: string[];
+    /** How many files the destination could not store. */
+    unstorable: number;
     /** Whether anything else went wrong, so that a half-copied file could be anywhere. */
     unclear: boolean;
 }
@@ -318,17 +342,16 @@ export interface UncopiedPaths {
  * behind.
  */
 export function uncopiedPaths(stderr: string, sourceRoot: string): UncopiedPaths {
-    const paths: UncopiedPaths = { unreadable: [], vanished: [], unclear: false };
+    const paths: UncopiedPaths = { unreadable: [], vanished: [], unstorable: 0, unclear: false };
     for (const line of stderrLines(stderr)) {
         const gone = /^file has vanished: "(.*)"/.exec(line)?.[1] ?? null;
         const printed = gone ?? unreadablePath(line);
         const path = printed === null ? null : below(sourceRoot, printed);
         if (path !== null) {
             (gone === null ? paths.unreadable : paths.vanished).push(path);
-        } else if (
-            printed !== null ||
-            (line.startsWith("rsync: ") && !METADATA_ONLY.test(line) && !CANNOT_STORE.test(line) && !MISREAD.test(line))
-        ) {
+        } else if (printed === null && line.startsWith("rsync: ") && CANNOT_STORE.test(line)) {
+            paths.unstorable += 1;
+        } else if (printed !== null || (line.startsWith("rsync: ") && !METADATA_ONLY.test(line) && !MISREAD.test(line))) {
             paths.unclear = true;
         }
     }
@@ -401,6 +424,12 @@ function unescapeName(name: string): string {
     return Buffer.from(name, "utf8")
         .toString("latin1")
         .replace(/\\#([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+}
+
+/** The path in an `--itemize-changes` line about a file with other content, as a byte string, or null for any other line. */
+export function changedPath(line: string): string | null {
+    const name = /^[<>]f\S{9} (.*)$/.exec(line)?.[1];
+    return name === undefined ? null : unescapeName(name);
 }
 
 /**

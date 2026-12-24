@@ -25,6 +25,7 @@ describe("parseStats2", () => {
             totalFiles: 120433,
             totalTransferredSize: 10485760,
             deletedFiles: 2,
+            createdFiles: 5,
             entries: 120433,
         });
     });
@@ -42,7 +43,7 @@ describe("parseStats2", () => {
             "Number of regular files transferred: 2",
             "Total transferred file size: 999 bytes",
         ].join("\n");
-        expect(parseStats2(output)).toEqual({ filesTransferred: 2, totalFiles: 3, totalTransferredSize: 999, deletedFiles: 0, entries: 3 });
+        expect(parseStats2(output)).toEqual({ filesTransferred: 2, totalFiles: 3, totalTransferredSize: 999, deletedFiles: 0, createdFiles: 0, entries: 3 });
     });
 
     it("parses an all-zero dry-run (nothing to transfer)", () => {
@@ -51,7 +52,7 @@ describe("parseStats2", () => {
             "Number of regular files transferred: 0",
             "Total transferred file size: 0 bytes",
         ].join("\n");
-        expect(parseStats2(output)).toEqual({ filesTransferred: 0, totalFiles: 10, totalTransferredSize: 0, deletedFiles: 0, entries: 10 });
+        expect(parseStats2(output)).toEqual({ filesTransferred: 0, totalFiles: 10, totalTransferredSize: 0, deletedFiles: 0, createdFiles: 0, entries: 10 });
     });
 
     it("survives transfer noise before the stats block", () => {
@@ -80,6 +81,7 @@ describe("parseStats2", () => {
             totalFiles: 120433,
             totalTransferredSize: 10485760,
             deletedFiles: 2,
+            createdFiles: 5,
             entries: 120433,
         });
     });

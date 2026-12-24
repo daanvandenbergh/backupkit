@@ -17,6 +17,8 @@ export interface RsyncStats {
      * the transfer pass it is the report's `bytesTransferred`.
      */
     totalTransferredSize: number;
+    /** "Number of created files": what was not at the destination yet - all of `entries`, when the destination is empty. 0 when not printed. */
+    createdFiles: number;
     /** "Number of deleted files": what this pass removed from the destination, or would remove on a dry run. 0 when not printed. */
     deletedFiles: number;
     /**
@@ -77,6 +79,7 @@ export function parseStats2(output: string): RsyncStats | null {
         filesTransferred,
         totalFiles,
         totalTransferredSize,
+        createdFiles: statValue(output, "Number of created files") ?? 0,
         deletedFiles: statValue(output, "Number of deleted files") ?? 0,
         entries,
     };

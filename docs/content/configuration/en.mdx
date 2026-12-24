@@ -223,6 +223,8 @@ What changes for a mirror:
 
 **A mirror will not run a transfer that has collapsed.** Before each run backupkit estimates the source, and if it holds under half the files the last successful run moved, the transfer is refused and the run is reported as `content-collapse` - the mirror is left exactly as it was. That is the case where an unmounted volume or a half-restored directory would otherwise delete the good copy. Check the source, then `backupkit run --force <target>` performs it anyway. A source with **no files at all** is refused the same way, also on a first run. Before a **retry** within one run it looks again, also under `--force`: a disk that went away while the run was waiting to reconnect must not empty the copy.
 
+**Nor will it fill a destination that is suddenly empty.** When this target was mirrored before and its destination now holds nothing, or does not exist, its disk is most likely not mounted, and the copy would end up on the system disk. The run is refused, and `backupkit run --force <target>` starts a new copy there.
+
 **The disk can also go away during the transfer**, and rsync takes a folder that has just disappeared for an empty one. So a run may delete no more files than that first estimate said, plus 10 and 1% of the source. Past that it stops deleting, and the run fails and is tried again, starting with a new look at the source.
 
 **A push mirror cannot be jailed** and must write `"jail": false`. The jail's forced command pins every transfer to `<destination>/<snapshot>.partial`, and that pin is exactly what keeps the deletes it also allows confined to the snapshot being built. A mirror writes the destination itself, so the jail rejects it - and could not safely be taught to accept it. Mirror with `"direction": "pull"` instead wherever you can: the machine holding the copy then does the fetching, and the source needs no access to it at all.
@@ -331,7 +333,7 @@ The optional `rsync` object tunes the transfer for one target. Every field is op
 | --- | --- | --- | --- |
 | `compress` | boolean | `true` | `-z` compression |
 | `bwlimit` | string | unlimited | `--bwlimit`, e.g. `"10M"` or a bare number (KiB/s) |
-| `ioTimeoutSec` | integer | `600` | `--timeout` seconds |
+| `ioTimeoutSec` | integer | `600` | `--timeout` seconds. Not used by the `verify` check, during which rsync is silent for as long as it takes to read a file |
 | `xattrs` | boolean | `false` | `--xattrs`, on `restore` as well |
 | `preserveOwnership` | boolean | `true` | Receive owner and group; `false` adds `--no-owner --no-group` |
 | `preserveDevices` | boolean | `false` | Allow device and special files (rsync `-D`) |

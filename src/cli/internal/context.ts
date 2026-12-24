@@ -394,8 +394,10 @@ function skippedClause(target: RunReport["targets"][number]): string {
     return (
         (paths === 0
             ? ""
-            : ` - but ${count(paths, "path")} could not be read, so ${paths === 1 ? "it is" : "they are"} not in the backup: ${target.skippedFiles[0]}${more}`) +
-        (merged === 0 ? "" : ` - but ${count(merged, "name")} that ${merged === 1 ? "differs" : "differ"} from another only in upper and lower case ${merged === 1 ? "is" : "are"} not in the backup`)
+            : ` - but ${count(paths, "path")} could not be read, so ${target.snapshot === null ? "the copy has at most an older version" : `${paths === 1 ? "it is" : "they are"} not in the backup`}: ${target.skippedFiles[0]}${more}`) +
+        (merged === 0
+            ? ""
+            : ` - but ${count(merged, "name")} that ${merged === 1 ? "differs" : "differ"} from another only in upper and lower case or in how an accent is written ${merged === 1 ? "is" : "are"} not in the backup`)
     );
 }
 

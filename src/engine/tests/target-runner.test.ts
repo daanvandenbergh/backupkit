@@ -61,6 +61,7 @@ function makeDeps(store: FakeStore, overrides: Partial<TargetRunnerDeps> = {}): 
         previousStats: async () => null,
         previousHistory: async () => null,
         lastSuccessAt: async () => null,
+        beingRestored: async () => false,
         ...overrides,
     };
 }
@@ -346,6 +347,19 @@ describe("runTarget pipeline", () => {
         const removes = store.calls.filter((call) => call.startsWith("remove:"));
         expect(removes).toEqual(["remove:2026-08-01T000000Z", "remove:2026-08-02T000000Z"]);
         expect(store.names).toEqual([SNAP]);
+    });
+
+    it("retention leaves a snapshot alone that is being restored, and says so once", async () => {
+        const store = new FakeStore();
+        store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
+        const { log, lines } = captureLogger();
+        const report = await runTarget(
+            makeTarget({ retention: { keepLast: 1 } }),
+            makeDeps(store, { log, beingRestored: async (name) => name === "2026-08-01T000000Z" }),
+        );
+        expect(report).toMatchObject({ status: "success", error: null });
+        expect(store.names).toEqual(["2026-08-01T000000Z", SNAP]);
+        expect(lines.filter((line) => line.includes("being restored"))).toHaveLength(1);
     });
 
     // Retention selects purely on names, so a name dated in the future occupies

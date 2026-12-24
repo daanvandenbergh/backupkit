@@ -62,9 +62,23 @@ describe("LocalSnapshotStore", () => {
     });
 
     describe("claimPartial", () => {
-        it("returns resumed:false on a fresh root and creates it", async () => {
+        // Its disk was ejected: a directory made in that place is one on the
+        // system disk, and every later run would fill that up instead.
+        it("never creates the archive root: not to claim, to lock or to unlock", async () => {
             await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: false });
-            expect((await stat(root)).isDirectory()).toBe(true);
+            await expect(store.withLock(async () => "entered")).rejects.toThrow(`the archive ${root} does not exist - is its disk mounted?`);
+            await expect(store.unlock(true)).rejects.toThrow("is its disk mounted?");
+            await expect(stat(root)).rejects.toThrow(/ENOENT/);
+        });
+
+        it.skipIf(process.getuid?.() === 0)("an archive that is there but closed is not called unmounted", async () => {
+            await makeDir(OLD);
+            await chmod(tmp, 0o000);
+            try {
+                await expect(store.withLock(async () => undefined)).rejects.toThrow(/cannot open the archive .*EACCES/);
+            } finally {
+                await chmod(tmp, 0o700);
+            }
         });
 
         it("renames the single existing partial to <newName>.partial and keeps its contents", async () => {
@@ -199,6 +213,17 @@ describe("LocalSnapshotStore", () => {
             await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: false });
             expect(await readdir(root)).toEqual([]);
             expect(await readdir(victim)).toEqual(["precious.txt"]);
+        });
+
+        // Links inside the source (rsync -H keeps them) are links within the
+        // partial. Taken for links into a snapshot, a first backup of such a
+        // source started over after every interruption.
+        it("resumes a partial with hard links of its own while there is no snapshot they could lead into", async () => {
+            await makeDir(`${MID}.partial`);
+            await link(join(root, `${MID}.partial`, "file.txt"), join(root, `${MID}.partial`, "same.txt"));
+            await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: true });
+            await makeDir(OLD);
+            await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: false });
         });
 
         it("discards a partial whose hardlink sits in a nested directory", async () => {

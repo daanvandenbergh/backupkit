@@ -213,6 +213,63 @@ describe("runMirror pipeline", () => {
         expect((await runMirror(mirrorTarget(), deps, { dryRun, force: true })).status).toBe("success");
     });
 
+    // The disk of the copy is not mounted: the mount point is an ordinary empty
+    // directory, or gone. The mirror filled it, on the system disk, and said so
+    // as a success.
+    describe("a copy that is suddenly empty", () => {
+        const LAST = new Date("2026-08-10T09:00:00.000Z");
+        /** A look at a source of 10 entries that finds `created` of them not in the copy. */
+        const look = (createdFiles: number, deletedFiles = 0) => makeStats({ totalFiles: 12, entries: 10, createdFiles, deletedFiles });
+        /** One run after an earlier one; reports how often it transferred. */
+        const run = async (looks: ReturnType<typeof look>[], over: Partial<MirrorRunnerDeps> = {}, options = {}) => {
+            const seen: unknown[] = [];
+            const report = await runMirror(
+                mirrorTarget(),
+                makeDeps({
+                    now: () => NOW,
+                    lastRunAt: async () => LAST,
+                    previousStats: async () => previous(12),
+                    estimate: async () => (looks.length > 1 ? looks.shift() : looks[0]) as (typeof looks)[number],
+                    transfer: async (params) => {
+                        await params.recheck?.();
+                        seen.push(params);
+                        return makeTransferResult();
+                    },
+                    ...over,
+                }),
+                options,
+            );
+            return { report, transfers: seen.length };
+        };
+
+        it.each([
+            { name: "empty", looks: [look(9)] },
+            { name: "not there at all", looks: [look(10)] },
+            { name: "a dry run", looks: [look(9)], options: { dryRun: true } },
+            { name: "gone between two attempts", looks: [look(0), look(9)] },
+        ])("is refused: $name", async ({ looks, options }) => {
+            const { report, transfers } = await run([...looks], {}, options);
+            expect(report.status).toBe("failed");
+            expect(report.error).toContain("the copy /Volumes/persistance is EMPTY, but this target was last backed up 2026-08-10T09:00:00Z");
+            expect(report.error).toContain("is its disk mounted?");
+            expect(report.error).toContain("`backupkit run persistance --force`");
+            expect(transfers).toBe(0);
+        });
+
+        it.each([
+            { name: "the first run ever", looks: [look(10)], over: { lastRunAt: async () => null } },
+            { name: "--force", looks: [look(10)], options: { force: true } },
+            { name: "something is there, though nothing of the source", looks: [look(9, 1)] },
+            { name: "most of the source is new", looks: [look(8)] },
+            // Nothing was ever in it: a source that has just got its first files.
+            { name: "the copy was empty before", looks: [look(9)], over: { previousStats: async () => previous(1) } },
+        ])("is not what this is: $name", async ({ looks, over, options }) => {
+            const { report, transfers } = await run([...looks], over, options);
+            expect(report.status).toBe("success");
+            expect(transfers).toBe(1);
+        });
+    });
+
     // Every other guard looks before the transfer. This is what is left when the
     // disk goes away during it.
     it("limits what the transfer may delete to what the look before it said, plus a little", async () => {

@@ -41,6 +41,10 @@ Symlinks are copied as symlinks and never followed. `--delete` is never passed -
 
 Restoring a **push** target works the same way: the snapshot is pulled back from the remote archive over ssh onto the machine you run the command on. Restore probes the remote rsync first and refuses with `remote rsync check failed for <remote> - refusing to restore` if it is missing or below 3.2.5, because a restore is the one path where the server is the sender.
 
+A disk can treat two names in the snapshot as one, such as `README` and `readme`. If the disk you restore to does, the restore fails and says how many files are missing; everything else is in `--output`. Restore to a disk that keeps them apart to get all of them. See [names that a disk treats as the same](/retention/#names-that-a-disk-treats-as-the-same).
+
+On an archive disk without extended attributes, such as exFAT, macOS keeps them in extra files called `._<name>`. Restoring on a Mac skips those files; the attributes in them are read through the file they belong to.
+
 A dropped connection is retried like a backup is, as often as the target's `retry.attempts` says, and goes on where it stopped. If the restore still fails, it says where the unfinished copy is. Backupkit does not delete it: remove it yourself, or pick another `--output`, before you try again.
 
 ## Restore the latest snapshot
@@ -86,6 +90,10 @@ The `--output` path must not already exist - there is no restore-into-existing m
 
 Its parent directory does have to exist, and that parent must not resolve inside any configured **local** destination root - `output <path> resolves inside the archive root <root> - choose a path outside every archive`. Restoring on top of, or inside, a local archive is refused outright, so a restore can never overwrite the snapshots it is reading from. (A push archive lives on another host, so a local output path cannot collide with it.)
 
+## Restoring while backups run
+
+A restore does not wait for a running backup, and a backup does not wait for a restore. While a restore runs, neither the pruning after a backup nor `backupkit prune` deletes the snapshot it reads. Backupkit remembers which snapshots are being restored in its `stateDir`, so it cannot see a restore that runs on another machine or with another `stateDir`: do not prune while one of those reads an old snapshot.
+
 ## Verify the copy
 
 Add `--verify` for an integrity check after the copy. It runs a second `rsync --checksum --dry-run --itemize-changes` pass over the snapshot and the restored tree; if anything differs, the restore fails and lists up to 20 of the differing entries as rsync itemize lines. (Files that vanished from the source mid-pass are tolerated, not treated as a mismatch. A pass whose output is too long to read in full is not: that fails too.)
@@ -96,7 +104,7 @@ The verify pass runs **after** the copy is on disk, and a failure cleans nothing
 backupkit restore var-www latest --output /tmp/restored-www --verify
 ```
 
-A clean pass marks the output line as verified.
+A clean pass marks the output line as verified. A restored file that you may not read yourself, such as one with mode `0000`, cannot be checked: a warning names it.
 
 It is opt-in because it re-reads both sides in full. Skip it for a routine restore; use it when you need proof the copy is bit-for-bit identical. It is per-invocation and has nothing to do with a target's `rsync.verify` config field, which governs the pre-promote pass on a backup run - a config with `"verify": true` still produces unverified restores unless you pass this flag.
 

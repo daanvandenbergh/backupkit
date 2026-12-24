@@ -8,7 +8,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -85,6 +85,7 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
             previousStats: async () => null,
             previousHistory: async () => null,
             lastSuccessAt: async () => null,
+            beingRestored: async () => false,
         }, options);
     }
 
@@ -416,9 +417,11 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
             await rm(join(archive, partial, "b"));
             return result;
         });
-        // A disk that keeps them apart is not walked at all.
-        expect(report.status).toBe(ignoresCase ? "warning" : "success");
-        expect(report.mergedNames).toBe(ignoresCase ? 1 : undefined);
+        // A disk that keeps them apart is not walked at all, except on a Mac,
+        // where accents are merged on every disk.
+        const merges = ignoresCase || process.platform === "darwin";
+        expect(report.status).toBe(merges ? "warning" : "success");
+        expect(report.mergedNames).toBe(merges ? 1 : undefined);
     });
 
     it("a half-copied file goes away even when the pass that should delete it hits an unreadable directory", async () => {
@@ -436,6 +439,72 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
         expect(report.skippedFiles[0]).toMatch(/\/src\/closed$/);
         const { a: _a, ...rest } = GOOD;
         expect(await contents((await complete())[0])).toEqual(rest);
+    });
+
+    // Something always comes and goes on a machine that is in use. Asking for a
+    // pass that loses nothing threw the unfinished backup away on every run, so
+    // a first backup that takes more than one run never got done.
+    it("a busy source: every pass loses other files, and the interrupted run is still finished", async () => {
+        for (let i = 0; i < 6; i += 1) {
+            await writeFile(join(src, `busy${i}`), `good busy${i}`);
+        }
+        await dieHalfway();
+        const [before] = await readdir(archive);
+        await writeFile(join(archive, before, "sent"), "x");
+        let passes = 0;
+        const report = await backup(async (call, run) => {
+            passes = call;
+            // Listed, then gone before its turn, and one more that nobody may read.
+            await rm(join(src, `busy${call}`));
+            await chmod(join(src, call === 1 ? "a" : "b"), 0o000);
+            const result = await run();
+            return { ...result, exitCode: 23, stderr: `${result.stderr}\nfile has vanished: "${src}/busy${call}"` };
+        });
+        expect(report.status).toBe("warning");
+        expect(passes).toBe(2);
+        const saved = await contents((await complete())[0]);
+        // The half of `a` is gone. `b` became unreadable after the first pass had
+        // it: whole, and nothing to report.
+        expect(saved).toEqual({ b: "good b", c: "good c", "sub/d": "good sub/d", busy0: "good busy0", busy3: "good busy3", busy4: "good busy4", busy5: "good busy5" });
+        expect(report.skippedFiles.map((path) => path.slice(src.length))).toEqual(["/a"]);
+    });
+
+    // rsync deletes nothing in a pass that met a folder it may not list, and a
+    // later pass meets the next one.
+    it("a half-copied file goes away although every pass finds another folder it may not list", async () => {
+        for (const name of ["closed1", "closed2"]) {
+            await mkdir(join(src, name));
+        }
+        await dieHalfway();
+        const sent = await stat(join(archive, (await readdir(archive))[0], "b"));
+        const report = await backup(async (call, run) => {
+            await rm(join(src, "a"), { force: true });
+            await chmod(join(src, `closed${Math.min(call, 2)}`), 0o000);
+            return run();
+        });
+        expect(report.status).toBe("warning");
+        const { a: _a, ...rest } = GOOD;
+        const [saved] = await complete();
+        expect(await contents(saved)).toEqual(rest);
+        // The same file, not another copy: it did not start over.
+        expect((await stat(join(archive, saved, "b"))).ino).toBe(sent.ino);
+    });
+
+    // Every interruption of a first backup threw away what had been sent.
+    it("the first backup of a source with hard links is resumed, not started over", async () => {
+        await link(join(src, "b"), join(src, "b-too"));
+        await dieHalfway();
+        const [partial] = await readdir(archive);
+        await writeFile(join(archive, partial, "sent"), "x");
+        let resumed = false;
+        const report = await backup(async (_call, run) => {
+            const [now] = await readdir(archive).then((names) => names.filter((name) => name.endsWith(".partial")));
+            resumed ||= now !== undefined && existsSync(join(archive, now, "sent"));
+            return run();
+        });
+        expect(resumed).toBe(true);
+        expect(report.status).toBe("success");
+        expect(await contents((await complete())[0])).toEqual({ ...GOOD, "b-too": "good b" });
     });
 
     // Resume, refuse, fail to delete, and the same again on every later run.

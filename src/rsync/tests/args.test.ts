@@ -80,7 +80,8 @@ describe("buildArgs: exact full-argv equality across all three modes", () => {
             "--delete-excluded",
             "--force",
             "--partial",
-            "--timeout=600",
+            // Silent while it reads: a file that takes longer than this to read would end every check.
+            ...(mode === "verify" ? [] : ["--timeout=600"]),
             "--info=stats2",
             "-e",
             "ssh -o BatchMode=yes -p 22 -i /etc/backupkit/keys/k",
@@ -121,7 +122,7 @@ describe("buildArgs: exact full-argv equality across all three modes", () => {
             "--delete-excluded",
             "--force",
             "--partial",
-            "--timeout=300",
+            ...(mode === "verify" ? [] : ["--timeout=300"]),
             "--info=stats2",
             "--no-owner",
             "--no-group",
@@ -170,6 +171,11 @@ describe("buildArgs: a mirror", () => {
             expect(args.filter((arg) => arg.startsWith("--max-delete"))).toEqual(mode === "transfer" ? ["--max-delete=17"] : []);
         }
         expect(buildArgs({ ...mirror, mirror: undefined }, "transfer")).toContain("--partial");
+    });
+
+    it("deletes in spite of read errors only when it is told to", () => {
+        expect(buildArgs(mirror, "transfer")).not.toContain("--ignore-errors");
+        expect(buildArgs({ ...mirror, ignoreErrors: true }, "transfer")).toContain("--ignore-errors");
     });
 
     it("keeps directory modes as they are, also on another machine", () => {

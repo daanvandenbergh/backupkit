@@ -44,6 +44,7 @@ describe("local store lock (mkdir + meta)", () => {
     beforeEach(async () => {
         tmp = await mkdtemp(join(tmpdir(), "backupkit-lock-"));
         root = join(tmp, "web");
+        await mkdir(root);
         lockPath = join(root, ".backupkit.lock");
         store = new LocalSnapshotStore(root, log);
     });
@@ -254,6 +255,7 @@ describe("unlock (the operator escape hatch behind `backupkit unlock`)", () => {
     beforeEach(async () => {
         tmp = await mkdtemp(join(tmpdir(), "backupkit-unlock-"));
         root = join(tmp, "web");
+        await mkdir(root);
         lockPath = join(root, ".backupkit.lock");
         store = new LocalSnapshotStore(root, log);
     });

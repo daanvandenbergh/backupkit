@@ -85,6 +85,8 @@ export interface TargetRunnerDeps {
      * what tells a brand-new archive from one whose disk is not mounted.
      */
     lastSuccessAt: () => Promise<Date | null>;
+    /** Whether a restore that is running reads this snapshot, which must then not be pruned. */
+    beingRestored: (snapshot: string) => Promise<boolean>;
 }
 
 /** Per-run options. */
@@ -247,6 +249,19 @@ function startLine(target: ResolvedTarget, destination: string, options: TargetR
     return `${verb} ${sanitize(formatEndpoint(target.src))} -> ${destination}`;
 }
 
+/**
+ * What a run says when its destination is empty although it was backed up to
+ * before: an unmounted disk leaves an ordinary empty directory behind, and a run
+ * that fills it reports a success while the real copy grows old. `what` is the
+ * name of the destination, with what it is.
+ */
+function emptyDestination(what: string, lastAt: Date, target: ResolvedTarget): string {
+    return (
+        `${what} is EMPTY, but this target was last backed up ${formatUtc(lastAt)} - is its disk mounted? If you moved or ` +
+        `emptied it yourself, start a new one with \`backupkit run ${target.name} --force\``
+    );
+}
+
 /** Everything one MIRROR run needs beyond the target itself - every seam injectable for tests. */
 export interface MirrorRunnerDeps {
     /** Logger (already child-scoped to the target by the caller). */
@@ -328,8 +343,8 @@ export async function runMirror(
         // Window dedup: this target already completed a run in the current
         // schedule bucket = idempotent skip. The snapshot pipeline asks the
         // archive listing; a mirror has none, so it asks its own run reports.
+        const last = options.force === true ? null : await deps.lastRunAt();
         if (options.force !== true) {
-            const last = await deps.lastRunAt();
             if (last !== null && windowIndex(target.schedule, last) === windowIndex(target.schedule, start)) {
                 deps.log.debug("already backed up in this window - nothing to do", {
                     lastRunAt: last.toISOString(),
@@ -348,6 +363,9 @@ export async function runMirror(
         // the collapse guard's only view of the source, and it is the last point
         // at which this run can still be refused. Every look also renews what
         // the transfer after it may delete.
+        const previous = await deps.previousStats();
+        const hadFiles = previous !== null && previous.totalFiles > 1;
+        let emptyCopy: string | null = null;
         const look = async (): Promise<RunStats> => {
             const estimated = await deps.estimate({
                 rsyncBin: deps.rsyncBin,
@@ -357,6 +375,13 @@ export async function runMirror(
                 execFn: execWithSignal,
             });
             spec.mirror = { maxDelete: deletionLimit(estimated) };
+            // Nothing to delete and everything to create, up to the destination
+            // directory itself: there is nothing in it, or it is not there.
+            const nothingThere = estimated.deletedFiles === 0 && estimated.createdFiles >= estimated.entries - 1;
+            emptyCopy =
+                last !== null && hadFiles && nothingThere && estimated.entries > 1
+                    ? emptyDestination(`the copy ${sanitize(formatEndpoint(target.dst))}`, last, target)
+                    : null;
             return {
                 filesTransferred: 0,
                 bytesTransferred: 0,
@@ -368,7 +393,7 @@ export async function runMirror(
         stats = before;
 
         if (options.force !== true) {
-            contentCollapse = collapseAgainst(await deps.previousStats(), stats);
+            contentCollapse = collapseAgainst(previous, stats);
         }
         if (contentCollapse !== null) {
             deps.log.error(
@@ -403,6 +428,10 @@ export async function runMirror(
             logRunFailure(deps, new Error(empty), empty, start);
             return report("failed", "content-collapse", empty);
         }
+        if (emptyCopy !== null) {
+            logRunFailure(deps, new Error(emptyCopy), emptyCopy, start);
+            return report("failed", null, emptyCopy);
+        }
         if (options.dryRun === true) {
             return report("success", "dry-run", null);
         }
@@ -419,12 +448,13 @@ export async function runMirror(
             // Against this run's own first look, so it holds under --force too.
             recheck: async () => {
                 const lost = collapseAgainst(before, await look());
-                if (lost !== null) {
-                    throw new TransferError(
-                        `the source had ${lost.previousFiles} files when this run started and has ${lost.files ?? "an unknown number of"} now - ` +
-                            "refusing to continue the mirror",
-                        { exitCode: null, retriable: false, stderrTail: "" },
-                    );
+                const problem =
+                    lost === null
+                        ? emptyCopy
+                        : `the source had ${lost.previousFiles} files when this run started and has ${lost.files ?? "an unknown number of"} now - ` +
+                          "refusing to continue the mirror";
+                if (problem !== null) {
+                    throw new TransferError(problem, { exitCode: null, retriable: false, stderrTail: "" });
                 }
             },
         });
@@ -589,8 +619,7 @@ export async function runTarget(
         }
         const pipeline = async (): Promise<TargetRunReport> => {
             // Prepare (spec step 2): sweep .deleting artifacts and claim any surviving
-            // partial under this run's name. Also guarantees the store root exists
-            // before the estimate pass. Skipped on dry-run (no writes).
+            // partial under this run's name. Skipped on dry-run (no writes).
             let resumed = false;
             if (options.dryRun !== true) {
                 resumed = (await deps.store.claimPartial(snapName)).resumed;
@@ -609,10 +638,7 @@ export async function runTarget(
             // success, and `list` showed one snapshot where there had been fifty.
             const lastSuccess = newest === null && options.force !== true ? await deps.lastSuccessAt() : null;
             if (lastSuccess !== null) {
-                const error =
-                    `the archive ${sanitize(formatEndpoint(target.dst))} is EMPTY, but this target was last backed up ` +
-                    `${formatUtc(lastSuccess)} - is its disk mounted? If you moved or emptied the archive yourself, start a ` +
-                    `new one with \`backupkit run ${target.name} --force\``;
+                const error = emptyDestination(`the archive ${sanitize(formatEndpoint(target.dst))}`, lastSuccess, target);
                 logRunFailure(deps, new Error(error), error, start);
                 return report("failed", null, error);
             }
@@ -941,6 +967,10 @@ export async function runTarget(
                     const pruned: string[] = [];
                     try {
                         for (const name of [...prune].reverse()) {
+                            if (await deps.beingRestored(name)) {
+                                deps.log.info(`not pruning ${sanitize(name)} yet - it is being restored right now`);
+                                continue;
+                            }
                             await deps.store.remove(name);
                             pruned.push(name);
                         }

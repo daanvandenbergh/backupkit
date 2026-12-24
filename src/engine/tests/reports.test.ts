@@ -464,7 +464,9 @@ describe("snapshotCaveat", () => {
         // The collapse is the bigger news of the two.
         [{ contentCollapse: { previousFiles: 9, files: 1 }, skippedFiles: ["/a"] }, "possibly NOT complete - it has 1 files, an earlier one had 9"],
         [{ skippedFiles: ["/a", "/b"], skippedCount: 3000 }, "NOT complete - missing /a and 2999 more"],
-        [{ mergedNames: 1 }, "NOT complete - missing 1 file or folders whose names differ from another one only in upper and lower case"],
+        [{ mergedNames: 1 }, "NOT complete - missing 1 file or folders whose names differ from another one only in upper and lower case or in how an accent is written"],
+        // A mirror is not a snapshot that misses something: its older copy is still there.
+        [{ snapshot: null, skippedFiles: ["/a"] }, "NOT up to date - could not copy /a"],
         [{ skippedFiles: ["/a"], mergedNames: 2 }, "NOT complete - missing /a and 2 more"],
         [{ skippedFiles: ["/a\x1b[31m"] }, "NOT complete - missing /a[31m"],
     ])("%j -> %s", (over, expected) => {

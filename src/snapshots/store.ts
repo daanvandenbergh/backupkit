@@ -21,6 +21,8 @@ import type { LockJournal, UnlockOutcome } from "./internal/lock.js";
  * `snapshots/` reaches into `internal/` to get it.
  */
 export { LockJournal } from "./internal/lock.js";
+/** Here for the same reason: the notes live in the state directory, which only the engine knows. */
+export { RestoreNotes } from "./internal/restore-notes.js";
 import { LocalSnapshotStore } from "./internal/local-store.js";
 import { RemoteSnapshotStore } from "./internal/remote-store.js";
 

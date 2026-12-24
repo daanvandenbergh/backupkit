@@ -4,9 +4,9 @@
  * the copy went to has silently merged names.
  */
 
-import { lstat, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readdir, rm, statfs, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 /**
  * An rsync exclude pattern matching exactly one path under the transfer root.
@@ -55,13 +55,28 @@ async function ignoresCase(dir: string): Promise<boolean> {
     return one !== null && other !== null && one.ino === other.ino && one.dev === other.dev;
 }
 
-/** How many files, directories and symlinks there are at and below `dir`, itself included. */
-async function countEntries(dir: string): Promise<number> {
-    let count = 1;
+/**
+ * Whether macOS keeps the attributes of `dir` in a `._name` file next to it, as
+ * it does on exFAT and some network disks. Then every `._name` below it is, or
+ * is treated as, such a file as well.
+ */
+export async function hasSidecar(dir: string): Promise<boolean> {
+    return process.platform === "darwin" && (await lstat(join(dirname(dir), `._${basename(dir)}`)).catch(() => null)) !== null;
+}
+
+/**
+ * How many files, directories and symlinks there are at and below `dir`, itself
+ * included, and how many of those are a `._name` next to a `name`.
+ */
+async function countEntries(dir: string): Promise<{ entries: number; sidecars: number }> {
+    const count = { entries: 1, sidecars: 0 };
     const todo = [dir];
     for (let next = todo.pop(); next !== undefined; next = todo.pop()) {
-        for (const entry of await readdir(next, { withFileTypes: true })) {
-            count += 1;
+        const found = await readdir(next, { withFileTypes: true });
+        const names = new Set(found.map((entry) => entry.name));
+        for (const entry of found) {
+            count.entries += entry.isFile() || entry.isDirectory() || entry.isSymbolicLink() ? 1 : 0;
+            count.sidecars += entry.name.startsWith("._") && names.has(entry.name.slice(2)) ? 1 : 0;
             if (entry.isDirectory()) {
                 todo.push(join(next, entry.name));
             }
@@ -71,21 +86,37 @@ async function countEntries(dir: string): Promise<number> {
 }
 
 /**
- * How many of the `expected` entries a finished transfer put in `dir` are not
- * there because the disk gave two of them the same name, 0 when none are.
+ * How many of the `listed` entries a finished transfer went through are not in
+ * `dir` because the disk gave two of them the same name, 0 when none are.
+ * `absent` of them were not copied for a reason rsync did report.
  *
  * On a disk that ignores case - every ordinary Mac volume, exFAT, most SMB
  * shares - `README` and `readme` from a Linux source land in one file: rsync
  * writes one over the other and exits 0, and the snapshot called itself
  * complete with a file missing and another holding the wrong content. rsync
- * never notices, but its own file count and the disk disagree.
+ * never notices, but its own file count and the disk disagree. A Mac does the
+ * same to the two ways an accent can be written, even on a disk that keeps case
+ * apart, so there the disk is always counted.
  *
  * ponytail: says how many, not which - that takes the source's full file list.
- * The docs have the one-line command that lists them.
+ * The docs have the command that lists them.
  */
-export async function mergedNames(dir: string, expected: number): Promise<number> {
+export async function mergedNames(dir: string, listed: number, absent = 0): Promise<number> {
+    const mac = process.platform === "darwin";
     try {
-        return (await ignoresCase(dir)) ? Math.max(0, expected - (await countEntries(dir))) : 0;
+        if (!mac && !(await ignoresCase(dir))) {
+            return 0;
+        }
+        const { entries, sidecars } = await countEntries(dir);
+        // Files that macOS made itself hide exactly as many merged ones. The
+        // system disk's own format never needs them, so there a `._name` is a
+        // file like any other - a server that Macs save to is full of those.
+        const madeByMac =
+            mac &&
+            sidecars > 0 &&
+            (await statfs(dir)).type !== (await statfs("/")).type &&
+            (entries > listed || (await hasSidecar(dir)));
+        return Math.max(0, listed - absent - (madeByMac ? entries - sidecars : entries));
     } catch {
         // A directory in the copy that this user may not list: no count, no claim.
         return 0;

@@ -136,7 +136,7 @@ export interface RsyncOptions {
     compress?: boolean;
     /** rsync --bwlimit: "500K", "10M", or a bare number string (KiB/s). Default: unlimited. */
     bwlimit?: string;
-    /** rsync --timeout seconds. Default 600. */
+    /** rsync --timeout seconds, except for the `verify` check. Default 600. */
     ioTimeoutSec?: number;
     /** --xattrs. Default false. */
     xattrs?: boolean;
@@ -262,7 +262,7 @@ export interface ResolvedRsyncOptions {
     compress: boolean;
     /** Validated --bwlimit token, or null for unlimited. */
     bwlimit: string | null;
-    /** rsync --timeout seconds. */
+    /** rsync --timeout seconds, except for the `verify` check. */
     ioTimeoutSec: number;
     /** --xattrs. */
     xattrs: boolean;

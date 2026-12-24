@@ -58,9 +58,9 @@ export interface TargetRunReport {
     /** How many paths are missing in all, when that is more than `skippedFiles` names. */
     skippedCount?: number;
     /**
-     * How many more files are missing because the destination disk ignores upper
-     * and lower case and the source has names that differ in nothing else.
-     * Absent when none are.
+     * How many more files are missing because the source has names that differ
+     * only in upper and lower case or in how an accent is written, and the
+     * destination disk treats those as the same. Absent when none are.
      */
     mergedNames?: number;
     /** Sanitized error message when the run did not succeed cleanly, or null. */
