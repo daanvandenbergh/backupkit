@@ -4,7 +4,11 @@
  * only exercise the new `signal` option.
  */
 
-import { describe, expect, it } from "vitest";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { describe, expect, it, vi } from "vitest";
 import { exec } from "../exec.js";
 
 /** The node binary running this test - the only external "binary" the suite spawns. */
@@ -30,15 +34,22 @@ describe("exec abort", () => {
     }, 15_000);
 
     it("escalates to SIGKILL when the child ignores SIGTERM", async () => {
-        const controller = new AbortController();
-        const pending = exec(
-            NODE,
-            ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
-            { signal: controller.signal },
-        );
-        setTimeout(() => controller.abort(), 200);
-        const result = await pending;
-        expect(result.signal).toBe("SIGKILL");
+        const dir = mkdtempSync(join(tmpdir(), "backupkit-abort-"));
+        try {
+            const ready = join(dir, "ready");
+            const controller = new AbortController();
+            const pending = exec(
+                NODE,
+                ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); require('fs').writeFileSync(process.argv[1], '');", ready],
+                { signal: controller.signal },
+            );
+            // Not after a fixed time: on a busy machine the child was not ignoring anything yet.
+            await vi.waitFor(() => expect(existsSync(ready)).toBe(true), 10_000);
+            controller.abort();
+            expect((await pending).signal).toBe("SIGKILL");
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
     }, 25_000);
 
     it("an abort after the child finished changes nothing", async () => {
