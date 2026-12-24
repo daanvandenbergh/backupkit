@@ -1770,6 +1770,18 @@ describe("run history", () => {
             expect([ok, errors]).toEqual([false, [expect.stringMatching(/^target web: .* is EMPTY, but this target was last backed up 2026-08-10T12:00:00Z - is its disk mounted\?/)]]);
         });
 
+        // It said that the archive was EMPTY, and how to start a new one.
+        it.skipIf(process.getuid?.() === 0)("one that this user may not read, or not write to, is not empty", async () => {
+            const fixture = await emptied({});
+            await mkdir(join(fixture.destination, "2026-08-10T120000Z"));
+            for (const mode of [0o000, 0o300, 0o500]) {
+                await chmod(fixture.destination, mode);
+                expect((await again(fixture).check()).errors).toEqual([expect.stringMatching(/^target web: .*permission denied/)]);
+            }
+            await chmod(fixture.destination, 0o700);
+            expect((await again(fixture).check()).errors).toEqual([]);
+        });
+
         it("is a warning for a target that is disabled", async () => {
             const fixture = await emptied({});
             const { log, lines } = captureLogger("info");

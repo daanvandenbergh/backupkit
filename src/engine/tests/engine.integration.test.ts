@@ -145,6 +145,22 @@ describe.skipIf(rsyncProbe === null)("engine integration (real local rsync, full
         expect(await Promise.all(copies.map((dir) => readFile(join(dir, "a.txt"), "utf8")))).toEqual(["alpha v1\n", "alpha v2\n"].slice(-copies.length));
     }, 60_000);
 
+    // The copy of before was left next to the snapshots, and had more in common with the source than they had files.
+    it("a mirror that was a snapshot target for some days keeps those snapshots as well", async () => {
+        await mkdir(join(source, "cache"));
+        await Promise.all(Array.from({ length: 30 }, (_, index) => writeFile(join(source, "cache", `${index}`), "x")));
+        await makeEngine(null, "mirror").run();
+        await rm(join(source, "cache"), { recursive: true });
+        clock.now = new Date("2026-08-11T12:00:00Z");
+        await makeEngine(null).run();
+        await mkdir(join(source, "cache"));
+        await Promise.all(Array.from({ length: 30 }, (_, index) => writeFile(join(source, "cache", `${index}`), "x")));
+        clock.now = new Date("2026-08-12T12:00:00Z");
+        const [target] = (await makeEngine(null, "mirror").run()).targets;
+        expect(target).toMatchObject({ status: "failed", error: expect.stringMatching(/ is not only a copy of the source: .* with 1 snapshot\. Nothing was changed\./) });
+        expect(await readdir(join(destination, "2026-08-11T120000Z"))).toHaveLength(3);
+    });
+
     it("a target that becomes a mirror keeps its snapshots until the operator lets them go", async () => {
         await makeEngine(null).run();
         const snapshot = join(destination, "2026-08-10T120000Z");

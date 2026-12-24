@@ -194,17 +194,21 @@ describe("report persistence", () => {
     describe("of another archive", () => {
         const [here, there] = [onDay("08", { archive: "/disk/a" }), onDay("08", { archive: "srv:/b" })];
 
-        it("are not read, and those of 2.5.0 count for every one", async () => {
-            const old = onDay("07");
-            for (const report of [old, here, there]) {
+        // A mirror whose destination was changed weeks after the upgrade had "been there before", and emptied the new folder.
+        it("are not read, and those of 2.5.0 are about the archive of the first run after them", async () => {
+            const old = onDay("06");
+            const now = new Date("2026-08-10T00:00:00Z");
+            await writeTargetReport(stateDir, old);
+            expect(await readTargetReports(stateDir, "web", log, now, "/disk/c")).toEqual([old]);
+            const first = onDay("07", { archive: "/disk/a" });
+            for (const report of [first, here, there]) {
                 await writeTargetReport(stateDir, report);
             }
-            const now = new Date("2026-08-10T00:00:00Z");
-            expect(await readTargetReports(stateDir, "web", log, now, "/disk/a")).toEqual([here, old]);
-            expect(await readTargetReports(stateDir, "web", log, now, "srv:/b")).toEqual([there, old]);
-            expect(await readTargetReports(stateDir, "web", log, now, "/disk/c")).toEqual([old]);
+            expect(await readTargetReports(stateDir, "web", log, now, "/disk/a")).toEqual([here, first, old]);
+            expect(await readTargetReports(stateDir, "web", log, now, "srv:/b")).toEqual([there]);
+            expect(await readTargetReports(stateDir, "web", log, now, "/disk/c")).toEqual([]);
             // Both runs began in the same second, as cron starts them.
-            expect(await readTargetReports(stateDir, "web", log, now)).toHaveLength(3);
+            expect(await readTargetReports(stateDir, "web", log, now)).toHaveLength(4);
         });
 
         it("do not say either whether a snapshot of this one is empty", async () => {
@@ -748,22 +752,24 @@ describe("lastWroteMirror", () => {
     const snapshot = "2026-08-01T000000Z";
 
     it.each([
-        { name: "no run at all", reports: [], mirror: false },
-        { name: "a mirror that finished", reports: [{ snapshot: null }], mirror: true },
-        { name: "a mirror that was cut off", reports: [{ status: "failed" as const, snapshot: null, attempts }], mirror: true },
-        { name: "a mirror that was refused, after snapshots", reports: [{ status: "failed" as const, snapshot: null, attempts: [] }, { snapshot }], mirror: false },
-        { name: "a snapshot that was cut off", reports: [{ status: "failed" as const, snapshot, attempts }, { snapshot: null }], mirror: false },
-        { name: "a mirror after snapshots", reports: [{ snapshot: null }, { snapshot }], mirror: true },
-        { name: "nothing but failures since a mirror", reports: [{ status: "failed" as const, snapshot: null, attempts: [], lastSuccessAt: "2026-08-01T00:00:00.000Z" }], mirror: true },
-        { name: "nothing but failures of one that never was made", reports: [{ status: "failed" as const, snapshot: null, attempts: [], lastSuccessAt: null }], mirror: false },
-        { name: "a skip", reports: [{ status: "skipped" as const, reason: "window" as const, snapshot: null, attempts: [] }], mirror: false },
+        { name: "no run at all", reports: [], mirror: "no" as const },
+        { name: "a mirror that finished", reports: [{ snapshot: null }], mirror: "yes" as const },
+        { name: "a mirror that was cut off", reports: [{ status: "failed" as const, snapshot: null, attempts }], mirror: "yes" as const },
+        { name: "a mirror that was refused, after snapshots", reports: [{ status: "failed" as const, snapshot: null, attempts: [] }, { snapshot }], mirror: "no" as const },
+        { name: "a snapshot that was cut off", reports: [{ status: "failed" as const, snapshot, attempts }, { snapshot: null }], mirror: "no" as const },
+        { name: "a mirror after snapshots", reports: [{ snapshot: null }, { snapshot }], mirror: "yes" as const },
+        { name: "nothing but failures since a mirror", reports: [{ status: "failed" as const, snapshot: null, attempts: [], lastSuccessAt: "2026-08-01T00:00:00.000Z" }], mirror: "yes" as const },
+        { name: "nothing but failures of one that never was made", reports: [{ status: "failed" as const, snapshot: null, attempts: [], lastSuccessAt: null }], mirror: "no" as const },
+        { name: "a skip", reports: [{ status: "skipped" as const, reason: "window" as const, snapshot: null, attempts: [] }], mirror: "no" as const },
     ])("$name: $mirror", ({ reports, mirror }) => {
-        expect(lastWroteMirror(reports.map((report) => makeReport(report)))).toBe(mirror);
+        expect(lastWroteMirror(reports.map((report) => makeReport({ archive: "/a", ...report })))).toBe(mirror);
+        // Version 2.5.0 did not say where.
+        expect(lastWroteMirror(reports.map((report) => makeReport(report)))).toBe(mirror === "yes" ? "maybe" : "no");
     });
 
     it("a report without attempts, as somebody else may have written it, is no reason to stop", () => {
         const { attempts: _none, ...report } = makeReport({ status: "failed" });
-        expect(lastWroteMirror([report as TargetRunReport])).toBe(false);
+        expect(lastWroteMirror([report as TargetRunReport])).toBe("no");
     });
 });
 

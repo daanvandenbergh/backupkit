@@ -10,7 +10,7 @@
  * archive.
  */
 
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -89,7 +89,8 @@ function makeDeps(overrides: Partial<MirrorRunnerDeps> = {}): MirrorRunnerDeps {
         execFn: async () => makeExecResult(),
         previousStats: async () => null,
         lastRunAt: async () => null,
-        mirroredBefore: async () => false,
+        mirroredBefore: async () => "no",
+        snapshotsThere: async () => [],
         ...overrides,
     };
 }
@@ -247,7 +248,7 @@ describe("runMirror pipeline", () => {
                 makeDeps({
                     now: () => NOW,
                     lastRunAt: async () => LAST,
-                    mirroredBefore: async () => true,
+                    mirroredBefore: async () => "yes" as const,
                     previousStats: async () => previous(12),
                     estimate: async () => (looks.length > 1 ? looks.shift() : looks[0]) as (typeof looks)[number],
                     transfer: async (params) => {
@@ -343,6 +344,7 @@ describe("runMirror pipeline", () => {
                     log,
                     estimate: async () => makeStats({ createdFiles, deletedFiles }),
                     transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ deletedFiles }) }), seen),
+                    snapshotsThere: async () => (await readdir(dir)).filter((name) => name.endsWith("Z")),
                     ...over,
                 }),
                 options,
@@ -367,6 +369,24 @@ describe("runMirror pipeline", () => {
             expect(lines.filter((line) => line.includes("is not a copy of the source"))).toHaveLength(1);
         });
 
+        // The older copy next to them had more in common with the source than they had files.
+        it("a copy with snapshots next to it is not only a copy, unless version 2.5.0 may have made it", async () => {
+            await mkdir(join(dir, "2026-08-01T000000Z"));
+            expect((await run(0, 1)).report.error).toContain("is not only a copy of the source: a mirror would delete 1 file or folder in it, with 1 snapshot. ");
+            expect((await run(0, 0)).report.status).toBe("success");
+            // A mirror of an archive has the snapshots that are in its source.
+            const maybe = { mirroredBefore: async () => "maybe" as const };
+            expect((await run(4, 5, {}, maybe)).report.status).toBe("success");
+            expect((await run(4, 6, {}, maybe)).report.error).toContain("is not a copy of the source");
+        });
+
+        it("nobody is asked for snapshots when nothing would be deleted, and one that cannot say fails the run", async () => {
+            const snapshotsThere = async (): Promise<string[]> => Promise.reject(new Error("the server is gone"));
+            expect((await run(4, 0, {}, { snapshotsThere })).report.status).toBe("success");
+            const { report, transfers } = await run(4, 1, {}, { snapshotsThere });
+            expect([report.status, transfers]).toEqual(["failed", 0]);
+        });
+
         it("is taken when the operator says so by its name, and what was deleted is said", async () => {
             const { report, transfers, lines } = await run(9, 200, { force: true, override: true });
             expect({ transfers, status: report.status, deleted: report.stats?.deletedFiles }).toEqual({ transfers: 1, status: "success", deleted: 200 });
@@ -374,7 +394,7 @@ describe("runMirror pipeline", () => {
         });
 
         it.each([
-            { name: "it was mirrored to before", created: 9, deleted: 200, over: { mirroredBefore: async () => true } },
+            { name: "it was mirrored to before", created: 9, deleted: 200, over: { mirroredBefore: async () => "yes" as const } },
             // Copied by hand, or by a run that was killed before it could be recorded.
             { name: "as much of it is in the source", created: 4, deleted: 5 },
             { name: "there is nothing else in it", created: 9, deleted: 0 },

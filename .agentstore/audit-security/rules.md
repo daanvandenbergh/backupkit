@@ -1566,6 +1566,9 @@ the sink, not the file.
     The same goes for the MODE. A mirror that became a snapshot target in the same folder was "already backed
     up", and then failed for ever because its archive was EMPTY. So the report has the mode as well
     (`aboutTarget`), and `ofMode` ends the history where the other mode last wrote.
+    A report of 2.5.0 names no archive. It is about that of the first run after it, and it is never proof that a mirror may
+    delete what it finds (`lastWroteMirror` says "maybe"): with such reports, a new `destination` with 40 photos in it
+    was emptied as the old copy.
     ✗ `newestStats(await readTargetReports(stateDir, target.name, log, now), now)`
     ✓ `newestStats(await this.reportsOf(target), now)`
     ```hunt

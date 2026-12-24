@@ -133,7 +133,8 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
                 },
                 previousStats: async () => null,
                 lastRunAt: async () => null,
-                mirroredBefore: async () => true,
+                mirroredBefore: async () => "yes" as const,
+            snapshotsThere: async () => [],
             },
             options,
         );

@@ -477,7 +477,9 @@ export interface MirrorRunnerDeps {
      */
     lastRunAt: () => Promise<Date | null>;
     /** Whether what this target last wrote to its destination was a mirror (`lastWroteMirror`). */
-    mirroredBefore: () => Promise<boolean>;
+    mirroredBefore: () => Promise<"yes" | "maybe" | "no">;
+    /** The names of the snapshots in the destination, asked only when this run would delete something there. */
+    snapshotsThere: () => Promise<string[]>;
 }
 
 /**
@@ -487,20 +489,34 @@ export interface MirrorRunnerDeps {
  * `mode` was changed from snapshot to mirror lost its whole archive, and the run
  * was a success. A copy that was made in another way, or by a run that nobody
  * recorded, has most of its files in common with the source and is taken over.
+ *
+ * Not when there are snapshots in it. An older copy that lay next to them had
+ * more in common with the source than all of them together had files, and seven
+ * days of snapshots were gone. `mirrored`: a "maybe" is a mirror from version 2.5.0,
+ * and the snapshots can be those of its source.
  */
-async function foreignFolder(estimated: RsyncStats, target: ResolvedTarget): Promise<string | null> {
+async function foreignFolder(
+    estimated: RsyncStats,
+    target: ResolvedTarget,
+    mirrored: "maybe" | "no",
+    snapshotsThere: () => Promise<string[]>,
+): Promise<string | null> {
     // Finder leaves a `.DS_Store` in a new disk that somebody has looked at.
     const top = target.dst.kind === "local" ? await readdir(target.dst.path).catch((): string[] => []) : [];
     const deleted = estimated.deletedFiles - (top.includes(".DS_Store") ? 1 : 0);
-    const shared = estimated.entries - 1 - estimated.createdFiles;
-    if (deleted <= Math.max(shared, 0)) {
+    if (deleted <= 0) {
         return null;
     }
-    const snapshots = top.filter((name) => parseSnapshotName(name) !== null).length;
+    const shared = estimated.entries - 1 - estimated.createdFiles;
+    const snapshots = (await snapshotsThere()).length;
+    if (deleted <= shared && (snapshots === 0 || mirrored === "maybe")) {
+        return null;
+    }
     return (
-        `${sanitize(formatEndpoint(target.dst))} is not a copy of the source: a mirror would delete ${deleted} ${deleted === 1 ? "file or folder" : "files and folders"} in it` +
-        `${snapshots === 0 ? "" : `, with ${snapshots} snapshot${snapshots === 1 ? "" : "s"}`}. Nothing was changed. Is "destination" right? ` +
-        `If they can go, run \`backupkit run --force ${target.name}\``
+        `${sanitize(formatEndpoint(target.dst))} is not ${deleted <= shared ? "only " : ""}a copy of the source: a mirror would delete ` +
+        `${deleted} ${deleted === 1 ? "file or folder" : "files and folders"} in it` +
+        `${snapshots === 0 ? "" : `, with ${snapshots} snapshot${snapshots === 1 ? "" : "s"}`}. Nothing was changed. ` +
+        `Is "destination" right? If they can go, run \`backupkit run --force ${target.name}\``
     );
 }
 
@@ -578,7 +594,7 @@ export async function runMirror(
         let emptyCopy: string | null = null;
         let deletes = 0;
         let foreign: string | null = null;
-        const mayBeForeign = options.override !== true && !(await deps.mirroredBefore());
+        const mirrored = options.override === true ? "yes" : await deps.mirroredBefore();
         const look = async (): Promise<RunStats> => {
             const estimated = await deps.estimate({
                 rsyncBin: deps.rsyncBin,
@@ -589,7 +605,7 @@ export async function runMirror(
             });
             spec.mirror = { maxDelete: deletionLimit(estimated) };
             deletes = estimated.deletedFiles;
-            foreign = mayBeForeign ? await foreignFolder(estimated, target) : null;
+            foreign = mirrored === "yes" ? null : await foreignFolder(estimated, target, mirrored, deps.snapshotsThere);
             // Nothing to delete and everything to create, up to the destination
             // directory itself: there is nothing in it, or it is not there.
             const nothingThere =

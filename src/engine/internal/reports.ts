@@ -183,6 +183,8 @@ export async function readTargetReports(
         );
     }
     const reports: TargetRunReport[] = [];
+    /** The archive of the oldest report that names one. */
+    let oldest: string | undefined;
     for (const name of names.filter((entry) => entry.endsWith(".json")).sort().reverse()) {
         const path = join(dir, name);
         // Split READ failure from CORRUPTION. A failed read is NOT corruption:
@@ -217,12 +219,17 @@ export async function readTargetReports(
             await rename(path, `${path}.corrupt`).catch(() => undefined);
             continue;
         }
+        oldest = parsed.archive ?? oldest;
         if (archive !== undefined && (parsed.archive ?? archive) !== archive) {
             continue;
         }
         const skippedFiles = Array.isArray(parsed.skippedFiles) ? parsed.skippedFiles.filter((path) => typeof path === "string") : [];
         const report = { ...parsed, skippedFiles };
         reports.push(completed(report) && foundNoSource(report) ? { ...report, status: "failed", error: NOTHING_SAVED } : report);
+    }
+    // The first run after the upgrade was about the archive that all those before it were about.
+    if (archive !== undefined && oldest !== undefined && oldest !== archive) {
+        reports.splice(0, reports.length, ...reports.filter((report) => report.archive !== undefined));
     }
     // Stable, so runs that ended in the same instant keep their start order.
     return (reports.some(provesFiles) ? disownEmpty(reports) : reports).sort(
@@ -280,10 +287,13 @@ export function ofMode(reports: readonly TargetRunReport[], mode: "snapshot" | "
 /**
  * Whether the last run that wrote something to the destination wrote a mirror
  * there, and no snapshot. A failed run that hands on when the last one was counts
- * as well: after 50 of those there is no other left.
+ * as well: after 50 of those there is no other left. "maybe" when only version
+ * 2.5.0 did: its reports do not say where. For seven weeks after the upgrade a
+ * new `destination` with something else in it was emptied as if it were the old one.
  */
-export function lastWroteMirror(reports: readonly TargetRunReport[]): boolean {
-    return ofMode(reports, "mirror").some((report) => wrote(report) || typeof report.lastSuccessAt === "string");
+export function lastWroteMirror(reports: readonly TargetRunReport[]): "yes" | "maybe" | "no" {
+    const mirrors = ofMode(reports, "mirror").filter((report) => wrote(report) || typeof report.lastSuccessAt === "string");
+    return mirrors.some((report) => report.archive !== undefined) ? "yes" : mirrors.length > 0 ? "maybe" : "no";
 }
 
 /** Whether the snapshot of a run has far fewer files than an earlier one, and nobody has said since that this is right. */

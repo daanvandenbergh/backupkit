@@ -1621,6 +1621,8 @@ export class Backupkit {
                     newestStats(await this.reportsOf(target), this.deps.now()),
                 lastRunAt: async () => (await this.historyOf(target)).lastSuccessAt,
                 mirroredBefore: async () => lastWroteMirror(await this.reportsOf(target)),
+                // Only a list of names: nothing is ever deleted through this store.
+                snapshotsThere: () => this.storeFor({ ...target, mode: "snapshot" }, "unattended", options.signal).listComplete(),
             };
             // No lock to contend for, so nothing can throw LockHeldError here.
             report = await runMirror(target, mirrorDeps, options);
@@ -2748,10 +2750,11 @@ export class Backupkit {
      */
     private async destinationProblem(target: ResolvedTarget): Promise<string | null> {
         const isSnapshot = (name: string): boolean => parseSnapshotName(name) !== null;
-        const there = await readdir(target.dst.path).catch(() => [] as string[]);
+        await access(target.dst.path, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
+        const there = await readdir(target.dst.path);
         const reports = await this.reportsOf(target);
         const snapshots = there.filter(isSnapshot);
-        if (target.mode === "mirror" && snapshots.length > 0 && !lastWroteMirror(reports)) {
+        if (target.mode === "mirror" && snapshots.length > 0 && lastWroteMirror(reports) === "no") {
             return (
                 `there ${snapshots.length === 1 ? "is 1 snapshot" : `are ${snapshots.length} snapshots`} in ${target.dst.path}, and a mirror deletes what the source does not ` +
                 `have. Give the mirror a "destination" of its own, or, if they can go, run \`backupkit run --force ${target.name}\``
@@ -2821,7 +2824,7 @@ export class Backupkit {
 
         // Only past the gate: this reads directories the config names.
         for (const target of localRoots) {
-            // A run history that cannot be read is a problem as well: every run needs it.
+            // A folder or a run history that this user cannot use is a problem as well.
             const problem = await this.destinationProblem(target).catch(describeError);
             if (problem !== null) {
                 complain(target, problem);
