@@ -109,6 +109,13 @@ describe("backoffUntil", () => {
     // until that date came round, across restarts.
     it("ignores a failure dated in the future", () => {
         expect(backoffUntil(3, new Date("2029-01-01T00:00:00Z"), now)).toBeNull();
+        expect(backoffUntil(3, new Date("2026-08-10T12:05:01Z"), now)).toBeNull();
+    });
+
+    // A clock that is corrected by three minutes made it try every 30 seconds.
+    it("a failure a few minutes ahead still means waiting, and no longer than for one of now", () => {
+        expect(backoffUntil(2, new Date("2026-08-10T12:03:00Z"), now)?.toISOString()).toBe("2026-08-10T12:30:00.000Z");
+        expect(backoffUntil(1, new Date("2026-08-10T12:05:00Z"), now)?.toISOString()).toBe("2026-08-10T12:15:00.000Z");
     });
 });
 

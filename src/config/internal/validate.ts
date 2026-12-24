@@ -8,6 +8,8 @@
  * become warnings.
  */
 
+import { isIPv6 } from "node:net";
+
 import { ConfigError } from "../../shared/errors.js";
 import { isValidBwlimit, parseMinFree } from "../../shared/format.js";
 import { expandHome, SSH_EXPANDS } from "./home.js";
@@ -357,7 +359,7 @@ class Validator {
         }
         const hostNode = obj.entries.get("host")!;
         const host = this.expectString(hostNode, `${path}.host`);
-        if (host.length > 253 || !(HOST_REGEX.test(host) || HOST_IPV6_REGEX.test(host))) {
+        if (host.length > 253 || !(HOST_REGEX.test(host) || (HOST_IPV6_REGEX.test(host) && isIPv6(host)))) {
             this.fail(
                 hostNode,
                 `${path}.host`,

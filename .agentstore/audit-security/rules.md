@@ -1233,20 +1233,23 @@ the sink, not the file.
     with files in it is kept", "the run reports do not have to know that a snapshot is empty"),
     `src/engine/tests/contents.test.ts`, `src/engine/tests/reports.test.ts` ("recordEmpty") and
     `src/engine/tests/target-runner.test.ts` ("the empty snapshots of version 2.5.0").*
-87. A disk that is not the target's own is asked by another program, with a time limit, before this
+87. A disk that can be a network share is asked by another program, with a time limit, before this
     process looks at it. A network share whose server is gone never answers. The share of a target that
     was disabled for that very reason stopped every other target, and a time limit in this process is
     not enough: Node cannot end while one of its file threads hangs, so `stop` and `run` hung as well.
-    The target's OWN folder is looked at directly: "not there" for that one would skip the comparison.
-    ✗ `await placeOf(other.dst.path)`
-    ✓ `await placeOfOther(other.dst.path)`
+    The target's OWN folder is asked as well, for up to a minute (`OWN_DISK_MS`), and no answer fails
+    that target: "not there" would skip the comparison. Looked at directly, one dead share ended the
+    backups of every target, without a line. Whatever else reads a local archive outside a run asks too
+    (`historyOf`, and the look for a lock in `status`, which `start` shows before it schedules anything).
+    ✗ `await placeOf(other.dst.path)`   / ✗ `if (!target.enabled && !(await answers(dst.path)))`
+    ✓ `await placeOfOther(other.dst.path)`   / ✓ `if (!(await answers(dst.path, OWN_DISK_MS, signal)))`
     ```hunt
     rg -n "placeOf(Other)?\(|answers\(" src/engine --glob '!**/tests/**'
-    expect: >= 11
+    expect: >= 13
     witness: src/engine/internal/places.ts
     ```
     *graduated: `src/engine/tests/places-hung.test.ts` - expect: no answer in time, and a program that
-    cannot be ended, both count as "not there".*
+    cannot be ended, both count as "not there"; a dead share of one enabled target fails that one only.*
 88. A problem with backupkit's own ssh-agent is the problem of the remotes that need it. Thrown from
     `loadKeys` it ended the whole pass: an agent that did not answer also stopped the targets with an
     alias or with a plain key, and `status` had no failure to show. Only one thing is thrown there:

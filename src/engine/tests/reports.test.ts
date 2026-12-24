@@ -498,7 +498,7 @@ describe("deriveBackoff - a backup that exists settles the failures before it", 
         startedAt: "2026-08-10T12:00:00.600Z",
         finishedAt: "2026-08-10T12:30:00.000Z",
     });
-    const settled = { consecutiveFailures: 0, lastFailedAt: null, lastError: null, lastErrorAt: null };
+    const settled = { consecutiveFailures: 0, lastFailedAt: null, lastError: null, lastErrorAt: null, lastWarning: null };
 
     // `status` said FAILED for a week over a good backup, because no run of
     // THIS host's had completed since: another one had made it.
@@ -511,13 +511,29 @@ describe("deriveBackoff - a backup that exists settles the failures before it", 
         expect(deriveBackoff([{ ...skip, lastSuccessAt: undefined }, failed])).toMatchObject(settled);
     });
 
+    // `status` showed the word "warning", and nothing said which file is in no backup.
+    it.each<[Partial<TargetRunReport>, string | null]>([
+        [{ skippedFiles: ["/a", "/b"] }, "NOT complete - missing /a and 1 more"],
+        [{ skippedFiles: ["/a"], error: "retention failed: EIO" }, "NOT complete - missing /a; retention failed: EIO"],
+        [{ skippedFiles: ["/a"], error: "it has 3 files", contentCollapse: { previousFiles: 9, files: 3 } }, "it has 3 files"],
+        [{ error: "there were no files in the source" }, "there were no files in the source"],
+        [{ contentCollapse: { previousFiles: 9, files: 3 } }, "possibly NOT complete - it has 3 files, an earlier one had 9"],
+        [{}, null],
+        [{ status: "success" }, null],
+        [{ status: "success", error: "nothing to mention" }, null],
+    ])("the last backup says what is wrong with it: %j", (over, expected) => {
+        const window = makeReport({ status: "skipped", reason: "window", snapshot: null });
+        const older = makeReport({ status: "warning", error: "older" });
+        expect(deriveBackoff([window, makeReport({ status: "warning", error: null, ...over }), older]).lastWarning).toBe(expected);
+    });
+
     // The reply to the final rename was lost: the run "failed" and its snapshot,
     // named for the second it started, is there.
     it("the failed run's own snapshot settles it, to the second", () => {
         const later = makeReport({ status: "skipped", reason: "disk-low", error: "full", lastSuccessAt: "2026-08-10T12:00:00.000Z", startedAt: "2026-08-10T14:00:00.000Z", finishedAt: "2026-08-10T14:00:00.000Z" });
         const derived = deriveBackoff([later, failed]);
         expect(derived.consecutiveFailures).toBe(0);
-        expect(derived.lastError).toBe("full");
+        expect(derived.lastError).toBe("not enough free disk space: full");
     });
 
     it("a backup made before the failure settles nothing", () => {

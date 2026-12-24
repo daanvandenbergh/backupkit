@@ -4,14 +4,15 @@
  * Its own file, because the program that asks the disk is replaced here.
  */
 
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { exec, type ExecResult } from "../../exec/exec.js";
-import { checkPlace } from "../internal/places.js";
-import { type KitFixture, makeConfig, makeExecResult, makeKit, makeTarget } from "./fakes.js";
+import { Backupkit } from "../backupkit.js";
+import { answers, checkPlace } from "../internal/places.js";
+import { captureLogger, type KitFixture, makeConfig, makeExecResult, makeKit, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
 
 vi.mock("../../exec/exec.js", async (original) => ({ ...(await original<object>()), exec: vi.fn() }));
 
@@ -20,7 +21,7 @@ let root: string;
 beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), "backupkit-hung-"));
     await mkdir(join(root, "web"));
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 });
 
 afterEach(async () => {
@@ -60,7 +61,10 @@ it("counts as not there when the program that asks was ended by a signal", async
 describe("of a whole configuration", () => {
     let fixture: KitFixture;
 
-    /** `web`, and `old` with an older layout in its archive, `<root>/dead`. No disk gives an answer. */
+    /** What the disk of a folder says when it is asked: only `<root>/dead` gives no answer. */
+    const look = (args: readonly string[]) => makeExecResult(args[1].includes("/dead/") ? { exitCode: null, timedOut: true } : {});
+
+    /** `web`, and `old` with an older layout in its archive, `<root>/dead`. */
     beforeEach(async () => {
         vi.useRealTimers();
         fixture = await makeKit({
@@ -71,7 +75,7 @@ describe("of a whole configuration", () => {
             },
         });
         await mkdir(join(fixture.destination, "2026-08-01T120000Z"));
-        vi.mocked(exec).mockImplementation(async (bin) => makeExecResult(bin === "ls" ? { exitCode: null, timedOut: true } : { exitCode: 1 }));
+        vi.mocked(exec).mockImplementation(async (bin, args) => (bin === "ls" ? look(args) : makeExecResult({ exitCode: 1 })));
     });
 
     afterEach(() => rm(fixture.root, { recursive: true, force: true }));
@@ -82,6 +86,51 @@ describe("of a whole configuration", () => {
         expect(await kit.listSnapshots({ targets: ["web"] })).toHaveLength(1);
         const { errors } = await kit.check();
         expect(errors.filter((error) => /old|dead/.test(error))).toEqual([]);
+    });
+
+    // Its own share: not one line, no end, and no backup of any other target.
+    it("the dead share of one enabled target fails that one, with the reason, and the others are backed up", async () => {
+        const { clock, root, stateDir, target, destination } = fixture;
+        const dead = { kind: "local" as const, path: join(root, "dead") };
+        // What is there is not read, so it can also not be named as the last backup.
+        await mkdir(join(dead.path, "2026-08-09T120000Z"), { recursive: true });
+        await writeFile(join(dead.path, "2026-08-09T120000Z", "file"), "x");
+        const engine = () => new Backupkit(
+            makeConfig({ configPath: join(root, "config.jsonc"), stateDir, targets: [makeTarget({ name: "old", destination: dead.path, dst: dead }), target] }),
+            {
+                now: () => clock.now, runtimeDir: join(root, "run"), env: {}, hasTty: false, logger: captureLogger().log,
+                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }), estimate: async () => makeStats(),
+                transfer: async (params) => {
+                    await mkdir(params.spec.dst.path, { recursive: true });
+                    return makeTransferResult();
+                },
+            },
+        );
+        const answer = `the disk of ${dead.path} does not answer - a network share whose server is gone?`;
+        const { targets } = await engine().run({ force: true });
+        expect(targets).toMatchObject([{ target: "old", status: "failed", error: answer }, { target: "web", status: "success" }]);
+        const asked = vi.mocked(exec).mock.calls.filter(([, args]) => args[1].startsWith(dead.path));
+        expect(asked[0]).toEqual(["ls", ["-d", `${dead.path}/.`], { timeoutMs: 60_000 }]);
+        // Neither do the due check and `status` look at it by themselves.
+        clock.now = new Date(clock.now.getTime() + 7 * 24 * 3_600_000);
+        expect((await engine().run()).targets).toMatchObject([{ target: "old", status: "failed", error: answer }, { target: "web", status: "success" }]);
+        expect(await engine().status()).toMatchObject([{ target: "old", lastError: answer, lastSnapshot: null }, { target: "web", lastError: null }]);
+        expect((await readdir(destination)).length).toBeGreaterThan(1);
+        // `start` shows this table first: a look for the lock there never ended.
+        for (const path of [dead.path, destination]) {
+            await mkdir(join(path, ".backupkit.lock"), { recursive: true });
+        }
+        expect(await engine().status()).toMatchObject([{ target: "old", lockHeld: false }, { target: "web", lockHeld: true }]);
+    });
+
+    it("a stop while the disk is asked is a stop, not a failure", async () => {
+        vi.mocked(exec).mockImplementation((bin) => {
+            setImmediate(() => void kit.stop());
+            return bin === "ls" ? new Promise(() => undefined) : Promise.resolve(makeExecResult());
+        });
+        const { kit } = fixture;
+        expect((await kit.run({ force: true })).targets).toMatchObject([{ target: "web", status: "aborted", error: "stopped before the disk of the archive answered" }]);
+        expect((await kit.status({ targets: ["web"] }))[0]).toMatchObject({ consecutiveFailures: 0, lastError: null });
     });
 
     it("a restore compares it only by how it is written", async () => {
@@ -109,4 +158,36 @@ it("is asked once at a time, given up on when that cannot be ended, and asked ag
     await Promise.resolve();
     vi.mocked(exec).mockResolvedValueOnce(makeExecResult());
     expect(await check()).toBe("refused");
+});
+
+describe("answers", () => {
+    it("waits as long as the caller has patience, counted from when the disk was asked", async () => {
+        vi.mocked(exec).mockReturnValueOnce(new Promise(() => undefined));
+        const said: [string, boolean, number][] = [];
+        const start = performance.now();
+        /** Note when an answer comes. */
+        const note = (who: string, patience?: number) =>
+            answers("/hung/a", patience).then((answer) => said.push([who, answer, Math.round((performance.now() - start) / 1000)]));
+        void note("own", 60_000);
+        await vi.advanceTimersByTimeAsync(5000);
+        void note("other");
+        await vi.advanceTimersByTimeAsync(20_000);
+        void note("late");
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(said).toEqual([["other", false, 13], ["late", false, 25], ["own", false, 63]]);
+        expect(exec).toHaveBeenCalledTimes(1);
+    });
+
+    it("a stop is not kept waiting, and leaves nothing behind", async () => {
+        vi.mocked(exec).mockReturnValueOnce(new Promise(() => undefined));
+        const stop = new AbortController();
+        const removed = vi.spyOn(stop.signal, "removeEventListener");
+        const waiting = answers("/hung/b", 60_000, stop.signal);
+        stop.abort();
+        expect(await waiting).toBe(false);
+        expect(await answers("/hung/c", 60_000, stop.signal)).toBe(false);
+        expect(exec).toHaveBeenCalledTimes(1);
+        expect(removed).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(0);
+    });
 });

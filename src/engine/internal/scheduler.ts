@@ -66,12 +66,13 @@ export function backoffDelayMs(consecutiveFailures: number): number {
  * When the wait after `failures` failures in a row ends, the last of them at
  * `lastFailedAt` - or null when none is active. A failure dated after `now` was
  * recorded while the clock ran ahead: waiting for that date to come round
- * stopped a target for as long as the clock had been wrong.
+ * stopped a target for as long as the clock had been wrong. By a few minutes any
+ * clock is corrected, though, and that is no reason to try every 30 seconds.
  */
 export function backoffUntil(failures: number, lastFailedAt: Date | null, now: Date): Date | null {
-    return failures <= 0 || lastFailedAt === null || lastFailedAt > now
+    return failures <= 0 || lastFailedAt === null || lastFailedAt.getTime() - now.getTime() > CLOCK_SLACK_MS
         ? null
-        : new Date(lastFailedAt.getTime() + backoffDelayMs(failures));
+        : new Date(Math.min(lastFailedAt.getTime(), now.getTime()) + backoffDelayMs(failures));
 }
 
 /**

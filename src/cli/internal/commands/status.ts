@@ -23,11 +23,20 @@ const ERROR_MAX_CHARS = 300;
  * sentence, so this goes underneath, once per failing target - and once per
  * target that is simply not being backed up: no failure is recorded when the
  * server cannot be reached or nothing is running, and the table then read
- * `success` and 0 failures for as long as that lasted.
+ * `success` and 0 failures for as long as that lasted. The last backup of any
+ * other target can miss a file, and `warning` does not say which.
  */
 function failureNotes(rows: TargetStatus[], now: Date): string[] {
     const lines: string[] = [];
-    for (const row of rows.filter((r) => r.lastError !== null || r.overdue)) {
+    /** A message, cut off where it gets too long for a line. */
+    const short = (text: string): string => (text.length > ERROR_MAX_CHARS ? `${text.slice(0, ERROR_MAX_CHARS)}...` : text);
+    for (const row of rows) {
+        if (row.lastError === null && !row.overdue) {
+            if (row.lastWarning !== null) {
+                lines.push("", `${row.target}: Warning: the last backup has a problem`, `  ${short(row.lastWarning)}`);
+            }
+            continue;
+        }
         const error = row.lastError;
         const when = row.lastErrorAt === null ? "" : `${formatUtc(new Date(row.lastErrorAt))}: `;
         const times = row.consecutiveFailures > 1 ? `, failed ${row.consecutiveFailures} times in a row` : "";
@@ -42,7 +51,7 @@ function failureNotes(rows: TargetStatus[], now: Date): string[] {
             continue;
         }
         lines.push(`${row.target}: FAILED - ${lastSuccess}${times}`);
-        lines.push(`  ${when}${error.length > ERROR_MAX_CHARS ? `${error.slice(0, ERROR_MAX_CHARS)}...` : error}`);
+        lines.push(`  ${when}${short(error)}`);
         if ((row.consecutiveFailures > 0 || !row.due) && row.nextDueAt !== null) {
             const when = timeUntil(row.nextDueAt, now);
             const at = `${when} (${formatUtc(new Date(row.nextDueAt))})`;
@@ -58,7 +67,8 @@ function failureNotes(rows: TargetStatus[], now: Date): string[] {
 
 /**
  * Render status rows as aligned plain-text lines: the table, then a short
- * explanation under it for every target that is failing or overdue. `now` is
+ * explanation under it for every target that is failing or overdue, or whose
+ * last backup has a problem. `now` is
  * injectable so the relative LAST SUCCESS column is testable.
  */
 export function formatStatusRows(rows: TargetStatus[], now: Date = new Date()): string[] {

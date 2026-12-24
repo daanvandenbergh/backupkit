@@ -157,6 +157,7 @@ describe("explicit remotes", () => {
         ["an escape sequence", "h\u001b[2Jost"],
         ["a DEL character", "host\u007f"],
         ["a colon in a hostname", "host:2222"],
+        ["a colon in a hostname that could be hexadecimal", "dead:22"],
         ["a bracketed IPv6 literal (formatEndpoint adds the brackets)", "[::1]"],
         ["a 254-character host", `${"a".repeat(250)}.com`],
     ] as const)("rejects %s", (_label, host) => {

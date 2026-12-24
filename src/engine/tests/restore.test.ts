@@ -365,12 +365,14 @@ describe("restore", () => {
             /** Restore with every retry delay skipped. */
             const restore = async (): Promise<unknown> => {
                 let done = false;
+                const before = seen.length;
                 const running = kit
                     .restore({ target: "web", snapshot: "latest", output: out })
                     .catch((error: unknown) => error)
                     .finally(() => (done = true));
                 while (!done) {
-                    await vi.advanceTimersByTimeAsync(400_000);
+                    // Not before rsync runs: the disk of the archive gets its time to answer.
+                    await vi.advanceTimersByTimeAsync(seen.length > before ? 400_000 : 0);
                     await new Promise((resolve) => setImmediate(resolve));
                 }
                 return running;

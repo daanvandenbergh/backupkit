@@ -262,6 +262,18 @@ describe("loadConfig", () => {
         expect(() => load()).toThrow("cannot read config file");
     });
 
+    // An "é" of another encoding became U+FFFD, and an exclude with it matched nothing.
+    it("refuses a file that is not UTF-8, and takes one with a BOM", () => {
+        const file = join(dirA, "config.jsonc");
+        writeFileSync(file, Buffer.from(VALID_CONFIG.replace("{", "{ // caf\u00e9\n"), "latin1"));
+        expect(() => load()).toThrow(`config file ${file} is not UTF-8 text. Fix: save it with the encoding UTF-8`);
+        writeFileSync(file, `\ufeff${VALID_CONFIG.replace("{", "{ // caf\u00e9\n")}`);
+        expect(() => load()).not.toThrow();
+        // One is no text, but a second one is a character like any other, and no part of a config.
+        writeFileSync(file, `\ufeff\ufeff${VALID_CONFIG}`);
+        expect(() => load()).toThrow("unexpected character");
+    });
+
     it("is synchronous", () => {
         writeFileSync(join(dirA, "config.jsonc"), VALID_CONFIG);
         const result = load();

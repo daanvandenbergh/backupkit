@@ -8,7 +8,7 @@
  * on this terminal for each encrypted one, and the loop then schedules against
  * the unlocked agent for as long as the process lives. A service cannot do
  * that (no terminal to prompt on), which is why `daemon` refuses such a key.
- * At a terminal a key that does NOT load (a mistyped passphrase, an unreadable
+ * At a terminal a key that does NOT load (no passphrase, an unreadable
  * file) aborts startup instead of scheduling with that key's targets failing
  * on every tick - the person who can fix it is right there.
  *

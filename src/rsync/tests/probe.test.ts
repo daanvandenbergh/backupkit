@@ -243,6 +243,30 @@ describe("probeRemoteRsync", () => {
         expect(runner.calls).toHaveLength(1);
     });
 
+    // `check` said "install rsync" for a jail script that nobody had installed,
+    // and threw away the words of the server that said so.
+    it.each([
+        [127, "bash: line 1: /usr/local/bin/backupkit-remote: No such file or directory"],
+        [1, "backupkit-remote: rejected"],
+        [126, "bash: /usr/local/bin/backupkit-remote: Permission denied"],
+    ])("a jail script that does not run rsync (exit %i) is named, with its fix and what the server said", async (exitCode, stderr) => {
+        const runner = fakeRunner([res({ exitCode, stderr })]);
+        const outcome = await settle(probeRemoteRsync({ identity: "me@nas:22", runRemote: runner.run, remoteRsyncBin: null }));
+        expect(String((outcome.err as Error).message)).toContain(
+            `the push jail on me@nas:22 did not run rsync - run "sudo backupkit jail install" on the server [the server said: ${stderr}]`,
+        );
+    });
+
+    it("any other refusal shows what the server said, and nothing when it said nothing", async () => {
+        /** The message for one answer of the server. */
+        const said = async (answer: Partial<ExecResult>): Promise<string> =>
+            String(((await settle(probeRemoteRsync({ identity: "nas", runRemote: fakeRunner([res(answer)]).run, remoteRsyncBin: null }))).err as Error).message);
+        expect(await said({ exitCode: 1, stderr: "This account is currently not available." })).toContain(
+            "rsync --version failed on nas (exit 1) - install rsync >= 3.2.5 on the remote, or, for a pull target, point rsync.remoteRsyncBin at one [the server said: This account is currently not available.]",
+        );
+        expect(await said({ exitCode: 127, stderr: "" })).toMatch(/not found on nas - install .* at one$/);
+    });
+
     it("a remote below the floor is refused, never retried, and not cached", async () => {
         const runner = fakeRunner([res({ stdout: OLD_BANNER })]);
         const params = { identity: "old", runRemote: runner.run, remoteRsyncBin: null, log: silentLog };

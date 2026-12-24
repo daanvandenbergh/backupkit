@@ -75,7 +75,7 @@ import {
     writeTargetReport,
 } from "./internal/reports.js";
 import { type ArchiveContents, newestBackup, type SnapshotKind, sortArchive } from "./internal/contents.js";
-import { answers, checkPlace, checkServerPlace, holds, placeOf, remoteIdentity } from "./internal/places.js";
+import { answers, checkPlace, checkServerPlace, holds, OWN_DISK_MS, placeOf, remoteIdentity } from "./internal/places.js";
 import { backoffUntil, BackoffTracker, isOverdue, nextDueAt, REMIND_MS, Scheduler } from "./internal/scheduler.js";
 import { deletePlanned, planPruning, runMirror, runTarget, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
 import type {
@@ -620,7 +620,7 @@ export class Backupkit {
             } catch (error) {
                 const message = describeError(error);
                 failures.set(remote.name, message);
-                this.log.error("this remote cannot be used - every target using it will fail until that is fixed", {
+                this.log.error(`remote "${remote.name}" cannot be used - every target using it will fail until that is fixed`, {
                     remote: remote.name,
                     error: message,
                 });
@@ -690,9 +690,12 @@ export class Backupkit {
     private async checkRoot(target: ResolvedTarget, signal?: AbortSignal): Promise<void> {
         const { dst } = target;
         if (dst.kind === "local") {
-            // Often that is why it is disabled. A target that does run waits for
-            // its own disk, because a slow one can need more time than this.
-            if (!target.enabled && !(await answers(dst.path))) {
+            // A dead one stopped every other target as well: without an error, and
+            // without an end. Of a disabled target it is often why that is so.
+            if (!(await answers(dst.path, target.enabled ? OWN_DISK_MS : undefined, signal))) {
+                if (signal?.aborted === true) {
+                    throw new Error("stopped before the disk of the archive answered");
+                }
                 throw new ConfigError(`the disk of ${dst.path} does not answer - a network share whose server is gone?`);
             }
             await checkDestinationRoot(dst.path, this.deps.permissionDeps);
@@ -757,7 +760,7 @@ export class Backupkit {
         if (refused.size > 0) {
             const list = [...refused].map(([remote, message]) => `remote "${remote}": ${message}`).join("; ");
             throw new SshError(
-                `a backup server refuses this machine, so no backup would succeed and the scheduler was not started - ${list}`,
+                `a backup server refuses this machine, so the targets that use it would never be backed up and the scheduler was not started - ${list}`,
             );
         }
     }
@@ -1050,6 +1053,9 @@ export class Backupkit {
         // snapshot one. A local archive can be asked at once; a remote one is on
         // record from its next due check on.
         if (target.mode === "mirror" || target.dst.kind !== "local" || (derived.lastSuccessAt !== null && !reports.some(mayBeEmpty))) {
+            return derived;
+        }
+        if (!(await answers(target.dst.path))) {
             return derived;
         }
         const store = this.storeFor(target, "unattended");
@@ -1347,6 +1353,9 @@ export class Backupkit {
                 return this.serverFailure(target, target.dst.remote, error, signal);
             }
             const message = describeError(error);
+            if (signal?.aborted === true) {
+                return this.syntheticReport(target, "aborted", "aborted", message);
+            }
             this.log.failure("error", "cannot use the destination folder", { target: target.name, error: message });
             return this.syntheticReport(target, "failed", "destination-unavailable", message);
         }
@@ -1816,7 +1825,8 @@ export class Backupkit {
             // report false here (the run/prune verbs still see the real lock).
             // A mirror takes no lock at all, so it always reports false.
             let lockHeld = false;
-            if (target.mode !== "mirror" && target.dst.kind === "local") {
+            // On a dead network share the look never came back, and `start` shows this table first.
+            if (target.mode !== "mirror" && target.dst.kind === "local" && (await answers(target.dst.path))) {
                 lockHeld = await lstat(join(target.dst.path, ".backupkit.lock")).then(
                     () => true,
                     () => false,
@@ -1834,6 +1844,7 @@ export class Backupkit {
                 lockHeld,
                 lastError: derived.lastError,
                 lastErrorAt: derived.lastErrorAt === null ? null : derived.lastErrorAt.toISOString(),
+                lastWarning: derived.lastWarning,
             });
         }
         return rows;

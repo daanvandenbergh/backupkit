@@ -8,6 +8,7 @@
  */
 
 import { statSync } from "node:fs";
+import { dirname } from "node:path";
 import { setTimeout } from "node:timers/promises";
 
 import type { ResolvedConfig } from "../../../config/types.js";
@@ -139,15 +140,24 @@ async function action(deps: CliDeps, bin: string, args: string[]): Promise<numbe
  * user-owned config" in the lifecycle suite). If an audit flags this, the audit
  * is out of date - see invariant 8.
  *
+ * The FOLDER it lies in is checked as well, as the daemon does: whoever may
+ * write there can put another file in its place, whatever the mode of this one.
+ *
  * A path that cannot be stat'ed is nothing to check: `loadConfig` has already
  * READ this exact file microseconds earlier (a failure there is a ConfigError),
  * so in production the file is always there.
  */
 function assertConfigTrusted(deps: CliDeps, configPath: string): void {
+    assertTrusted(deps, configPath, `config file ${configPath}`, configPath);
+    assertTrusted(deps, dirname(configPath), `the folder of the config file, ${dirname(configPath)},`, configPath);
+}
+
+/** The two checks of `assertConfigTrusted` for one `path`, that a message calls `what`. */
+function assertTrusted(deps: CliDeps, path: string, what: string, configPath: string): void {
     let uid: number;
     let mode: number;
     try {
-        const info = statSync(configPath);
+        const info = statSync(path);
         uid = info.uid;
         mode = info.mode;
     } catch {
@@ -155,14 +165,14 @@ function assertConfigTrusted(deps: CliDeps, configPath: string): void {
     }
     if ((mode & 0o022) !== 0) {
         throw new ConfigError(
-            `config file ${configPath} is group/other-writable (mode ${(mode & 0o777).toString(8).padStart(3, "0")}); run: chmod go-w ${configPath}`,
+            `${what} is group/other-writable (mode ${(mode & 0o777).toString(8).padStart(3, "0")}); run: chmod go-w ${path}`,
             { file: configPath },
         );
     }
     // Ownership waived for root (euid 0); mode check above still ran. See docblock.
     if (deps.euid !== null && deps.euid !== 0 && uid !== deps.euid && uid !== 0) {
         throw new ConfigError(
-            `config file ${configPath} is owned by uid ${uid}, not uid ${deps.euid} or root; run: chown root ${configPath}`,
+            `${what} is owned by uid ${uid}, not uid ${deps.euid} or root; run: chown root ${path}`,
             { file: configPath },
         );
     }

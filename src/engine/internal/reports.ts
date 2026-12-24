@@ -553,6 +553,8 @@ export interface DerivedBackoff {
     lastError: string | null;
     /** `finishedAt` of the report `lastError` came from, or null. */
     lastErrorAt: Date | null;
+    /** What the newest completed run says is wrong with its backup, or null. */
+    lastWarning: string | null;
 }
 
 /**
@@ -568,6 +570,7 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
     let lastFailedAt: Date | null = null;
     let lastError: string | null = null;
     let lastErrorAt: Date | null = null;
+    let lastWarning: string | null = null;
     let lastSuccessAt: Date | null = null;
     for (const report of reports) {
         if (typeof report.lastSuccessAt === "string") {
@@ -612,7 +615,7 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
             (report.reason === "lock-held" || report.reason === "disk-low") &&
             lastError === null
         ) {
-            lastError = report.error ?? report.reason;
+            lastError = report.reason === "disk-low" ? `not enough free disk space${report.error === null ? "" : `: ${report.error}`}` : (report.error ?? report.reason);
             lastErrorAt = validDate(report.finishedAt);
             continue;
         }
@@ -626,6 +629,11 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
         // process that wrote it, and a daemon does not know about a backup
         // someone made by hand next to it.
         lastSuccessAt = latestBackup(lastSuccessAt, validDate(report.startedAt), now);
+        if (report.status === "warning") {
+            // The error says it all, except which files are missing.
+            const caveat = report.skippedFiles.length > 0 && (report.contentCollapse ?? null) === null ? snapshotCaveat(report) : null;
+            lastWarning = [caveat, report.error].filter((text) => typeof text === "string").join("; ") || snapshotCaveat(report);
+        }
         break;
     }
     return {
@@ -635,5 +643,6 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
         lastSuccessAt,
         lastError,
         lastErrorAt,
+        lastWarning,
     };
 }

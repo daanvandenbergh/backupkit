@@ -198,7 +198,7 @@ export function probeRemoteRsync(params: {
         return cached;
     }
     const bin = params.remoteRsyncBin ?? "rsync";
-    const fix = `install rsync >= ${RSYNC_VERSION_FLOOR} on the remote, or point rsync.remoteRsyncBin at one`;
+    const install = `install rsync >= ${RSYNC_VERSION_FLOOR} on the remote, or, for a pull target, point rsync.remoteRsyncBin at one`;
     const probe = (async (): Promise<string> => {
         const result = await params.runRemote([bin, "--version"]);
         const tail = sshStderrTail(result.stderr);
@@ -209,6 +209,13 @@ export function probeRemoteRsync(params: {
                     (tail === "" ? "" : ` [ssh said: ${tail}]`),
                 { retriable: classifyExit(255, tail).retriable },
             );
+        }
+        // A key for the push jail runs the jail script in the place of rsync, and
+        // where that is missing or old, installing rsync changes nothing.
+        const jail = /backupkit-remote/.test(tail);
+        const fix = `${jail ? 'run "sudo backupkit jail install" on the server' : install}${tail === "" ? "" : ` [the server said: ${tail}]`}`;
+        if (jail) {
+            refuse(`the push jail on ${params.identity} did not run rsync - ${fix}`);
         }
         if (result.exitCode === 127) {
             refuse(`${bin} not found on ${params.identity} - ${fix}`);

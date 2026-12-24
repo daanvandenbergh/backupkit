@@ -637,8 +637,14 @@ describe("ssh agent lifecycle (fake binaries)", () => {
         });
 
         it("is a failure when nobody stops us", async () => {
-            expect((await interrupted("ssh-add", new AbortController().signal)).get("example")).toContain("failed (exit signal)");
+            expect((await interrupted("ssh-add", new AbortController().signal)).get("example")).toMatch(/failed \(exit signal\)$/);
         });
+    });
+
+    // ssh-add takes an empty passphrase as giving up, and prints nothing.
+    it("a prompt that ended without the key says where the reason is", async () => {
+        const { failures } = await loadKeys([explicitRemote(keyPath, null)], deps({ "ssh-add": [{ exit: 1 }, { exit: 1 }], "ssh-keygen": [LOCKED] }, { hasTty: true }));
+        expect(failures.get("example")).toContain(`ssh-add ${keyPath} failed (exit 1) - ssh-add says why above; if it does not, the passphrase was empty`);
     });
 
     it("dedupes remotes sharing one identityFile: the key is primed once", async () => {

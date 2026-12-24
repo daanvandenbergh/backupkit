@@ -299,7 +299,8 @@ async function sshAddAsking(key: string, env: Record<string, string>, deps: Agen
     const result = await exec("ssh-add", [key], { env, stdio: "inherit", signal: deps.signal });
     await hearStop(result, deps.signal);
     if (result.exitCode !== 0) {
-        throw new SshError(`ssh-add ${key} failed (exit ${result.exitCode ?? "signal"})`);
+        // Its own words went to the terminal; of an empty passphrase it says nothing at all.
+        throw new SshError(`ssh-add ${key} failed (exit ${result.exitCode ?? "signal"})${result.exitCode === null ? "" : " - ssh-add says why above; if it does not, the passphrase was empty"}`);
     }
     deps.log.info(`loaded key ${sanitize(key)} into the agent`, { key });
 }
@@ -535,7 +536,7 @@ export async function loadKeys(remotes: readonly ResolvedRemote[], deps: AgentDe
                 failures.set(remote.name, message);
             }
             deps.log.error(
-                "this SSH key could not be loaded into the agent - every target using it will fail until that is fixed",
+                `the SSH key ${sanitize(group[0].identityFile)} could not be loaded into the agent - every target using it will fail until that is fixed`,
                 { key: group[0].identityFile, error: message },
             );
         }

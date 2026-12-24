@@ -46,34 +46,49 @@ export async function placeOf(path: string): Promise<Place | null> {
 /** How long a disk that is not the target's own may take to answer: one that is asleep, or a busy machine, needs a few seconds. */
 const ANSWER_MS = 10_000;
 
-/** The questions to a disk that have no answer yet, by path. */
-const asked = new Map<string, Promise<boolean>>();
+/** The same for the target's own disk. Without it there is no backup, so it gets the time that a slow one can need. */
+export const OWN_DISK_MS = 60_000;
+
+/** The questions to a disk that have no answer yet, by path, and when each was asked. */
+const asked = new Map<string, { answer: Promise<boolean>; at: number }>();
 
 /**
  * Whether the disk at `path` answers. A share whose server is gone does not, and
  * a look at it by this process holds one of Node's few file threads for as long
  * as that lasts: after the backup the process could not even end. So another
  * program goes first, one at a time per path. When that one cannot be killed
- * either it is given up on, and until it ends the answer is no at once. One that
- * a signal ended has not answered: Ctrl-C reaches it too.
+ * either it is given up on `patienceMs` after it was started, and from then on the
+ * answer is no at once, until it ends. One that a signal ended has not answered:
+ * Ctrl-C reaches it too. A stop (`signal`) is not kept waiting.
  */
-export async function answers(path: string): Promise<boolean> {
-    let answer = asked.get(path);
-    if (answer === undefined) {
-        answer = exec("ls", ["-d", `${path}/.`], { timeoutMs: ANSWER_MS })
-            .then((result) => result.exitCode !== null, () => true)
-            .finally(() => asked.delete(path));
-        asked.set(path, answer);
+export async function answers(path: string, patienceMs = ANSWER_MS, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted === true) {
+        return false;
     }
-    let timer: NodeJS.Timeout | undefined;
-    const givenUp = new Promise<false>((resolve) => {
-        timer = setTimeout(() => {
-            asked.set(path, Promise.resolve(false));
-            resolve(false);
-        }, ANSWER_MS + 3000);
+    const look = asked.get(path) ?? {
+        at: performance.now(),
+        answer: exec("ls", ["-d", `${path}/.`], { timeoutMs: patienceMs })
+            .then((result) => result.exitCode !== null, () => true)
+            .finally(() => asked.delete(path)),
+    };
+    asked.set(path, look);
+    const left = look.at + patienceMs + 3000 - performance.now();
+    if (left <= 0) {
+        return false;
+    }
+    return new Promise((resolve) => {
+        /** Settle, and leave nothing behind that waits. */
+        const done = (answer: boolean): void => {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", giveUp);
+            resolve(answer);
+        };
+        const giveUp = (): void => done(false);
+        const timer = setTimeout(giveUp, left);
         timer.unref();
+        signal?.addEventListener("abort", giveUp, { once: true });
+        void look.answer.then(done);
     });
-    return Promise.race([answer, givenUp]).finally(() => clearTimeout(timer));
 }
 
 /**

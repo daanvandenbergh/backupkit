@@ -1,7 +1,7 @@
 /**
  * Unit-file string-generation tables (spec sections 4 and 6): the systemd
  * unit carries the exact restart stanzas and the FULL hardening block, quotes
- * ExecStart correctly, and emits ReadOnlyPaths=/root/.ssh only when an alias
+ * ExecStart correctly, and emits ReadOnlyPaths=-/root/.ssh only when an alias
  * remote is configured; the launchd plist is well-formed with crash-only
  * KeepAlive.
  */
@@ -122,10 +122,11 @@ describe("systemd unit", () => {
         expect(spaced.split("\n")).toContain('ReadWritePaths="/Volumes/My Backups" "/var/lib/backupkit"');
     });
 
-    it("emits ReadOnlyPaths=/root/.ssh only when an alias remote is configured", () => {
+    // Without the "-" the unit does not start at all where root has no such folder.
+    it("emits ReadOnlyPaths=-/root/.ssh only when an alias remote is configured", () => {
         expect(unit).not.toContain("ReadOnlyPaths");
         const aliasUnit = systemdUnit({ ...base, aliasRemote: true });
-        expect(aliasUnit.split("\n")).toContain("ReadOnlyPaths=/root/.ssh");
+        expect(aliasUnit.split("\n")).toContain("ReadOnlyPaths=-/root/.ssh");
         // The grant sits inside [Service], before the [Install] section.
         expect(aliasUnit.indexOf("ReadOnlyPaths")).toBeLessThan(aliasUnit.indexOf("[Install]"));
     });

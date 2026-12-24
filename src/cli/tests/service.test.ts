@@ -278,7 +278,7 @@ describe("Linux lifecycle", () => {
             ],
         });
         h.engine.statusRows = [
-            { target: "web", lastSnapshot: null, nextDueAt: null, lastResult: null, lastSuccessAt: null, consecutiveFailures: 0, due: false, overdue: false, lockHeld: false, lastError: null, lastErrorAt: null },
+            { target: "web", lastSnapshot: null, nextDueAt: null, lastResult: null, lastSuccessAt: null, consecutiveFailures: 0, due: false, overdue: false, lockHeld: false, lastError: null, lastErrorAt: null, lastWarning: null },
         ];
         expect(await main(["service", "status"], h.deps)).toBe(0);
         expect(h.out[0]).toBe("Service: running (pid 1234)");
@@ -335,6 +335,17 @@ describe("install checks the config file's trust before acting on it", () => {
         expect(h.err[0]).toContain("chmod go-w");
         expect(h.mkdirs).toEqual([]);
         expect(h.fileMap.has(SYSTEMD_UNIT_PATH)).toBe(false);
+    });
+
+    // It said "Service installed", and the daemon then refused that config.
+    it("refuses a config in a folder where others can put another one in its place", async () => {
+        const config = hostileConfig(0o600);
+        const folder = dirname(config.configPath);
+        chmodSync(folder, 0o777);
+        const h = fakeDeps({ config });
+        expect(await main(["service", "install"], h.deps)).toBe(2);
+        expect(h.err[0]).toContain(`the folder of the config file, ${folder}, is group/other-writable (mode 777); run: chmod go-w ${folder}`);
+        expect(h.mkdirs).toEqual([]);
     });
 
     it("refuses the same for a file that the config includes", async () => {

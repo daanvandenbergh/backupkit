@@ -210,6 +210,7 @@ function statusRow(overrides: Partial<TargetStatus> & { target: string }): Targe
         lockHeld: false,
         lastError: null,
         lastErrorAt: null,
+        lastWarning: null,
         ...overrides,
     };
 }
@@ -241,6 +242,7 @@ describe("schedule preview", () => {
                 consecutiveFailures: 9,
                 lastError: "boom",
                 lastErrorAt: "2026-08-22T16:09:15.000Z",
+                lastWarning: null,
             }),
         ];
         expect(await main([command], h.deps)).toBe(0);
@@ -318,6 +320,7 @@ describe("schedule preview", () => {
                 lockHeld: false,
                 lastError: null,
                 lastErrorAt: null,
+                lastWarning: null,
             },
         ];
         expect(await main(["start"], h.deps)).toBe(0);
@@ -347,6 +350,18 @@ describe("daemon", () => {
         const h = fakeDeps();
         expect(await main(["daemon"], h.deps)).toBe(0);
         expect(h.out).toEqual(["Daemon started - scheduling 1 of 1 configured target.", "Daemon stopped cleanly."]);
+    });
+
+    it("a stop while it is still connecting: it does not say that it started", async () => {
+        const h = fakeDeps();
+        const preflight = h.engine.preflight.bind(h.engine);
+        h.engine.preflight = async (options) => {
+            await preflight(options);
+            await h.stops[0]();
+        };
+        expect(await main(["daemon"], h.deps)).toBe(0);
+        expect(h.engine.calls.map((call) => call.method)).toEqual(["preflight", "stop"]);
+        expect(h.out).toEqual(["Stopped before the scheduler started."]);
     });
 
     // The service is the ONE caller that must refuse a passphrase-protected
@@ -644,6 +659,7 @@ describe("status", () => {
                 lockHeld: false,
                 lastError: "the destination filesystem is FULL (rsync exit 11)",
                 lastErrorAt: "2026-08-22T16:09:15.000Z",
+                lastWarning: null,
             },
             {
                 target: "db",
@@ -657,6 +673,7 @@ describe("status", () => {
                 lockHeld: false,
                 lastError: null,
                 lastErrorAt: null,
+                lastWarning: null,
             },
         ];
         expect(await main(["status"], h.deps)).toBe(0);
@@ -692,6 +709,21 @@ describe("status", () => {
         expect(h.out).toContain("  Another try is due now; `backupkit run db` tries it now.");
     });
 
+    // The table said "warning", and nothing said which file is in no backup.
+    it("a backup with a problem says what is wrong, after a failure it does not matter", async () => {
+        const h = fakeDeps();
+        h.engine.statusRows = [
+            statusRow({ target: "web", lastResult: "warning", lastWarning: "NOT complete - missing /srv/private.db" }),
+            statusRow({ target: "db", lastResult: "failed", lastWarning: "NOT complete - missing /a", lastError: "key refused" }),
+            statusRow({ target: "api", lastWarning: "x".repeat(400) }),
+        ];
+        expect(await main(["status"], h.deps)).toBe(0);
+        const at = h.out.indexOf("web: Warning: the last backup has a problem");
+        expect(h.out.slice(at - 1, at + 2)).toEqual(["", "web: Warning: the last backup has a problem", "  NOT complete - missing /srv/private.db"]);
+        expect(h.out.join("\n")).not.toContain("missing /a");
+        expect(h.out.at(-1)).toBe(`  ${"x".repeat(300)}...`);
+    });
+
     // A skip (a full disk) counts no failure, and got no explanation at all.
     it.each([1, 0])("a failed extra run does not ask for another one: this window has its backup (%i failures)", async (consecutiveFailures) => {
         const h = fakeDeps();
@@ -715,6 +747,7 @@ describe("status", () => {
                 lockHeld: false,
                 lastError: null,
                 lastErrorAt: null,
+                lastWarning: null,
             },
         ];
         expect(await main(["status"], h.deps)).toBe(0);
@@ -735,8 +768,9 @@ describe("status", () => {
                 lockHeld: false,
                 lastError: null,
                 lastErrorAt: null,
+                lastWarning: null,
             },
-            { target: "db", lastSnapshot: null, nextDueAt: null, lastResult: null, lastSuccessAt: null, consecutiveFailures: 3, due: false, overdue: false, lockHeld: true, lastError: null, lastErrorAt: null },
+            { target: "db", lastSnapshot: null, nextDueAt: null, lastResult: null, lastSuccessAt: null, consecutiveFailures: 3, due: false, overdue: false, lockHeld: true, lastError: null, lastErrorAt: null, lastWarning: null },
         ];
         expect(await main(["status"], h.deps)).toBe(0);
         expect(h.out[0]).toMatch(/^TARGET\s+LAST SNAPSHOT\s+LAST SUCCESS\s+NEXT DUE\s+LAST RESULT\s+FAILS\s+LOCK$/);
@@ -749,7 +783,7 @@ describe("status", () => {
     it("emits one JSON document with --json", async () => {
         const h = fakeDeps();
         h.engine.statusRows = [
-            { target: "web", lastSnapshot: null, nextDueAt: null, lastResult: null, lastSuccessAt: null, consecutiveFailures: 0, due: false, overdue: false, lockHeld: false, lastError: null, lastErrorAt: null },
+            { target: "web", lastSnapshot: null, nextDueAt: null, lastResult: null, lastSuccessAt: null, consecutiveFailures: 0, due: false, overdue: false, lockHeld: false, lastError: null, lastErrorAt: null, lastWarning: null },
         ];
         expect(await main(["status", "--json"], h.deps)).toBe(0);
         expect(JSON.parse(h.out.join("\n"))).toEqual(h.engine.statusRows);

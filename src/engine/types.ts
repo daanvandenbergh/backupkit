@@ -401,4 +401,6 @@ export interface TargetStatus {
     lastError: string | null;
     /** ISO time the run behind `lastError` finished, or null when there is none. */
     lastErrorAt: string | null;
+    /** What is wrong with the last backup that was made with a warning, such as a file that could not be read; null when nothing is. */
+    lastWarning: string | null;
 }

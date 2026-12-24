@@ -22,8 +22,16 @@ export async function daemonCommand(argv: string[], deps: CliDeps): Promise<numb
         return 0;
     }
     const { config, engine } = deps.loadContext(values.config as string | undefined, { service: true });
-    deps.wireSignals(() => engine.stop());
+    let stopped = false;
+    deps.wireSignals(() => {
+        stopped = true;
+        return engine.stop();
+    });
     await engine.preflight({ serviceMode: true });
+    if (stopped) {
+        deps.stdout("Stopped before the scheduler started.");
+        return 0;
+    }
     // The unit's ExecStart is this command, so these two lines are what the
     // journal (and `backupkit logs`) shows for a clean start and a clean stop -
     // without them a healthy daemon is indistinguishable from one that died

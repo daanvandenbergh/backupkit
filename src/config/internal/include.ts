@@ -124,11 +124,18 @@ function readDocument(path: string, home: string, stack: string[], read: Set<str
             { file: path, path: "include" },
         );
     }
-    let text: string;
+    let bytes: Buffer;
     try {
-        text = readFileSync(path, "utf8");
+        bytes = readFileSync(path);
     } catch (error) {
         throw new ConfigError(`cannot read config file ${path}: ${describeError(error)}`, { file: path });
+    }
+    let text: string;
+    try {
+        text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch {
+        // Read all the same, an "é" became another character, and an exclude with it matched nothing.
+        throw new ConfigError(`config file ${path} is not UTF-8 text. Fix: save it with the encoding UTF-8`, { file: path });
     }
     read.add(path);
     const root = parseJsonc(text, path);

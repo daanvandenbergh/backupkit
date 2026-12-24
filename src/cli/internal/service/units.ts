@@ -189,7 +189,7 @@ export interface SystemdUnitOptions {
     configPath: string;
     /** ReadWritePaths entries (from `readWritePathsOf`). */
     readWritePaths: string[];
-    /** True when an alias remote is configured (emits ReadOnlyPaths=/root/.ssh). */
+    /** True when an alias remote is configured (emits ReadOnlyPaths=-/root/.ssh: root may never have used ssh). */
     aliasRemote: boolean;
 }
 
@@ -232,7 +232,7 @@ export function systemdUnit(options: SystemdUnitOptions): string {
         "RestrictSUIDSGID=true",
         "PrivateDevices=true",
         "ProtectHome=read-only",
-        ...(options.aliasRemote ? ["ReadOnlyPaths=/root/.ssh"] : []),
+        ...(options.aliasRemote ? ["ReadOnlyPaths=-/root/.ssh"] : []),
         "ProtectKernelModules=true",
         "ProtectKernelTunables=true",
         "ProtectKernelLogs=true",

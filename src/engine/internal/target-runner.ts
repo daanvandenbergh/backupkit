@@ -1106,7 +1106,7 @@ export async function runTarget(
                 const problem =
                     contentCollapse.files === null
                         ? "could not measure this run's file count - retention skipped"
-                        : `this snapshot has ${contentCollapse.files} files where the previous run had ` +
+                        : `this snapshot has ${contentCollapse.files} files where an earlier one had ` +
                           `${contentCollapse.previousFiles} - retention skipped`;
                 problems.push(problem);
                 deps.log.error(

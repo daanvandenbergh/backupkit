@@ -1829,10 +1829,9 @@ describe("Backupkit", () => {
 
         // A later start is unaffected - the request applies to that one stop.
         const started = fixture.kit.start();
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await vi.waitFor(() => expect(existsSync(join(fixture.destination, "2026-08-10T120000Z"))).toBe(true), 10_000);
         await fixture.kit.stop();
         await started;
-        expect(existsSync(join(fixture.destination, "2026-08-10T120000Z"))).toBe(true);
     });
 
     /**

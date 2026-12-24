@@ -143,7 +143,7 @@ The guards against a disk that is not mounted hold under `--force` too. A mirror
 
 Run the scheduler in the foreground **in your own session**, for as long as the process lives. Ctrl-C stops it cleanly.
 
-This is the supported home for **passphrase-protected keys**. On startup it launches backupkit's ssh-agent and adds the key of every explicit remote that an enabled target uses, prompting on your terminal for each encrypted one; the schedule then runs against that unlocked agent. On a terminal, a key that fails to load - a mistyped passphrase, a missing file, a file that others can read - makes `start` exit 1 naming each affected remote instead of scheduling. Only remotes that an enabled target uses count. It then connects once to every remote an enabled target uses, `ssh_config` aliases included, and a server that **refuses** this machine - an empty ssh-agent, a wrong key, a changed host key - stops it the same way, with the fix. A server that is merely offline does not: that passes by itself. Without a terminal it starts anyway and only the affected targets fail. Everything else - windows, retention, locking, the disk guard - is identical to the service.
+This is the supported home for **passphrase-protected keys**. On startup it launches backupkit's ssh-agent and adds the key of every explicit remote that an enabled target uses, prompting on your terminal for each encrypted one; the schedule then runs against that unlocked agent. On a terminal, a key that fails to load - no passphrase, a missing file, a file that others can read - makes `start` exit 1 naming each affected remote instead of scheduling. Only remotes that an enabled target uses count. It then connects once to every remote an enabled target uses, `ssh_config` aliases included, and a server that **refuses** this machine - an empty ssh-agent, a wrong key, a changed host key - stops it the same way, with the fix. A server that is merely offline does not: that passes by itself. Without a terminal it starts anyway and only the affected targets fail. Everything else - windows, retention, locking, the disk guard - is identical to the service.
 
 Use it when a key has a passphrase, when you want to watch a schedule run before installing it, or on a machine where you would rather not install a root service. Its schedule dies with the process: nothing runs while you are logged out, and nothing comes back after a reboot. See [Run It Yourself](/run-it-yourself/) for the whole mode - which config it reads, where its state lives, and how to survive a logout.
 
@@ -233,6 +233,13 @@ A target can also go without backups while nothing fails: the server cannot be r
 ```
 persistance: NOT BACKED UP - last successful backup was 19d ago (2026-08-03T12:00:00Z)
   No failed run is on record: is `backupkit start` or the service running, and can it reach the server? `backupkit run persistance` backs it up now, or says what is wrong.
+```
+
+A target that is backed up, but not completely, gets a block that names what is missing:
+
+```
+photos: Warning: the last backup has a problem
+  NOT complete - missing /srv/photos/private.db
 ```
 
 A healthy target gets no block.
@@ -371,7 +378,7 @@ The `authorized_keys` lines that point at the script come from `backupkit check`
 
 `--json` exists on the read-only commands machines actually consume: `status`, `list`, `target`, and `remote`. Each prints one JSON document on stdout, with logs going to stderr only.
 
-`list --json` is an array of `{ target, name, createdAt, caveat }` - `createdAt` a full-precision ISO-8601 string, `caveat` what the snapshot is missing or `null`. `status --json` is an array of `{ target, lastSnapshot, lastSuccessAt, nextDueAt, due, overdue, lastResult, consecutiveFailures, lockHeld, lastError, lastErrorAt }`, where `lastSnapshot` and `lastResult` are `null` for a target that has never run, `nextDueAt` is the current time for one that is due now and `null` for a disabled one, `due` is `true` when the current schedule window has no backup yet, `lastSuccessAt` is the full-precision ISO start time of the newest run that backed the source up (`null` when there has never been one), `overdue` is `true` when a window has been open for more than 6 hours without its backup or there has never been one (always `false` for a disabled target) - the one field to alarm on - `consecutiveFailures` is a number, `lockHeld` is a boolean that is always `false` for a push target, and `lastError`/`lastErrorAt` carry the explained message and ISO time of the newest **failed** run, or of a newer skip on a held lock or a full disk (both `null` when there is none, or when a later backup settled it).
+`list --json` is an array of `{ target, name, createdAt, caveat }` - `createdAt` a full-precision ISO-8601 string, `caveat` what the snapshot is missing or `null`. `status --json` is an array of `{ target, lastSnapshot, lastSuccessAt, nextDueAt, due, overdue, lastResult, consecutiveFailures, lockHeld, lastError, lastErrorAt, lastWarning }`, where `lastSnapshot` and `lastResult` are `null` for a target that has never run, `nextDueAt` is the current time for one that is due now and `null` for a disabled one, `due` is `true` when the current schedule window has no backup yet, `lastSuccessAt` is the full-precision ISO start time of the newest run that backed the source up (`null` when there has never been one), `overdue` is `true` when a window has been open for more than 6 hours without its backup or there has never been one (always `false` for a disabled target) - the one field to alarm on - `consecutiveFailures` is a number, `lockHeld` is a boolean that is always `false` for a push target, `lastWarning` says what is wrong with the last backup, such as a file that could not be read (`null` when nothing is), and `lastError`/`lastErrorAt` carry the explained message and ISO time of the newest **failed** run, or of a newer skip on a held lock or a full disk (both `null` when there is none, or when a later backup settled it).
 
 `target --json` and `remote --json` each print one resolved object - the same shape the engine runs on, every default already filled in, and for `target` the derived remote and endpoints the table omits.
 
@@ -396,7 +403,7 @@ The **target leads**, so several targets running at once stay readable as a flus
 2026-08-23T08:30:03Z photos: Success: backup finished in 3s, 12 files copied (4.1 MiB) - saved as snapshot 2026-08-23T083000Z
 2026-08-23T08:30:04Z mail: Error: backup FAILED and will not fix itself - the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /keys/archive
 2026-08-23T08:30:04Z mail: Error: NOT BACKED UP, failed 3 times in a row, next try in 1h - last successful backup was 27d ago (2026-07-27T08:30:00Z)
-2026-08-23T08:30:09Z docs: Error: this snapshot has 3 files where the previous run had 40000 - retention skipped. Fix: verify the source, then run `backupkit prune` once you are satisfied the shrink is real
+2026-08-23T08:30:09Z docs: Error: this snapshot has 3 files where an earlier one had 40000 - retention skipped. Fix: verify the source, then run `backupkit prune` once you are satisfied the shrink is real
 ```
 
 **A backup that did not happen always says when the last one did.** That is the line to look for: a schedule can fail for weeks while the terminal keeps scrolling, and "failed" alone does not tell you whether you are an hour behind or a month. As long as a target is overdue and blocked - failing, server unreachable, destination locked, disk full - it is repeated every 6 hours in red.
@@ -444,7 +451,7 @@ Three deliberate exceptions:
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Success - including bare `backupkit`, `--help`, and idempotent service no-ops |
+| `0` | Success - also when a backup was saved with a warning, such as a file that could not be read. And bare `backupkit`, `--help`, and idempotent service no-ops |
 | `1` | Runtime failure - a target that was due is not backed up (it failed, its disk is too full, it is waiting after an earlier failure, or the run was stopped), the run history could not be read, a deletion failed, a check failed, a target was left locked, `start`/`stop`/`restart` ran with no unit installed, no logs were found, `init` found a config already in the way, a root-only verb ran without root, or `jail status` found the script missing or outdated |
 | `2` | Config error |
 | `3` | Lock held - another run is working on a target, so it was skipped. Try again later |

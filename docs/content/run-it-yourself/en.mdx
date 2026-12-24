@@ -77,7 +77,7 @@ On startup `backupkit start` starts backupkit's own ssh-agent - or adopts the on
 
 Four details worth knowing:
 
-- **A key that will not unlock stops the scheduler before it starts.** A mistyped passphrase or an unreadable key makes `start` exit 1 with `Error: a remote cannot be used, so the scheduler was not started - ...`, naming each remote and why - nothing is scheduled half-blind. Take all the time you need to type; Ctrl-C ends the prompt. Fix the key and re-run `start`; keys that did load stay in the agent and are not re-prompted. This applies only on a terminal: run without one (from your own launchd or systemd file, say) `start` comes up anyway and only that key's targets fail, again on each [retry](/daemon-setup/#crash-loop-backoff), with the reason logged - an exit there would just be a restart loop.
+- **A key that will not unlock stops the scheduler before it starts.** An unreadable key, or no passphrase, makes `start` exit 1 with `Error: a remote cannot be used, so the scheduler was not started - ...`, naming each remote and why - nothing is scheduled half-blind. Take all the time you need to type: after a mistyped passphrase you are asked again, an empty one gives up on that key, and Ctrl-C ends the prompt. Fix the key and re-run `start`; keys that did load stay in the agent and are not re-prompted. This applies only on a terminal: run without one (from your own launchd or systemd file, say) `start` comes up anyway and only that key's targets fail, again on each [retry](/daemon-setup/#crash-loop-backoff), with the reason logged - an exit there would just be a restart loop.
 
 - **An undeclared encrypted key still works here.** If the key file turns out to be encrypted and the remote declares no `passphrase`, `start` prompts anyway, because a terminal is right there. Declaring `"prompt"` does the same.
 - **The agent outlives the process.** It is a persistent socket, and stopping the scheduler never kills it. Restart `backupkit start` and keys already loaded are not re-prompted. Should it lose a key while the scheduler runs - somebody stopped the agent - the scheduler starts a new one and loads the key again before the next backup. It does not stop to ask you for a passphrase: that target fails with ``the ssh-agent no longer has the key ... Fix: run `backupkit check` in a terminal`` until you do, and needs no restart after it.
@@ -115,7 +115,7 @@ It prints one line on startup naming how many targets are scheduled, then logs e
 
 Closing the terminal stops `start` and `run` the way Ctrl-C does: the transfer ends, the lock is released, and the next run resumes it. To let one outlive its terminal, use `tmux`, or send its output elsewhere: `nohup backupkit start > /dev/null 2>&1 &`.
 
-Output that cannot be written never stops a backup. When `logging.file` cannot be written - its disk is full, say - backupkit reports that once in the terminal, tries again on every line, and notes in the file how many lines are missing once it can.
+Output that cannot be written never stops a backup. When `logging.file` cannot be written - its disk is full, say - backupkit reports that once in the terminal, tries again on every line, and notes in the file how many lines are missing once it can. Only a log file that is not safe or not possible to begin with is refused, before anything runs: its folder does not exist, or other users may write to it.
 
 From a second terminal, the read-only commands work as usual - as the **same user**, so they resolve the same `stateDir`:
 

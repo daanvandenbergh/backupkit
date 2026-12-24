@@ -849,8 +849,8 @@ describe("runTarget pipeline", () => {
             // Promoted (the data is already transferred), but nothing pruned.
             expect(store.names).toContain(SNAP);
             expect(store.calls.filter((call) => call.startsWith("remove:"))).toEqual([]);
-            expect(lines.some((line) => line.includes("ERROR") && line.includes("where the previous run had"))).toBe(true);
-            expect(report.error).toContain("where the previous run had");
+            expect(lines.some((line) => line.includes("ERROR") && line.includes("where an earlier one had"))).toBe(true);
+            expect(report.error).toContain("where an earlier one had");
         });
 
         // 24 of 28 files could not be read any more, and the source still listed

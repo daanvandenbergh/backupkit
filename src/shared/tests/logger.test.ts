@@ -310,13 +310,13 @@ describe("Logger human console mode", () => {
 
     it("`hint` renders as a trailing `Fix:` - advice never chains onto the cause's dash", () => {
         const { logger, stderr } = testLogger({ human: true });
-        logger.error("this snapshot has 3 files where the previous run had 40000 - retention skipped", {
+        logger.error("this snapshot has 3 files where an earlier one had 40000 - retention skipped", {
             previousFiles: 40_000,
             files: 3,
             hint: "verify the source, then run `backupkit prune` once you are satisfied the shrink is real",
         });
         expect(stderr.chunks).toEqual([
-            "Error: this snapshot has 3 files where the previous run had 40000 - retention skipped" +
+            "Error: this snapshot has 3 files where an earlier one had 40000 - retention skipped" +
                 ". Fix: verify the source, then run `backupkit prune` once you are satisfied the shrink is real\n",
         ]);
     });
