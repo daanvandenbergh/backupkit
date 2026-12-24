@@ -61,13 +61,15 @@ import {
     detectHistoryInsertion,
     acceptHistory,
     disownEmpty,
+    forgetReport,
     KIND_CAVEAT,
     latestBackup,
+    mayBeEmpty,
     newestHistoryMark,
     newestStats,
     readTargetReports,
+    recordEmpty,
     runIdFor,
-    savedEmpty,
     snapshotCaveat,
     unattestedBelow,
     writeTargetReport,
@@ -958,8 +960,9 @@ export class Backupkit {
     /** A target's run reports, newest first by this instance's clock, corrected by what is known of its archive. */
     private async reportsOf(target: ResolvedTarget): Promise<TargetRunReport[]> {
         const reports = await readTargetReports(this.config.stateDir, target.name, this.log, this.deps.now());
-        const hasFiles = [...this.kindsOf(target).values()].some((kind) => kind !== "empty");
-        return hasFiles ? disownEmpty(reports) : reports;
+        const kinds = [...this.kindsOf(target)];
+        const empty = kinds.filter(([, kind]) => kind === "empty").map(([name]) => name);
+        return empty.length < kinds.length ? disownEmpty(reports, empty) : reports;
     }
 
     /** What is known to be in each snapshot of a target; to be filled by whoever looks. */
@@ -972,11 +975,13 @@ export class Backupkit {
     /**
      * The reports to go by for what is in a target's snapshots; none when they
      * cannot be read. On this disk a look costs nothing, so there nobody takes an
-     * earlier look for an answer: a name can have come in between since.
+     * earlier look for an answer: a name can have come in between since. One at
+     * another archive says nothing about this one.
      */
     private async wordOf(target: ResolvedTarget): Promise<TargetRunReport[]> {
         const reports = await this.reportsOf(target).catch(() => []);
-        return target.dst.kind === "local" ? reports.map((report) => ({ ...report, lookedUpTo: undefined })) : reports;
+        const here = target.dst.kind === "local" ? null : formatEndpoint(target.dst);
+        return reports.map((report) => (report.lookedIn === here ? report : { ...report, lookedUpTo: undefined }));
     }
 
     /** `sortArchive` for a target. */
@@ -984,6 +989,34 @@ export class Backupkit {
         const contents = await sortArchive(names, await this.wordOf(target), store, this.kindsOf(target));
         this.disownLast(target);
         return contents;
+    }
+
+    /**
+     * `SnapshotStore.removeEmpty` for a target. The run history has to be corrected
+     * for every later process while it can still be known. And a snapshot that has
+     * something in it after all (Finder writes a file into every folder it shows)
+     * has to be looked into again.
+     */
+    private async removeEmpty(target: ResolvedTarget, store: SnapshotStore, name: string): Promise<boolean> {
+        const removed = await store.removeEmpty(name);
+        if (removed) {
+            await this.correctHistory(target, (reports) => recordEmpty(this.config.stateDir, reports, name));
+        } else {
+            this.kindsOf(target).delete(name);
+        }
+        return removed;
+    }
+
+    /** Change the run history of a target as it is on disk. What was done to the archive is done, so a state directory that takes nothing is a warning. */
+    private async correctHistory(target: ResolvedTarget, change: (reports: TargetRunReport[]) => Promise<void>): Promise<void> {
+        try {
+            await change(await readTargetReports(this.config.stateDir, target.name, this.log, this.deps.now()));
+        } catch (error) {
+            this.log.warn("could not correct the run history, so `backupkit status` can be out of date", {
+                target: target.name,
+                error: describeError(error),
+            });
+        }
     }
 
     /** `newestBackup` for a target. */
@@ -1016,7 +1049,7 @@ export class Backupkit {
         // kept, and those of 2.5.0 do not carry its date, or call an empty
         // snapshot one. A local archive can be asked at once; a remote one is on
         // record from its next due check on.
-        if (target.mode === "mirror" || target.dst.kind !== "local" || (derived.lastSuccessAt !== null && !reports.some(savedEmpty))) {
+        if (target.mode === "mirror" || target.dst.kind !== "local" || (derived.lastSuccessAt !== null && !reports.some(mayBeEmpty))) {
             return derived;
         }
         const store = this.storeFor(target, "unattended");
@@ -1085,7 +1118,7 @@ export class Backupkit {
         this.stampLastSuccess(report);
         try {
             if (report.lastSuccessAt !== undefined) {
-                report.baselineFiles = baselineToCarry(await this.reportsOf(target));
+                report.baselineFiles = baselineToCarry(await this.reportsOf(target), this.deps.now());
             }
             await writeTargetReport(this.config.stateDir, report);
             this.unsaved.delete(target.name);
@@ -1423,7 +1456,7 @@ export class Backupkit {
                 estimate: this.deps.estimate,
                 execFn: this.deps.execFn,
                 previousStats: async () =>
-                    newestStats(await this.reportsOf(target)),
+                    newestStats(await this.reportsOf(target), this.deps.now()),
                 lastRunAt: async () => (await this.historyOf(target)).lastSuccessAt,
             };
             // No lock to contend for, so nothing can throw LockHeldError here.
@@ -1443,10 +1476,11 @@ export class Backupkit {
                 execFn: this.deps.execFn,
                 diskLowTargets: this.diskLowTargets,
                 previousStats: async () =>
-                    newestStats(await this.reportsOf(target)),
+                    newestStats(await this.reportsOf(target), this.deps.now()),
                 previousHistory: async () =>
                     newestHistoryMark(await this.reportsOf(target)),
                 sort: (names) => this.sortFor(target, store, names),
+                removeEmpty: (name) => this.removeEmpty(target, store, name),
                 lastSuccessAt: async () =>
                     (await this.historyOf(target)).lastSuccessAt,
                 // Only noted: when it fails, `persistReport` says so for the final one.
@@ -2294,7 +2328,13 @@ export class Backupkit {
                         kept.add(name);
                         continue;
                     }
-                    await deletePlanned(name, contents, store);
+                    await deletePlanned(name, contents, {
+                        remove: (old) => store.remove(old),
+                        removeEmpty: (empty) => this.removeEmpty(target, store, empty),
+                    });
+                    if (splitFutureSnapshots([name], this.deps.now()).future.length > 0) {
+                        await this.correctHistory(target, (reports) => forgetReport(this.config.stateDir, reports, name));
+                    }
                     this.log.info(`pruned snapshot ${sanitize(name)}`, { target: target.name, snapshot: name });
                 } catch (error) {
                     errors.push(`${name}: ${describeError(error)}`);
@@ -2303,10 +2343,12 @@ export class Backupkit {
             }
             // The insertion guard counts from here on.
             if (options.force === true || inner.prune.length > 0) {
-                const left = await store.listComplete();
+                // One that is kept in spite of its date in the future is no point
+                // to count from: every later run saves an older one.
+                const left = splitFutureSnapshots(await store.listComplete(), this.deps.now()).genuine;
                 const newest = left.at(-1);
                 if (newest !== undefined) {
-                    await acceptHistory(this.config.stateDir, targetReports, { newest, count: left.length });
+                    await this.correctHistory(target, (reports) => acceptHistory(this.config.stateDir, reports, { newest, count: left.length }));
                 }
             }
             return { ...inner, prune: inner.prune.filter((name) => !kept.has(name)) };

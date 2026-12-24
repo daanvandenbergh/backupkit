@@ -63,6 +63,7 @@ function makeDeps(store: FakeStore, overrides: Partial<TargetRunnerDeps> = {}): 
         previousStats: async () => null,
         previousHistory: async () => null,
         sort: allGood,
+        removeEmpty: (name) => store.removeEmpty(name),
         lastSuccessAt: async () => null,
         saved: async () => undefined,
         beingRestored: async () => false,
@@ -211,7 +212,7 @@ describe("runTarget pipeline", () => {
             expect(store.names).toEqual([...GOOD, SNAP]);
             expect(seen[0].spec.linkDestBase).toContain(GOOD[1]);
             expect(lines.filter((line) => line.includes("EMPTY"))).toEqual([
-                expect.stringContaining("deleted 3 EMPTY snapshots, which were saved while the source was missing or empty"),
+                expect.stringContaining("deleted 3 EMPTY snapshots - there were no files in them"),
             ]);
         });
 
@@ -322,6 +323,20 @@ describe("runTarget pipeline", () => {
                 },
             });
             expect(await runTarget(makeTarget(), deps)).toMatchObject({ status: "failed", lastSuccessAt: "2026-08-02T00:00:00.000Z" });
+        });
+
+        it("so does one that is skipped for a full disk, and a saved one needs no date", async () => {
+            const { store, deps } = world([...GOOD, ...EMPTY]);
+            store.free = 1;
+            const target = makeTarget({ minFree: { kind: "bytes", bytes: 1_000_000 } });
+            expect(await runTarget(target, deps)).toMatchObject({ status: "skipped", reason: "disk-low", lastSuccessAt: "2026-08-02T00:00:00.000Z" });
+            store.free = 1e15;
+            expect(await runTarget(target, deps)).not.toHaveProperty("lastSuccessAt");
+        });
+
+        it("says which archive the look was at", async () => {
+            const { deps } = world(GOOD);
+            expect(await runTarget(makeTarget(), deps)).toMatchObject({ lookedUpTo: SNAP, lookedIn: "/data/archive" });
         });
 
         // The clock was ahead when 2.5.0 saved it: it is ours, and can be the only copy.
@@ -836,6 +851,26 @@ describe("runTarget pipeline", () => {
             expect(store.calls.filter((call) => call.startsWith("remove:"))).toEqual([]);
             expect(lines.some((line) => line.includes("ERROR") && line.includes("where the previous run had"))).toBe(true);
             expect(report.error).toContain("where the previous run had");
+        });
+
+        // 24 of 28 files could not be read any more, and the source still listed
+        // 28. Retention went on until no snapshot with files was left.
+        it("counts what is in the snapshot, not what the source lists", async () => {
+            const { log } = captureLogger("error");
+            const store = new FakeStore();
+            store.names = ["2026-08-07T120000Z", "2026-08-08T120000Z", "2026-08-09T120000Z"];
+            const previousStats = async () => ({ filesTransferred: 1, bytesTransferred: 1, totalFiles: 28, deltaBytes: 1 });
+            const run = (skippedCount: number, mergedNames = 0) => {
+                const transfer = fakeTransfer(makeTransferResult({ status: "warning", stats: makeStats({ totalFiles: 28 }), skippedFiles: ["/a"], skippedCount, mergedNames }));
+                return runTarget(makeTarget({ retention: { keepLast: 1 } }), makeDeps(store, { log, transfer, previousStats }), { force: true });
+            };
+            expect((await run(24)).contentCollapse).toEqual({ previousFiles: 28, files: 4 });
+            expect(store.calls.some((call) => call.startsWith("remove"))).toBe(false);
+            store.names = store.names.filter((name) => name !== SNAP);
+            expect((await run(12, 3)).contentCollapse).toEqual({ previousFiles: 28, files: 13 });
+            store.names = store.names.filter((name) => name !== SNAP);
+            expect((await run(14)).contentCollapse).toBeNull();
+            expect(store.names).toEqual([SNAP]);
         });
 
         it("a shrink inside the threshold prunes normally and reports no collapse", async () => {

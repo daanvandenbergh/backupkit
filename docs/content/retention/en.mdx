@@ -75,7 +75,7 @@ Renaming one of each pair always helps. For upper and lower case, so does a dest
 
 Version 2.5.0 and older could save a snapshot in the situations marked "saves nothing" above. Those snapshots are not re-checked; `backupkit restore <target> <snapshot> --output <path>` and a look at the result is the way to be sure of one you depend on. One kind is recognised: the snapshot it saved while the source was missing, or while an empty folder was in its place because a disk was not mounted.
 
-- **With nothing in it**, it does not count as a backup as soon as any other snapshot has files. The next run or `prune` deletes it, so that it never takes the place of a real one. To find them, backupkit looks into every snapshot that no run report describes. For a push target that is one short command on the server for each, so the first run can take a minute longer; after that it only looks into what is new.
+- **With nothing in it**, it does not count as a backup as soon as any other snapshot has files. The next run or `prune` deletes it, so that it never takes the place of a real one. To find them, backupkit looks into every snapshot that no run report describes. For a push target that is one short command on the server for each, so the first run can take a minute longer; after that it only looks into what is new. (While there are no files in any snapshot yet, because the source has none, every run looks into all of them.)
 - **With files in it** - they are what an earlier, interrupted run had copied - it is kept and marked in `backupkit list`, for as long as the report of its run is there.
 
 ### Disks that write accents in their own way
@@ -135,7 +135,7 @@ Schedules and retention are independent of each other. The tiers work the same h
 
 ## Applying retention
 
-Retention runs after every successful promote - `backupkit run`, `backupkit start`, and the service alike - and only after a promote, so a skipped or failed run prunes nothing. You can also do it by hand any time:
+Retention runs after every successful promote - `backupkit run`, `backupkit start`, and the service alike - and only after a promote, so a skipped or failed run prunes nothing. The one thing that such a run can delete is an [empty snapshot of version 2.5.0](#what-a-failed-run-leaves-behind), also when `retention` is off. You can also do it by hand any time:
 
 ```bash
 backupkit prune              # apply retention to every target now
@@ -150,7 +150,7 @@ Pruning runs under the snapshot store lock, and deletion happens in two phases, 
 
 Retention picks snapshots by name and count, never by content. A source that is completely empty is [refused outright](#what-a-failed-run-leaves-behind), but one that suddenly hands over a near-empty tree would produce near-empty snapshots, and retention would dutifully age out the ones holding your real data. That is how an archive gets destroyed from the source side without anyone running a delete.
 
-To catch it: when a promoted snapshot holds fewer than **half** the files of the previous trusted run, **the automatic prune after that run is skipped**. A run whose file count rsync did not report at all trips the wire too, as long as a baseline exists - an unmeasurable count counts as a collapse, deliberately, since a hostile source decides whether its rsync emits a parsable stats block. The first-ever run has no baseline and cannot trip it.
+To catch it: when a promoted snapshot holds fewer than **half** the files of the previous trusted run - because the source has fewer, or because they could not be read - **the automatic prune after that run is skipped**. A run whose file count rsync did not report at all trips the wire too, as long as a baseline exists - an unmeasurable count counts as a collapse, deliberately, since a hostile source decides whether its rsync emits a parsable stats block. The first-ever run has no baseline and cannot trip it.
 
 The snapshot itself is still stored - the data has already crossed the wire, and throwing it away would be the more destructive choice. The archive just grows until a human looks. The run is logged at error level and finishes as a **warning**, which is what `backupkit status` shows as its last result, and `backupkit list` marks the snapshot as possibly not complete, with both file counts.
 

@@ -12,10 +12,13 @@ import {
     acceptHistory,
     baselineToCarry,
     deriveBackoff,
+    disownEmpty,
+    forgetReport,
     latestBackup,
     newestHistoryMark,
     newestStats,
     readTargetReports,
+    recordEmpty,
     reportDir,
     REPORTS_KEPT,
     runIdFor,
@@ -137,6 +140,77 @@ describe("report persistence", () => {
         const tripped = { ...clean, historyInsertion: { previousNewest: "2026-08-01T000000Z", previousCount: 1, count: 4 } };
         await acceptHistory(stateDir, [makeReport({ status: "failed" }), tripped], mark);
         expect(await readTargetReports(stateDir, "web", log)).toEqual([{ ...tripped, historyAccepted: mark }]);
+    });
+
+    /** The report of a run on 2026-08-`day`. */
+    const onDay = (day: string, over: Partial<TargetRunReport> = {}): TargetRunReport =>
+        makeReport({
+            runId: `2026-08-${day}T000000Z_web`, snapshot: `2026-08-${day}T000000Z`,
+            startedAt: `2026-08-${day}T00:00:00.000Z`, finishedAt: `2026-08-${day}T00:00:41.000Z`, ...over,
+        });
+
+    // The empty snapshot was deleted, and with it went the only proof: its run
+    // was the last successful backup again for the next process.
+    it("recordEmpty writes down for good that a run backed nothing up, with its date in the other reports, and nothing else", async () => {
+        const good = onDay("07");
+        const empty = onDay("08", { status: "warning", skippedFiles: ["/a"] });
+        const later = onDay("09", { status: "failed", snapshot: null, lastSuccessAt: "2026-08-08T00:00:00.000Z" });
+        for (const report of [good, empty, later]) {
+            await writeTargetReport(stateDir, report);
+        }
+        const before = await readTargetReports(stateDir, "web", log);
+        await writeFile(join(reportDir(stateDir, "web"), `${good.runId}.json`), JSON.stringify({ ...good, untouched: true }));
+        await recordEmpty(stateDir, before, "2026-08-08T000000Z");
+        const { lastSuccessAt: _gone, ...without } = later;
+        const after = await readTargetReports(stateDir, "web", log);
+        expect(after).toEqual([
+            without,
+            { ...empty, status: "failed", error: "nothing was backed up - there were no files in its snapshot" },
+            { ...good, untouched: true },
+        ]);
+        expect(deriveBackoff(after)).toMatchObject({ consecutiveFailures: 2, lastSuccessAt: new Date("2026-08-07T00:00:00.000Z") });
+        // A second time there is nothing left to write.
+        await recordEmpty(join(stateDir, "nowhere"), after, "2026-08-08T000000Z");
+        expect(await readdir(stateDir)).toEqual(["runs"]);
+    });
+
+    it("disownEmpty goes by the report, and by what somebody has seen", () => {
+        const none = onDay("06", { status: "warning", stats: { filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, deltaBytes: 0 } });
+        const reports = [onDay("09"), onDay("08"), none, makeReport({ snapshot: null })];
+        expect(disownEmpty(reports).map(({ status }) => status)).toEqual(["success", "success", "failed", "success"]);
+        const known = disownEmpty(reports, ["2026-08-08T000000Z"]);
+        expect(known.map(({ status, error }) => [status, error])).toEqual([
+            ["success", null],
+            ["failed", "nothing was backed up - there were no files in its snapshot"],
+            ["failed", "nothing was backed up - the source was missing or empty"],
+            ["success", null],
+        ]);
+    });
+
+    it("forgetReport removes the run that made one snapshot", async () => {
+        const reports = [onDay("08"), onDay("09")];
+        for (const report of reports) {
+            await writeTargetReport(stateDir, report);
+        }
+        await forgetReport(stateDir, reports, "2026-08-08T000000Z");
+        await forgetReport(stateDir, reports, "2026-08-08T000000Z");
+        expect(await readTargetReports(stateDir, "web", log)).toEqual([reports[1]]);
+    });
+
+    // `prune` threw on them, and every run failed.
+    it.each([
+        { historyInsertion: {} }, { historyInsertion: true }, { historyAccepted: {} }, { historyAccepted: "x" },
+        { historyAccepted: { newest: "2026-08-08T000000Z", count: "2" } }, { historyInsertion: { previousNewest: 5, previousCount: 2 } },
+    ])("a report with a damaged history mark (%j) is set aside", async (damage) => {
+        await writeTargetReport(stateDir, onDay("08"));
+        await writeTargetReport(stateDir, { ...onDay("09"), ...damage } as unknown as TargetRunReport);
+        expect(await readTargetReports(stateDir, "web", log)).toEqual([onDay("08")]);
+        expect((await readdir(reportDir(stateDir, "web"))).sort()).toEqual(["2026-08-08T000000Z_web.json", "2026-08-09T000000Z_web.json.corrupt"]);
+    });
+
+    it("anything but a name is left out of the list of skipped files", async () => {
+        await writeTargetReport(stateDir, onDay("09", { skippedFiles: [null, "/a", 5] as unknown as string[] }));
+        expect((await readTargetReports(stateDir, "web", log))[0].skippedFiles).toEqual(["/a"]);
     });
 
     // Version 2.5.0 wrote this when it ran with --force while the source was
@@ -624,6 +698,27 @@ describe("newestStats - the content-collapse baseline", () => {
         ]);
 
         expect(stats).toBeNull();
+    });
+
+    // A source of files that nobody may read any more lists as many as ever.
+    it("of a snapshot it is what was saved, of a mirror what was found", () => {
+        const missing = { skippedFiles: ["/a", "/b"], skippedCount: 40, mergedNames: 5 };
+        expect(newestStats([withFiles(100, missing)])?.totalFiles).toBe(55);
+        expect(newestStats([withFiles(100, { skippedFiles: ["/a", "/b"] })])?.totalFiles).toBe(98);
+        expect(newestStats([withFiles(100, { ...missing, snapshot: null })])?.totalFiles).toBe(100);
+    });
+
+    // It is kept apart from the others and never rotates, so after a real
+    // shrink it kept retention off for ever.
+    it("a report dated ahead stops counting once fifty others are there", () => {
+        const now = new Date("2026-08-10T13:00:00Z");
+        const ahead = withFiles(120_433, { finishedAt: "2027-08-10T12:00:00.000Z" });
+        const shrunk = (count: number) => Array.from({ length: count }, () => withFiles(3, { contentCollapse: { previousFiles: 120_433, files: 3 } }));
+        expect(newestStats([...shrunk(49), ahead], now)?.totalFiles).toBe(120_433);
+        expect(newestStats([...shrunk(50), ahead], now)).toBeNull();
+        const failed = Array.from({ length: 50 }, () => makeReport({ status: "failed", stats: null }));
+        expect(baselineToCarry([...failed.slice(1), ahead], now)).toBe(120_433);
+        expect(baselineToCarry([...failed, ahead], now)).toBeUndefined();
     });
 
     it("ignores reports that completed no transfer, and takes the newest trusted one", () => {

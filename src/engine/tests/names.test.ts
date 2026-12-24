@@ -59,6 +59,7 @@ describe.each(["snapshot", "mirror"] as const)("a disk that lists names decompos
                           diskLowTargets: new Set(),
                           previousHistory: async () => null,
                           sort: allGood,
+                          removeEmpty: async () => false,
                           lastSuccessAt: async () => null,
                           saved: async () => undefined,
                           beingRestored: async () => false,

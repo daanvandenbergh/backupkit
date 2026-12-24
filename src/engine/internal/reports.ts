@@ -70,6 +70,12 @@ export async function writeTargetReport(stateDir: string, report: TargetRunRepor
     }
 }
 
+/** Whether `value` is absent, or an object with the text `name` and the number `count`, as the two history fields have them. */
+function isMark(value: unknown, name: string, count: string): boolean {
+    const mark = (value ?? { [name]: "", [count]: 0 }) as Record<string, unknown>;
+    return typeof mark[name] === "string" && typeof mark[count] === "number";
+}
+
 /** Whether a parsed value has the TargetRunReport shape this module relies on. */
 function isReportShaped(value: unknown): value is TargetRunReport {
     if (typeof value !== "object" || value === null) {
@@ -81,7 +87,9 @@ function isReportShaped(value: unknown): value is TargetRunReport {
         typeof report.target === "string" &&
         typeof report.startedAt === "string" &&
         typeof report.finishedAt === "string" &&
-        STATUSES.includes(report.status as RunStatus)
+        STATUSES.includes(report.status as RunStatus) &&
+        isMark(report.historyInsertion, "previousNewest", "previousCount") &&
+        isMark(report.historyAccepted, "newest", "count")
     );
 }
 
@@ -154,7 +162,8 @@ export async function readTargetReports(
             await rename(path, `${path}.corrupt`).catch(() => undefined);
             continue;
         }
-        const report = Array.isArray(parsed.skippedFiles) ? parsed : { ...parsed, skippedFiles: [] };
+        const skippedFiles = Array.isArray(parsed.skippedFiles) ? parsed.skippedFiles.filter((path) => typeof path === "string") : [];
+        const report = { ...parsed, skippedFiles };
         reports.push(completed(report) && foundNoSource(report) ? { ...report, status: "failed", error: NOTHING_SAVED } : report);
     }
     // Stable, so runs that ended in the same instant keep their start order.
@@ -168,6 +177,9 @@ export async function readTargetReports(
 
 /** What a report says from now on whose run found no source, or no files in it. */
 const NOTHING_SAVED = "nothing was backed up - the source was missing or empty";
+
+/** The same for a run that did find files, but whose snapshot turned out to have none. */
+const NOTHING_IN_IT = "nothing was backed up - there were no files in its snapshot";
 
 /**
  * Whether the run of this report found no source to back up, which version 2.5.0
@@ -188,8 +200,27 @@ function completed(report: TargetRunReport): boolean {
 }
 
 /** Whether a report claims a snapshot of a source without a single file: a backup only while no other snapshot has any. */
-export function savedEmpty(report: TargetRunReport): boolean {
+function savedEmpty(report: TargetRunReport): boolean {
     return completed(report) && report.snapshot !== null && typeof report.stats?.totalFiles === "number" && report.stats.totalFiles <= 1;
+}
+
+/**
+ * Whether the snapshot of a report that claims a backup can have nothing in it.
+ * The count is that of the source: when some of its files could not be copied, it
+ * can be that none was.
+ */
+export function mayBeEmpty(report: TargetRunReport): boolean {
+    return savedEmpty(report) || (completed(report) && report.snapshot !== null && report.skippedFiles.length > 0);
+}
+
+/**
+ * How many files and folders a run put in its snapshot: those it found in the
+ * source, without the ones it could not copy. A source whose files nobody may
+ * read any more lists as many as ever, and retention went on until the last
+ * snapshot with files was gone.
+ */
+export function savedFiles(stats: RunStats, missing: Pick<TargetRunReport, "skippedFiles" | "skippedCount" | "mergedNames">): number {
+    return stats.totalFiles - (missing.skippedCount ?? missing.skippedFiles.length) - (missing.mergedNames ?? 0);
 }
 
 /** Whether a report shows by itself that there have been files in the archive. */
@@ -204,19 +235,40 @@ function provesFiles(report: TargetRunReport): boolean {
 
 /**
  * `reports` once it is known that the archive has files: then a run that saved an
- * empty snapshot backed nothing up. Taken for a backup it was the last successful
- * one, and the count to compare the next source with. Its date goes from the
- * reports that carry it on, too.
+ * empty snapshot backed nothing up. The report tells that of a source without
+ * files. Of one whose files could not be read it does not, so `known` has the
+ * snapshots that somebody has looked into.
  */
-export function disownEmpty(reports: readonly TargetRunReport[]): TargetRunReport[] {
-    const names = new Set(reports.filter(savedEmpty).map((report) => report.snapshot));
+export function disownEmpty(reports: readonly TargetRunReport[], known: readonly string[] = []): TargetRunReport[] {
+    return disown(reports, new Set([...known, ...reports.filter(savedEmpty).map((report) => report.snapshot)]));
+}
+
+/**
+ * `reports` with the runs that saved the empty snapshots `names` as failed. Taken
+ * for a backup such a one was the last successful one, and the count to compare
+ * the next source with. Its date goes from the reports that carry it on, too.
+ */
+function disown(reports: readonly TargetRunReport[], names: ReadonlySet<string | null>): TargetRunReport[] {
     return reports.map((report) => {
-        if (savedEmpty(report)) {
-            return { ...report, status: "failed", error: NOTHING_SAVED };
+        if (completed(report) && report.snapshot !== null && names.has(report.snapshot)) {
+            return { ...report, status: "failed", error: savedEmpty(report) ? NOTHING_SAVED : NOTHING_IN_IT };
         }
         const last = validDate(report.lastSuccessAt ?? "");
         return last !== null && names.has(formatSnapshotName(last)) ? { ...report, lastSuccessAt: undefined } : report;
     });
+}
+
+/**
+ * Write down in the run history of a target that `snapshot` was deleted because
+ * it was empty. Nobody can look into it any more, and its run went on counting as
+ * the last successful backup: the window had its backup, and nothing was tried.
+ */
+export async function recordEmpty(stateDir: string, reports: readonly TargetRunReport[], snapshot: string): Promise<void> {
+    for (const [index, report] of disown(reports, new Set([snapshot])).entries()) {
+        if (report !== reports[index]) {
+            await writeTargetReport(stateDir, report);
+        }
+    }
 }
 
 /** Whether a recorded time lies further ahead of `now` than an ordinary clock correction explains. */
@@ -236,7 +288,8 @@ export function latestBackup(a: Date | null, b: Date | null, now: Date): Date | 
 }
 
 /**
- * Stats of the newest TRUSTED run - the newest report that completed a transfer
+ * Stats of the newest TRUSTED run (of a snapshot, what is in it: `savedFiles`) -
+ * the newest report that completed a transfer
  * AND did not itself trip the content-collapse tripwire (reports newest first,
  * as `readTargetReports` returns them), or null when no such run is on record.
  * The baseline the tripwire compares this run against.
@@ -257,9 +310,13 @@ export function latestBackup(a: Date | null, b: Date | null, now: Date): Date | 
  * once every pre-collapse report has aged out this returns null, the wire stops
  * tripping, and scheduled retention resumes. `backupkit prune` remains the
  * operator's immediate override - it never consults the tripwire at all.
+ *
+ * Reports dated ahead of `now` are kept apart and never rotate (`writeTargetReport`),
+ * so they stop counting once as many others are there as would have pushed them out.
  */
-export function newestStats(reports: readonly TargetRunReport[]): RunStats | null {
-    for (const report of reports) {
+export function newestStats(reports: readonly TargetRunReport[], now: Date = new Date()): RunStats | null {
+    const past = reports.filter((report) => !isAhead(new Date(report.finishedAt), now));
+    for (const report of past.length < REPORTS_KEPT ? reports : past) {
         if (typeof report.baselineFiles === "number") {
             return { filesTransferred: 0, bytesTransferred: 0, totalFiles: report.baselineFiles, deltaBytes: 0 };
         }
@@ -274,7 +331,7 @@ export function newestStats(reports: readonly TargetRunReport[]): RunStats | nul
             continue;
         }
         if (report.stats !== null && report.stats !== undefined) {
-            return report.stats;
+            return report.snapshot === null ? report.stats : { ...report.stats, totalFiles: savedFiles(report.stats, report) };
         }
     }
     return null;
@@ -290,9 +347,9 @@ export function newestStats(reports: readonly TargetRunReport[]): RunStats | nul
  * copy. Not handed on once a shrunken snapshot HAS been saved: then rotation is
  * what lets retention resume (see `newestStats`).
  */
-export function baselineToCarry(reports: readonly TargetRunReport[]): number | undefined {
+export function baselineToCarry(reports: readonly TargetRunReport[], now: Date = new Date()): number | undefined {
     const saved = reports.find(completed);
-    return (saved?.contentCollapse ?? null) === null ? newestStats(reports)?.totalFiles : undefined;
+    return (saved?.contentCollapse ?? null) === null ? newestStats(reports, now)?.totalFiles : undefined;
 }
 
 /** A known point in a target's history: how much of it existed, and up to which name. */
@@ -329,6 +386,13 @@ export function newestHistoryMark(reports: readonly TargetRunReport[]): HistoryM
         }
     }
     return null;
+}
+
+/** Forget the run that made `snapshot`, which `prune` deleted for its date in the future: once that time came, it would pass for the backup of that day. */
+export async function forgetReport(stateDir: string, reports: readonly TargetRunReport[], snapshot: string): Promise<void> {
+    for (const report of reports.filter((entry) => entry.snapshot === snapshot)) {
+        await rm(join(reportDir(stateDir, report.target), `${report.runId}.json`), { force: true });
+    }
 }
 
 /**

@@ -43,7 +43,7 @@ import type { SnapshotStore } from "../../snapshots/store.js";
 import { splitFutureSnapshots } from "../../snapshots/types.js";
 import type { ArchiveContents } from "./contents.js";
 import { evaluateDiskGuard } from "./disk-guard.js";
-import { detectHistoryInsertion, type HistoryMark, NO_FILES, runIdFor, snapshotCaveat } from "./reports.js";
+import { detectHistoryInsertion, type HistoryMark, NO_FILES, runIdFor, savedFiles, snapshotCaveat } from "./reports.js";
 import type { RunReason, RunStats, TargetRunReport } from "../types.js";
 
 /** The exec/ spawn function shape (re-declared to avoid importing the value module). */
@@ -90,6 +90,8 @@ export interface TargetRunnerDeps {
     lastSuccessAt: () => Promise<Date | null>;
     /** Which of these snapshots in the archive are backups (`sortArchive`). */
     sort: (names: string[]) => Promise<ArchiveContents>;
+    /** `SnapshotStore.removeEmpty`, which the run history has to hear about as well. */
+    removeEmpty: SnapshotStore["removeEmpty"];
     /**
      * Record this run before old snapshots are deleted, which can take hours. A
      * run killed in that time left no report, and with it went the only note
@@ -353,7 +355,7 @@ async function deleteEmpty(contents: ArchiveContents, deps: TargetRunnerDeps): P
     const removed: string[] = [];
     for (const name of contents.good.length === 0 ? [] : contents.empty) {
         try {
-            if (await deps.store.removeEmpty(name)) {
+            if (await deps.removeEmpty(name)) {
                 removed.push(name);
             }
         } catch (error) {
@@ -362,7 +364,7 @@ async function deleteEmpty(contents: ArchiveContents, deps: TargetRunnerDeps): P
     }
     if (removed.length > 0) {
         deps.log.info(
-            `deleted ${removed.length} EMPTY snapshot${removed.length === 1 ? ", which was" : "s, which were"} saved while the source was missing or empty`,
+            `deleted ${removed.length} EMPTY snapshot${removed.length === 1 ? "" : "s"} - there were no files in ${removed.length === 1 ? "it" : "them"}`,
             { snapshots: removed.join(", ") },
         );
     }
@@ -397,7 +399,7 @@ export function planPruning(names: readonly string[], contents: ArchiveContents,
  * Delete one snapshot of such a plan. One that is `empty` is deleted only while it
  * is: it can also be the newest of all, which `remove` rightly refuses.
  */
-export async function deletePlanned(name: string, contents: ArchiveContents, store: SnapshotStore): Promise<void> {
+export async function deletePlanned(name: string, contents: ArchiveContents, store: Pick<SnapshotStore, "remove" | "removeEmpty">): Promise<void> {
     if (!contents.empty.includes(name)) {
         await store.remove(name);
     } else if (!(await store.removeEmpty(name))) {
@@ -801,9 +803,9 @@ export async function runTarget(
         contentCollapse,
         historyInsertion,
         completeCount,
-        ...(lookedUpTo === undefined ? {} : { lookedUpTo }),
+        ...(lookedUpTo === undefined ? {} : { lookedUpTo, lookedIn: formatEndpoint(target.dst) }),
         // The archive knows it, also when no report does.
-        ...(status === "failed" && lastBackup !== null ? { lastSuccessAt: lastBackup.toISOString() } : {}),
+        ...(status !== "success" && status !== "warning" && lastBackup !== null ? { lastSuccessAt: lastBackup.toISOString() } : {}),
     });
 
     try {
@@ -1066,7 +1068,7 @@ export async function runTarget(
             // Judged BEFORE the promote, so the finish line and the report call
             // a collapsed snapshot - or the empty first one of a source with no
             // files in it, or no disk - what it is instead of a success.
-            contentCollapse = collapseAgainst(await deps.previousStats(), stats);
+            contentCollapse = collapseAgainst(await deps.previousStats(), stats === null ? null : { ...stats, totalFiles: savedFiles(stats, missing) });
             const flawed = contentCollapse !== null || changing !== null || (stats !== null && stats.totalFiles <= 1);
             const status = flawed ? "warning" : result.status;
             if (changing !== null) {
@@ -1220,7 +1222,7 @@ export async function runTarget(
                                 deps.log.info(`not pruning ${sanitize(name)} yet - it is being restored right now`);
                                 continue;
                             }
-                            await deletePlanned(name, now, deps.store);
+                            await deletePlanned(name, now, { remove: (old) => deps.store.remove(old), removeEmpty: deps.removeEmpty });
                             pruned.push(name);
                             // A name that appears later must not go unnoticed in the place of this one.
                             completeCount = (completeCount ?? 0) - (name <= snapName ? 1 : 0);

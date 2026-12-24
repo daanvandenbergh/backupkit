@@ -200,7 +200,7 @@ List complete snapshots per target, oldest first. A snapshot counts as complete 
 photos: Warning: snapshot 2026-08-23T083000Z is NOT complete - missing /srv/photos/private.db
 ```
 
-That comes from the run reports, which go back 50 runs per target; an older snapshot is listed without it. `ls` is the only alias in the CLI. If a push target's archive directory does not exist yet it says there are no snapshots, points at `backupkit run`, and exits 0. A pull target's missing destination folder is an error and exit 1, because its disk may simply not be mounted. A target that cannot be listed does not hide the others: they are printed, each error goes to stderr, and the exit code is 1.
+That comes from the run reports, which go back 50 runs per target; an older snapshot is listed without it. Backupkit also looks into an archive on this machine itself, and names every snapshot that has nothing in it. `ls` is the only alias in the CLI. If a push target's archive directory does not exist yet it says there are no snapshots, points at `backupkit run`, and exits 0. A pull target's missing destination folder is an error and exit 1, because its disk may simply not be mounted. A target that cannot be listed does not hide the others: they are printed, each error goes to stderr, and the exit code is 1.
 
 A [mirror target](/configuration/#snapshot-or-mirror) has no snapshots, only one live copy. It is left out of the listing, and when you name it, a line says where the copy is. Directories inside a mirrored tree are the source's own files, never archive entries, so backupkit never reads one as a listing.
 

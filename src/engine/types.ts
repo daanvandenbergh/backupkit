@@ -84,6 +84,8 @@ export interface TargetRunReport {
      * it: every snapshot up to this name has files, so nobody has to look again.
      */
     lookedUpTo?: string;
+    /** The archive that `lookedUpTo` is about: a target can be moved to another one, and back. */
+    lookedIn?: string;
     /**
      * Set when the content-collapse tripwire fired: this snapshot holds far
      * fewer files than the previous run's, so the snapshot was promoted but

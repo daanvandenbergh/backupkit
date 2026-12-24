@@ -286,8 +286,11 @@ even when nothing visibly fails.
     counts, so it has no content signal of its own; the tripwire supplies one. It fails SAFE in
     one direction only: skipping a prune costs disk, never data, so a false trip is cheap and a
     missed trip is permanent. `backupkit prune` is the operator's override once a human has
-    confirmed the shrink is real. *graduated: `src/engine/tests/target-runner.test.ts` (collapse
-    -> no removes + an error log; a shrink inside the threshold still prunes).*
+    confirmed the shrink is real. What counts is what is IN a snapshot (`savedFiles`), on both sides
+    of the comparison: a source of files that nobody may read any more lists as many as ever, and
+    folders alone made a "backup" of it. *graduated: `src/engine/tests/target-runner.test.ts` (collapse
+    -> no removes + an error log; a shrink inside the threshold still prunes; "counts what is in the
+    snapshot, not what the source lists").*
 **THE SIBLING-PATH RULE (read this before adding any guard).** Seven separate Critical/High bugs in
 this repo have had the identical shape: a guard was added to the path where the bug was noticed, and
 its sibling - a second call site reaching the same sink - was left unguarded. `listSnapshots`/`prune`
@@ -1214,18 +1217,21 @@ the sink, not the file.
     recognised them ONLY by their report. Reports rotate after 50 runs, get lost with the state
     directory, and count one file for an empty mount point as for a source without files: then the
     empty ones pushed out every real backup, with exit 0. A report can say that a snapshot HAS files;
-    that it has none, or that nothing is known, is a question for the archive.
+    that it has none, or that nothing is known, is a question for the archive. Once an empty one is
+    deleted nobody can ask any more, and its run was the last successful backup again. So the engine
+    deletes them through `Backupkit.removeEmpty` only, which corrects the history (`recordEmpty`). And
+    what a report says about an archive (`lookedUpTo`) holds for that archive only (`lookedIn`).
     ✗ `const newest = (await store.listComplete()).at(-1);`   / ✗ `if (reports.some(foundNoSource)) await store.remove(name)`
     ✓ `await newestBackup(await store.listComplete(), reports, store, kinds)`
     ✓ `contents.empty.includes(name) && (await store.removeEmpty(name))`   // false, and nothing deleted, with files in it
     ```hunt
     rg -n "listComplete\(\)|sortArchive\(|sortFor\(|newestBackup\(|newestIn\(|isEmpty\(|removeEmpty\(" src/engine --glob '!**/tests/**'
-    expect: >= 28
+    expect: >= 30
     witness: src/engine/internal/contents.ts
     ```
     *graduated: `src/engine/tests/run-history.test.ts` ("an empty snapshot of 2.5.0", "a snapshot of 2.5.0
     with files in it is kept", "the run reports do not have to know that a snapshot is empty"),
-    `src/engine/tests/contents.test.ts` and
+    `src/engine/tests/contents.test.ts`, `src/engine/tests/reports.test.ts` ("recordEmpty") and
     `src/engine/tests/target-runner.test.ts` ("the empty snapshots of version 2.5.0").*
 87. A disk that is not the target's own is asked by another program, with a time limit, before this
     process looks at it. A network share whose server is gone never answers. The share of a target that
