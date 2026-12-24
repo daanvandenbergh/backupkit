@@ -980,6 +980,19 @@ describe("Backupkit", () => {
         expect(fixture.execCalls).toEqual([]);
     });
 
+    it("a config file that is only included is judged the same", async () => {
+        const fixture = track(await makeKit());
+        const included = join(fixture.root, "base.jsonc");
+        await writeFile(included, "{}\n", { mode: 0o600 });
+        const config = makeConfig({ configPath: join(fixture.root, "config.jsonc"), stateDir: fixture.stateDir, targets: [fixture.target] });
+        const engine = () =>
+            new Backupkit({ ...config, includedFiles: [included] }, { env: {}, hasTty: false, runtimeDir: join(fixture.root, "run"), logger: captureLogger("error").log });
+        await expect(engine().preflight()).resolves.toBeUndefined();
+        await chmod(included, 0o666);
+        await expect(engine().run({ force: true })).rejects.toThrowError(`config file ${included} is group/other-writable`);
+        expect(await readdir(fixture.destination)).toEqual([]);
+    });
+
     // `check` was the last verb that spawned config-named binaries BEFORE the
     // trust gate: `localRsync()` runs `config.rsyncBin --version` and the ssh
     // probe runs `config.sshBin -V`, both above `await this.preflight()`. With a
