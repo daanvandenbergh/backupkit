@@ -40,6 +40,7 @@ import {
     dryRunStats,
     MERGED_NAMES,
     mergedNames,
+    nameOptions,
     onlySidecars,
     parseStats2,
     probeLocalRsync,
@@ -2005,8 +2006,11 @@ export class Backupkit {
         if (target.rsync.xattrs) {
             recorded.push("--xattrs");
         }
-        // The copy: never --delete, symlinks copied as symlinks, awaited and exit-checked.
         const { bin } = await this.localRsync();
+        if (target.dst.kind === "local") {
+            recorded.push(...(await nameOptions(bin, target.dst.path, this.deps.execFn)));
+        }
+        // The copy: never --delete, symlinks copied as symlinks, awaited and exit-checked.
         const preview = [dryRun ? "--dry-run" : "--partial", "--info=stats2"];
         const unfinished = dryRun ? "" : ` - whatever was copied is in ${output}; delete that before you try again`;
         /** Whether a pass got everything over; what only concerns macOS's own `._name` files does not count. */
@@ -2039,6 +2043,14 @@ export class Backupkit {
         // before its files, which then cannot be written. A second pass finds
         // the directory there and gets them in.
         if (copy.exitCode === 23 && !whole(copy) && !dryRun) {
+            copy = await pass();
+        }
+        // On a disk that keeps attributes in `._name` files, macOS lets nobody
+        // read those of a `._name` that came with the source, and rsync leaves
+        // out what it cannot read them of. Without them it copies the file, and
+        // takes nothing from the others.
+        if (copy.exitCode === 23 && whole(copy) && !dryRun && target.rsync.xattrs) {
+            recorded.splice(recorded.indexOf("--xattrs"), 1);
             copy = await pass();
         }
         if (!whole(copy)) {

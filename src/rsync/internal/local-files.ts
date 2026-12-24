@@ -4,7 +4,8 @@
  * the copy went to has silently merged names.
  */
 
-import { lstat, mkdtemp, readdir, rm, statfs, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, mkdtemp, readdir, rm, rmdir, statfs, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -47,6 +48,66 @@ async function withRuleFile<T>(rules: string[], fn: (file: string) => Promise<T>
     } finally {
         await rm(dir, { recursive: true, force: true });
     }
+}
+
+/**
+ * Whether a disk that was given the name `made` and then listed `names` in the
+ * same folder lists names decomposed: an accent as a letter of its own,
+ * whatever it was given.
+ */
+export function isDecomposed(made: string, names: readonly string[]): boolean {
+    return !names.includes(made) && names.includes(made.normalize("NFD"));
+}
+
+/**
+ * Whether the disk under the folder `dir` lists names decomposed (see
+ * `DECOMPOSED_NAMES`), found out by making a folder there and removing it
+ * again. False where that is not possible: names are then taken as listed.
+ */
+export async function listsDecomposed(dir: string): Promise<boolean> {
+    if (process.platform !== "darwin") {
+        return false;
+    }
+    const made = `.backupkit-\u00e9-${randomUUID()}`;
+    try {
+        await mkdir(join(dir, made));
+        try {
+            return isDecomposed(made, await readdir(dir));
+        } finally {
+            await rmdir(join(dir, made)).catch(() => undefined);
+        }
+    } catch {
+        return false;
+    }
+}
+
+/** Whether anything at or below `dir` has a name that is listed decomposed. A folder that cannot be listed counts as one. */
+export async function hasDecomposed(dir: string): Promise<boolean> {
+    const todo = [dir];
+    for (let next = todo.pop(); next !== undefined; next = todo.pop()) {
+        const found = await readdir(next, { withFileTypes: true }).catch(() => null);
+        if (found === null || found.some((entry) => entry.name !== entry.name.normalize("NFC"))) {
+            return true;
+        }
+        todo.push(...found.filter((entry) => entry.isDirectory()).map((entry) => join(next as string, entry.name)));
+    }
+    return false;
+}
+
+/**
+ * The byte string `path` in every way its accents can be written: as it is,
+ * all composed, and all decomposed the way a Mac disk does it, which leaves
+ * some signs alone. For a rule that has to match at both ends of a transfer
+ * with `DECOMPOSED_NAMES`: rsync converts names, but not what is in a filter.
+ *
+ * ponytail: not a path that mixes the two, such as a folder that came from a
+ * Mac with a file in it that did not. A rule for one matches nothing, which
+ * costs a pass more and leaves the file named as not copied.
+ */
+export function spellings(path: string): string[] {
+    const text = Buffer.from(path, "latin1").toString("utf8");
+    const decomposed = text.replace(/[^\u2000-\u2fff\uf900-\ufaff\u{2f800}-\u{2faff}]+/gu, (part) => part.normalize("NFD"));
+    return [...new Set([path, ...[text.normalize("NFC"), decomposed].map((form) => Buffer.from(form, "utf8").toString("latin1"))])];
 }
 
 /** Those of `paths` - byte strings relative to `dir` - that exist there. */
@@ -129,7 +190,8 @@ async function countEntries(dir: string): Promise<{ entries: number; sidecars: n
 /**
  * How many of the `listed` entries a finished transfer went through are not in
  * `dir` because the disk gave two of them the same name, 0 when none are.
- * `absent` of them were not copied for a reason rsync did report.
+ * `absent` of them were not copied for a reason rsync did report. Below zero
+ * when `dir` has that many entries too many, which rsync should have deleted.
  *
  * On a disk that ignores case - every ordinary Mac volume, exFAT, most SMB
  * shares - `README` and `readme` from a Linux source land in one file: rsync
@@ -152,7 +214,7 @@ export async function mergedNames(dir: string, listed: number, absent = 0): Prom
         // Files that macOS made itself hide exactly as many merged ones - but a
         // server that Macs save to is full of ones that came with the source.
         const madeByMac = sidecars > 0 && (await mayHaveSidecars(dir)) && (entries > listed || (await hasSidecar(dir)));
-        return Math.max(0, listed - absent - (madeByMac ? entries - sidecars : entries));
+        return listed - absent - (madeByMac ? entries - sidecars : entries);
     } catch {
         // A directory in the copy that this user may not list: no count, no claim.
         return 0;

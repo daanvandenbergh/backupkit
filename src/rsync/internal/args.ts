@@ -74,8 +74,19 @@ export interface TransferSpec {
      * Only for a repeated pass, see `links` in `runTransfer`.
      */
     separateLinks?: boolean;
-    /** True when the receiving side runs as non-root (spec: `process.getuid() !== 0` on the receiver): adds --fake-super. */
-    fakeSuper: boolean;
+    /** Send changed files in full, not as what differs from the copy. Only for a repeated pass, see `merges` in `runTransfer`. */
+    wholeFiles?: boolean;
+    /** Delete nothing. Only for a last pass over a staging directory that has nothing to delete, see `adding` in `runTransfer`. */
+    adding?: boolean;
+    /**
+     * True when the receiving side runs as non-root (spec: `process.getuid() !== 0`
+     * on the receiver): adds --fake-super. "refused" once its disk turned out to
+     * have no attributes to record owners and modes in: the modes the files get
+     * are then the only ones there are.
+     */
+    fakeSuper: boolean | "refused";
+    /** True when the disk on this side lists names decomposed; see `DECOMPOSED_NAMES`. */
+    decomposed?: boolean;
     /**
      * Set when the destination is a MIRROR: a live tree with nothing to fall
      * back on, instead of the `.partial` of a snapshot.
@@ -93,8 +104,20 @@ export interface TransferSpec {
     ignoreErrors?: boolean;
 }
 
-/** Argv flavor: "estimate" = transfer + --dry-run; "verify" = transfer + --dry-run --checksum --itemize-changes. */
+/** Argv flavor: "estimate" = transfer + --dry-run; "verify" = transfer + --dry-run --checksum and a line for every difference. */
 export type BuildMode = "transfer" | "estimate" | "verify";
+
+/**
+ * The rsync option for a disk on THIS side that lists every accent as a letter
+ * of its own (`e` + accent, "decomposed"), however the name was written: HFS+,
+ * and exFAT and FAT on a Mac. Linux writes `é` as one character, so
+ * without this rsync took every such file in the copy for one the source does
+ * not have. It deleted and copied all of them again on each run: a link that
+ * dropped in between left a mirror without them, and one that could not be read
+ * that day was gone for good. On exFAT that delete does nothing and rsync does
+ * not notice, so half a file of an interrupted run was saved as a good one.
+ */
+export const DECOMPOSED_NAMES = "--iconv=UTF-8-MAC,UTF-8";
 
 /** Ensure a formatted endpoint ends with exactly one "/" (rsync contents-of semantics). */
 function withTrailingSlash(formatted: string): string {
@@ -132,14 +155,22 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     if (!o.preserveDevices) {
         args.push("--no-devices", "--no-specials");
     }
-    // Du+w: the account on a push server cannot `rm -rf` a directory it may not
-    // write to, so one read-only directory in the source (a Go module cache)
-    // made every snapshot undeletable, and retention freed nothing. A pull has
-    // no such problem: root can delete anything, and --fake-super keeps
-    // directories writable by itself.
-    args.push(spec.dst.kind === "remote" && spec.mirror === undefined ? "--chmod=ug-s,Du+w" : "--chmod=ug-s");
+    // The owner of a snapshot needs to get at all of it. The account on a push
+    // server cannot `rm -rf` a directory it may not write to, so one read-only
+    // directory in the source (a Go module cache) made every snapshot
+    // undeletable, and retention freed nothing; and one file with mode 0000
+    // (/etc/shadow on Red Hat) could be copied but never read again, so every
+    // restore and every `verify` failed. The owner's bits only: nobody else may
+    // read more than before. A pull has no such problem: root can do anything,
+    // and --fake-super records the mode and keeps the file open to its owner -
+    // unless the disk refuses to record it.
+    const ownModes = spec.mirror === undefined && (spec.dst.kind === "remote" || spec.fakeSuper === "refused");
+    args.push(ownModes ? "--chmod=ug-s,Du+rwx,Fu+r" : "--chmod=ug-s");
     if (o.compress) {
         args.push("-z");
+    }
+    if (spec.wholeFiles === true) {
+        args.push("--whole-file");
     }
     // --delete-excluded makes an exclude mean "must not be in the destination"
     // rather than rsync's default "do not transfer it, and protect whatever copy
@@ -151,7 +182,10 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     // `<snap>.partial`, so it only sweeps a resumed partial - and in mirror mode
     // it is what "the destination IS the tree" already promises. rsync folds
     // --delete into it on the wire (see the jail parity fixtures).
-    args.push("--delete", "--delete-excluded", "--force");
+    if (spec.adding !== true) {
+        args.push("--delete", "--delete-excluded");
+    }
+    args.push("--force");
     if (spec.ignoreErrors === true) {
         args.push("--ignore-errors");
     }
@@ -174,11 +208,14 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     if (!o.preserveOwnership) {
         args.push("--no-owner", "--no-group");
     }
-    if (spec.fakeSuper) {
+    if (spec.fakeSuper === true) {
         args.push("--fake-super");
     }
     if (o.xattrs) {
         args.push("--xattrs");
+    }
+    if (spec.decomposed === true) {
+        args.push(DECOMPOSED_NAMES);
     }
     if (o.bwlimit !== null) {
         args.push(`--bwlimit=${o.bwlimit}`);
@@ -219,7 +256,8 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
         args.push("--dry-run");
     }
     if (mode === "verify") {
-        args.push("--checksum", "--itemize-changes");
+        // The format of --itemize-changes, plus size and time (see `parseDifference`).
+        args.push("--checksum", "--out-format=%i %n%L [%l %M]");
     }
     args.push(withTrailingSlash(formatEndpoint(spec.src)), withoutTrailingSlash(formatEndpoint(spec.dst)));
     return args;

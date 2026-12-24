@@ -40,6 +40,13 @@ export interface ExecOptions {
      */
     signal?: AbortSignal;
     /**
+     * Stop the child, in the same way, once this is true for a part of its
+     * stderr: for a child that repeats itself and never ends. A part is what
+     * arrives at a time, so a line that comes only once can be missed. What
+     * the child prints after that is not kept.
+     */
+    stopOn?: (part: string) => boolean;
+    /**
      * Override the per-stream capture cap (see MAX_CAPTURED_CHARS). The
      * transfer raises it, because it judges the WHOLE of rsync's stderr; tests
      * lower it to prove the cap without allocating hundreds of megabytes.
@@ -126,6 +133,7 @@ export function exec(bin: string, args: readonly string[], options: ExecOptions 
         let stdout = "";
         let stderr = "";
         let truncated = false;
+        let stopped = false;
         const cap = options.maxCapturedChars ?? MAX_CAPTURED_CHARS;
         let timedOut = false;
         let exited = false;
@@ -148,6 +156,9 @@ export function exec(bin: string, args: readonly string[], options: ExecOptions 
 
         /** SIGTERM the child now; escalate to SIGKILL after 10 s if it lingers. */
         const onAbort = (): void => {
+            if (abortKillTimer !== null) {
+                return;
+            }
             child.kill("SIGTERM");
             abortKillTimer = setTimeout(() => child.kill("SIGKILL"), 10_000);
         };
@@ -204,10 +215,17 @@ export function exec(bin: string, args: readonly string[], options: ExecOptions 
         });
         child.stderr?.setEncoding("utf8");
         child.stderr?.on("data", (chunk: string) => {
+            if (stopped) {
+                return;
+            }
             stderr += chunk;
             if (stderr.length > cap) {
                 stderr = stderr.slice(-cap);
                 truncated = true;
+            }
+            if (options.stopOn?.(chunk) === true) {
+                stopped = true;
+                onAbort();
             }
         });
 

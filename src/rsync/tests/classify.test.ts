@@ -6,6 +6,7 @@ import {
     damagedFiles,
     deletionsStopped,
     deletionSwitchedOff,
+    goesRound,
     isMetadataOnly,
     isNotDeleted,
     noAttributes,
@@ -260,6 +261,15 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
         "filename overflows max-path len by 182: deep/deeper",
         // The old copy could not be read to compare with, so the whole file was sent.
         'rsync: [generator] failed to open "/d/shadow", continuing: Permission denied (13)',
+        'rsync: [generator] open "/d/shadow": Permission denied (13)',
+        // HFS+ and exFAT have no hard links for symlinks: rsync makes a new one instead.
+        "rsync: [generator] failed to hard-link ../2026-08-10T000000Z/link with link: Operation not supported (45)",
+        // BUILD next to build/, on a disk that takes them for one name.
+        'recv_files: "/d/BUILD" is a directory',
+        'rsync: [generator] stat "/d/build/y" failed: Not a directory (20)',
+        'rsync: [receiver] mkstemp "/d/a/.b.tzdAFW" failed: No such file or directory (2)',
+        'rsync: [receiver] rename "/d/.Ab.bmyivZ" -> "Ab": Is a directory (21)',
+        "[sender] cannot convert filename: caf\\#351 (Illegal byte sequence)",
         // exFAT on a Mac: the content of such a file is there, its own attributes nobody may read.
         'rsync: [receiver] get_xattr_names: llistxattr("/d/._x.AbCdEf",1024) failed: Operation not permitted (1)',
         'rsync: [generator] get_xattr_names: llistxattr("/d/sub/._x",1024) failed: Operation not permitted (1)',
@@ -306,6 +316,11 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
         "could not make way for new regular file: cur",
         'rsync: [receiver] get_xattr_names: llistxattr("/d/x.AbCdEf",1024) failed: Operation not permitted (1)',
         "rsync: [sender] some message nobody has classified yet",
+        // Close to the harmless ones, but about the copy as a whole or a delete that failed.
+        'rsync: [receiver] change_dir "/d" failed: No such file or directory (2)',
+        "rsync: [generator] delete_file: rmdir(sub) failed: Not a directory (20)",
+        'rsync: [receiver] open "/d/x": Permission denied (13)',
+        "rsync: [generator] failed to hard-link ../2026-08-10T000000Z/a with a: No space left on device (28)",
     ])("may not: %s", (line) => {
         // Found wherever it stands, behind any number of harmless ones.
         const harmless = 'rsync: [sender] send_files failed to open "/s/a": Permission denied (13)\n'.repeat(3);
@@ -364,12 +379,33 @@ describe("uncopiedPaths", () => {
         [
             "links the destination cannot store: each is named",
             'rsync: [generator] link "/d/b" => a failed: Operation not supported (45)\nrsync: [generator] symlink "/d/l" -> "x" failed: Operation not supported (45)',
-            { unstorable: ["b", "l"] },
+            { unstorable: ["b", "l"], linksRefused: true },
+        ],
+        // It links to a name of its own first when there is a file in the way.
+        [
+            "a link that was to replace a file: not the name rsync made up for it",
+            'rsync: [generator] link "/d/sub/.two.56036" => one failed: Operation not supported (45)',
+            { unstorable: ["sub/two"], linksRefused: true },
+        ],
+        [
+            "a file where the disk has a folder of that name",
+            'recv_files: "/d/BUILD" is a directory\nrsync: [generator] stat "/d/build/y" failed: Not a directory (20)',
+            { unstorable: ["BUILD", "build/y"], hidesNames: true },
+        ],
+        [
+            "and one whose folder is not there, because a file has that name",
+            'rsync: [receiver] mkstemp "/d/a/.b.tzdAFW" failed: No such file or directory (2)\nrsync: [generator] recv_generator: mkdir "/d/a/B" failed: No such file or directory (2)\nrsync: [generator] link "/d/A" => a/z failed: No such file or directory (2)',
+            { unstorable: ["a/b", "a/B", "A"], hidesNames: true, linksRefused: true },
         ],
         ["one that cannot be placed at the destination still counts", 'rsync: [generator] symlink "/real/d/l" -> "x" failed: Operation not supported (45)', { unstorable: [null] }],
         [
             "what is harmless in the copy",
             'rsync: [receiver] get_xattr_names: llistxattr("/d/._x.AbCdEf",1024) failed: Operation not permitted (1)\nrsync: [generator] failed to open "/d/shadow", continuing: Permission denied (13)',
+            {},
+        ],
+        [
+            "nor a symlink that could not be linked to the snapshot before, or a file whose mode forbids to compare it",
+            'rsync: [generator] failed to hard-link ../2026-08-10T000000Z/link with link: Operation not supported (45)\nrsync: [generator] open "/d/shadow": Permission denied (13)',
             {},
         ],
         ["a file rsync copied a second time", 'rsync: [sender] read errors mapping "/s/log": No message available on STREAM (96)', {}],
@@ -384,6 +420,7 @@ describe("uncopiedPaths", () => {
             vanished: [],
             unstorable: [],
             hidesNames: false,
+            linksRefused: false,
             unclear: false,
             ...expected,
         });
@@ -405,6 +442,11 @@ describe("skippedPaths", () => {
         ["filename overflows max-path len by 182: deep/deeper", "deep/deeper", "the path is too long for rsync"],
         ['rsync: [receiver] mkstemp "/d/.a:b.AbCdEf" failed: Invalid argument (22)', "/d/a:b", "Invalid argument"],
         ["could not make way for new regular file: sub/cur", "sub/cur", "what has this name in the copy could not be deleted"],
+        ['recv_files: "/d/BUILD" is a directory', "/d/BUILD", "the disk of the copy takes this name, or that of its folder, for another one"],
+        ['rsync: [receiver] rename "/d/.Ab.bmyivZ" -> "Ab": Is a directory (21)', "/d/Ab", "the disk of the copy takes this name, or that of its folder, for another one"],
+        ['rsync: [generator] link "/d/.two.56036" => one failed: Operation not supported (45)', "/d/two", "Operation not supported"],
+        ["[sender] cannot convert filename: caf\\#351 (1).txt (Illegal byte sequence)", "caf\\#351 (1).txt", "the name is not valid UTF-8, and this disk needs that"],
+        ["[sender] cannot convert symlink data for: sub/l (Illegal byte sequence)", "sub/l", "the name is not valid UTF-8, and this disk needs that"],
     ])("%s", (line, path, reason) => {
         expect(skippedPaths(line)).toEqual([{ path, reason }]);
     });
@@ -533,5 +575,30 @@ describe("changedPath", () => {
         ["cL+++++++++ l -> x", null],
     ])("%s -> %s", (line, path) => {
         expect(changedPath(line)).toBe(path);
+    });
+});
+
+describe("goesRound", () => {
+    it.each([
+        ["a name that is not in the list", "could not make way for new regular file: .", true],
+        ["the same for a symlink", "could not make way for new symlink: .", true],
+        ["further on", 'x\ncould not make way for new regular file: .\nFile-list index 100 not in -1 - 24 (finish_hard_link) [generator]', true],
+        ["a name linked to itself, all that is left of it in a push", 'rsync: [generator] link "/d/2026-08-11T000000Z.partial/y/q" => y/q failed: No such file or directory (2)', true],
+        ["the words about a real file", "could not make way for new regular file: .bashrc", false],
+        ["a name linked to another", 'rsync: [generator] link "/d/xy/q" => y/q failed: Operation not supported (45)', false],
+        ["a name linked to one with the same end", 'rsync: [generator] link "/d/b/LICENSE" => a/LICENSE failed: Operation not supported (45)', false],
+        ["nothing", "", false],
+    ])("%s", (_, stderr, expected) => {
+        expect(goesRound(stderr)).toBe(expected);
+    });
+
+    // It is asked for every part of what a remote sends.
+    it("is quick, whatever a remote sends", () => {
+        const start = Date.now();
+        for (const part of ['rsync: [generator] link "/', "could not make way for new ", 'rsync: [generator] link "a" => ']) {
+            goesRound(part + "/a => ".repeat(100_000));
+            goesRound(`${part}\n`.repeat(20_000));
+        }
+        expect(Date.now() - start).toBeLessThan(1000);
     });
 });

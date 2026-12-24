@@ -350,9 +350,13 @@ The optional `rsync` object tunes the transfer for one target. Every field is op
 | `preserveOwnership` | boolean | `true` | Receive owner and group; `false` adds `--no-owner --no-group` |
 | `preserveDevices` | boolean | `false` | Allow device and special files (rsync `-D`) |
 | `remoteRsyncBin` | string | the remote's default | `--rsync-path`. Pull targets only |
-| `verify` | boolean | `false` | Compare every file by checksum after the transfer, and fail the run when one differs. Separate from `restore --verify` |
+| `verify` | boolean | `false` | Compare every file by checksum after the transfer, and fail the run when a copy is wrong. Separate from `restore --verify` |
 
-`verify` leaves out what the transfer already named as missing, so one unreadable file is a warning and not a failed check. A check that does not finish, for example because the link dropped, is tried again and then fails the run. A file that has not changed but can no longer be read by this user shows up as a difference: fix its permissions or exclude it.
+`verify` leaves out what the transfer already named as missing, so one unreadable file is a warning and not a failed check. A check that does not finish, for example because the link dropped, is tried again and then fails the run.
+
+When a file differs, backupkit copies once more and compares again, because the file may have been written to after it was copied. If it changed once more by then, the backup is saved with the file as it was, as a warning that says which files kept changing. Any other difference fails the run: either the second copy should have solved it, or the content differs while size and time are the same, which points to a bad disk. So on a source that is in use the check can take twice as long.
+
+A file that has not changed but can no longer be read by this user shows up as a difference: fix its permissions or exclude it.
 
 On a disk without extended attributes, such as exFAT, macOS keeps them in extra files called `._<name>`. `verify` does not count those as a difference when the backup is on the machine that runs backupkit.
 

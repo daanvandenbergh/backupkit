@@ -452,6 +452,28 @@ describe("runMirror pipeline", () => {
         expect(report.error).toContain("data/a");
     });
 
+    it("verify: a file that keeps changing is copied once more, and then a warning that names it", async () => {
+        const changed = (size: number): string => `>f.st...... app.log [${size} 2026/08/10-12:00:00]\n`;
+        const run = async (...checks: string[]) => {
+            let copied = 0;
+            const report = await runMirror(
+                mirrorTarget({ rsync: { ...mirrorTarget().rsync, verify: true } }),
+                makeDeps({
+                    execFn: async () => makeExecResult({ stdout: checks.shift() }),
+                    transfer: async () => ((copied += 1), makeTransferResult()),
+                }),
+            );
+            return { ...report, copied };
+        };
+        const always = await run(changed(1), changed(2));
+        expect(always).toMatchObject({ status: "warning", reason: null, copied: 2 });
+        expect(always.error).toContain("app.log kept changing during the backup");
+        expect(await run(changed(1), "")).toMatchObject({ status: "success", error: null, copied: 2 });
+        expect(await run(changed(1), changed(1))).toMatchObject({ status: "failed", reason: "verify-failed", copied: 2 });
+        const rotten = ">fc........ photo.jpg [9 2026/08/01-00:00:00]\n";
+        expect(await run(rotten, rotten)).toMatchObject({ status: "failed", reason: "verify-failed", copied: 2 });
+    });
+
     it("verify: a pass that failed is not a pass, also without one change line", async () => {
         const report = await runMirror(
             mirrorTarget({ rsync: { ...mirrorTarget().rsync, verify: true } }),

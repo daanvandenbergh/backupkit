@@ -53,24 +53,38 @@ const META_GRACE_MS = 30_000;
 const FOREIGN_LOCK_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Delete a directory and everything in it, also the folders this user may not
- * write to. Without root such a folder (mode 0555, a Go module cache) comes
- * into the archive as it is when the disk has no extended attributes, and then
- * nothing in it can be deleted: no old snapshot was ever freed.
+ * Delete a directory and everything in it, also what cannot be deleted as it
+ * is. Without that, no old snapshot was ever freed:
+ *
+ * - A folder this user may not write to (mode 0555, a Go module cache) comes
+ *   into the archive as it is without root and extended attributes, and then
+ *   nothing in it can be deleted. It gets another mode.
+ * - macOS 15 on exFAT lists a name with an accent in another way than it was
+ *   written, and says there is no such file when that name is to be deleted.
+ *   Renaming works, so it gets another name.
  */
 async function removeTree(root: string): Promise<void> {
     const remove = () => rm(root, { recursive: true, force: true });
     await remove().catch(async (error) => {
-        if (errnoCode(error) !== "EACCES") {
+        if (!["EACCES", "ENOTEMPTY"].includes(errnoCode(error) ?? "")) {
             throw error;
         }
+        let renamed = 0;
         const todo = [root];
         for (let dir = todo.pop(); dir !== undefined; dir = todo.pop()) {
             // Folders only: a file can share its inode with a snapshot that
             // stays. One that cannot be changed is what the second try reports.
             await chmod(dir, 0o700).catch(() => undefined);
-            const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-            todo.push(...entries.filter((entry) => entry.isDirectory()).map((entry) => join(dir as string, entry.name)));
+            for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+                let path = join(dir, entry.name);
+                if (entry.name !== entry.name.normalize("NFC")) {
+                    const plain = join(dir, `.deleting-${(renamed += 1)}`);
+                    path = await rename(path, plain).then(() => plain, () => path);
+                }
+                if (entry.isDirectory()) {
+                    todo.push(path);
+                }
+            }
         }
         await remove();
     });

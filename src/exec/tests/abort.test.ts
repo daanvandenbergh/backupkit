@@ -76,4 +76,29 @@ describe("exec abort", () => {
         expect(result.timedOut).toBe(true);
         expect(result.signal).toBe("SIGTERM");
     }, 15_000);
+
+    /** The line of a child that never ends. */
+    const ROUND = (part: string): boolean => part.includes("round: .\n");
+
+    // rsync among hard links on a disk that ignores case: it repeats itself, and never ends.
+    it("stops a child that says it will never end, and keeps what it said", async () => {
+        const result = await exec("/bin/sh", ["-c", "while :; do echo 'round: .' >&2; done"], { stopOn: ROUND, maxCapturedChars: 1000 });
+        expect(result.signal).toBe("SIGTERM");
+        expect(result.timedOut).toBe(false);
+        expect(result.stderr).toContain("round: .\n");
+    }, 15_000);
+
+    // In a push, 16 MB of the same line came after the one that says why.
+    it("keeps the line it was stopped for, whatever comes after it", async () => {
+        const child = "trap \"echo 'more of the same, and much of it' >&2; exit 9\" TERM; echo 'round: .' >&2; while :; do sleep 0.05; done";
+        const result = await exec("/bin/sh", ["-c", child], { stopOn: ROUND, maxCapturedChars: 20 });
+        expect(result.exitCode).toBe(9);
+        expect(result.stderr).toBe("round: .\n");
+        expect(result.truncated).toBe(false);
+    }, 15_000);
+
+    it("leaves a child alone that says something else, or says it on stdout", async () => {
+        const result = await exec("/bin/sh", ["-c", "echo 'round: .bashrc' >&2; echo 'round: .'; exit 3"], { stopOn: ROUND });
+        expect(result.exitCode).toBe(3);
+    });
 });

@@ -427,6 +427,96 @@ describe("runTarget pipeline", () => {
         expect(store.names).not.toContain(SNAP);
     });
 
+    // One log file that is always written to, and `verify` never saved a backup of that machine.
+    describe("verify and a source that changes", () => {
+        const LOG = (size: number): string => `>f.st...... app.log [${size} 2026/08/10-12:00:${size}]\n`;
+        const ROTTEN = ">fc........ photo.jpg [9 2026/08/01-00:00:00]\n";
+
+        /** One run in which the checks find `checks`, one after another, and the transfers return `transfers`. */
+        async function run(checks: string[], transfers: TransferResult[] = [makeTransferResult()]) {
+            const store = new FakeStore();
+            const { log, lines } = captureLogger();
+            const staged: unknown[] = [];
+            let checked = 0;
+            const deps = makeDeps(store, {
+                log,
+                execFn: async () => makeExecResult({ stdout: checks[(checked += 1) - 1] }),
+                transfer: async (params) => {
+                    staged.push({ resumed: params.staging?.resumed, files: params.staging?.files });
+                    return transfers[Math.min(staged.length, transfers.length) - 1];
+                },
+                previousStats: async () => ({ filesTransferred: 1, bytesTransferred: 1, totalFiles: 10, deltaBytes: 1 }),
+            });
+            const report = await runTarget(makeTarget({ rsync: { ...makeTarget().rsync, verify: true } }), deps);
+            return { report, checked, staged, saved: store.names.includes(SNAP), lines };
+        }
+
+        it("a file that was written to once is copied again, and everything is verified", async () => {
+            const { report, checked, staged, saved } = await run([LOG(10), ""]);
+            expect(report).toMatchObject({ status: "success", error: null });
+            expect({ checked, saved }).toEqual({ checked: 2, saved: true });
+            const once = makeTransferResult().stats;
+            // Whole, so nothing in it is in doubt; and the guard against an unplugged disk goes on.
+            expect(staged).toEqual([{ resumed: false, files: undefined }, { resumed: false, files: once?.totalFiles }]);
+            expect(report.stats).toMatchObject({ filesTransferred: 2 * (once?.filesTransferred ?? 0), bytesTransferred: 2 * (once?.totalTransferredSize ?? 0) });
+        });
+
+        it("one that is written to all the time is saved as it was, in a warning that names it", async () => {
+            const { report, checked, staged, saved, lines } = await run([LOG(10), LOG(20)]);
+            expect(report).toMatchObject({ status: "warning", reason: null });
+            expect(report.error).toBe("app.log kept changing during the backup, so it could not be verified; everything else was");
+            expect({ checked, copied: staged.length, saved }).toEqual({ checked: 2, copied: 2, saved: true });
+            expect(lines.some((line) => line.includes("WARN") && line.includes("app.log kept changing"))).toBe(true);
+        });
+
+        it("also when the check finds another one each time", async () => {
+            const { report, saved } = await run([LOG(10), "*deleting   tmp/1 [0 1970/01/01-00:00:00]\n>f+++++++++ tmp/2 [1 2026/08/10-12:00:00]\n"]);
+            expect(report.status).toBe("warning");
+            expect(report.error).toContain("tmp/1, tmp/2 kept changing during the backup, so they could not");
+            expect(saved).toBe(true);
+        });
+
+        it("does not list hundreds of them", async () => {
+            const many = (time: number): string => Array.from({ length: 7 }, (_, i) => `>f..t...... f${i} [1 2026/08/10-12:00:0${time}]\n`).join("");
+            expect((await run([many(1), many(2)])).report.error).toContain("f0, f1, f2, f3, f4 and 2 more kept changing");
+        });
+
+        // Copying it again should have settled it: two names that this disk takes for one, for example.
+        it("the same difference again, while the source stayed the same, is a failure", async () => {
+            const { report, saved } = await run([LOG(10), LOG(10)]);
+            expect(report).toMatchObject({ status: "failed", reason: "verify-failed" });
+            expect(report.error).toContain("app.log");
+            expect(saved).toBe(false);
+        });
+
+        it.each([
+            ["both times", LOG(10) + ROTTEN],
+            ["the second time", LOG(10)],
+        ])("other content at the same size and time is a failure, whatever else changed (%s)", async (_label, first) => {
+            const { report, checked, staged, saved } = await run([first, LOG(20) + ROTTEN]);
+            expect(report).toMatchObject({ status: "failed", reason: "verify-failed" });
+            // A file that lost its permissions since the last backup looks the same.
+            expect(report.error).toBe(
+                "verify pass found differences: >fc........ photo.jpg - other content at the same size and time: a file in the source may no longer be read (check its permissions), or a disk is failing",
+            );
+            expect({ checked, copied: staged.length, saved }).toEqual({ checked: 2, copied: 2, saved: false });
+        });
+
+        // rsync looks at size and time first, and then reads a big file for minutes.
+        it("a file that was written to while the first check read it is copied again", async () => {
+            const { report, saved } = await run([ROTTEN, ""]);
+            expect(report).toMatchObject({ status: "success", error: null });
+            expect(saved).toBe(true);
+        });
+
+        it("a source that is empty by then is not saved", async () => {
+            const empty = makeTransferResult({ stats: makeStats({ totalFiles: 1 }) });
+            const { report, checked, saved } = await run([LOG(10), ""], [makeTransferResult(), empty]);
+            expect(report).toMatchObject({ status: "failed", reason: "content-collapse" });
+            expect({ checked, saved }).toEqual({ checked: 1, saved: false });
+        });
+    });
+
     it("a verify pass that failed is not a pass, also without one change line", async () => {
         const store = new FakeStore();
         const deps = makeDeps(store, {

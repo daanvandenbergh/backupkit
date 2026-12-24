@@ -52,7 +52,7 @@ const MODES: BuildMode[] = ["transfer", "estimate", "verify"];
 function modeSuffix(mode: BuildMode): string[] {
     if (mode === "transfer") return [];
     if (mode === "estimate") return ["--dry-run"];
-    return ["--dry-run", "--checksum", "--itemize-changes"];
+    return ["--dry-run", "--checksum", "--out-format=%i %n%L [%l %M]"];
 }
 
 describe("buildArgs: exact full-argv equality across all three modes", () => {
@@ -119,7 +119,7 @@ describe("buildArgs: exact full-argv equality across all three modes", () => {
             "--numeric-ids",
             "--sparse",
             "--no-inc-recursive",
-            "--chmod=ug-s,Du+w",
+            "--chmod=ug-s,Du+rwx,Fu+r",
             "--delete",
             "--delete-excluded",
             "--force",
@@ -180,15 +180,51 @@ describe("buildArgs: a mirror", () => {
         expect(buildArgs({ ...mirror, ignoreErrors: true }, "transfer")).toContain("--ignore-errors");
     });
 
-    it("keeps directory modes as they are, also on another machine", () => {
+    it("keeps modes as they are, also on another machine", () => {
         expect(buildArgs(mirror, "transfer")).toContain("--chmod=ug-s");
-        expect(buildArgs({ ...mirror, mirror: undefined }, "transfer")).toContain("--chmod=ug-s,Du+w");
     });
 
     it("reads the paths to leave out from a file, before every pattern of the user", () => {
         const args = buildArgs({ ...mirror, excludeFile: "/tmp/x/left-out" }, "transfer");
         const at = args.indexOf("--from0");
         expect(args.slice(at, at + 3)).toEqual(["--from0", "--filter=merge /tmp/x/left-out", "--exclude=cache/"]);
+    });
+});
+
+describe("buildArgs: modes in a snapshot", () => {
+    const spec: TransferSpec = { src: local("/s"), dst: local("/d/p"), options: defaultOptions(), exclude: [], sshTokens: ["ssh"], linkDestBase: null, fakeSuper: true };
+    /** The `--chmod` option of every mode, which must be the same one. */
+    const chmod = (over: Partial<TransferSpec>): string[] => [...new Set(MODES.map((mode) => buildArgs({ ...spec, ...over }, mode).find((arg) => arg.startsWith("--chmod")) ?? ""))];
+
+    // An /etc/shadow of mode 0000 was in the backup, and no restore could read it.
+    it("the owner may read everything that --fake-super on this side does not keep the mode of", () => {
+        expect(chmod({ dst: aliasRemote("/d/p") })).toEqual(["--chmod=ug-s,Du+rwx,Fu+r"]);
+        expect(chmod({ fakeSuper: "refused" })).toEqual(["--chmod=ug-s,Du+rwx,Fu+r"]);
+        expect(chmod({})).toEqual(["--chmod=ug-s"]);
+        expect(chmod({ fakeSuper: false })).toEqual(["--chmod=ug-s"]);
+    });
+
+    it("nobody but the owner gets anything", () => {
+        const added = chmod({ fakeSuper: "refused" })[0].replace("--chmod=", "").split(",").filter((change) => change.includes("+"));
+        expect(added).toHaveLength(2);
+        added.forEach((change) => expect(change).toMatch(/^[DF]u\+[rwx]+$/));
+    });
+
+    it("asks for --fake-super only while the disk takes it", () => {
+        expect(MODES.map((mode) => [true, "refused" as const, false].map((fakeSuper) => buildArgs({ ...spec, fakeSuper }, mode).includes("--fake-super")))).toEqual(
+            MODES.map(() => [true, false, false]),
+        );
+    });
+});
+
+describe("buildArgs: a disk that lists names decomposed", () => {
+    it("every rsync converts names, or none does", () => {
+        const spec: TransferSpec = { src: explicitRemote("/s"), dst: local("/d"), options: defaultOptions(), exclude: [], sshTokens: ["ssh"], linkDestBase: null, fakeSuper: false };
+        for (const mode of MODES) {
+            expect(buildArgs({ ...spec, decomposed: true }, mode)).toContain("--iconv=UTF-8-MAC,UTF-8");
+            expect(buildArgs({ ...spec, decomposed: false }, mode).join(" ")).not.toContain("iconv");
+            expect(buildArgs(spec, mode).join(" ")).not.toContain("iconv");
+        }
     });
 });
 
@@ -203,6 +239,14 @@ describe("buildArgs: a file with several names", () => {
             expect(args).toContain("--no-inc-recursive");
             expect(args.includes("-H")).toBe(separateLinks !== true);
         }
+    });
+});
+
+describe("buildArgs: whole files", () => {
+    it("only when it is told to: what differs is all that has to be sent", () => {
+        const spec: TransferSpec = { src: local("/s"), dst: aliasRemote("/d"), options: defaultOptions(), exclude: [], sshTokens: ["ssh"], linkDestBase: null, fakeSuper: false };
+        expect(buildArgs(spec, "transfer")).not.toContain("--whole-file");
+        expect(buildArgs({ ...spec, wholeFiles: true }, "transfer")).toContain("--whole-file");
     });
 });
 

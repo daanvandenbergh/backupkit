@@ -267,7 +267,7 @@ export function makeTransferResult(overrides: Partial<TransferResult> = {}): Tra
         stored: 100,
         leftOut: [],
         extrasLeft: false,
-        fakeSuper: false,
+        how: { fakeSuper: false },
         ...overrides,
     };
 }

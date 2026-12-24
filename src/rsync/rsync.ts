@@ -11,13 +11,16 @@
  * must have exactly one owner.
  */
 
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+
 import { exec, type ExecOptions, type ExecResult } from "../exec/exec.js";
 import { SshError, TransferError } from "../shared/errors.js";
 import type { Logger } from "../shared/logger.js";
 import { CONTROL_RETRY_POLICY, transferRetryPolicy, withTransientRetry } from "../shared/retry.js";
 import { sanitize } from "../shared/sanitize.js";
 import { describeTransientSshStderr, sshStderrTail } from "../ssh/classify.js";
-import { buildArgs, type TransferSpec } from "./internal/args.js";
+import { buildArgs, DECOMPOSED_NAMES, type TransferSpec } from "./internal/args.js";
 import {
     classifyExit,
     damagedFiles,
@@ -25,13 +28,19 @@ import {
     deletionsStopped,
     deletionSwitchedOff,
     describeRsyncStderr,
+    type Difference,
     type ExitClass,
     extraPath,
+    goesRound,
     isMetadataOnly,
     isNotDeleted,
+    lostItsBasis,
+    lostItsPlace,
     noAttributes,
     nonRegularPaths,
+    parseDifference,
     readableName,
+    sawUnconvertible,
     sawVanished,
     type SkippedPath,
     skippedPaths,
@@ -40,11 +49,19 @@ import {
     uncheckedBy,
     uncopiedPaths,
 } from "./internal/classify.js";
-import { existing, mergedNames, sidecarsAmong, withExcludeFile } from "./internal/local-files.js";
+import { existing, hasDecomposed, listsDecomposed, mergedNames, sidecarsAmong, spellings, withExcludeFile } from "./internal/local-files.js";
 import { parseStats2, type RsyncStats } from "./internal/stats.js";
 
 export { buildArgs, type BuildMode, type TransferOptions, type TransferSpec } from "./internal/args.js";
-export { changedPath, classifyExit, type ExitClass, type ExitClassification, onlySidecars, readableName } from "./internal/classify.js";
+export {
+    changedPath,
+    classifyExit,
+    type Difference,
+    type ExitClass,
+    type ExitClassification,
+    onlySidecars,
+    readableName,
+} from "./internal/classify.js";
 export { mergedNames, withoutSidecars } from "./internal/local-files.js";
 export { parseStats2, type RsyncStats } from "./internal/stats.js";
 
@@ -238,8 +255,8 @@ export interface TransferResult {
     leftOut: string[];
     /** Whether the copy (a mirror) still holds files the source no longer has, also for `verifyTransfer`. */
     extrasLeft: boolean;
-    /** Whether owners and modes were recorded with --fake-super, also for `verifyTransfer`: the disk may have refused. */
-    fakeSuper: boolean;
+    /** How the last pass was told to copy, which `verifyTransfer` has to compare in the same way: the disk may not do all of what the spec asks for. */
+    how: Pick<TransferSpec, "fakeSuper" | "decomposed" | "separateLinks" | "wholeFiles">;
 }
 
 /** Extra passes one run spends on leaving out files that could not be copied intact, and on folders that lock too early. */
@@ -314,6 +331,8 @@ export async function runTransfer(params: {
     staging?: {
         /** True when the directory already held an earlier run's unfinished transfer. */
         resumed: boolean;
+        /** How many files an earlier transfer of this same run found in the source, when there was one. */
+        files?: number;
         /** Empty the directory. */
         discard: () => Promise<void>;
     };
@@ -351,8 +370,12 @@ export async function runTransfer(params: {
      * must not cost what an earlier run already sent.
      */
     let sweeping = false;
+    /** Whether the staging directory has something of an interrupted pass that rsync was to clean up. */
+    let interrupted = params.staging?.resumed === true;
     /** Whether owners and modes are still recorded with --fake-super: off for good once the disk refuses. */
     let fakeSuper = params.spec.fakeSuper;
+    /** Whether names are still converted for the disk; see `DECOMPOSED_NAMES`. */
+    let decomposed = params.spec.decomposed === true;
     /** Whether a pass that lost files has been repeated since the last interruption. */
     let settled = false;
     /**
@@ -365,6 +388,21 @@ export async function runTransfer(params: {
      * hides nothing, because the pass before has been over every name.
      */
     let links: "kept" | "apart" | "restored" = "kept";
+    /** Whether that last pass may come: not on a disk where linking goes wrong, which keeps the names apart. */
+    let relink = true;
+    /**
+     * Whether the disk is known to take names of the source for one, as `Docs`
+     * and `docs`. From then on every name is copied by itself, in full: one can
+     * have replaced the file that another is linked to or built from.
+     */
+    let merges = false;
+    /**
+     * Whether passes only add, as the extra ones over a snapshot do. rsync
+     * deletes from `Docs` what only `docs` has, and the last one brings it back.
+     */
+    let adding = false;
+    /** Whether a pass has counted names that the disk merged. */
+    let sawMerged = false;
     /** Whether an "apart" pass copied anything. */
     let unlinked = false;
     /** Source paths this run leaves out from now on: `damaged`, and unreadable ones that may have a leftover or hide other names. */
@@ -389,9 +427,12 @@ export async function runTransfer(params: {
     /** What the completed passes before this one copied: the last pass alone would report "nothing changed". */
     const copied = { files: 0, bytes: 0 };
     /** The most files a pass has found in the source. */
-    let mostFiles = 0;
+    let mostFiles = params.staging?.files ?? 0;
     /** Passes repeated for damaged files and locked folders - bounded, or files failing one after another would never end. */
     let repairs = 0;
+
+    /** `paths` for rules that match them at both ends. */
+    const rules = (paths: Iterable<string>): string[] => (decomposed ? [...paths].flatMap(spellings) : [...paths]);
 
     /** One pass, repeated at once while its result may not be used as it is. */
     const pass = async (): Promise<TransferResult> => {
@@ -403,18 +444,16 @@ export async function runTransfer(params: {
         }
         // An exclude, because `--delete-excluded` then also REMOVES what an
         // earlier pass left of it. Only a mirror keeps its older version.
+        const how = { fakeSuper, decomposed, separateLinks: links === "apart", wholeFiles: merges };
         const result = await withExcludeFile(
-            [...(params.staging === undefined ? [] : leftOut), ...vanished, ...(replaced ?? [])],
+            rules([...(params.staging === undefined ? [] : leftOut), ...vanished, ...(replaced ?? [])]),
             (excludeFile) =>
-                execFn(
-                    params.rsyncBin,
-                    buildArgs(
-                        { ...params.spec, excludeFile, fakeSuper, ignoreErrors: sweeping, separateLinks: links === "apart" },
-                        "transfer",
-                    ),
-                    { env: params.env, maxCapturedChars: TRANSFER_CAPTURE_CHARS },
-                ),
-            params.staging === undefined ? leftOut : [],
+                execFn(params.rsyncBin, buildArgs({ ...params.spec, ...how, excludeFile, ignoreErrors: sweeping, adding }, "transfer"), {
+                    env: params.env,
+                    maxCapturedChars: TRANSFER_CAPTURE_CHARS,
+                    stopOn: goesRound,
+                }),
+            params.staging === undefined ? rules(leftOut) : [],
         );
         const tail = sshStderrTail(result.stderr);
         const cls = classifyExit(result.exitCode, tail);
@@ -426,16 +465,22 @@ export async function runTransfer(params: {
         };
         /** The same, on the rsync line that decided it. */
         const refuseLine = (line: string): never => refuse(describeRsyncStderr(sanitize(line)) ?? sanitize(line));
-        /** Empty the staging directory: nothing an earlier pass left there can be trusted. */
-        const startOver = async (): Promise<void> => {
+        /** Copy everything again: nothing an earlier pass left in the staging directory can be trusted. */
+        const startOver = async (): Promise<TransferResult> => {
+            params.log.warn(
+                "what an interrupted transfer left behind could not be cleaned up - starting this backup over, so no half-copied file ends up in it",
+            );
             await params.staging?.discard();
             leftovers = null;
+            interrupted = false;
             sweeping = false;
+            adding = false;
             settled = false;
-            links = "kept";
+            links = merges ? "apart" : "kept";
             vanished.clear();
             copied.files = 0;
             copied.bytes = 0;
+            return pass();
         };
 
         // Read on EVERY exit: a link that drops right after a file was damaged
@@ -449,10 +494,18 @@ export async function runTransfer(params: {
 
         if (!cls.promote) {
             leftovers = params.staging === undefined ? null : "anywhere";
+            interrupted = params.staging !== undefined;
             sweeping = false;
+            adding = false;
             settled = false;
-            links = "kept";
             replaced = null;
+            // It would do the same again, unless every name is a file of its own.
+            merges ||= goesRound(result.stderr) || lostItsBasis(result.stderr);
+            const again = links !== "apart" && (merges || lostItsPlace(result.stderr));
+            links = again || merges ? "apart" : "kept";
+            if (again) {
+                return pass();
+            }
             throw new TransferError(cls.message, {
                 exitCode: result.exitCode,
                 retriable: cls.retriable,
@@ -460,7 +513,7 @@ export async function runTransfer(params: {
             });
         }
         // One line per file, so more of them than are kept is no surprise.
-        const unrecorded = fakeSuper && noAttributes(result.stderr);
+        const unrecorded = fakeSuper === true && noAttributes(result.stderr);
         if (result.exitCode === 23 && result.truncated && !unrecorded) {
             refuse("rsync reported more problems than backupkit can read, so it cannot tell what is missing - exclude the unreadable directories");
         }
@@ -506,15 +559,25 @@ export async function runTransfer(params: {
                 refuseLine(`ERROR: ${readableName(fresh[0])} failed verification`);
             }
             leftovers ??= "left out";
+            // What there is of it now has to go, and only a pass that deletes does that.
+            adding = false;
             links = links === "kept" ? "apart" : links;
-            fakeSuper &&= !unrecorded;
+            fakeSuper = unrecorded ? "refused" : fakeSuper;
             return pass();
         }
         // On Linux, --fake-super stores a symlink as a text file and its type in
         // the attribute that was just refused. The same pass without it puts the
         // real links in their place, and copies nothing twice.
         if (unrecorded) {
-            fakeSuper = false;
+            fakeSuper = "refused";
+            return pass();
+        }
+        // rsync leaves a file out when it cannot convert its name. HFS+ can store
+        // it (as `%E9`), so a snapshot does without converting: that only copies
+        // the names with accents once more. A mirror would lose its copy of those
+        // on the way, on every run, so it names the files that are left out.
+        if (decomposed && params.staging !== undefined && sawUnconvertible(result.stderr)) {
+            decomposed = false;
             return pass();
         }
         const known: string[] | null = replaced;
@@ -529,11 +592,7 @@ export async function runTransfer(params: {
             const undeleted = deletionSwitchedOff(result.stdout);
             const stuck = (sweeping && undeleted) || lost.some((path) => leftOut.has(path) || vanished.has(path));
             if (uncopied.unclear || result.truncated || stuck) {
-                params.log.warn(
-                    "some files could not be copied after an interrupted transfer - starting this backup over, so no half-copied file ends up in it",
-                );
-                await startOver();
-                return pass();
+                return startOver();
             }
             if (undeleted || (leftovers === "anywhere" && lost.length > 0)) {
                 if (leftovers === "anywhere") {
@@ -557,14 +616,39 @@ export async function runTransfer(params: {
             settled = true;
             return pass();
         }
-        if (links === "kept" && uncopied.hidesNames) {
+        const lines = result.exitCode === 23 ? result.stderr.split("\n").map((line) => line.trim()) : [];
+        // These are in rsync's count, but not on the disk. When a folder could
+        // not be made there, nobody knows how many more are not.
+        const absent = uncopied.vanished.length + unopened + uncopied.unstorable.length;
+        const countable = !lines.includes("*** Skipping any contents from this failed directory ***");
+        const merged =
+            stats === null || params.spec.dst.kind === "remote" || !countable
+                ? 0
+                : await mergedNames(params.spec.dst.path, stats.entries, absent);
+        // rsync said it deleted them, and macOS did not do it (exFAT, for a name
+        // with an accent): one can be half a file.
+        const extras = merged + absent < 0;
+        if (extras && interrupted && !adding && !stale && vanished.size === 0) {
+            return startOver();
+        }
+        // rsync links a further name to the PATH of the file it copied. When the
+        // disk merges two names, that path can be the other file by then, and
+        // the further name got its content. Where the disk has no hard links at
+        // all, that name is missing.
+        sawMerged ||= merged > 0;
+        merges ||= sawMerged;
+        relink &&= !merges && !uncopied.linksRefused;
+        // A snapshot has nothing to delete any more by now.
+        const clean = params.staging !== undefined && !stale;
+        if ((merges && clean && !adding) || (links !== "apart" && (!relink || (links === "kept" && uncopied.hidesNames)))) {
             links = "apart";
+            adding = clean;
             return pass();
         }
         // The pass without the vanished files has removed what was left of them,
         // so a file that was only being replaced gets its place back.
-        if (stale || vanished.size > 0 || (links === "apart" && unlinked)) {
-            links = links === "apart" ? "restored" : links;
+        if (stale || vanished.size > 0 || (links === "apart" && unlinked && relink)) {
+            links = links === "apart" && relink ? "restored" : links;
             vanished.clear();
             uncopied.unopened.forEach((path) => leftOut.add(path));
             unread.push(...skippedPaths(result.stderr));
@@ -574,7 +658,6 @@ export async function runTransfer(params: {
         if (params.staging === undefined && sawVanished(result.stderr)) {
             await params.recheck?.();
         }
-        const lines = result.exitCode === 23 ? result.stderr.split("\n").map((line) => line.trim()) : [];
         const spoiled = result.exitCode === 23 ? spoiledBy(result.stderr, params.staging === undefined) : null;
         // With --xattrs and without root, rsync gives a new read-only folder its
         // mode before its files, which then cannot be written. It does not do so
@@ -631,7 +714,7 @@ export async function runTransfer(params: {
         if (metadata !== undefined && skipped.length === 0 && damaged.size === 0 && undeleted === undefined) {
             params.log.warn(`every file was copied, but some permissions, owners, times or attributes were not: ${sanitize(metadata)}`);
         }
-        const ownersLost = params.spec.fakeSuper && !fakeSuper;
+        const ownersLost = fakeSuper === "refused";
         if (ownersLost) {
             params.log.warn(
                 "owners are not in this backup, and some permissions may not be: without root, backupkit records them in extended " +
@@ -641,21 +724,25 @@ export async function runTransfer(params: {
         if (result.exitCode === 24) {
             params.log.debug("some files were deleted from the source while the backup was running");
         }
-        // These are in rsync's count, but not on the disk. When a folder could
-        // not be made there, nobody knows how many more are not.
-        const absent = uncopied.vanished.length + unopened + uncopied.unstorable.length;
-        const countable = !lines.includes("*** Skipping any contents from this failed directory ***");
-        const merged =
-            stats === null || params.spec.dst.kind === "remote" || !countable
-                ? 0
-                : await mergedNames(params.spec.dst.path, stats.entries, absent);
-        if (merged > 0) {
+        // A pass that only adds keeps what the source deleted meanwhile, and that
+        // can make up for a name that is missing. The disk merges names all the same.
+        const nameless = Math.max(adding && sawMerged ? 1 : 0, merged);
+        const incomplete = skipped.length > 0 || leftOut.size > 0 || nameless > 0;
+        // Written by a backupkit that did not convert names yet. A mirror also
+        // keeps what it has of files that could not be read.
+        const undeletable = params.staging === undefined && extras && decomposed && !incomplete && !notAllDeleted && undeleted === undefined;
+        if (undeletable) {
             params.log.warn(
-                `${merged} name${merged === 1 ? " is" : "s are"} NOT in this backup: ${MERGED_NAMES}, and the source has such names. ` +
+                `the copy still has ${-merged - absent} ${merged + absent === -1 ? "file or folder" : "files or folders"} that the source no longer has: this disk ` +
+                    "does not delete a name with an accent that an older backupkit wrote. To be rid of them, start this mirror again in an empty folder.",
+            );
+        }
+        if (nameless > 0) {
+            params.log.warn(
+                `${nameless} name${nameless === 1 ? " is" : "s are"} NOT in this backup: ${MERGED_NAMES}, and the source has such names. ` +
                     "Rename one of each pair, or, when it is the case that differs, use a case-sensitive disk (or disk image) for this backup.",
             );
         }
-        const incomplete = skipped.length > 0 || leftOut.size > 0 || merged > 0;
         return {
             // 24 is a success: the only files it leaves out are ones the
             // source no longer has either. Counting it as a warning put a
@@ -664,18 +751,18 @@ export async function runTransfer(params: {
             // The same goes for an exit 23 that only says a file changed
             // while it was read: rsync copied it again, and got it right.
             status:
-                incomplete || undeleted !== undefined || notAllDeleted || metadata !== undefined || ownersLost
+                incomplete || undeleted !== undefined || notAllDeleted || undeletable || metadata !== undefined || ownersLost
                     ? ("warning" as const)
                     : ("success" as const),
             attempts,
             stats,
             skippedFiles: [...notIntact, ...skipped.map((entry) => entry.path)].slice(0, SKIPPED_FILES_CAP),
             skippedCount: notIntact.length + skipped.length,
-            mergedNames: merged,
-            stored: stats === null || stats.entries === 0 ? null : stats.entries - absent - merged,
+            mergedNames: nameless,
+            stored: stats === null || stats.entries === 0 ? null : stats.entries - absent - nameless,
             leftOut: [...leftOut, ...uncopied.unreadable, ...uncopied.vanished, ...uncopied.unstorable.filter((path) => path !== null)],
-            extrasLeft: params.staging === undefined && (undeleted !== undefined || notAllDeleted),
-            fakeSuper,
+            extrasLeft: params.staging === undefined && (undeleted !== undefined || notAllDeleted || undeletable),
+            how,
         };
     };
     return withTransientRetry(
@@ -688,6 +775,78 @@ export async function runTransfer(params: {
         // aborted-check would even run.
         params.signal,
     );
+}
+
+/** Where a trial run of rsync would write to: a folder that does not exist, and that `--dry-run` does not make. */
+const NOWHERE = join(tmpdir(), "backupkit-nowhere");
+
+/**
+ * Whether the rsyncs that `args`, a dry run with `DECOMPOSED_NAMES`, starts can
+ * convert names at all: that is a choice made when rsync is built. Any other
+ * failure is one that the real run meets as well, and reports.
+ */
+async function canConvert(rsyncBin: string, args: string[], env: Record<string, string> | undefined, execFn: ExecFn): Promise<boolean> {
+    const trial = await execFn(rsyncBin, args, { env });
+    return classifyExit(trial.exitCode, "").promote || !/iconv/i.test(trial.stderr);
+}
+
+/**
+ * The options for an rsync that reads the archive in the local folder `dir`:
+ * `DECOMPOSED_NAMES` when its disk lists names decomposed. Without it a restore
+ * gave back names that look right and are not the ones of the source.
+ */
+export async function nameOptions(rsyncBin: string, dir: string, execFn: ExecFn): Promise<string[]> {
+    const converts =
+        (await listsDecomposed(dir)) &&
+        (await canConvert(rsyncBin, [DECOMPOSED_NAMES, "--dry-run", "--dirs", `${dir}/`, NOWHERE], undefined, execFn));
+    return converts ? [DECOMPOSED_NAMES] : [];
+}
+
+/**
+ * `spec` as the disk of the copy needs it, for every rsync of one run: with
+ * `decomposed` set when that disk is here and lists names decomposed.
+ *
+ * One of the two rsyncs can be a build that cannot convert names. Then a
+ * snapshot is made as it is: it starts empty, so there it only costs time, and
+ * only after an interruption. A mirror would delete the files with such names
+ * and copy them again on every run, so that is refused as soon as its copy has
+ * one.
+ */
+export async function fitToDisk(params: {
+    /** Absolute local rsync binary (from probeLocalRsync). */
+    rsyncBin: string;
+    /** The transfer spec. */
+    spec: TransferSpec;
+    /** Logger for the snapshot that is made without. */
+    log: Logger;
+    /** COMPLETE child env (exec semantics). Omit for exec's minimal default. */
+    env?: Record<string, string>;
+    /** Spawn function, injectable for tests. */
+    execFn?: ExecFn;
+}): Promise<TransferSpec> {
+    const { spec, log } = params;
+    if (spec.dst.kind === "remote") {
+        return spec;
+    }
+    const root = spec.mirror === undefined ? dirname(spec.dst.path) : spec.dst.path;
+    if (!(await listsDecomposed(root))) {
+        return spec;
+    }
+    const fitted: TransferSpec = { ...spec, decomposed: true };
+    // The real thing, with every file left out.
+    const trial: TransferSpec = { ...fitted, dst: { kind: "local", path: NOWHERE }, exclude: ["*"], linkDestBase: null, mirror: undefined };
+    if (await canConvert(params.rsyncBin, buildArgs(trial, "estimate"), params.env, params.execFn ?? exec)) {
+        return fitted;
+    }
+    if (spec.mirror !== undefined && (await hasDecomposed(root))) {
+        refuse(
+            "the disk of this copy writes accents in another way than the source, and rsync on one of the two sides cannot convert names, so every " +
+                "run would delete the files with such names and copy them again. Nothing was changed. Use a disk with the APFS format for the copy, " +
+                'or an rsync that lists "iconv" in `rsync --version` on both sides',
+        );
+    }
+    log.debug("rsync on one of the two sides cannot convert names, so the disk of the archive has accents in its own way");
+    return spec;
 }
 
 /**
@@ -752,8 +911,8 @@ export async function dryRunStats(params: {
 
 /**
  * The optional checksum pass after a transfer: rsync reads every file on both
- * sides again and lists what it would still change. Resolves with the lines
- * that mean a difference in content, sanitized - none means the copy matches.
+ * sides again and lists what it would still change. Resolves with those that
+ * mean a difference in content, sanitized - none means the copy matches.
  * Rejects when the comparison itself did not finish: that says nothing about
  * the copy, and a dropped link used to be reported as "differences found".
  *
@@ -776,13 +935,14 @@ export async function verifyTransfer(params: {
     signal?: AbortSignal;
     /** Spawn function, injectable for tests. */
     execFn?: ExecFn;
-}): Promise<string[]> {
+}): Promise<Difference[]> {
     const execFn = params.execFn ?? exec;
+    const { extrasLeft, how } = params.transferred;
+    const leftOut = how.decomposed === true ? params.transferred.leftOut.flatMap(spellings) : params.transferred.leftOut;
     return withTransientRetry(
         async () => {
-            const { leftOut, extrasLeft, fakeSuper } = params.transferred;
             const result = await withExcludeFile(leftOut, (excludeFile) =>
-                execFn(params.rsyncBin, buildArgs({ ...params.spec, excludeFile, fakeSuper }, "verify"), {
+                execFn(params.rsyncBin, buildArgs({ ...params.spec, ...how, excludeFile }, "verify"), {
                     env: params.env,
                     maxCapturedChars: TRANSFER_CAPTURE_CHARS,
                 }),
@@ -812,24 +972,20 @@ export async function verifyTransfer(params: {
                 const extra = extraPath(line);
                 return extra !== null && (extrasLeft || leftOut.some((path) => extra === path || extra.startsWith(`${path}/`)));
             };
-            const changed = result.stdout.split("\n").filter((line) => isContentChange(line) && !expected(line));
-            const extras = changed.map(extraPath).filter((path) => path !== null);
+            const changed = result.stdout
+                .split("\n")
+                .map(parseDifference)
+                .filter((entry) => entry !== null && !expected(entry.line)) as Difference[];
+            const extras = changed.map((entry) => extraPath(entry.line)).filter((path) => path !== null);
             const { dst } = params.spec;
             const madeByMac = dst.kind === "local" ? await sidecarsAmong(dst.path, extras) : new Set<string>();
-            return changed.filter((line) => !madeByMac.has(extraPath(line) ?? "")).map((line) => sanitize(line.trim()));
+            return changed
+                .filter((entry) => !madeByMac.has(extraPath(entry.line) ?? ""))
+                .map((entry) => ({ ...entry, line: sanitize(entry.line), name: sanitize(entry.name) }));
         },
         CONTROL_RETRY_POLICY,
         params.log,
         "checking the copy",
         params.signal,
     );
-}
-
-/**
- * Whether an `--itemize-changes` line is about content or existence: transfers
- * (`>`/`<`), creations/changes (`c`), hardlink changes (`h`), and deletions
- * (`*deleting`). Attribute-only lines start with `.`.
- */
-function isContentChange(line: string): boolean {
-    return /^[<>ch*]/.test(line);
 }

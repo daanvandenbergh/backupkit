@@ -402,6 +402,43 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
         expect(differs.error).toMatch(/ c$/);
     });
 
+    it.each(["snapshot", "mirror"])("verify: a log file that is always written to does not stop the backups (%s)", async (mode) => {
+        const run = mode === "mirror" ? mirror : backup;
+        let size = 0;
+        /** The machine at work: `log` grows as soon as a copy of it was made. */
+        const busy: Interference = async (_call, copy) => {
+            const result = await copy();
+            await writeFile(join(src, "log"), "x".repeat((size += 1)));
+            return result;
+        };
+        await writeFile(join(src, "log"), "");
+        const report = await run(busy, { verify: true });
+        expect(report).toMatchObject({ status: "warning", reason: null });
+        expect(report.error).toMatch(/^log kept changing during the backup/);
+        expect(await contents(mode === "mirror" ? "" : (await complete())[0])).toMatchObject(GOOD);
+        // A quiet source is verified in full.
+        expect(await run(undefined, { verify: true })).toMatchObject({ status: "success", error: null });
+    });
+
+    // /etc/shadow has mode 0000 on some systems. A disk that cannot store that
+    // on the side got it as the mode of the backup, which nobody could restore.
+    it("on a disk without attributes the owner can read every file, and nobody else more than at the source", async () => {
+        await chmod(join(src, "a"), 0o600);
+        await backup();
+        await chmod(join(src, "a"), 0o000);
+        await chmod(join(src, "b"), 0o040);
+        const report = await backup(async (call, run) => {
+            const result = await run();
+            const refused = `rsync: [receiver] failed to write xattr rsync.%stat for "${archive}/x": Operation not supported (45)`;
+            return call === 1 ? { ...result, exitCode: 23, stderr: refused } : result;
+        });
+        expect(report.status).toBe("warning");
+        const saved = join(archive, (await complete())[1]);
+        const modes = await Promise.all(["a", "b"].map(async (name) => (await stat(join(saved, name))).mode & 0o777));
+        expect(modes).toEqual([0o400, 0o440]);
+        expect(await contents((await complete())[1])).toEqual(GOOD);
+    });
+
     // Cut off at its first quote, the name left the whole of `docs` out.
     it("an unreadable file with quotes in its name costs only itself when an interrupted run resumes", async () => {
         await mkdir(join(src, "docs"));

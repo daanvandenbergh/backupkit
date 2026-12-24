@@ -118,7 +118,7 @@ describe("mergedNames", () => {
     it("does not count what rsync said it left out, nor what it never copies", async () => {
         pretend("darwin");
         expect(await mergedNames(dir, 7, 2)).toBe(0);
-        expect(await mergedNames(dir, 7, 3)).toBe(0);
+        expect(await mergedNames(dir, 7, 3)).toBe(-1);
         // A pipe is not among the entries rsync says it copied, so it must not hide a merged name.
         expect((await exec("mkfifo", [join(dir, "pipe")])).exitCode).toBe(0);
         expect(await mergedNames(dir, 6)).toBe(1);
@@ -160,7 +160,7 @@ describe("mergedNames", () => {
         it("a `._name` that came from the source is a file like any other", async () => {
             expect(await mergedNames(dir, 8)).toBe(0);
             otherDisk(false);
-            expect(await mergedNames(dir, 7)).toBe(0);
+            expect(await mergedNames(dir, 7)).toBe(-1);
         });
 
         it("one without its `name` is a file too", async () => {
@@ -191,7 +191,7 @@ describe("mergedNames", () => {
                     linkDestBase: null,
                     fakeSuper: false,
                 },
-                transferred: { status: "success", attempts: [], stats: null, skippedFiles: [], skippedCount: 0, mergedNames: 0, stored: null, leftOut: [], extrasLeft: false, fakeSuper: false },
+                transferred: { status: "success", attempts: [], stats: null, skippedFiles: [], skippedCount: 0, mergedNames: 0, stored: null, leftOut: [], extrasLeft: false, how: { fakeSuper: false } },
                 log: new Logger({ level: "error", stdout: { write() {} }, stderr: { write() {} } }),
                 execFn: async () => ({
                     exitCode: 0,
@@ -203,7 +203,7 @@ describe("mergedNames", () => {
                     truncated: false,
                 }),
             });
-            expect(changed).toEqual(["*deleting   ._orphan", ">fc........ readme"]);
+            expect(changed.map((entry) => entry.line)).toEqual(["*deleting   ._orphan", ">fc........ readme"]);
         });
     });
 
@@ -245,8 +245,9 @@ describe("mergedNames", () => {
         }
     });
 
-    it("never claims a loss from an entry too many", async () => {
-        expect(await mergedNames(dir, 3)).toBe(0);
+    // Files that rsync says it deleted and that are still there.
+    it("an entry too many counts below zero, never as a loss", async () => {
+        expect(await mergedNames(dir, 3)).toBe(ignoresCase || process.platform === "darwin" ? -2 : 0);
     });
 
     it("tries the case of a name that is really there, and only on that entry", async () => {

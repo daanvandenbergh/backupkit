@@ -317,6 +317,53 @@ describe("LocalSnapshotStore", () => {
             expect((await stat(tmp)).mode & 0o777).toBe(0o755);
         });
 
+        // macOS on exFAT lists `é` as an `e` and an accent, and says "no such
+        // file" to who deletes that. rm then finds the folder not empty.
+        it("deletes names that the disk lists in another way than it takes them", async () => {
+            const COMPOSED = "caf\u00e9";
+            await makeDir(OLD);
+            await makeDir(NEW);
+            await mkdir(join(root, OLD, COMPOSED.normalize("NFD"), "sub"), { recursive: true });
+            await writeFile(join(root, OLD, COMPOSED.normalize("NFD"), "sub", "\u00fc".normalize("NFD")), "x");
+            await writeFile(join(root, OLD, COMPOSED.normalize("NFD"), "plain"), "x");
+            const real = vi.mocked(rm).getMockImplementation() as typeof rm;
+            const tried: string[][] = [];
+            vi.mocked(rm).mockImplementation(async (path, options) => {
+                const names = await readdir(path as string, { recursive: true });
+                tried.push(names.sort());
+                if (names.some((name) => name !== name.normalize("NFC"))) {
+                    throw Object.assign(new Error("ENOTEMPTY: directory not empty"), { code: "ENOTEMPTY" });
+                }
+                return real(path, options);
+            });
+            try {
+                await store.remove(OLD);
+            } finally {
+                vi.mocked(rm).mockImplementation(real);
+            }
+            expect(await readdir(root)).toEqual([NEW]);
+            expect(tried).toHaveLength(2);
+            // Only the names that need it, at every level.
+            expect(tried[1]).toEqual([".deleting-1", ".deleting-1/plain", ".deleting-1/sub", ".deleting-1/sub/.deleting-2", "file.txt"]);
+        });
+
+        it("a folder that is not empty for another reason fails, after one more try", async () => {
+            await makeDir(OLD);
+            await makeDir(NEW);
+            const real = vi.mocked(rm).getMockImplementation() as typeof rm;
+            let tries = 0;
+            vi.mocked(rm).mockImplementation(async () => {
+                tries += 1;
+                throw Object.assign(new Error("ENOTEMPTY: directory not empty"), { code: "ENOTEMPTY" });
+            });
+            try {
+                await expect(store.remove(OLD)).rejects.toThrow("ENOTEMPTY");
+            } finally {
+                vi.mocked(rm).mockImplementation(real);
+            }
+            expect(tries).toBe(2);
+        });
+
         it("refuses to delete the newest complete snapshot", async () => {
             await makeDir(OLD);
             await makeDir(NEW);

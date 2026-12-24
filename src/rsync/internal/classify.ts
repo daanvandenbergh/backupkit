@@ -165,17 +165,27 @@ const UNREADABLE =
     /^rsync: (?:\[sender\] )?(?:send_files failed to open "(.*)"|opendir "(.*)" failed|readlink_stat\("(.*)"\) failed|readlink "(.*)" failed|get_xattr_names: llistxattr\("(.*)",|get_xattr_data: lgetxattr\("(.*)","[^"]*",)/;
 
 /**
- * Lines of an exit 23 about one source file the DESTINATION cannot store - a
- * name, or a link on exFAT and most SMB shares - or whose path is too long for
- * rsync itself. Such a file never leaves a half-copied one behind.
+ * Lines of an exit 23 about one file that is not in the copy because its disk
+ * takes two names for one, and one of the two is a folder: `BUILD` next to
+ * `build/`. Whichever comes second finds the wrong thing there, or no folder.
  */
-const CANNOT_STORE = new RegExp(
-    [
-        "^rsync: .*: (File name too long|Illegal byte sequence|Invalid argument) \\(\\d+\\)$",
-        '^rsync: (\\[\\w+\\] )?(symlink|link) ".* failed: (Operation not permitted|Operation not supported|Function not implemented) \\(\\d+\\)$',
-        "^(filename overflows max-path len by \\d+|skipping overly long name): ",
-    ].join("|"),
-);
+const NAME_TAKEN =
+    /^(recv_files: ".*" is a directory|rsync: \[(generator|receiver)\] (recv_generator: )?(failed to )?(stat|mkdir|mkstemp|rename|link|symlink) ".*: (Not a directory|Is a directory|No such file or directory) \(\d+\))$/;
+
+/**
+ * Lines of an exit 23 about one source file the DESTINATION cannot store - a
+ * name, a link on exFAT and most SMB shares (see also `NAME_TAKEN`) - or that
+ * rsync itself cannot handle (see `UNLISTED`). Such a file never leaves a
+ * half-copied one behind.
+ */
+const CANNOT_STORE =
+    /^rsync: (.*: (File name too long|Illegal byte sequence|Invalid argument)|(\[\w+\] )?(symlink|link) ".* failed: (Operation not permitted|Operation not supported|Function not implemented)) \(\d+\)$/;
+
+/** Lines about a source path that rsync left out of its own list, relative to the source, and what is wrong with it. */
+const UNLISTED: readonly { line: RegExp; reason: string }[] = [
+    { line: /^(?:filename overflows max-path len by \d+|skipping overly long name): (.*)$/, reason: "the path is too long for rsync" },
+    { line: /^\[sender\] cannot convert (?:filename|symlink data for): (.*) \([^()]*\)$/, reason: "the name is not valid UTF-8, and this disk needs that" },
+];
 
 /**
  * A file that changed or failed while it was read. Not a missing file by
@@ -204,13 +214,16 @@ const NO_ROOM = /^could not make way for new [a-z ]+: (.*)$/;
 /**
  * Whether the line is about a file whose content did arrive: only metadata is
  * missing; or the old copy could not be read to compare with, and rsync sent
- * the whole file; or it is a `._name` file at the DESTINATION, whose own
- * attributes nobody may read there (see `SIDECAR`).
+ * the whole file; or the disk refused a second name for a symlink of the
+ * snapshot before (HFS+, exFAT), and rsync made a new one; or it is a `._name`
+ * file at the DESTINATION, whose own attributes nobody may read there (see
+ * `SIDECAR`).
  */
 function contentArrived(line: string): boolean {
     return (
         METADATA_ONLY.test(line) ||
-        /^rsync: \[generator\] failed to open ".*", continuing: /.test(line) ||
+        /^rsync: \[generator\] (failed to open ".*", continuing: |open ".*": Permission denied \(\d+\)$)/.test(line) ||
+        /^rsync: \[generator\] failed to hard-link .* with .*: Operation not supported \(\d+\)$/.test(line) ||
         (SIDECAR.test(line) && /^rsync: \[(receiver|generator)\] /.test(line))
     );
 }
@@ -232,6 +245,42 @@ export function onlySidecars(stderr: string): boolean {
  */
 export function noAttributes(stderr: string): boolean {
     return stderrLines(stderr).some((line) => /^rsync: (\[\w+\] )?failed to write xattr .*: Operation not supported \(\d+\)$/.test(line));
+}
+
+/** Whether rsync left files out because their names are not valid UTF-8, which it can only convert when they are; see `decomposed` in `TransferSpec`. */
+export function sawUnconvertible(stderr: string): boolean {
+    return stderrLines(stderr).some((line) => line.startsWith("[sender] cannot convert "));
+}
+
+/**
+ * Whether rsync goes round among the names of one file (hard links), as 3.4.4
+ * does when a disk takes the folders `Docs` and `docs` for one: it deleted a
+ * name there that others were to be linked to. It then works on a name that is
+ * not in its list (`.`) or links one to itself, and ends in exit 2 or never.
+ */
+export function goesRound(stderr: string): boolean {
+    return (
+        /^could not make way for new [a-z ]+: \.$/m.test(stderr) ||
+        [...stderr.matchAll(/^rsync: \[generator\] link "([^"\n]+)" => ([^"\n]+) failed: /gm)].some(([, path, name]) => path.endsWith(`/${name}`))
+    );
+}
+
+/**
+ * Whether rsync gave up on a file with several names (hard links) of which one
+ * could not be read or was gone, and went past its own end of the transfer:
+ * 3.4.4 tries those names one after another, and with four or more it ends in
+ * exit 2 or 12 on every run.
+ */
+export function lostItsPlace(stderr: string): boolean {
+    return stderrLines(stderr).some((line) => line.startsWith("Invalid packet at end of run"));
+}
+
+/**
+ * Whether rsync gave up because the file it was to build a new version from is
+ * gone: on a disk that takes three names for one, the third had replaced it.
+ */
+export function lostItsBasis(stderr: string): boolean {
+    return stderrLines(stderr).some((line) => line.startsWith("got a block match with no basis file for "));
 }
 
 /** Whether an rsync stderr line reports an extra entry left at the destination; nothing is missing from the copy. */
@@ -294,6 +343,8 @@ export function spoiledBy(stderr: string, extrasAreHarmless: boolean): string | 
         (contentArrived(line) ||
             UNREADABLE.test(line) ||
             CANNOT_STORE.test(line) ||
+            NAME_TAKEN.test(line) ||
+            UNLISTED.some((kind) => kind.line.test(line)) ||
             MISREAD.test(line) ||
             (extrasAreHarmless && (NOT_DELETED.test(line) || NO_ROOM.test(line))));
     const lines = stderrLines(stderr).filter((line) => line !== "" && !line.startsWith("rsync error: "));
@@ -361,6 +412,8 @@ export interface UncopiedPaths {
      * old content, and rsync does not say so.
      */
     hidesNames: boolean;
+    /** Whether the disk of the copy refused to give a file a second name. */
+    linksRefused: boolean;
     /** Whether anything else went wrong, so that a half-copied file could be anywhere. */
     unclear: boolean;
 }
@@ -372,11 +425,20 @@ export interface UncopiedPaths {
  * behind.
  */
 export function uncopiedPaths(stderr: string, sourceRoot: string, destinationRoot: string): UncopiedPaths {
-    const paths: UncopiedPaths = { unreadable: [], unopened: [], vanished: [], unstorable: [], hidesNames: false, unclear: false };
+    const paths: UncopiedPaths = {
+        unreadable: [],
+        unopened: [],
+        vanished: [],
+        unstorable: [],
+        hidesNames: false,
+        linksRefused: false,
+        unclear: false,
+    };
     for (const line of stderrLines(stderr)) {
         const unopened = /^rsync: (\[sender\] )?send_files failed to open /.test(line);
         const unstorable = unstorablePath(line);
-        paths.hidesNames ||= unopened || line.startsWith("file has vanished: ") || (unstorable !== null && line.startsWith("rsync: [receiver] "));
+        paths.hidesNames ||= unopened || line.startsWith("file has vanished: ") || (unstorable !== null && /^(rsync: \[receiver\] |recv_files: )/.test(line));
+        paths.linksRefused ||= unstorable !== null && /^rsync: (\[\w+\] )?link "/.test(line);
         const gone = /^file has vanished: "(.*)"/.exec(line)?.[1] ?? null;
         const printed = gone ?? unreadablePath(line);
         const path = printed === null ? null : below(sourceRoot, printed);
@@ -410,16 +472,16 @@ function unreadablePath(line: string): string | null {
 
 /**
  * The path at the destination, as rsync printed it, in a line about a file that
- * could not be stored there; null for any other line, and for one about a path
- * that is too long for rsync itself, which it never got to list.
+ * could not be stored there; null for any other line.
  */
 function unstorablePath(line: string): string | null {
-    if (!line.startsWith("rsync: ") || unreadablePath(line) !== null || contentArrived(line) || MISREAD.test(line) || !CANNOT_STORE.test(line)) {
+    if (unreadablePath(line) !== null || contentArrived(line) || MISREAD.test(line) || !(CANNOT_STORE.test(line) || NAME_TAKEN.test(line))) {
         return null;
     }
-    const path = /"(.*?)"(?: failed| -> | => |: )/.exec(line)?.[1] ?? line;
-    // The receiver writes to `.name.AbCdEf`, and names that.
-    return line.startsWith("rsync: [receiver] mkstemp ") ? path.replace(/\.([^/]+)\.\w{6}$/, "$1") : path;
+    const path = /"(.*?)"(?: failed| is a directory$| -> | => |: )/.exec(line)?.[1] ?? line;
+    // The receiver writes to `.name.AbCdEf` and the generator links to
+    // `.name.12345` before the file there gets replaced, and they name that.
+    return /^rsync: (\[receiver\] (mkstemp|rename)|(\[\w+\] )?link) /.test(line) ? path.replace(/\.([^/]+)\.(?:\w{6}|\d+)$/, "$1") : path;
 }
 
 /** One source path that is not in the backup. */
@@ -438,9 +500,9 @@ export interface SkippedPath {
 export function skippedPaths(stderr: string): SkippedPath[] {
     const found: SkippedPath[] = [];
     for (const line of stderrLines(stderr)) {
-        const tooLong = /^(?:filename overflows max-path len|skipping overly long name)[^:]*: (.*)/.exec(line)?.[1];
+        const unlisted = UNLISTED.find((kind) => kind.line.test(line));
         const noRoom = NO_ROOM.exec(line)?.[1];
-        const path = unreadablePath(line) ?? unstorablePath(line) ?? tooLong ?? noRoom;
+        const path = unreadablePath(line) ?? unstorablePath(line) ?? unlisted?.line.exec(line)?.[1] ?? noRoom;
         if (path === undefined) {
             continue;
         }
@@ -449,11 +511,13 @@ export function skippedPaths(stderr: string): SkippedPath[] {
         found.push({
             path: sanitize(path.replaceAll("/./", "/")),
             reason:
-                tooLong !== undefined
-                    ? "the path is too long for rsync"
+                unlisted !== undefined
+                    ? unlisted.reason
                     : noRoom !== undefined
                       ? "what has this name in the copy could not be deleted"
-                      : reason,
+                      : NAME_TAKEN.test(line)
+                        ? "the disk of the copy takes this name, or that of its folder, for another one"
+                        : reason,
         });
     }
     return found;
@@ -503,6 +567,32 @@ export function changedPath(line: string): string | null {
 export function extraPath(line: string): string | null {
     const name = /^\*deleting {3}(.*?)\/?$/.exec(line)?.[1];
     return name === undefined ? null : unescapeName(name);
+}
+
+/** One thing that a checksum pass found different at the two ends. */
+export interface Difference {
+    /** What rsync printed about it: how it differs, as `--itemize-changes` writes that, and the name. */
+    line: string;
+    /** The name alone. */
+    name: string;
+    /** Size and time at the source. The same ones again in a later pass mean that it did not change in between. */
+    stamp: string;
+    /** Whether the content differs although size and time do not: no program that writes to a file does that, a bad disk does. */
+    damaged: boolean;
+}
+
+/**
+ * The difference that one stdout line of a checksum pass (`buildArgs`,
+ * "verify") reports, or null for any other line and for one about attributes
+ * only, which starts with a dot.
+ */
+export function parseDifference(line: string): Difference | null {
+    if (!/^[<>ch*]/.test(line)) {
+        return null;
+    }
+    const [, shown, stamp = ""] = /^(.*?)(?: \[(\d+ \S+)\])?$/.exec(line.trim()) ?? ["", line, ""];
+    const name = shown.slice("*deleting   ".length).replace(/ [-=]> .*$/, "");
+    return { line: shown, name, stamp, damaged: /^[<>c][fL]c\.\./.test(shown) };
 }
 
 /** A byte string from this module as text. */

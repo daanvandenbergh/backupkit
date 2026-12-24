@@ -6,7 +6,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -15,6 +15,13 @@ import { probeLocalRsync } from "../../rsync/rsync.js";
 import { ConfigError, RestoreError } from "../../shared/errors.js";
 import { Backupkit } from "../backupkit.js";
 import { captureLogger, makeConfig, makeExecResult, makeKit, makeTarget, type KitFixture } from "./fakes.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+    const real = await importOriginal<typeof import("node:fs/promises")>();
+    return { ...real, readdir: vi.fn(real.readdir) };
+});
+
+const { readdir: realReaddir } = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
 
 /** Snapshot fixture names, oldest to newest. */
 const OLD_SNAP = "2026-08-01T000000Z";
@@ -277,6 +284,27 @@ describe("restore", () => {
         }
     });
 
+    // HFS+ and exFAT list `é` as an `e` and an accent, and that is what a restore gave back.
+    it.each([true, false])("asks for the names of the source where the disk of the archive lists them in another way: %s", async (apart) => {
+        fixture = await makeKit();
+        await seedSnapshots(fixture);
+        const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+        const listed = vi.mocked(readdir).mockImplementation((async (path: string, options?: unknown) => {
+            const names = await realReaddir(path, options as undefined);
+            return apart && options === undefined ? names.map((name) => name.normalize("NFD")) : names;
+        }) as unknown as typeof readdir);
+        try {
+            await fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out"), verify: true });
+        } finally {
+            platform.mockRestore();
+            listed.mockImplementation(realReaddir as unknown as typeof readdir);
+        }
+        const passes = fixture.execCalls.filter(({ args }) => args.at(-1) === join(fixture?.root ?? "", "out"));
+        expect(passes.map(({ args }) => args.includes("--iconv=UTF-8-MAC,UTF-8"))).toEqual([apart, apart]);
+        // The folder it tried that with is gone again.
+        expect((await realReaddir(fixture.destination)).filter((name) => name.startsWith(".backupkit-"))).toEqual([]);
+    });
+
     // The archive of a push target was written by an ordinary account on the
     // server, without --fake-super: there is nothing to undo, and an installed
     // jail script does not know the option.
@@ -420,6 +448,23 @@ describe("restore", () => {
             { exitCode: 11, stderr: sidecar },
         ])("anything else still fails the restore (%#)", async (result) => {
             expect((await scripted([result])).outcome).toBeInstanceOf(RestoreError);
+        });
+
+        // It was missing from the restore, which said that everything was verified.
+        it("a file whose attributes cannot be read is copied without them", async () => {
+            const calls: string[][] = [];
+            fixture = await makeKit({
+                target: { rsync: { ...makeTarget().rsync, xattrs: true } },
+                deps: {
+                    execFn: async (_bin, args) => {
+                        calls.push([...args]);
+                        return makeExecResult(args.includes("--xattrs") ? { exitCode: 23, stderr: sidecar } : {});
+                    },
+                },
+            });
+            await seedSnapshots(fixture);
+            await fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out"), verify: true });
+            expect(calls.map((args) => args.includes("--xattrs"))).toEqual([true, false, false]);
         });
 
         it.each([

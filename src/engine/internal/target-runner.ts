@@ -28,7 +28,9 @@ import { formatSnapshotName, parseSnapshotName } from "../../shared/snapshot-nam
 import { windowIndex } from "../../shared/time.js";
 import type { Endpoint } from "../../shared/types.js";
 import {
+    type Difference,
     type dryRunStats,
+    fitToDisk,
     type RsyncStats,
     type runTransfer,
     type TransferAttempt,
@@ -268,6 +270,77 @@ function nothingCopied(result: TransferResult, kept: string): string | null {
         : null;
 }
 
+/** What `checkCopy` found. */
+interface CheckedCopy {
+    /** The report of a run that ended in the second transfer, or null. */
+    failed: TargetRunReport | null;
+    /** What is wrong with the copy; empty when nothing is. */
+    wrong: Difference[];
+    /** The sentence about files that kept changing and so could not be checked, or null when there are none. */
+    changing: string | null;
+}
+
+/**
+ * Compare a finished copy with the source, for `rsync.verify`. A file that was
+ * written to after it was copied differs, and says nothing about the copy: one
+ * log file made every run of a live machine fail. So when anything differs,
+ * copy once more and compare again. What differs then is wrong when its size and
+ * time do not explain it, or are the ones of the first time: the second copy
+ * should have settled that. Anything else is changing. Once only: each time
+ * takes as long as reading both sides in full.
+ */
+async function checkCopy(check: () => Promise<Difference[]>, copyAgain: () => Promise<TargetRunReport | null>): Promise<CheckedCopy> {
+    const first = await check();
+    const failed = first.length === 0 ? null : await copyAgain();
+    if (first.length === 0 || failed !== null) {
+        return { failed, wrong: [], changing: null };
+    }
+    const before = new Map(first.map((entry) => [entry.name, entry.stamp]));
+    const second = await check();
+    const wrong = second.filter((entry) => entry.damaged || before.get(entry.name) === entry.stamp);
+    const names = second.filter((entry) => !wrong.includes(entry)).map((entry) => entry.name);
+    const one = names.length === 1;
+    return {
+        failed: null,
+        wrong,
+        changing:
+            names.length === 0
+                ? null
+                : `${names.slice(0, 5).join(", ")}${names.length > 5 ? ` and ${names.length - 5} more` : ""} kept changing during the backup, ` +
+                  `so ${one ? "it" : "they"} could not be verified; everything else was`,
+    };
+}
+
+/**
+ * What a run says about `CheckedCopy.wrong`, or null when nothing is wrong. A
+ * file that was copied before and that nobody may read now looks like a damaged
+ * one: rsync does not open it again for the copy, and compares it as empty.
+ */
+function verifyFailure(wrong: Difference[]): string | null {
+    if (wrong.length === 0) {
+        return null;
+    }
+    const why = wrong.some((entry) => entry.damaged)
+        ? " - other content at the same size and time: a file in the source may no longer be read (check its permissions), or a disk is failing"
+        : "";
+    return `verify pass found differences: ${wrong
+        .slice(0, 20)
+        .map((entry) => entry.line)
+        .join(", ")}${why}`;
+}
+
+/** The numbers of one transfer for the report, on top of those of an `earlier` one of the same run. */
+function transferStats(result: TransferResult, earlier: RunStats | null, deltaBytes?: number): RunStats | null {
+    return result.stats === null
+        ? null
+        : {
+              filesTransferred: result.stats.filesTransferred + (earlier?.filesTransferred ?? 0),
+              bytesTransferred: result.stats.totalTransferredSize + (earlier?.bytesTransferred ?? 0),
+              totalFiles: result.stats.totalFiles,
+              deltaBytes: deltaBytes ?? result.stats.totalTransferredSize,
+          };
+}
+
 /**
  * `complete` without the snapshots that version 2.5.0 saved without a source.
  * The ones with nothing in them are deleted from the archive too: once the
@@ -445,9 +518,13 @@ export async function runMirror(
 
         deps.log.info(startLine(target, sanitize(formatEndpoint(target.dst)), options));
 
-        const spec = { ...specFor(target, target.dst, null, deps.sshTokens), mirror: { maxDelete: 0 } };
         const execWithSignal: ExecFn = (bin, args, execOptions) =>
             deps.execFn(bin, args, { ...execOptions, signal: options.signal });
+        const spec = await fitToDisk({
+            ...deps,
+            spec: { ...specFor(target, target.dst, null, deps.sshTokens), mirror: { maxDelete: 0 } },
+            execFn: execWithSignal,
+        });
 
         // The estimate is NOT optional here the way the disk guard's is: it is
         // the collapse guard's only view of the source, and it is the last point
@@ -528,50 +605,59 @@ export async function runMirror(
             return report("success", "dry-run", null);
         }
 
-        const result = await deps.transfer({
-            rsyncBin: deps.rsyncBin,
-            spec,
-            retryAttempts: target.retry.attempts,
-            log: deps.log,
-            env: deps.env,
-            signal: options.signal,
-            execFn: execWithSignal,
-            attemptLog: attempts,
-            // Against this run's own first look, so it holds under --force too.
-            recheck: async () => {
-                const lost = collapseAgainst(before, await look());
-                const problem =
-                    lost === null
-                        ? emptyCopy
-                        : `the source had ${lost.previousFiles} files when this run started and has ${lost.files ?? "an unknown number of"} now - ` +
-                          "refusing to continue the mirror";
-                if (problem !== null) {
-                    throw new TransferError(problem, { exitCode: null, retriable: false, stderrTail: "" });
-                }
-            },
-        });
-        missing = missingFiles(result);
-        stats =
-            result.stats === null
-                ? null
-                : {
-                      filesTransferred: result.stats.filesTransferred,
-                      bytesTransferred: result.stats.totalTransferredSize,
-                      totalFiles: result.stats.totalFiles,
-                      deltaBytes: result.stats.totalTransferredSize,
-                  };
+        let deleted = 0;
+        /** Copy, also a second time for `checkCopy`. */
+        const copy = async (earlier: RunStats | null): Promise<TransferResult> => {
+            const result = await deps.transfer({
+                rsyncBin: deps.rsyncBin,
+                spec,
+                retryAttempts: target.retry.attempts,
+                log: deps.log,
+                env: deps.env,
+                signal: options.signal,
+                execFn: execWithSignal,
+                attemptLog: attempts,
+                // Against this run's own first look, so it holds under --force too.
+                recheck: async () => {
+                    const lost = collapseAgainst(before, await look());
+                    const problem =
+                        lost === null
+                            ? emptyCopy
+                            : `the source had ${lost.previousFiles} files when this run started and has ${lost.files ?? "an unknown number of"} now - ` +
+                              "refusing to continue the mirror";
+                    if (problem !== null) {
+                        throw new TransferError(problem, { exitCode: null, retriable: false, stderrTail: "" });
+                    }
+                },
+            });
+            missing = missingFiles(result);
+            stats = transferStats(result, earlier);
+            deleted += result.stats?.deletedFiles ?? 0;
+            return result;
+        };
+        let result = await copy(null);
 
         // Optional verify pass. Unlike the snapshot pipeline's, a failure here
         // cannot withhold anything - the destination is already updated - so it
         // is a loud failed report and nothing more.
+        let changing: string | null = null;
         if (target.rsync.verify) {
-            const changed = await verifyTransfer({ ...deps, spec, transferred: result, signal: options.signal, execFn: execWithSignal });
-            if (changed.length > 0) {
-                deps.log.error(`verification failed - ${changed.length} file${changed.length === 1 ? "" : "s"} in the copy do not match the source`, {
-                    changedLines: changed.length,
+            const checked = await checkCopy(
+                () => verifyTransfer({ ...deps, spec, transferred: result, signal: options.signal, execFn: execWithSignal }),
+                async () => {
+                    result = await copy(stats);
+                    return null;
+                },
+            );
+            const failure = verifyFailure(checked.wrong);
+            if (failure !== null) {
+                const count = checked.wrong.length;
+                deps.log.error(`verification failed - ${count} file${count === 1 ? "" : "s"} in the copy do not match the source`, {
+                    changedLines: count,
                 });
-                return report("failed", "verify-failed", `verify pass found differences: ${changed.slice(0, 20).join(", ")}`);
+                return report("failed", "verify-failed", failure);
             }
+            changing = checked.changing;
         }
 
         const nothing = nothingCopied(result, "the copy was not updated");
@@ -580,8 +666,11 @@ export async function runMirror(
             return report("failed", null, nothing);
         }
 
-        const done = report(stats !== null && stats.totalFiles <= 1 ? "warning" : result.status, null, null);
-        const deleted = result.stats?.deletedFiles ?? 0;
+        if (changing !== null) {
+            deps.log.warn(changing);
+        }
+        const flawed = changing !== null || (stats !== null && stats.totalFiles <= 1);
+        const done = report(flawed ? "warning" : result.status, null, changing);
         logFinished(
             deps.log,
             done,
@@ -779,13 +868,16 @@ export async function runTarget(
 
             deps.log.info(`${startLine(target, `snapshot ${snapName}`, options)}${resumed ? " (resuming the unfinished run)" : ""}`);
 
-            const spec = specFor(target, partialEndpoint(target, snapName), newest, deps.sshTokens);
-
             // Every child in the pipeline - estimate, transfer, verify - gets the
             // engine's shutdown signal, so graceful stop SIGTERMs whichever rsync
             // is in flight (spec section 6: no pass may overrun TimeoutStopSec).
             const execWithSignal: ExecFn = (bin, args, execOptions) =>
                 deps.execFn(bin, args, { ...execOptions, signal: options.signal });
+            const spec = await fitToDisk({
+                ...deps,
+                spec: specFor(target, partialEndpoint(target, snapName), newest, deps.sshTokens),
+                execFn: execWithSignal,
+            });
 
             // Dry-run: estimate only - no claim, no transfer, no writes; retention planned, not executed.
             if (options.dryRun === true) {
@@ -887,57 +979,81 @@ export async function runTarget(
             snapshot = snapName;
 
             // Transfer with the retry loop, aborting on the engine's shutdown signal.
-            const result = await deps.transfer({
-                rsyncBin: deps.rsyncBin,
-                spec,
-                retryAttempts: target.retry.attempts,
-                log: deps.log,
-                env: deps.env,
-                signal: options.signal,
-                execFn: execWithSignal,
-                attemptLog: attempts,
-                staging: { resumed, discard: () => deps.store.discardPartial(snapName) },
-            });
-            missing = missingFiles(result);
-            stats =
-                result.stats === null
-                    ? null
-                    : {
-                          filesTransferred: result.stats.filesTransferred,
-                          bytesTransferred: result.stats.totalTransferredSize,
-                          totalFiles: result.stats.totalFiles,
-                          deltaBytes: estimated?.totalTransferredSize ?? result.stats.totalTransferredSize,
-                      };
-
-            // Before `emptySource`: a file left out of the last pass is not in its count.
-            const nothing = nothingCopied(result, "nothing was saved");
-            if (nothing !== null) {
-                logRunFailure(deps, new Error(nothing), nothing, start);
-                return report("failed", null, nothing);
-            }
-            const empty = stats === null ? null : emptySource(stats.totalFiles, newest, await deps.previousStats(), result.stats?.deletedFiles);
-            if (empty !== null) {
-                logRunFailure(deps, new Error(empty), empty, start);
-                return report("failed", "content-collapse", empty);
-            }
-
-            // Optional verify pass: --checksum dry-run against the partial; any content-change line fails loudly.
-            // A shutdown during it rejects, and lands in the catch below as an abort.
-            if (target.rsync.verify) {
-                const changed = await verifyTransfer({ ...deps, spec, transferred: result, signal: options.signal, execFn: execWithSignal });
-                if (changed.length > 0) {
-                    deps.log.error("verification failed - the unfinished snapshot was kept, not saved as a backup", {
-                        changedLines: changed.length,
-                    });
-                    return report("failed", "verify-failed", `verify pass found differences: ${changed.slice(0, 20).join(", ")}`);
+            /** Copy, also a second time for `checkCopy`. */
+            const copy = async (earlier: RunStats | null): Promise<TransferResult> => {
+                const result = await deps.transfer({
+                    rsyncBin: deps.rsyncBin,
+                    spec,
+                    retryAttempts: target.retry.attempts,
+                    log: deps.log,
+                    env: deps.env,
+                    signal: options.signal,
+                    execFn: execWithSignal,
+                    attemptLog: attempts,
+                    // The second time it holds a finished transfer: nothing in it is in doubt.
+                    staging: {
+                        resumed: resumed && earlier === null,
+                        files: earlier?.totalFiles,
+                        discard: () => deps.store.discardPartial(snapName),
+                    },
+                });
+                missing = missingFiles(result);
+                stats = transferStats(result, earlier, estimated?.totalTransferredSize);
+                return result;
+            };
+            /** The report of a run whose transfer left nothing worth saving, or null. */
+            const nothingToSave = async (result: TransferResult): Promise<TargetRunReport | null> => {
+                // Before `emptySource`: a file left out of the last pass is not in its count.
+                const nothing = nothingCopied(result, "nothing was saved");
+                if (nothing !== null) {
+                    logRunFailure(deps, new Error(nothing), nothing, start);
+                    return report("failed", null, nothing);
                 }
+                const empty = stats === null ? null : emptySource(stats.totalFiles, newest, await deps.previousStats(), result.stats?.deletedFiles);
+                if (empty !== null) {
+                    logRunFailure(deps, new Error(empty), empty, start);
+                    return report("failed", "content-collapse", empty);
+                }
+                return null;
+            };
+            let result = await copy(null);
+            const refused = await nothingToSave(result);
+            if (refused !== null) {
+                return refused;
+            }
+
+            // Optional verify pass: --checksum dry-run against the partial; what is wrong with it fails loudly.
+            // A shutdown during it rejects, and lands in the catch below as an abort.
+            let changing: string | null = null;
+            if (target.rsync.verify) {
+                const checked = await checkCopy(
+                    () => verifyTransfer({ ...deps, spec, transferred: result, signal: options.signal, execFn: execWithSignal }),
+                    async () => {
+                        result = await copy(stats);
+                        return nothingToSave(result);
+                    },
+                );
+                const failure = verifyFailure(checked.wrong);
+                if (failure !== null) {
+                    deps.log.error("verification failed - the unfinished snapshot was kept, not saved as a backup", {
+                        changedLines: checked.wrong.length,
+                    });
+                }
+                if (checked.failed !== null || failure !== null) {
+                    return checked.failed ?? report("failed", "verify-failed", failure);
+                }
+                changing = checked.changing;
             }
 
             // Judged BEFORE the promote, so the finish line and the report call
             // a collapsed snapshot - or the empty first one of a source with no
             // files in it, or no disk - what it is instead of a success.
             contentCollapse = collapseAgainst(await deps.previousStats(), stats);
-            const status = contentCollapse === null && (stats === null || stats.totalFiles > 1) ? result.status : "warning";
+            const flawed = contentCollapse !== null || changing !== null || (stats !== null && stats.totalFiles <= 1);
+            const status = flawed ? "warning" : result.status;
+            if (changing !== null) {
+                deps.log.warn(changing);
+            }
 
             // Promote: atomic rename <name>.partial -> <name>.
             await deps.store.promote(snapName);
@@ -953,7 +1069,7 @@ export async function runTarget(
             // as in the log: `backupkit run` mutes the error lines and prints
             // the report, and showed "backed up with problems (see above)" with
             // nothing above.
-            const problems: string[] = [];
+            const problems: string[] = changing === null ? [] : [changing];
             /** The report of this run as it stands. */
             const outcome = (): TargetRunReport =>
                 report(problems.length === 0 ? status : "warning", null, problems.length === 0 ? null : problems.join("; "));

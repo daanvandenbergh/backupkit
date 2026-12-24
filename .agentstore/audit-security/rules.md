@@ -715,11 +715,11 @@ the sink, not the file.
     copy AND the verify argv, or the check compares stand-ins with stand-ins and passes. A mirror is
     never read back through a restore, so it must not be written that way at all. A disk that refuses
     the attribute keeps the stand-ins and loses what they stand for: the pass is run once more without
-    the option, for the rest of the run, and the check after it follows (`TransferResult.fakeSuper`).
+    the option, for the rest of the run, and the check after it follows (`TransferResult.how`).
     ✗ `rsync -a <archive>/ <output>`   / ✗ `fakeSuper: dst.kind === "local" && !root` for a mirror
     ✓ `rsync -a --fake-super -M--no-super <archive>/ <output>`
     ```hunt
-    rg -n "fake-super|fakeSuper|M--super|M--no-super" src --glob '!**/tests/**'
+    rg -n "fake-super|fakeSuper|M--super|M--no-super|\bhow\b.*[,;]$" src --glob '!**/tests/**'
     expect: >= 27
     witness: src/engine/backupkit.ts
     ```
@@ -929,7 +929,7 @@ the sink, not the file.
     still old, and only the first is named. A pass that treats every name as a file of its own names
     or copies each of them.
     ✗ `args.push("-aH")`   / ✗ `uncopied.unreadable.forEach((path) => report(path)); // all of them?`
-    ✓ `args.push("--no-inc-recursive")` in every mode; `if (links === "kept" && uncopied.hidesNames) { links = "apart"; return pass(); }`
+    ✓ `args.push("--no-inc-recursive")` in every mode; `if (links !== "apart" && (!relink || uncopied.hidesNames)) { links = "apart"; return pass(); }`
     ```hunt
     rg -n "no-inc-recursive|hidesNames|separateLinks|\"apart\"|\"-H\"|\"-a\"" src --glob '!**/tests/**'
     expect: >= 21
@@ -960,7 +960,7 @@ the sink, not the file.
     the delete rewrites the modes of every backup that is kept. Without the chmod on folders a
     read-only one (a Go module cache) can never be deleted, and retention frees nothing.
     ✗ `chmod -R u+rwX <snapshot> && rm -rf <snapshot>`
-    ✓ `removeTree(root)`: `rm`, and only on EACCES `chmod(dir, 0o700)` for each real directory
+    ✓ `removeTree(root)`: `rm`, and only when that fails `chmod(dir, 0o700)` for each real directory
     ```hunt
     rg -n "chmod\(|removeTree\(|\brm\(" src/snapshots/internal --glob '*.ts'
     expect: >= 11
@@ -1254,3 +1254,107 @@ the sink, not the file.
     witness: src/ssh/agent.ts
     ```
     *graduated: `src/ssh/tests/agent.fake.test.ts` ("a tool that ended by Ctrl-C").*
+90. A disk can list another name than it was given, and then every rsync on it needs the same option.
+    HFS+, exFAT and FAT on a Mac list `é` as `e` and an accent. rsync took each such file in a mirror
+    for one the source does not have, deleted all of them and copied them again: a link that dropped in
+    between left a mirror without them. So a spec for a LOCAL copy goes through `fitToDisk` before the
+    first look at it, and a restore through `nameOptions`. rsync does not convert the names in a filter
+    rule, so a rule about one path has it in both spellings - in one of them only, the older copy of an
+    unreadable file was deleted.
+    ✗ `const spec = specFor(target, target.dst, null, sshTokens);`   / ✗ `withExcludeFile(leftOut, run)`
+    ✓ `const spec = await fitToDisk({ ...deps, spec: specFor(...) })`   / ✓ `leftOut.flatMap(spellings)`
+    ```hunt
+    rg -n "specFor\(|fitToDisk\(|nameOptions\(|DECOMPOSED_NAMES|spellings|rules\(" src/rsync src/engine --glob '!**/tests/**'
+    expect: >= 25
+    witness: src/rsync/rsync.ts
+    ```
+    *graduated: `src/rsync/tests/names.test.ts`, `src/rsync/tests/run-transfer.test.ts` ("names that
+    the disk lists decomposed") and `src/engine/tests/restore.test.ts` ("asks for the names of the
+    source").*
+91. rsync saying that it deleted something does not mean that it is gone. On exFAT, macOS answers "no
+    such file" when the listed name is to be deleted, and rsync does not report that: half a file of an
+    interrupted run was saved as a good one. A count of the copy BELOW what rsync listed is a merged
+    name, and one ABOVE it is something that should not be there. After an interruption that means
+    starting over; the count must keep its sign.
+    ✗ `return Math.max(0, listed - absent - entries);`
+    ✓ `const extras = merged + absent < 0; if (extras && interrupted ...) { return startOver(); }`
+    ```hunt
+    rg -n "mergedNames\(|extras|interrupted\b" src/rsync --glob '!**/tests/**'
+    expect: >= 29
+    witness: src/rsync/rsync.ts
+    ```
+    *graduated: `src/rsync/tests/run-transfer.test.ts` ("half a file of an interrupted run is not
+    saved: the backup starts over") and `src/rsync/tests/local-files.test.ts` ("an entry too many
+    counts below zero").*
+92. A further name of a file (a hard link) is only linked where the disk keeps all names apart and has
+    hard links. rsync links to the PATH of the file it copied. On a disk that ignores case another file
+    had that path by then, and `INSTALL.txt` got the text of `readme` - in a backup that named one
+    missing file, and not this one. So once names were merged, or a link was refused, every name is
+    copied by itself, no later pass links them again, and `verify` compares without `-H` as well: it
+    takes over all of `how` from the last pass, never single fields of it.
+    ✗ `if (merged > 0) { warn(); }`   / ✗ `buildArgs({ ...spec, fakeSuper }, "verify")`
+    ✓ `relink &&= !merges && !uncopied.linksRefused;`   / ✓ `buildArgs({ ...spec, ...how }, "verify")`
+    ```hunt
+    rg -n "relink|linksRefused|separateLinks|merges\b|\.\.\.how" src/rsync --glob '!**/tests/**'
+    expect: >= 23
+    witness: src/rsync/rsync.ts
+    ```
+    *graduated: `src/rsync/tests/run-transfer.test.ts` ("where the disk merged names, every name is
+    copied by itself and not linked again", "names stay apart where the disk refused to link them").*
+93. A difference that `verify` finds is excused only by a source that CHANGED. A file in use differs on
+    every run, and calling that a failure meant that a live machine never had a backup; calling every
+    difference "changing" would hide a bad disk. So copy and compare once more. What differs then is a
+    failure when content differs at the same size and time, or when size and time are those of the
+    first check. Only the rest is saved, as a warning that names it.
+    ✗ `second.length > 0 ? warn(second) : ok()`   / ✗ `first.length > 0 ? fail(first) : ok()`
+    ✓ `const wrong = second.filter((entry) => entry.damaged || before.get(entry.name) === entry.stamp);`
+    ```hunt
+    rg -n "checkCopy\(|verifyFailure\(|\.damaged|\.stamp|parseDifference" src/rsync src/engine --glob '!**/tests/**'
+    expect: >= 18
+    witness: src/engine/internal/target-runner.ts
+    ```
+    *graduated: `src/engine/tests/target-runner.test.ts` ("verify and a source that changes") and
+    `src/engine/tests/snapshot-integrity.test.ts` ("a log file that is always written to").*
+94. What backupkit adds to the mode of a file in an archive is for its OWNER only. An archive written
+    without root and without attributes cannot keep a mode such as 0000 on the side, and nobody could
+    read `/etc/shadow` back from it. `u+r` solves that; `+r` or `a+r` would open every private file of
+    the source to every user of the backup server.
+    ✗ `--chmod=ug-s,D+rwx,F+r`
+    ✓ `--chmod=ug-s,Du+rwx,Fu+r`
+    ```hunt
+    rg -n -e "--chmod=" src/rsync src/engine --glob '!**/tests/**'
+    expect: >= 2
+    witness: src/rsync/internal/args.ts
+    ```
+    *graduated: `src/rsync/tests/args.test.ts` ("nobody but the owner gets anything") and
+    `src/engine/tests/snapshot-integrity.test.ts` ("the owner can read every file, and nobody else more
+    than at the source").*
+95. rsync can go round for ever, and `--timeout` does not end it: it prints all the time. On a disk that
+    takes `Docs` and `docs` for one, it deletes a name from the one folder that others are to be linked
+    to, and then links a name to itself without end - one processor busy, the target locked, no backup
+    and no error any more. So every pass that writes gets `stopOn: goesRound`, and is repeated with
+    every name by itself. The words that say why can come only once with far more after them, so what
+    comes after them is not kept. A new way to go round belongs in `goesRound`.
+    ✗ `execFn(rsyncBin, buildArgs(spec, "transfer"), { env, maxCapturedChars })`
+    ✓ `execFn(rsyncBin, buildArgs(spec, "transfer"), { env, maxCapturedChars, stopOn: goesRound })`
+    ```hunt
+    rg -n "stopOn|goesRound" src --glob '!**/tests/**'
+    expect: >= 6
+    witness: src/rsync/rsync.ts
+    ```
+    *graduated: `src/rsync/tests/run-transfer.test.ts` ("is stopped when it goes round for ever"),
+    `src/exec/tests/abort.test.ts` ("stops a child that says it will never end") and
+    `src/rsync/tests/classify.test.ts` ("goesRound").*
+96. A pass that deletes loses files where the disk takes two folders for one: rsync removes from `Docs`
+    what only `docs` has. The extra passes over a snapshot therefore only add (`adding`) - but only once
+    nothing of an interrupted pass is left, because half a file is removed by a pass that deletes.
+    That holds for the last pass too: a file damaged in it is left out of the next one, and without
+    `--delete` half of it stayed in the snapshot. Whatever adds to `leftOut` for its content resets it.
+    ✗ `links = "apart"; return pass();`   / ✗ `adding = true;` while something is `stale`
+    ✓ `const clean = params.staging !== undefined && !stale; ... adding = clean; return pass();`
+    ```hunt
+    rg -n "\badding\b" src/rsync --glob '!**/tests/**'
+    expect: >= 11
+    witness: src/rsync/rsync.ts
+    ```
+    *graduated: `src/rsync/tests/run-transfer.test.ts` ("a disk that takes two folders for one").*
