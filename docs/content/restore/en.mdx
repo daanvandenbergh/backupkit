@@ -43,7 +43,7 @@ Restoring a **push** target works the same way: the snapshot is pulled back from
 
 A disk can treat two names in the snapshot as one, such as `README` and `readme`. If the disk you restore to does, the restore fails and says how many files are missing; everything else is in `--output`. Restore to a disk that keeps them apart to get all of them. See [names that a disk treats as the same](/retention/#names-that-a-disk-treats-as-the-same).
 
-On an archive disk without extended attributes, such as exFAT, macOS keeps them in extra files called `._<name>`. Restoring on a Mac skips those files; the attributes in them are read through the file they belong to.
+On an archive disk without extended attributes, such as exFAT, macOS keeps them in extra files called `._<name>`. Restoring on a Mac skips those files; the attributes in them are read through the file they belong to. A `._<name>` with no `<name>` next to it came with your data, and is restored like any other file.
 
 A dropped connection is retried like a backup is, as often as the target's `retry.attempts` says, and goes on where it stopped. If the restore still fails, it says where the unfinished copy is. Backupkit does not delete it: remove it yourself, or pick another `--output`, before you try again.
 

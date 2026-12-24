@@ -5,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { exec } from "../../exec/exec.js";
-import { hasSidecar, mergedNames, withExcludeFile } from "../internal/local-files.js";
+import { hasSidecar, mergedNames, withExcludeFile, withoutSidecars } from "../internal/local-files.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
     const real = await importOriginal<typeof import("node:fs/promises")>();
@@ -138,6 +138,31 @@ describe("mergedNames", () => {
             await writeFile(join(dir, "._orphan"), "x");
             expect(await mergedNames(dir, 6)).toBe(0);
         });
+    });
+
+    // One pattern for every `._name` left a server's own ones out of a restore.
+    it("a copy from it leaves out only the ones that macOS made", async () => {
+        pretend("darwin");
+        expect(await withoutSidecars(dir, async (options) => options)).toEqual([]);
+        const beside = join(dirname(dir), `._${basename(dir)}`);
+        await writeFile(beside, "x");
+        try {
+            const odd = Buffer.from(`${dir}/sub/._caf\xc3\xa9 *[x]`, "latin1");
+            for (const path of [join(dir, "._readme"), join(dir, "sub/._file"), join(dir, "._orphan"), join(dir, "._."), odd]) {
+                await writeFile(path, "x");
+            }
+            const [from0, merge, ...rest] = await withoutSidecars(dir, async (options) => {
+                const rules = await readFile(options[1].replace("--filter=merge ", ""), "latin1");
+                return [options[0], options[1], ...rules.split("\0")];
+            });
+            expect(from0).toBe("--from0");
+            // What stays comes before the pattern for the rest.
+            expect(rest.at(-1)).toBe("- ._*");
+            expect(rest.slice(0, -1).sort()).toEqual(["+ /._.", "+ /._orphan", "+ /sub/._caf\xc3\xa9 \\*\\[x]"]);
+            expect(existsSync(merge.replace("--filter=merge ", ""))).toBe(false);
+        } finally {
+            await rm(beside);
+        }
     });
 
     it("only a Mac makes them", async () => {

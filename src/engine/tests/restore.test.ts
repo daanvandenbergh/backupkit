@@ -434,7 +434,7 @@ describe("restore", () => {
                     await writeFile(join(fixture.destination, `._${NEW_SNAP}`), "x");
                 }
                 await fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out"), verify: true });
-                expect(fixture.execCalls.map(({ args }) => args.includes("--exclude=._*"))).toEqual([excluded, excluded]);
+                expect(fixture.execCalls.map(({ args }) => args.some((arg) => arg.startsWith("--filter=merge ")))).toEqual([excluded, excluded]);
             } finally {
                 spy.mockRestore();
             }

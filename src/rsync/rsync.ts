@@ -44,7 +44,7 @@ import { parseStats2, type RsyncStats } from "./internal/stats.js";
 
 export { buildArgs, type BuildMode, type TransferOptions, type TransferSpec } from "./internal/args.js";
 export { changedPath, classifyExit, type ExitClass, type ExitClassification, onlySidecars, readableName } from "./internal/classify.js";
-export { hasSidecar, mergedNames } from "./internal/local-files.js";
+export { mergedNames, withoutSidecars } from "./internal/local-files.js";
 export { parseStats2, type RsyncStats } from "./internal/stats.js";
 
 /** The exec/ spawn function shape, injectable for tests (fake exec, no real child). */

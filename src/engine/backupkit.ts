@@ -32,7 +32,6 @@ import {
     changedPath,
     classifyExit,
     dryRunStats,
-    hasSidecar,
     MERGED_NAMES,
     mergedNames,
     onlySidecars,
@@ -42,6 +41,7 @@ import {
     readableName,
     runTransfer,
     TRANSFER_CAPTURE_CHARS,
+    withoutSidecars,
 } from "../rsync/rsync.js";
 import { planRetention, type RetentionPlan } from "../retention/retention.js";
 import { LockJournal, openStore, RestoreNotes, type SnapshotStore } from "../snapshots/store.js";
@@ -1807,7 +1807,10 @@ export class Backupkit {
             }
         }
 
-        const copyOut = () => this.copyOut(target, snapshot, output, options);
+        const copyOut = () =>
+            target.dst.kind === "local"
+                ? withoutSidecars(join(target.dst.path, snapshot), (skip) => this.copyOut(target, snapshot, output, options, skip))
+                : this.copyOut(target, snapshot, output, options, []);
         return dryRun ? copyOut() : this.restores.during(target.name, snapshot, this.log, copyOut);
     }
 
@@ -1817,6 +1820,8 @@ export class Backupkit {
         snapshot: string,
         output: string,
         options: { verify?: boolean; dryRun?: boolean },
+        /** The rsync options of `withoutSidecars`. */
+        skip: string[],
     ): Promise<RestoreReport> {
         const dryRun = options.dryRun === true;
         // The snapshot endpoint on the destination side.
@@ -1852,19 +1857,10 @@ export class Backupkit {
         // side, which has to get the real thing. An archive written by root has
         // no such attributes and reads as it is.
         const recorded =
-            target.dst.kind === "local" ? ["--fake-super", process.getuid?.() === 0 ? "-M--super" : "-M--no-super"] : [];
+            target.dst.kind === "local" ? ["--fake-super", process.getuid?.() === 0 ? "-M--super" : "-M--no-super", ...skip] : [];
         if (target.rsync.xattrs) {
             recorded.push("--xattrs");
         }
-        // Where macOS keeps attributes in `._name` files, rsync reads them
-        // through `name`; copied as files of their own they are litter, and
-        // every one of them fails, because nobody may read THEIR attributes.
-        // ponytail: also skips a `._name` that the source had itself - on such a
-        // disk macOS has made it the attribute file of `name` already.
-        if (target.dst.kind === "local" && (await hasSidecar(snapEndpoint.path))) {
-            recorded.push("--exclude=._*");
-        }
-
         // The copy: never --delete, symlinks copied as symlinks, awaited and exit-checked.
         const { bin } = await this.localRsync();
         const preview = [dryRun ? "--dry-run" : "--partial", "--info=stats2"];

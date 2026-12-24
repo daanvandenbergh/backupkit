@@ -27,13 +27,15 @@ function excludeExactly(path: string): string {
  */
 export async function withExcludeFile<T>(paths: Iterable<string>, fn: (file?: string) => Promise<T>): Promise<T> {
     const patterns = [...paths].map(excludeExactly);
-    if (patterns.length === 0) {
-        return fn();
-    }
+    return patterns.length === 0 ? fn() : withRuleFile(patterns, fn);
+}
+
+/** Run `fn` with a private file of rsync rules, one per NUL-terminated byte string, that is gone afterwards. */
+async function withRuleFile<T>(rules: string[], fn: (file: string) => Promise<T>): Promise<T> {
     const dir = await mkdtemp(join(tmpdir(), "backupkit-"));
     try {
         const file = join(dir, "left-out");
-        await writeFile(file, patterns.join("\0"), { encoding: "latin1", mode: 0o600 });
+        await writeFile(file, rules.join("\0"), { encoding: "latin1", mode: 0o600 });
         return await fn(file);
     } finally {
         await rm(dir, { recursive: true, force: true });
@@ -121,4 +123,30 @@ export async function mergedNames(dir: string, listed: number, absent = 0): Prom
         // A directory in the copy that this user may not list: no count, no claim.
         return 0;
     }
+}
+
+/**
+ * Run `fn` with the rsync options that leave out of a copy FROM `dir` the
+ * `._name` files in which macOS keeps attributes there: none, unless the disk
+ * under it needs such files. rsync reads those attributes through `name`; as
+ * files of their own they are litter, and nobody may read THEIR attributes.
+ *
+ * A `._name` with no `name` next to it is not one of them. It came with the
+ * source - a Linux server that Macs save to is full of those - and a pattern
+ * for all of them left it out of a restore without a word.
+ */
+export async function withoutSidecars<T>(dir: string, fn: (options: string[]) => Promise<T>): Promise<T> {
+    if (!(await hasSidecar(dir))) {
+        return fn([]);
+    }
+    const root = Buffer.from(`${dir}/`).toString("latin1");
+    const own: string[] = [];
+    const todo = [""];
+    for (let below = todo.pop(); below !== undefined; below = todo.pop()) {
+        const found = await readdir(Buffer.from(root + below, "latin1"), { withFileTypes: true, encoding: "latin1" }).catch(() => []);
+        const names = new Set(found.map((entry) => entry.name));
+        own.push(...[...names].filter((name) => name.startsWith("._") && !names.has(name.slice(2))).map((name) => below + name));
+        todo.push(...found.filter((entry) => entry.isDirectory()).map((entry) => `${below}${entry.name}/`));
+    }
+    return withRuleFile([...own.map((path) => `+ ${excludeExactly(path)}`), "- ._*"], (file) => fn(["--from0", `--filter=merge ${file}`]));
 }
