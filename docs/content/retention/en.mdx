@@ -47,7 +47,7 @@ rsync also reports "some files were not transferred" for very different situatio
 | The source has files, but **none** of them could be copied | Fails, saves nothing |
 | The **archive** is empty while this target was backed up before (its disk is not mounted, or `destination` was changed) | Fails, saves nothing. `backupkit run <target> --force` starts a new archive there |
 | The archive directory does not exist (any more) | Fails, saves nothing, also with `--force`. Backupkit never creates it: in the place of an ejected disk that would be a directory on the system disk |
-| The destination cannot store a name or a symlink (exFAT, some SMB shares), or a path is too long for rsync | Saves the snapshot without it, as a warning that names it |
+| The destination cannot store a name, a symlink or, with `preserveDevices`, a pipe (exFAT, some SMB shares), or a path is too long for rsync | Saves the snapshot without it, as a warning that names it |
 | The destination has no hard links (exFAT, some SMB shares) | Goes over the source once more and saves every name as a file of its own |
 | The destination disk treats two names in the source as one, such as `README` and `readme` (any ordinary Mac volume, exFAT) | Saves the snapshot with one of the two, as a warning that says how many are missing. Two folders, such as `Docs` and `docs`, become one folder with the files of both. When one is a file and the other a folder, such as `BUILD` and `build`, it names what is missing. See [below](#names-that-a-disk-treats-as-the-same) |
 | The archive disk has no extended attributes, and backupkit runs without root | Saves the snapshot with every file, as a warning that the owners are not in it |
@@ -80,7 +80,9 @@ Version 2.5.0 and older could save a snapshot in the situations marked "saves no
 
 ### Disks that write accents in their own way
 
-On a Mac, a disk with the format Mac OS Extended (HFS+), exFAT or FAT lists every accent the second way, however the source writes it. Backupkit still finds a file that did not change, and leaves it in place. APFS keeps names as they are, so it is the better format for an archive, and above all for a mirror.
+On a Mac, a disk with the format Mac OS Extended (HFS+), exFAT or FAT lists every accent the second way, however the source writes it. Backupkit still finds a file with such a name, and leaves it in place when it did not change. APFS keeps names as they are, so it is the better format for an archive, and above all for a mirror.
+
+FAT is the worst of them: macOS 15 does not keep the date of a file there, so nearly every file is copied again on every run. And exFAT drops an invisible sign that some programs put at the start of a name (U+FEFF), so a file with such a name is copied again each time too.
 
 **A snapshot** on such a disk is complete. `restore` gives back each name as the disk lists it, so `é` comes back as an `e` with an accent added to it. On a Mac you notice nothing. A program on Linux that asks for the name with `é` as one character does not find the file until you rename it. In a name that is not valid UTF-8, HFS+ writes such a byte as `%E9`, and that stays too.
 

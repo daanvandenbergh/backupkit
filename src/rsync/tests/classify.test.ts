@@ -1,3 +1,5 @@
+import { performance } from "node:perf_hooks";
+
 import { describe, expect, it } from "vitest";
 import { isPermanentSshStderr } from "../../ssh/classify.js";
 import {
@@ -331,6 +333,53 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
     });
 });
 
+// The other machine writes these lines, and the source of a pull can be in somebody else's hands. Three patterns
+// needed the square of the length: one line of 240,000 characters stopped every target for 15 seconds, and one
+// of 16 MiB, which is what is kept, would have for most of a day.
+describe("a line without end", () => {
+    const readers: Record<string, (text: string) => unknown> = {
+        changedPath,
+        damagedFiles: (text) => damagedFiles(text, "/s"),
+        describeRsyncStderr,
+        extraPath,
+        goesRound: (text) => goesRound(text, "/d"),
+        isMetadataOnly,
+        noAttributes,
+        nonRegularPaths,
+        onlySidecars,
+        parseDifference,
+        skippedPaths,
+        spoiledBy: (text) => spoiledBy(text, false),
+        uncheckedBy,
+        uncopiedPaths: (text) => uncopiedPaths(text, "/s", "/d"),
+        unreadableDifferences: (text) => unreadableDifferences(text, "/s", []),
+    };
+    it.each([
+        ["", 'opendir "'],
+        ["rsync: [generator] failed to hard-link ", " with "],
+        ["rsync: [generator] failed to hard-link ", ": "],
+        ["rsync: [sender] failed to read xattr ", ' for "'],
+        ['rsync: [sender] get_xattr_data: lgetxattr("', '","'],
+        ['rsync: [sender] get_xattr_data: lgetxattr("', "/._"],
+        ['rsync: [sender] send_files failed to open "/s/', "/./"],
+        ['rsync: [generator] link "', '" => a failed: '],
+        ['rsync: [receiver] mkstemp "/d/', ".a"],
+        ['recv_files: "', '" is a directory'],
+        ["*deleting   ", "/"],
+        [">f..t...... ", " [1 "],
+        ['skipping non-regular file "', '"'],
+        ["could not make way for new ", "a: "],
+        ['rsync: [sender] send_files failed to open "/s/a": x', " ", "y: File name too long (36)"],
+    ])("%s%s... is read in no time", (start, bit, end = "") => {
+        const text = start + bit.repeat(200_000 / bit.length) + end;
+        for (const [name, read] of Object.entries(readers)) {
+            const began = performance.now();
+            read(text);
+            expect({ name, slow: performance.now() - began > 1000 }).toEqual({ name, slow: false });
+        }
+    });
+});
+
 describe("isNotDeleted", () => {
     it("tolerates an extra file at the destination only where the caller says so", () => {
         for (const line of [
@@ -423,7 +472,14 @@ describe("uncopiedPaths", () => {
             {},
         ],
         ["a file rsync copied a second time", 'rsync: [sender] read errors mapping "/s/log": No message available on STREAM (96)', {}],
+        // rsync does not count these among the files, so one that is missing must not count either.
+        [
+            "a pipe that the disk cannot hold",
+            'rsync: [generator] mknod "/d/run/p" failed: Operation not supported (45)\nrsync: [generator] mknod "/d/.sock.3074" failed: Operation not supported (45)\nrsync: [generator] mknod "/elsewhere/p" failed: Operation not permitted (1)',
+            { pipes: ["run/p", "sock"] },
+        ],
         ["any other line", `${open}\nrsync: [receiver] mkstemp "/d/.x" failed: Permission denied (13)`, { unreadable: ["a b"], unopened: ["a b"], hidesNames: true, unclear: true }],
+        ["attributes of a file whose name only looks like one that macOS makes", 'rsync: [receiver] get_xattr_names: llistxattr("/d/a._b",1024) failed: Operation not permitted (1)', { unclear: true }],
         ["the destination's own directory", 'rsync: [generator] opendir "/s/sub" failed: Permission denied (13)', { unclear: true }],
         ["a path that is not in the source", 'rsync: [sender] opendir "/elsewhere" failed: Permission denied (13)', { unclear: true }],
         ["the source itself", 'rsync: [sender] opendir "/s/" failed: Permission denied (13)', { unclear: true }],
@@ -433,6 +489,7 @@ describe("uncopiedPaths", () => {
         ["one that leads out of the source", 'file has vanished: "/s/a/../../x"\nrsync: [sender] opendir "/s/.." failed: Permission denied (13)', { hidesNames: true, unclear: true }],
     ])("%s", (_label, stderr, expected) => {
         expect(uncopiedPaths(stderr, "/s", "/d")).toEqual({
+            pipes: [],
             unreadable: [],
             unopened: [],
             vanished: [],

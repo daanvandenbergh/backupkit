@@ -52,7 +52,7 @@ const MODES: BuildMode[] = ["transfer", "estimate", "verify"];
 function modeSuffix(mode: BuildMode): string[] {
     if (mode === "transfer") return [];
     if (mode === "estimate") return ["--dry-run"];
-    return ["--dry-run", "--checksum", "--out-format=%i %n%L [%l %M]"];
+    return ["--dry-run", "--out-format=%i %n%L [%l %M]"];
 }
 
 describe("buildArgs: exact full-argv equality across all three modes", () => {
@@ -82,7 +82,7 @@ describe("buildArgs: exact full-argv equality across all three modes", () => {
             "--force",
             "--partial",
             // Silent while it reads: a file that takes longer than this to read would end every check.
-            ...(mode === "verify" ? [] : ["--timeout=600"]),
+            mode === "verify" ? "--checksum" : "--timeout=600",
             "--info=stats2",
             "-e",
             "ssh -o BatchMode=yes -p 22 -i /etc/backupkit/keys/k",
@@ -124,7 +124,7 @@ describe("buildArgs: exact full-argv equality across all three modes", () => {
             "--delete-excluded",
             "--force",
             "--partial",
-            ...(mode === "verify" ? [] : ["--timeout=300"]),
+            mode === "verify" ? "--checksum" : "--timeout=300",
             "--info=stats2",
             "--no-owner",
             "--no-group",
@@ -143,6 +143,14 @@ describe("buildArgs: exact full-argv equality across all three modes", () => {
             "/var/www/",
             "myserver:/backups/web/2026-08-10T031500Z.partial",
         ]);
+    });
+
+    // The second copy of `verify`. rsync is silent while it reads there too.
+    it("a transfer that goes by content has no --timeout; the look before it goes by size and time", () => {
+        const spec = { ...pullMinimal, checksum: true };
+        expect(buildArgs(spec, "transfer")).toEqual(buildArgs(pullMinimal, "transfer").map((arg) => (arg === "--timeout=600" ? "--checksum" : arg)));
+        expect(buildArgs(spec, "estimate")).toEqual(buildArgs(pullMinimal, "estimate"));
+        expect(buildArgs(spec, "verify")).toEqual(buildArgs(pullMinimal, "verify"));
     });
 
     it("hostile exclude strings stay single, unmodified argv elements", () => {

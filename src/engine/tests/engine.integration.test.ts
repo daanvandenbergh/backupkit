@@ -7,7 +7,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -32,12 +32,13 @@ describe.skipIf(rsyncProbe === null)("engine integration (real local rsync, full
     let clock = { now: new Date("2026-08-10T12:00:00Z") };
 
     /** Build a fresh engine over the fixture dirs with the real transfer stack. */
-    function makeEngine(retention: { keepLast: number } | null, mode: "snapshot" | "mirror" = "snapshot"): Backupkit {
+    function makeEngine(retention: { keepLast: number } | null, mode: "snapshot" | "mirror" = "snapshot", verify = false): Backupkit {
         const target = makeTarget({
             mode,
             source,
             destination,
             retention,
+            rsync: { ...makeTarget().rsync, verify },
             minFree: { kind: "percent", percent: 0 }, // exercises the estimate + statfs path, floor 0
             src: { kind: "local", path: source },
             dst: { kind: "local", path: destination },
@@ -113,6 +114,23 @@ describe.skipIf(rsyncProbe === null)("engine integration (real local rsync, full
         expect(await readFile(join(out, "a.txt"), "utf8")).toBe("alpha v2 - changed\n");
         expect(await readFile(join(out, "sub", "b.txt"), "utf8")).toBe("beta\n");
         expect(await readFile(join(out, "we ird $file'name.txt"), "utf8")).toBe("hostile name\n");
+    }, 60_000);
+
+    // A program that saves twice in one second. rsync goes by size and time, so nothing ever replaced the first
+    // version, and `verify` failed on every run from then on.
+    it.each(["snapshot", "mirror"] as const)("verify: a file with other content at the same size and time is copied again (%s)", async (mode) => {
+        const file = join(source, "a.txt");
+        const time = new Date("2026-08-01T00:00:00Z");
+        await utimes(file, time, time);
+        const kit = makeEngine(null, mode, true);
+        expect((await kit.run()).targets[0].status).toBe("success");
+        await writeFile(file, "alpha v2\n");
+        await utimes(file, time, time);
+        clock.now = new Date("2026-08-11T12:00:00Z");
+        expect((await kit.run()).targets[0]).toMatchObject({ status: "success", error: null });
+        const copies = mode === "mirror" ? [destination] : [join(destination, "2026-08-10T120000Z"), join(destination, "2026-08-11T120000Z")];
+        // The older snapshot keeps what was there then.
+        expect(await Promise.all(copies.map((dir) => readFile(join(dir, "a.txt"), "utf8")))).toEqual(["alpha v1\n", "alpha v2\n"].slice(-copies.length));
     }, 60_000);
 
     it("a target that becomes a mirror keeps its snapshots until the operator lets them go", async () => {

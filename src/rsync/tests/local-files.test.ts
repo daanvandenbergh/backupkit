@@ -6,8 +6,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { exec } from "../../exec/exec.js";
 import { Logger } from "../../shared/logger.js";
-import { existing, hasSidecar, mergedNames, sidecarsAmong, withExcludeFile, withoutSidecars } from "../internal/local-files.js";
+import { existing, hasDiskFolder, hasSidecar, isDiskFolder, mergedNames, sidecarsAmong, withExcludeFile, withoutSidecars } from "../internal/local-files.js";
 import { verifyTransfer } from "../rsync.js";
+
+vi.mock("../../exec/exec.js", async (importOriginal) => {
+    const real = await importOriginal<typeof import("../../exec/exec.js")>();
+    return { ...real, exec: vi.fn(real.exec) };
+});
+const { exec: realExec } = await vi.importActual<typeof import("../../exec/exec.js")>("../../exec/exec.js");
+
+/** What a program that worked and said nothing gives. */
+const OK = { exitCode: 0, signal: null, stdout: "", stderr: "", timedOut: false, durationMs: 1, truncated: false };
 
 vi.mock("node:fs/promises", async (importOriginal) => {
     const real = await importOriginal<typeof import("node:fs/promises")>();
@@ -109,6 +118,7 @@ describe("mergedNames", () => {
         vi.mocked(statfs).mockReset();
         vi.mocked(lstat).mockReset();
         vi.mocked(stat).mockReset();
+        vi.mocked(exec).mockReset().mockImplementation(realExec);
         await rm(dir, { recursive: true, force: true });
     });
 
@@ -159,7 +169,26 @@ describe("mergedNames", () => {
         await writeFile(join(dir, "caf\u00e9", "a"), "x");
         await writeFile(join(dir, "sub", "\u00e9"), "x");
         expect(await mergedNames(dir, 5)).toBe(-3);
-        expect(await mergedNames(dir, 5, 0, [], /[^ -~]/)).toBe(0);
+        expect(await mergedNames(dir, 5, 0, [], (path) => /[^ -~]/.test(path))).toBe(0);
+    });
+
+    // The copy is a whole disk. Each file in its `.Trashes` hid one name that was missing, and one
+    // `.Trashes` that nobody may list hid them all.
+    it.skipIf(process.getuid?.() === 0)("leaves out the folders of the disk itself, unless they are further down", async () => {
+        pretend("darwin");
+        expect(await hasDiskFolder(dir)).toBe(false);
+        await mkdir(join(dir, ".Trashes", "501"), { recursive: true });
+        await mkdir(join(dir, "sub", ".Trashes"));
+        await chmod(join(dir, ".Trashes"), 0o333);
+        try {
+            expect(await hasDiskFolder(dir)).toBe(true);
+            expect(await mergedNames(dir, 7)).toBe(0);
+            expect(await mergedNames(dir, 7, 0, undefined, isDiskFolder)).toBe(1);
+            expect(await mergedNames(dir, 6, 0, undefined, isDiskFolder)).toBe(0);
+        } finally {
+            await chmod(join(dir, ".Trashes"), 0o755);
+        }
+        expect(await hasDiskFolder(join(dir, "missing"))).toBe(false);
     });
 
     describe("on a disk where macOS keeps attributes in `._name` files", () => {
@@ -194,6 +223,9 @@ describe("mergedNames", () => {
                 expect(await mergedNames(dir, 7)).toBe(2);
                 expect(await sidecarsAmong(dir, ["._.", "._readme", "sub/._."])).toEqual(new Set(["._.", "._readme"]));
                 expect(await sidecarsAmong(dir, ["._readme"])).toEqual(new Set(["._readme"]));
+                // Further down it came with the source.
+                await writeFile(join(dir, "sub", "._."), "x");
+                expect(await mergedNames(dir, 6)).toBe(0);
             });
 
             it("not without that one", async () => {
@@ -230,6 +262,21 @@ describe("mergedNames", () => {
             expect(await mergedNames(dir, 8)).toBe(0);
             otherDisk(false);
             expect(await mergedNames(dir, 7)).toBe(-1);
+        });
+
+        // HFS+ is another kind of disk too, and keeps attributes itself. A mirror there that had one file too many
+        // took all of a server's own `._name` files for ones that macOS made, and called as many names missing.
+        it("not on HFS+, where every `._name` came with the source", async () => {
+            vi.mocked(stat).mockImplementation((async (path: string) => ({ dev: ["/Volumes/Old disk (hfs, x)", dir].includes(path) ? 7 : 1 })) as unknown as typeof stat);
+            const mount = vi.mocked(exec).mockResolvedValue({ ...OK, stdout: "/dev/disk4s1 on /Volumes/Old disk (hfs, x) (hfs, local, nodev)\n" });
+            expect(await mergedNames(dir, 5)).toBe(-3);
+            expect(await sidecarsAmong(dir, ["._readme"])).toEqual(new Set());
+            expect(mount.mock.calls[0].slice(0, 2)).toEqual(["/sbin/mount", ["-t", "hfs"]]);
+            // Another disk has it, or none, or nobody can tell.
+            mount.mockResolvedValue({ ...OK, stdout: "/dev/disk4s1 on /Volumes/Other (hfs, local)\n" });
+            expect(await mergedNames(dir, 5)).toBe(0);
+            mount.mockResolvedValue({ ...OK, exitCode: 1 });
+            expect(await mergedNames(dir, 5)).toBe(0);
         });
 
         // After a read error rsync is asked for everything that only the copy has, and lists these as well.

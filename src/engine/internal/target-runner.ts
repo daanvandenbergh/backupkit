@@ -283,6 +283,11 @@ function nothingCopied(result: TransferResult, kept: string): string | null {
 /** How long `checkCopy` waits, so that a file that is written to after the copy gets another time: a second, and some room. */
 const NEXT_SECOND_MS = 1100;
 
+/** The first five of `names`, and how many more there are. */
+function firstFew(names: string[]): string {
+    return `${names.slice(0, 5).join(", ")}${names.length > 5 ? ` and ${names.length - 5} more` : ""}`;
+}
+
 /** What `checkCopy` found. */
 interface CheckedCopy {
     /** The report of a run that ended in the second transfer, or null. */
@@ -302,6 +307,10 @@ interface CheckedCopy {
  * should have settled that. Anything else is changing. Once only: each time
  * takes as long as reading both sides in full.
  *
+ * `copyAgain` has to go by content (`TransferSpec.checksum`). A file that was
+ * saved twice in one second has other content at the same size and time, so an
+ * ordinary copy never replaced it, and this failed every run from then on.
+ *
  * rsync compares times in whole seconds. A database that was written to right
  * after the second copy, in the same second, looked like a damaged file. So the
  * second check waits for the next one, unless `signal` stops the run.
@@ -309,6 +318,7 @@ interface CheckedCopy {
 async function checkCopy(
     check: () => Promise<Difference[]>,
     copyAgain: () => Promise<TargetRunReport | null>,
+    log: Logger,
     signal?: AbortSignal,
 ): Promise<CheckedCopy> {
     const first = await check();
@@ -322,28 +332,31 @@ async function checkCopy(
     const wrong = second.filter((entry) => entry.damaged || before.get(entry.name) === entry.stamp);
     const names = second.filter((entry) => !wrong.includes(entry)).map((entry) => entry.name);
     const one = names.length === 1;
+    const settled = first.filter((entry) => entry.damaged && !second.some(({ name }) => name === entry.name)).map((entry) => entry.name);
+    if (settled.length > 0) {
+        log.warn(
+            `${firstFew(settled)} had other content than the source at the same size and time, and ${settled.length === 1 ? "was" : "were"} copied again. ` +
+                "A program that saves twice in one second does this; for a file that nobody changed, one of the two disks may be failing",
+        );
+    }
     return {
         failed: null,
         wrong,
         changing:
             names.length === 0
                 ? null
-                : `${names.slice(0, 5).join(", ")}${names.length > 5 ? ` and ${names.length - 5} more` : ""} kept changing during the backup, ` +
+                : `${firstFew(names)} kept changing during the backup, ` +
                   `so ${one ? "it" : "they"} could not be verified; everything else was`,
     };
 }
 
-/**
- * What a run says about `CheckedCopy.wrong`, or null when nothing is wrong. A
- * file that was copied before and that nobody may read now looks like a damaged
- * one: rsync does not open it again for the copy, and compares it as empty.
- */
+/** What a run says about `CheckedCopy.wrong`, or null when nothing is wrong. */
 function verifyFailure(wrong: Difference[]): string | null {
     if (wrong.length === 0) {
         return null;
     }
     const why = wrong.some((entry) => entry.damaged)
-        ? " - other content at the same size and time: a file in the source may no longer be read (check its permissions), or a disk is failing"
+        ? " - other content at the same size and time, also after a second copy: a disk may be failing"
         : "";
     return `verify pass found differences: ${wrong
         .slice(0, 20)
@@ -667,6 +680,7 @@ export async function runMirror(
         let deleted = 0;
         /** Copy, also a second time for `checkCopy`. */
         const copy = async (earlier: RunStats | null): Promise<TransferResult> => {
+            spec.checksum = earlier !== null;
             const result = await deps.transfer({
                 rsyncBin: deps.rsyncBin,
                 spec,
@@ -708,6 +722,7 @@ export async function runMirror(
                     result = await copy(stats);
                     return null;
                 },
+                deps.log,
                 options.signal,
             );
             const failure = verifyFailure(checked.wrong);
@@ -1061,6 +1076,7 @@ export async function runTarget(
             // Transfer with the retry loop, aborting on the engine's shutdown signal.
             /** Copy, also a second time for `checkCopy`. */
             const copy = async (earlier: RunStats | null): Promise<TransferResult> => {
+                spec.checksum = earlier !== null;
                 const result = await deps.transfer({
                     rsyncBin: deps.rsyncBin,
                     spec,
@@ -1112,6 +1128,7 @@ export async function runTarget(
                         result = await copy(stats);
                         return nothingToSave(result);
                     },
+                    deps.log,
                     options.signal,
                 );
                 const failure = verifyFailure(checked.wrong);

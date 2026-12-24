@@ -588,13 +588,15 @@ describe("runMirror pipeline", () => {
         const changed = (size: number): string => `>f.st...... app.log [${size} 2026/08/10-12:00:00]\n`;
         const run = async (...checks: string[]) => {
             let copied = 0;
+            const byContent: unknown[] = [];
             const report = await runMirror(
                 mirrorTarget({ rsync: { ...mirrorTarget().rsync, verify: true } }),
                 makeDeps({
                     execFn: async () => makeExecResult({ stdout: checks.shift() }),
-                    transfer: async () => ((copied += 1), makeTransferResult()),
+                    transfer: async ({ spec }) => ((copied += 1), byContent.push(spec.checksum), makeTransferResult()),
                 }),
             );
+            expect(byContent).toEqual([false, true].slice(0, copied));
             return { ...report, copied };
         };
         const always = await run(changed(1), changed(2));

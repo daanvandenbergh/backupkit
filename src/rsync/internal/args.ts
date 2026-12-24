@@ -104,6 +104,12 @@ export interface TransferSpec {
      * directory; see `leftovers` in `runTransfer`.
      */
     ignoreErrors?: boolean;
+    /**
+     * Compare files by content instead of size and time (`--checksum`), in a
+     * transfer. For the second copy of `rsync.verify`: a file that differs at
+     * the same size and time was never replaced, and failed every later run.
+     */
+    checksum?: boolean;
 }
 
 /** Argv flavor: "estimate" = transfer + --dry-run; "verify" = transfer + --dry-run --checksum and a line for every difference. */
@@ -149,14 +155,14 @@ const KEEP_REWRITTEN: readonly string[] = REWRITTEN_PATTERNS.flatMap((name) => [
  * the copy is a whole one. Nobody may delete most of them, and saying so made a
  * warning of every run. The source's own are copied like anything else.
  */
-const KEEP_DISK_FOLDERS: readonly string[] = [
+export const DISK_FOLDERS: readonly string[] = [
     ".Spotlight-V100",
     ".Trashes",
     ".fseventsd",
     ".TemporaryItems",
     ".DocumentRevisions-V100",
     "lost+found",
-].map((name) => `P,p /${name}`);
+];
 
 /**
  * What a MIRROR keeps where macOS stores attributes in `._name` files: rsync
@@ -246,9 +252,8 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     // rsync sends nothing while it computes checksums, a whole file at a time,
     // so the timeout ended every verify pass over a file that takes longer than
     // that to read, on every run. A dead link still ends: ssh notices by itself.
-    if (mode !== "verify") {
-        args.push(`--timeout=${o.ioTimeoutSec}`);
-    }
+    const checksum = mode === "verify" || (mode === "transfer" && spec.checksum === true);
+    args.push(checksum ? "--checksum" : `--timeout=${o.ioTimeoutSec}`);
     args.push("--info=stats2");
     if (!o.preserveOwnership) {
         args.push("--no-owner", "--no-group");
@@ -273,7 +278,7 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     const kept = [
         ...(spec.rewritesNames === true ? KEEP_REWRITTEN : []),
         ...(spec.mirror !== undefined && spec.sidecars === true ? [KEEP_SIDECARS] : []),
-        ...(spec.mirror !== undefined ? KEEP_DISK_FOLDERS : []),
+        ...(spec.mirror !== undefined ? DISK_FOLDERS.map((name) => `P,p /${name}`) : []),
     ];
     args.push(...kept.map((rule) => `--filter=${rule}`));
     // --rsync-path selects the server binary on the FAR side, so it is honored
@@ -305,7 +310,7 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     }
     if (mode === "verify") {
         // The format of --itemize-changes, plus size and time (see `parseDifference`).
-        args.push("--checksum", "--out-format=%i %n%L [%l %M]");
+        args.push("--out-format=%i %n%L [%l %M]");
     }
     args.push(withTrailingSlash(formatEndpoint(spec.src)), withoutTrailingSlash(formatEndpoint(spec.dst)));
     return args;

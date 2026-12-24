@@ -19,7 +19,7 @@ import type { Logger } from "../shared/logger.js";
 import { CONTROL_RETRY_POLICY, transferRetryPolicy, withTransientRetry } from "../shared/retry.js";
 import { sanitize } from "../shared/sanitize.js";
 import { describeTransientSshStderr, sshStderrTail } from "../ssh/classify.js";
-import { buildArgs, REWRITTEN, REWRITTEN_PATTERNS, type TransferSpec } from "./internal/args.js";
+import { buildArgs, DISK_FOLDERS, REWRITTEN, REWRITTEN_PATTERNS, type TransferSpec } from "./internal/args.js";
 import {
     classifyExit,
     damagedFiles,
@@ -52,7 +52,9 @@ import {
 import {
     deleteRewritten,
     existing,
+    hasDiskFolder,
     hasSidecar,
+    isDiskFolder,
     listsDecomposed,
     mergedNames,
     sidecarsAmong,
@@ -556,7 +558,7 @@ export async function runTransfer(params: {
             throw new TransferError(DELETIONS_STOPPED, { exitCode: result.exitCode, retriable: true, stderrTail: tail });
         }
         const uncopied = uncopiedPaths(result.stderr, params.spec.src.path, params.spec.dst.path);
-        const stats = parseStats2(result.stdout);
+        const stats = parseStats2(result.stdout, devicesAsFiles({ ...params.spec, ...how }));
         // rsync counts a file before it tries to open it.
         const unopened = uncopied.unopened.length;
         if (stats !== null) {
@@ -600,6 +602,11 @@ export async function runTransfer(params: {
         if (unrecorded) {
             fakeSuper = "refused";
             return pass();
+        }
+        // The interrupted pass left another name there, that this disk takes for
+        // the one of the file. rsync cannot delete it, today nor on any later run.
+        if (interrupted && uncopied.blocked.length > 0) {
+            return startOver();
         }
         const known: string[] | null = replaced;
         if (known === null && (params.staging === undefined || leftovers === "anywhere")) {
@@ -649,7 +656,29 @@ export async function runTransfer(params: {
         const mirrored = counts && params.staging === undefined;
         // A mirror still has its older version of what was not copied.
         const older = mirrored ? (await existing(dst.path, [...uncopied.vanished, ...uncopied.unopened])).length : 0;
-        const surplus = counts ? await mergedNames(dst.path, stats.entries, absent - older) : 0;
+        /** What another run would still do, with these patterns left out as well, or null when that could not be found out. */
+        const lookAgain = (exclude: readonly string[], all = false): Promise<RsyncStats | null> => {
+            const other = { ignoreErrors: true, linkDestBase: null, ...(all ? { rewritesNames: false, sidecars: false } : {}) };
+            const spec = { ...params.spec, ...how, ...other, exclude: [...params.spec.exclude, ...exclude] };
+            return dryRunStats({ ...params, spec }).catch((error: unknown) => {
+                // A stop: nobody may take this run for one that was finished.
+                if (params.signal?.aborted === true) {
+                    throw error;
+                }
+                return null;
+            });
+        };
+        // The folders of the disk itself are not in the source's list. Each file
+        // in them hid a name that was missing, and one that nobody may list made
+        // that all of them. The source can have such folders as well, and then
+        // only another look tells how much of the list is in there.
+        const ownFolders = mirrored ? DISK_FOLDERS.map((name) => `/${name}`) : [];
+        const skipOwn = (path: string): boolean => mirrored && isDiskFolder(path);
+        let surplus = counts ? await mergedNames(dst.path, stats.entries, absent - older, undefined, skipOwn) : 0;
+        if (mirrored && surplus > 0 && (await hasDiskFolder(dst.path))) {
+            const look = await lookAgain(ownFolders);
+            surplus = look === null ? surplus : await mergedNames(dst.path, look.entries, look.createdFiles, undefined, skipOwn);
+        }
         // It can also have what the source deleted: after a read error, or
         // because it never deletes such a name. That hid as many names that were
         // missing, and a hard link then got the content of another file. Another
@@ -660,20 +689,12 @@ export async function runTransfer(params: {
         const doubtful = params.spec.rewritesNames === true && (params.staging === undefined ? copied.files > 0 : interrupted);
         if (counts && (doubtful || (mirrored && notAllDeleted))) {
             // After a read error it lists everything that is only in the copy, so nothing is kept from it there.
-            const exclude = params.spec.rewritesNames === true ? [...params.spec.exclude, ...REWRITTEN_PATTERNS] : params.spec.exclude;
             const all = mirrored && notAllDeleted;
-            const other = { exclude, ignoreErrors: true, linkDestBase: null, ...(all ? { rewritesNames: false, sidecars: false } : {}) };
-            const look = await dryRunStats({ ...params, spec: { ...params.spec, ...how, ...other } }).catch((error: unknown) => {
-                // A stop: nobody may take this run for one that was finished.
-                if (params.signal?.aborted === true) {
-                    throw error;
-                }
-                return null;
-            });
+            const look = await lookAgain([...ownFolders, ...(params.spec.rewritesNames === true ? REWRITTEN_PATTERNS : [])], all);
             if (look !== null) {
                 const seen = all
-                    ? mergedNames(dst.path, look.entries + look.deletedFiles, look.createdFiles, uncopied.unreadable)
-                    : mergedNames(dst.path, look.entries, look.createdFiles, undefined, REWRITTEN);
+                    ? mergedNames(dst.path, look.entries + look.deletedFiles, look.createdFiles, uncopied.unreadable, skipOwn)
+                    : mergedNames(dst.path, look.entries, look.createdFiles, undefined, (path) => skipOwn(path) || REWRITTEN.test(path));
                 merged = Math.max(merged, await seen);
             }
         }
@@ -681,17 +702,17 @@ export async function runTransfer(params: {
         // be half a file. A name that is missing makes up for one of them.
         const tooMany = older - absent - surplus + (mirrored ? 0 : Math.max(0, merged));
         const extras = tooMany > 0;
-        if (extras && interrupted && !adding && !stale && vanished.size === 0) {
-            if (params.spec.rewritesNames !== true || swept) {
+        // Not when the source is empty: that can be a disk that is not mounted.
+        if (extras && interrupted && !adding && !stale && vanished.size === 0 && stats !== null && stats.entries > 1) {
+            if (swept) {
                 return startOver();
             }
-            // It could not delete a name that this disk lists in its own way.
-            // Not when the source is empty: that can be a disk that is not mounted.
-            if (stats !== null && stats.entries > 1) {
-                swept = true;
-                sweep = "all";
-                return pass();
-            }
+            // First once more. Something can have got in while rsync ran: one
+            // `.DS_Store` of the Finder cost everything that had been sent. Or
+            // rsync could not delete a name that this disk lists in its own way.
+            swept = true;
+            sweep = "all";
+            return pass();
         }
         if (stats !== null && extras && params.staging !== undefined) {
             stats.deletedFiles += tooMany;
@@ -802,8 +823,7 @@ export async function runTransfer(params: {
         if (extras && params.staging === undefined && params.spec.rewritesNames === true && !incomplete && !notAllDeleted) {
             params.log.info(
                 `${tooMany} ${tooMany === 1 ? "file or folder is" : "files or folders are"} still in the copy that the source does not have: ` +
-                    "on this disk a mirror never deletes a name with an accent, an emoji or another sign that English does not have, " +
-                    "nor the folders that macOS keeps at the top of a disk",
+                    "on this disk a mirror never deletes a name with an accent, an emoji or another sign that English does not have",
             );
         }
         if (nameless > 0) {
@@ -833,7 +853,7 @@ export async function runTransfer(params: {
                 stats === null || stats.entries === 0
                     ? null
                     : stats.entries - stats.folders - unopened - (uncopied.unstorable.length - uncopied.unmade),
-            leftOut: [...leftOut, ...uncopied.unreadable, ...uncopied.vanished, ...uncopied.unstorable.filter((path) => path !== null), ...uncopied.blocked],
+            leftOut: [...leftOut, ...uncopied.unreadable, ...uncopied.vanished, ...uncopied.unstorable.filter((path) => path !== null), ...uncopied.blocked, ...uncopied.pipes],
             // In a snapshot these are whole files: `leftovers` has seen to the others.
             extrasLeft: notAllDeleted || (params.staging === undefined && (undeleted !== undefined || params.spec.rewritesNames === true)),
             how,
@@ -849,6 +869,11 @@ export async function runTransfer(params: {
         // aborted-check would even run.
         params.signal,
     );
+}
+
+/** Whether the copy that `spec` makes has an ordinary file for every device, socket and pipe, with what it is in an attribute. */
+function devicesAsFiles(spec: TransferSpec): boolean {
+    return spec.fakeSuper === true && spec.options.preserveDevices;
 }
 
 /** `spec` with what the disk of the copy does, for every rsync of one run. A disk at the far end cannot be asked. */
@@ -904,7 +929,7 @@ export async function dryRunStats(params: {
                     stderrTail: tail,
                 });
             }
-            const stats = parseStats2(result.stdout);
+            const stats = parseStats2(result.stdout, devicesAsFiles(params.spec));
             if (stats === null) {
                 throw new TransferError("sizing up the changes produced no parsable rsync stats output", {
                     exitCode: result.exitCode,

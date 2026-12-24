@@ -118,7 +118,7 @@ const STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
         meaning: "a destination directory could not be created - check the path exists and this user may write it",
     },
     {
-        needle: /opendir ".*\/\." failed/,
+        needle: /opendir "[^"]*\/\." failed/,
         meaning: "the SOURCE directory could not be listed - this user may enter it but not read it",
     },
     {
@@ -175,7 +175,10 @@ const NAME_TAKEN =
  * half-copied one behind.
  */
 const CANNOT_STORE =
-    /^rsync: (.*: (File name too long|Illegal byte sequence|Invalid argument)|(\[\w+\] )?(symlink|link) ".* failed: (Operation not permitted|Operation not supported|Function not implemented)) \(\d+\)$/;
+    /^rsync: (.*: (File name too long|Illegal byte sequence|Invalid argument)|(\[\w+\] )?(symlink|link|mknod) ".* failed: (Operation not permitted|Operation not supported|Function not implemented)) \(\d+\)$/;
+
+/** One of those about a device or a pipe, which rsync does not count among the files. */
+const NO_DEVICES = /^rsync: (\[\w+\] )?mknod "/;
 
 /** Lines about a source path that rsync left out of its own list, relative to the source, and what is wrong with it. */
 const UNLISTED: readonly { line: RegExp; reason: string }[] = [
@@ -194,8 +197,12 @@ const MISREAD = /^rsync: (?:\[sender\] )?read errors mapping "(.*)"/;
  * no extended attributes, macOS keeps those of `name` in such a file, shows it
  * in every listing, and lets nobody read attributes of the file itself.
  */
-const SIDECAR =
-    /^rsync: (?:\[\w+\] )?(?:failed to (?:re-)?read xattr .* for "|get_xattr_names: llistxattr\("|get_xattr_data: lgetxattr\(")(?:.*\/)?\._[^/]*"/;
+const SIDECAR = {
+    /** Whether the line is about that. In two parts: as one pattern, a single long line took minutes. */
+    test: (line: string): boolean =>
+        /^rsync: (\[\w+\] )?(failed to (re-)?read xattr |get_xattr_names: llistxattr\("|get_xattr_data: lgetxattr\(")/.test(line) &&
+        /\/\._[^/]*"/.test(line),
+};
 
 /** Something at the DESTINATION that the source no longer has and rsync could not delete. */
 const NOT_DELETED = /^rsync: (\[generator\] (opendir "|delete_file: )|delete_file: )/;
@@ -221,7 +228,7 @@ function contentArrived(line: string): boolean {
     return (
         METADATA_ONLY.test(line) ||
         /^rsync: \[generator\] (failed to open ".*", continuing: |open ".*": Permission denied \(\d+\)$)/.test(line) ||
-        /^rsync: \[generator\] failed to hard-link .* with .*: Operation not supported \(\d+\)$/.test(line) ||
+        /^rsync: \[generator\] failed to hard-link .*: Operation not supported \(\d+\)$/.test(line) ||
         (SIDECAR.test(line) && /^rsync: \[(receiver|generator)\] /.test(line))
     );
 }
@@ -410,6 +417,8 @@ export interface UncopiedPaths {
     unstorable: (string | null)[];
     /** Files that did not get their place because what has their name in the copy could not be deleted. */
     blocked: string[];
+    /** Devices and pipes that the destination could not store. */
+    pipes: string[];
     /** How many of `unstorable` are folders. rsync says nothing of what is in those. */
     unmade: number;
     /**
@@ -437,6 +446,7 @@ export function uncopiedPaths(stderr: string, sourceRoot: string, destinationRoo
         vanished: [],
         unstorable: [],
         blocked: [],
+        pipes: [],
         unmade: 0,
         hidesNames: false,
         linksRefused: false,
@@ -455,6 +465,8 @@ export function uncopiedPaths(stderr: string, sourceRoot: string, destinationRoo
             if (unopened) {
                 paths.unopened.push(path);
             }
+        } else if (NO_DEVICES.test(line) && unstorable !== null) {
+            paths.pipes.push(...[below(destinationRoot, unstorable)].filter((entry) => entry !== null));
         } else if (unstorable !== null) {
             paths.unstorable.push(below(destinationRoot, unstorable));
             paths.unmade += / mkdir "/.test(line) ? 1 : 0;
@@ -514,7 +526,7 @@ function unstorablePath(line: string): string | null {
     const path = /"(.*?)"(?: failed| is a directory$| -> | => |: )/.exec(line)?.[1] ?? line;
     // The receiver writes to `.name.AbCdEf` and the generator links to
     // `.name.12345` before the file there gets replaced, and they name that.
-    return /^rsync: (\[receiver\] (mkstemp|rename)|(\[\w+\] )?link) /.test(line) ? path.replace(/\.([^/]+)\.(?:\w{6}|\d+)$/, "$1") : path;
+    return /^rsync: (\[receiver\] (mkstemp|rename)|(\[\w+\] )?(link|mknod)) /.test(line) ? path.replace(/\.([^/]+)\.(?:\w{6}|\d+)$/, "$1") : path;
 }
 
 /** One source path that is not in the backup. */
@@ -540,7 +552,8 @@ export function skippedPaths(stderr: string): SkippedPath[] {
             continue;
         }
         // rsync's tail is `...: <reason> (<errno>)`; keep the words, drop the number.
-        const reason = /:\s*([A-Za-z][^:()]*?)\s*\(\d+\)\s*$/.exec(line)?.[1] ?? null;
+        // Of the end only: the line can be as long as the other machine likes.
+        const reason = /:\s*([A-Za-z][^:()]*?)\s*\(\d+\)\s*$/.exec(line.slice(-200))?.[1] ?? null;
         found.push({
             path: sanitize(path.replaceAll("/./", "/")),
             reason:

@@ -351,7 +351,7 @@ The optional `rsync` object tunes the transfer for one target. Every field is op
 | --- | --- | --- | --- |
 | `compress` | boolean | `true` | `-z` compression |
 | `bwlimit` | string | unlimited | `--bwlimit`, e.g. `"10M"` or a bare number (KiB/s). From `"0.5"` (512 bytes/s, the least rsync takes) up to `"1024G"`; `"0"` is unlimited |
-| `ioTimeoutSec` | integer | `600` | `--timeout` seconds, 1-86400. Not used by the `verify` check, during which rsync is silent for as long as it takes to read a file |
+| `ioTimeoutSec` | integer | `600` | `--timeout` seconds, 1-86400. Not used while `verify` compares files by content, during which rsync is silent for as long as it takes to read a file |
 | `xattrs` | boolean | `false` | `--xattrs`, on `restore` as well |
 | `preserveOwnership` | boolean | `true` | Receive owner and group; `false` adds `--no-owner --no-group` |
 | `preserveDevices` | boolean | `false` | Allow device and special files (rsync `-D`) |
@@ -360,9 +360,9 @@ The optional `rsync` object tunes the transfer for one target. Every field is op
 
 `verify` leaves out what the transfer already named as missing, so one unreadable file is a warning and not a failed check. The same goes for a folder that this user can no longer read by the time of the check, and for a new file that it cannot read. A check that does not finish, for example because the link dropped, is tried again and then fails the run.
 
-When a file differs, backupkit copies once more and compares again, because the file may have been written to after it was copied. If it changed once more by then, the backup is saved with the file as it was, as a warning that says which files kept changing. Any other difference fails the run: either the second copy should have solved it, or the content differs while size and time are the same, which points to a bad disk. So on a source that is in use the check can take twice as long.
+When a file differs, backupkit copies once more and compares again, because the file may have been written to after it was copied. This second copy compares every file by content too. When it replaces a file that had other content at the same size and time, the log says so in a warning: a program that saves twice in one second does that, but for a file that nobody changed one of the two disks may be failing. If a file changed once more by then, the backup is saved with the file as it was, as a warning that says which files kept changing. Any other difference fails the run, because the second copy should have solved it. So on a source that is in use the check can take three times as long.
 
-A file that has not changed but can no longer be read by this user shows up as a difference: fix its permissions or exclude it.
+A file that has not changed but can no longer be read by this user is named in a warning, as one that could not be copied: fix its permissions or exclude it.
 
 On a disk without extended attributes, such as exFAT, macOS keeps them in extra files called `._<name>`. `verify` does not count those as a difference when the backup is on the machine that runs backupkit.
 

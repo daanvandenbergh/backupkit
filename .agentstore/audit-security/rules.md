@@ -1409,9 +1409,12 @@ the sink, not the file.
     have such entries, the count comes from one more dry run: what it lists, less what it would create,
     and the names that a disk rewrites are left out on both sides. After a read error that dry run keeps
     nothing back (no protected name, no `._` file of macOS) and what it would delete is added.
+    Whatever rsync is told to keep in the copy (`P` rules in `args.ts`) has to be left out of the count
+    too. The folders of the disk itself were not: with a `.Trashes` at the top of a mirror, `README` was
+    missing and the run said that the copy now mirrors the source.
     ✗ `return Math.max(0, listed - absent - entries);`   / ✗ `mergedNames(dir, listed, absent)` in a mirror
     ✓ `const extras = tooMany > 0; if (extras && interrupted ...) { if (swept) return startOver(); sweep = "all"; ... }`
-    ✓ `mergedNames(dir, look.entries, look.createdFiles, undefined, REWRITTEN)`
+    ✓ `mergedNames(dir, look.entries, look.createdFiles, undefined, (path) => skipOwn(path) || REWRITTEN.test(path))`
     ```hunt
     rg -n "mergedNames\(|extras|surplus|tooMany|interrupted\b|sweep\b|swept|deleteRewritten\(|look\." src/rsync --glob '!**/tests/**'
     expect: >= 39
@@ -1420,7 +1423,8 @@ the sink, not the file.
     *graduated: `src/rsync/tests/names.test.ts` ("only what can be half a file goes, in any folder"),
     `src/rsync/tests/run-transfer.test.ts` ("what an interrupted run left under such a name
     is gone before rsync starts", "a mirror that could not read all of the source still counts the
-    names that the disk merged", "one that is left does not hide a name that is missing") and
+    names that the disk merged", "one that is left does not hide a name that is missing",
+    "a mirror with a folder of the disk at its top") and
     `src/rsync/tests/local-files.test.ts` ("an entry too many counts below zero").*
 92. A further name of a file (a hard link) is only linked where the disk keeps all names apart and has
     hard links. rsync links to the PATH of the file it copied. On a disk that ignores case another file
@@ -1565,3 +1569,18 @@ the sink, not the file.
     ```
     *graduated: `src/engine/tests/run-history.test.ts` ("a report about another archive") and
     `src/engine/tests/reports.test.ts` ("of another archive").*
+101. What the other machine printed is read with patterns that take time in proportion to its length. The
+    source of a pull can be in somebody else's hands, and `exec` keeps 16 MiB of what it says. With two
+    parts that can match the same text (`.* with .*:`), the time goes with the square: one line of 240,000
+    characters stopped the whole process for 15 seconds - every target, the stop signal and the lock with
+    it - and a line of 16 MiB would have for most of a day. So a pattern for a whole line has one `.*`, or
+    parts that cannot match each other's text, and one that tries every place in a line gets only its end.
+    ✗ `/^rsync: \[generator\] failed to hard-link .* with .*: Operation not supported \(\d+\)$/`
+    ✓ `/^rsync: \[generator\] failed to hard-link .*: Operation not supported \(\d+\)$/`
+    ✓ `/:\s*([A-Za-z][^:()]*?)\s*\(\d+\)\s*$/.exec(line.slice(-200))`
+    ```hunt
+    rg -n 'needle: /|(test|exec|match|matchAll|replace)\(/|= /|: /\^|^ +/\^' src/rsync/internal src/ssh/classify.ts src/snapshots/internal --glob '!**/tests/**' --glob '*.ts'
+    expect: >= 80
+    witness: src/rsync/internal/classify.ts
+    ```
+    *graduated: `src/rsync/tests/classify.test.ts` ("a line without end") for every reader of rsync's output.*

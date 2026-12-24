@@ -560,7 +560,7 @@ describe("runTarget pipeline", () => {
                 execFn: async () => (times.push(performance.now()), makeExecResult({ stdout: checks[(checked += 1) - 1] })),
                 transfer: async (params) => {
                     times.push(performance.now());
-                    staged.push({ resumed: params.staging?.resumed, files: params.staging?.files });
+                    staged.push({ resumed: params.staging?.resumed, files: params.staging?.files, checksum: params.spec.checksum });
                     return transfers[Math.min(staged.length, transfers.length) - 1];
                 },
                 previousStats: async () => ({ filesTransferred: 1, bytesTransferred: 1, totalFiles: 10, deltaBytes: 1 }),
@@ -577,7 +577,10 @@ describe("runTarget pipeline", () => {
             expect({ checked, saved }).toEqual({ checked: 2, saved: true });
             const once = makeTransferResult().stats;
             // Whole, so nothing in it is in doubt; and the guard against an unplugged disk goes on.
-            expect(staged).toEqual([{ resumed: false, files: undefined }, { resumed: false, files: once?.totalFiles }]);
+            expect(staged).toEqual([
+                { resumed: false, files: undefined, checksum: false },
+                { resumed: false, files: once?.totalFiles, checksum: true },
+            ]);
             expect(report.stats).toMatchObject({ filesTransferred: 2 * (once?.filesTransferred ?? 0), bytesTransferred: 2 * (once?.totalTransferredSize ?? 0) });
         });
 
@@ -632,20 +635,26 @@ describe("runTarget pipeline", () => {
             ["both times", LOG(10) + ROTTEN],
             ["the second time", LOG(10)],
         ])("other content at the same size and time is a failure, whatever else changed (%s)", async (_label, first) => {
-            const { report, checked, staged, saved } = await run([first, LOG(20) + ROTTEN]);
+            const { report, checked, staged, saved, lines } = await run([first, LOG(20) + ROTTEN]);
+            expect(lines.some((line) => line.includes("copied again"))).toBe(false);
             expect(report).toMatchObject({ status: "failed", reason: "verify-failed" });
-            // A file that lost its permissions since the last backup looks the same.
             expect(report.error).toBe(
-                "verify pass found differences: >fc........ photo.jpg - other content at the same size and time: a file in the source may no longer be read (check its permissions), or a disk is failing",
+                "verify pass found differences: >fc........ photo.jpg - other content at the same size and time, also after a second copy: a disk may be failing",
             );
             expect({ checked, copied: staged.length, saved }).toEqual({ checked: 2, copied: 2, saved: false });
         });
 
         // rsync looks at size and time first, and then reads a big file for minutes.
         it("a file that was written to while the first check read it is copied again", async () => {
-            const { report, saved } = await run([ROTTEN, ""]);
+            const { report, saved, lines } = await run([ROTTEN + LOG(10), ""]);
             expect(report).toMatchObject({ status: "success", error: null });
             expect(saved).toBe(true);
+            // It can be the first sign of a bad disk. The one with another time is not.
+            expect(lines.filter((line) => line.includes("WARN")).map((line) => line.replace(/^.*?photo/, "photo"))).toEqual([
+                expect.stringMatching(/^photo\.jpg had other content than the source at the same size and time, and was copied again\. A program/),
+            ]);
+            const two = await run([ROTTEN + ROTTEN.replace("photo", "movie"), ""]);
+            expect(two.lines.some((line) => line.includes("photo.jpg, movie.jpg had other content") && line.includes("and were copied again"))).toBe(true);
         });
 
         it("a source that is empty by then is not saved", async () => {

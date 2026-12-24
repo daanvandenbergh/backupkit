@@ -25,7 +25,7 @@ export interface RsyncStats {
      * How many of `totalFiles` are regular files, directories or symlinks (the
      * source directory itself included) - what must exist at the destination
      * after a complete pass. Devices, sockets and pipes are counted by rsync
-     * even when they are not copied. 0 when not printed.
+     * even when they are not copied; see `parseStats2`. 0 when not printed.
      */
     entries: number;
     /** How many of `entries` are directories. 0 when not printed. */
@@ -63,8 +63,11 @@ function statValue(output: string, label: string): number | null {
 /**
  * Parse one rsync --info=stats2 output block. Returns null when any required
  * line is missing (truncated output, wrong locale, not a stats block).
+ *
+ * `devicesAsFiles`: the copy has a file for every device, socket and pipe, as
+ * --fake-super makes them, so `entries` has them too.
  */
-export function parseStats2(output: string): RsyncStats | null {
+export function parseStats2(output: string, devicesAsFiles = false): RsyncStats | null {
     const filesTransferred = statValue(output, "Number of regular files transferred");
     const totalFiles = statValue(output, "Number of files");
     const totalTransferredSize = statValue(output, "Total transferred file size");
@@ -80,7 +83,7 @@ export function parseStats2(output: string): RsyncStats | null {
         totalTransferredSize,
         createdFiles: statValue(output, "Number of created files") ?? 0,
         deletedFiles: statValue(output, "Number of deleted files") ?? 0,
-        entries: count(/(?:reg|dir|link): ([0-9,]+)/g),
+        entries: count(devicesAsFiles ? /(?:reg|dir|link|dev|special): ([0-9,]+)/g : /(?:reg|dir|link): ([0-9,]+)/g),
         folders: count(/dir: ([0-9,]+)/g),
     };
 }

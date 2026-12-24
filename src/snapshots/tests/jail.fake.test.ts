@@ -66,6 +66,11 @@ const CAPTURED_ARGV: ReadonlyArray<readonly [string, string]> = [
             `--numeric-ids --info=STATS2 . <ROOT>/${SNAP}.partial`,
     ],
     [
+        "the second copy of verify, which goes by content",
+        `rsync --server -lHogtprcSze.LsfxCIvu --delete-excluded --force --partial --numeric-ids ` +
+            `--link-dest ../${BASE} --info=STATS2 . <ROOT>/${SNAP}.partial`,
+    ],
+    [
         "the pass that deletes in spite of read errors",
         `rsync --server -lHogtprSe.iLsfxCIvu --delete-excluded --force --partial --ignore-errors ` +
             `--numeric-ids --info=STATS2 . <ROOT>/${SNAP}.partial`,

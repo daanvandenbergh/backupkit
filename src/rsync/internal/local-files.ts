@@ -9,7 +9,8 @@ import { lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, stat, statfs, writeF
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-import { REWRITTEN } from "./args.js";
+import { exec } from "../../exec/exec.js";
+import { DISK_FOLDERS, REWRITTEN } from "./args.js";
 import { relativePath } from "./classify.js";
 
 /**
@@ -242,12 +243,30 @@ export async function hasKept(dir: string): Promise<boolean> {
     return (await readdir(dir).catch(() => [])).some((name) => REWRITTEN.test(name));
 }
 
+/** Whether `path`, below a mirror, is one of the folders that rsync leaves alone there because they may be the disk's own. */
+export function isDiskFolder(path: string): boolean {
+    return DISK_FOLDERS.includes(path);
+}
+
+/** Whether the mirror in `dir` has such a folder, of the disk or of the source. */
+export async function hasDiskFolder(dir: string): Promise<boolean> {
+    return (await readdir(dir).catch(() => [])).some(isDiskFolder);
+}
+
 /**
  * Whether macOS may keep attributes in `._name` files on the disk under `dir`:
- * never on the system disk's own format, where a `._name` is a file like any other.
+ * never on the system disk's own format and on HFS+, where a `._name` is a file
+ * like any other. The number that stands for HFS+ is another one on each start
+ * of the Mac, so `mount` has to say which disks have it.
  */
 async function mayHaveSidecars(dir: string): Promise<boolean> {
-    return process.platform === "darwin" && (await statfs(dir)).type !== (await statfs("/")).type;
+    if (process.platform !== "darwin" || (await statfs(dir)).type === (await statfs("/")).type) {
+        return false;
+    }
+    const { stdout } = await exec("/sbin/mount", ["-t", "hfs"], { timeoutMs: 10_000 });
+    const { dev } = await stat(dir);
+    const tops = [...stdout.matchAll(/^\S+ on (.*) \(/gm)].map(([, top]) => stat(top).catch(() => null));
+    return !(await Promise.all(tops)).some((top) => top?.dev === dev);
 }
 
 /**
@@ -263,31 +282,35 @@ export async function sidecarsAmong(dir: string, extras: string[]): Promise<Set<
     return new Set([...found, ...(extras.includes(OWN_SIDECAR) && (await isTop(dir)) ? [OWN_SIDECAR] : [])]);
 }
 
+/** Whether to leave out a path, relative to the folder that is being counted; its folder was not left out. */
+export type SkipPath = (path: string) => boolean;
+
 /**
  * How many files, directories and symlinks there are at and below `dir`, itself
  * included, and how many of those are a `._name` next to a `name`. One of the
  * folders `locked` counts as empty when it cannot be listed; any other rejects.
- * Leaves out names that match `skip`, with everything in them.
+ * Leaves out each path below `dir` for which `skip` is true, with everything in it.
  */
-async function countEntries(dir: string, locked: readonly string[], skip?: RegExp): Promise<{ entries: number; sidecars: number }> {
+async function countEntries(dir: string, locked: readonly string[], skip: SkipPath): Promise<{ entries: number; sidecars: number }> {
     const count = { entries: 1, sidecars: 0 };
     const closed = new Set(locked.map((path) => join(dir, Buffer.from(path, "latin1").toString("utf8")).normalize()));
     const top = await isTop(dir);
-    const todo = [dir];
-    for (let next = todo.pop(); next !== undefined; next = todo.pop()) {
-        const here = next;
+    const todo = [""];
+    for (let below = todo.pop(); below !== undefined; below = todo.pop()) {
+        const here = join(dir, below);
         const found = await readdir(here, { withFileTypes: true }).catch((error: unknown) => {
             if (closed.has(here.normalize())) {
                 return [];
             }
             throw error;
         });
-        const names = new Set([...(top && here === dir ? ["."] : []), ...found.map((entry) => entry.name)]);
-        for (const entry of found.filter(({ name }) => skip?.test(name) !== true)) {
+        const names = new Set([...(top && below === "" ? ["."] : []), ...found.map((entry) => entry.name)]);
+        const inside = (name: string): string => (below === "" ? name : `${below}/${name}`);
+        for (const entry of found.filter(({ name }) => !skip(inside(name)))) {
             count.entries += entry.isFile() || entry.isDirectory() || entry.isSymbolicLink() ? 1 : 0;
             count.sidecars += entry.name.startsWith("._") && names.has(entry.name.slice(2)) ? 1 : 0;
             if (entry.isDirectory()) {
-                todo.push(join(next, entry.name));
+                todo.push(inside(entry.name));
             }
         }
     }
@@ -302,8 +325,8 @@ async function countEntries(dir: string, locked: readonly string[], skip?: RegEx
  *
  * `locked` is for when `listed` has everything that is only in `dir` too, also
  * the files that macOS made: the source paths that could not be read, as byte
- * strings. A folder among them may be locked in `dir` as well. Names that match
- * `skip` are not counted, so they may not be in `listed` either.
+ * strings. A folder among them may be locked in `dir` as well. What `skip` says
+ * is not counted, so it may not be in `listed` either.
  *
  * On a disk that ignores case - every ordinary Mac volume, exFAT, most SMB
  * shares - `README` and `readme` from a Linux source land in one file: rsync
@@ -316,7 +339,7 @@ async function countEntries(dir: string, locked: readonly string[], skip?: RegEx
  * ponytail: says how many, not which - that takes the source's full file list.
  * The docs have the command that lists them.
  */
-export async function mergedNames(dir: string, listed: number, absent = 0, locked?: readonly string[], skip?: RegExp): Promise<number> {
+export async function mergedNames(dir: string, listed: number, absent = 0, locked?: readonly string[], skip: SkipPath = () => false): Promise<number> {
     const mac = process.platform === "darwin";
     try {
         if (!mac && !(await ignoresCase(dir))) {

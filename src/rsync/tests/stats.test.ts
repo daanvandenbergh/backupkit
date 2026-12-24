@@ -36,6 +36,8 @@ describe("parseStats2", () => {
     it("counts as entries only what a copy can hold", () => {
         const output = FULL_STATS.replace("(reg: 100,001, dir: 20,432)", "(reg: 100,001, dir: 20,400, link: 30, dev: 1, special: 1)");
         expect(parseStats2(output)).toMatchObject({ totalFiles: 120433, entries: 120431, folders: 20400 });
+        // --fake-super makes an ordinary file of each.
+        expect(parseStats2(output, true)).toMatchObject({ entries: 120433, folders: 20400 });
     });
 
     it("parses small ungrouped values", () => {
