@@ -43,7 +43,7 @@ export interface TargetRunReport {
      * The archive (for a mirror: the copy) that this run was about. A report about
      * another one says nothing about the target: two configs can have a target of
      * the same name, and one can be moved to another archive, and back. Absent on
-     * the reports of 2.5.0, which count for every archive.
+     * the reports of 2.5.0, which count for that of the first run after them.
      */
     archive?: string;
     /**
@@ -128,6 +128,8 @@ export interface TargetRunReport {
          * answer as far as deleting history goes.
          */
         files: number | null;
+        /** The first snapshot with so few files, when runs before this one said the same. */
+        since?: string;
     } | null;
     /**
      * Set by a successful `backupkit prune --force` on the newest completed run, when

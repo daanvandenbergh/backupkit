@@ -133,8 +133,8 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
                 },
                 previousStats: async () => null,
                 lastRunAt: async () => null,
-                mirroredBefore: async () => "yes" as const,
-            snapshotsThere: async () => [],
+                mirroredBefore: async () => "part" as const,
+                snapshotsThere: async () => [],
             },
             options,
         );
@@ -689,7 +689,7 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
         const report = await backup();
         expect(report).toMatchObject({ status: "failed", error: expect.stringMatching(/^nothing could be copied: .* - nothing was saved$/) });
         expect(await complete()).toEqual([]);
-        expect(await mirror()).toMatchObject({ status: "failed", error: expect.stringMatching(/ - the copy was not updated$/) });
+        expect(await mirror(undefined, {}, { override: true })).toMatchObject({ status: "failed", error: expect.stringMatching(/ - the copy was not updated$/) });
         // A symlink is something that somebody can miss, and so is one file.
         await symlink("nowhere", join(src, "mail", "link"));
         expect((await backup()).status).toBe("warning");

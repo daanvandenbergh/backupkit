@@ -164,7 +164,7 @@ Retention picks snapshots by name and count, never by content. A source that is 
 
 To catch it: when a promoted snapshot holds fewer than **half** the files of the previous trusted run - because the source has fewer, or because they could not be read - **the automatic prune after that run is skipped**. A run whose file count rsync did not report at all trips the wire too, as long as a baseline exists - an unmeasurable count counts as a collapse, deliberately, since a hostile source decides whether its rsync emits a parsable stats block. The first-ever run has no baseline and cannot trip it.
 
-The snapshot itself is still stored - the data has already crossed the wire, and throwing it away would be the more destructive choice. The archive just grows until a human looks. The run is logged at error level and finishes as a **warning**, which is what `backupkit status` shows as its last result, and `backupkit list` marks the snapshot as possibly not complete, with both file counts.
+The snapshot itself is still stored - the data has already crossed the wire, and throwing it away would be the more destructive choice. The archive just grows until a human looks. The run is logged at error level and finishes as a **warning**, which is what `backupkit status` shows as its last result, and `backupkit list` marks the snapshot as possibly not complete, with both file counts. `list`, `status` and `restore` keep saying so for the snapshots since the shrink, also when more than 50 runs have come after it.
 
 The baseline it compares against is the newest run that did **not** itself trip the wire. That distinction is the whole guarantee: comparing against the newest run with any stats at all would mean the collapsed run became the new normal, so the next run would compare empty against empty, see nothing wrong, and prune on schedule - the tripwire would buy exactly one interval instead of holding until a human looks.
 
@@ -206,6 +206,12 @@ An operator restoring an old snapshot into the archive by hand trips this too. T
 backupkit prune --dry-run     # what would happen, and what looks wrong
 backupkit prune --force       # I have looked; go ahead
 ```
+
+### Snapshots of another target
+
+The first run of a target has nothing to count from. When there are snapshots in its archive already, and it had to copy more than half of its files, those snapshots are most likely of something else: a target whose block you copied in the config, with its `destination`. They are then treated like planted ones. The backup is saved, the run is a warning, and no old snapshot is deleted until you have given the target a `destination` of its own, or accepted them with `backupkit prune <target> --force`. A target that only got a new name, or a new state directory, has most of its files in the newest snapshot, and goes on as before.
+
+### What it cannot see
 
 Three honest limits. A name dated between the last backup and now is not counted, because another machine that backs up to the same archive can have made it. And the check knows *how many* snapshots appeared, not *which*. It lists the names no recorded run created, but run reports only go back 50 runs, so a genuine snapshot older than that looks unattested too. Treat that list as a place to start, not a verdict - which is exactly why nothing deletes based on it. And two disks that take turns at one destination are each compared with their own history only while one of the last 50 reports is about that disk. Back after a longer time, it is compared with the other one's, which can look like planted snapshots: `--force` accepts it.
 

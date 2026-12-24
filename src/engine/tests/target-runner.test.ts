@@ -292,7 +292,7 @@ describe("runTarget pipeline", () => {
         });
 
         it("a source that never had files is saved every time, and says so", async () => {
-            const transfer = fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 1 }) }));
+            const transfer = fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 1, folders: 1, filesTransferred: 0 }) }));
             const { store, deps } = world([EMPTY[0], EMPTY[1]], { transfer });
             const report = await runTarget(makeTarget({ retention: { keepLast: 2 } }), deps);
             expect(report).toMatchObject({ status: "warning", error: "there were no files in the source" });
@@ -1062,6 +1062,33 @@ describe("runTarget pipeline", () => {
             expect(report.historyInsertion).toBeNull();
         });
 
+        // Older snapshots that no run is known to have made: of this target, or of another one.
+        it.each([
+            { name: "half of the files were there", stats: { totalFiles: 10, folders: 2, filesTransferred: 4 }, prunes: true },
+            { name: "most of them were not", stats: { totalFiles: 10, folders: 2, filesTransferred: 5 }, prunes: false },
+            { name: "nobody knows how many", stats: null, prunes: false },
+            { name: "an unfinished run had copied some", stats: { filesTransferred: 0 }, resumed: true, prunes: false },
+            { name: "a run has counted them", stats: { filesTransferred: 10 }, known: { newest: "2026-08-02T000000Z", count: 2 }, prunes: true },
+            { name: "there are none", stats: { filesTransferred: 10 }, older: [], prunes: true },
+        ])("the first run goes by what it has in common with them: $name", async ({ stats, resumed, known, older, prunes }) => {
+            const store = new FakeStore();
+            store.names = older ?? ["2026-08-01T000000Z", "2026-08-02T000000Z"];
+            const count = store.names.length;
+            if (resumed === true) {
+                store.partials = ["2026-08-02T060000Z.partial"];
+            }
+            const report = await runTarget(
+                makeTarget({ retention: { keepLast: 1 } }),
+                makeDeps(store, {
+                    previousStats: async () => null,
+                    previousHistory: async () => known ?? null,
+                    transfer: fakeTransfer(makeTransferResult({ stats: stats === null ? null : makeStats(stats) })),
+                }),
+            );
+            expect(report.historyInsertion).toEqual(prunes ? null : { previousNewest: "2026-08-02T000000Z", previousCount: 0, count: 2 });
+            expect(store.names).toHaveLength(prunes ? 1 : count + 1);
+        });
+
         it("a first run with no baseline never trips the wire", async () => {
             const store = new FakeStore();
             store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
@@ -1069,7 +1096,7 @@ describe("runTarget pipeline", () => {
                 makeTarget({ retention: { keepLast: 1 } }),
                 makeDeps(store, {
                     previousStats: async () => null,
-                    transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 2 }) })),
+                    transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 2, filesTransferred: 1 }) })),
                 }),
             );
             expect(report.contentCollapse).toBeNull();

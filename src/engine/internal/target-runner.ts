@@ -46,7 +46,7 @@ import type { SnapshotStore } from "../../snapshots/store.js";
 import { splitFutureSnapshots } from "../../snapshots/types.js";
 import type { ArchiveContents } from "./contents.js";
 import { evaluateDiskGuard } from "./disk-guard.js";
-import { COLLAPSE_FRACTION, collapseProblem, detectHistoryInsertion, type HistoryMark, NO_FILES, runIdFor, savedFiles, snapshotCaveat } from "./reports.js";
+import { COLLAPSE_FRACTION, collapseProblem, detectHistoryInsertion, type HistoryMark, insertionProblem, NO_FILES, runIdFor, savedFiles, snapshotCaveat } from "./reports.js";
 import type { RunReason, RunStats, TargetRunReport } from "../types.js";
 
 /** The exec/ spawn function shape (re-declared to avoid importing the value module). */
@@ -476,29 +476,36 @@ export interface MirrorRunnerDeps {
      * the only record that a schedule window was fulfilled.
      */
     lastRunAt: () => Promise<Date | null>;
-    /** Whether what this target last wrote to its destination was a mirror (`lastWroteMirror`). */
-    mirroredBefore: () => Promise<"yes" | "maybe" | "no">;
+    /** Whether what this target last wrote to its destination was a mirror, and a whole one (`lastWroteMirror`). */
+    mirroredBefore: () => Promise<"whole" | "part" | "no">;
     /** The names of the snapshots in the destination, asked only when this run would delete something there. */
     snapshotsThere: () => Promise<string[]>;
 }
 
 /**
- * Why the first run of a mirror must not go into a folder that is mostly
- * something else, or null. A mirror deletes what the source does not have, and
- * nothing but the config says that the folder is the right one: a target whose
- * `mode` was changed from snapshot to mirror lost its whole archive, and the run
- * was a success. A copy that was made in another way, or by a run that nobody
- * recorded, has most of its files in common with the source and is taken over.
+ * Why a mirror must not go into a folder that is mostly something else, or null.
+ * A mirror deletes what the source does not have, and nothing but the config says
+ * that the folder is the right one: a target whose `mode` was changed from
+ * snapshot to mirror lost its whole archive, and the run was a success. A copy
+ * that was made in another way, or by a run that nobody recorded, has most of its
+ * files in common with the source and is taken over.
  *
- * Not when there are snapshots in it. An older copy that lay next to them had
- * more in common with the source than all of them together had files, and seven
- * days of snapshots were gone. `mirrored`: a "maybe" is a mirror from version 2.5.0,
- * and the snapshots can be those of its source.
+ * Every run looks, however often it mirrored to that path before: a second disk
+ * with the name of the first is mounted in the same place, and it was emptied
+ * because "the last run was a mirror too". `left` is how many files and folders
+ * that run left there. A source whose every file is new since then deletes them
+ * all, and rightly: they are still there, and nothing else is. A run that was cut
+ * off has only added to them.
+ *
+ * Not when there are snapshots in it that the last mirror cannot have put there. An
+ * older copy that lay next to them had more in common with the source than all of
+ * them together had files, and seven days of snapshots were gone.
  */
 async function foreignFolder(
     estimated: RsyncStats,
     target: ResolvedTarget,
-    mirrored: "maybe" | "no",
+    mirrored: "whole" | "part" | "no",
+    left: number,
     snapshotsThere: () => Promise<string[]>,
 ): Promise<string | null> {
     // Finder leaves a `.DS_Store` in a new disk that somebody has looked at.
@@ -508,15 +515,31 @@ async function foreignFolder(
         return null;
     }
     const shared = estimated.entries - 1 - estimated.createdFiles;
-    const snapshots = (await snapshotsThere()).length;
-    if (deleted <= shared && (snapshots === 0 || mirrored === "maybe")) {
+    const few = 1 + left / 100;
+    const ours = deleted <= shared || (left > 0 && shared + deleted >= left - few && deleted <= left + few);
+    if (ours && (mirrored === "part" || shared + deleted <= left + few)) {
+        return null;
+    }
+    const there = sanitize(formatEndpoint(target.dst));
+    const would = `a mirror would delete ${deleted} ${deleted === 1 ? "file or folder" : "files and folders"} in it`;
+    const override = `If they can go, run \`backupkit run --force ${target.name}\``;
+    let snapshots: number;
+    try {
+        snapshots = (await snapshotsThere()).length;
+    } catch (error) {
+        if (isTransientFailure(error)) {
+            throw error;
+        }
+        // A server that allows rsync and nothing else: without this, no run says how to go on.
+        return `it cannot be seen whether there are snapshots in ${there}, and ${would}: ${describeError(error)}. ${override}`;
+    }
+    if (ours && snapshots === 0) {
         return null;
     }
     return (
-        `${sanitize(formatEndpoint(target.dst))} is not ${deleted <= shared ? "only " : ""}a copy of the source: a mirror would delete ` +
-        `${deleted} ${deleted === 1 ? "file or folder" : "files and folders"} in it` +
+        `${there} is not ${ours ? "only " : ""}a copy of the source: ${would}` +
         `${snapshots === 0 ? "" : `, with ${snapshots} snapshot${snapshots === 1 ? "" : "s"}`}. Nothing was changed. ` +
-        `Is "destination" right? If they can go, run \`backupkit run --force ${target.name}\``
+        `Is "destination" right, and is it the right disk? ${override}`
     );
 }
 
@@ -594,7 +617,9 @@ export async function runMirror(
         let emptyCopy: string | null = null;
         let deletes = 0;
         let foreign: string | null = null;
-        const mirrored = options.override === true ? "yes" : await deps.mirroredBefore();
+        /** What the first look said that would be deleted. That was fine, and a retry goes on with the same. */
+        let agreed = 0;
+        const mirrored = await deps.mirroredBefore();
         const look = async (): Promise<RunStats> => {
             const estimated = await deps.estimate({
                 rsyncBin: deps.rsyncBin,
@@ -605,7 +630,10 @@ export async function runMirror(
             });
             spec.mirror = { maxDelete: deletionLimit(estimated) };
             deletes = estimated.deletedFiles;
-            foreign = mirrored === "yes" ? null : await foreignFolder(estimated, target, mirrored, deps.snapshotsThere);
+            foreign =
+                options.override === true || deletes <= agreed
+                    ? null
+                    : await foreignFolder(estimated, target, mirrored, (previous?.totalFiles ?? 1) - 1, deps.snapshotsThere);
             // Nothing to delete and everything to create, up to the destination
             // directory itself: there is nothing in it, or it is not there.
             const nothingThere =
@@ -624,6 +652,7 @@ export async function runMirror(
             };
         };
         const before = await look();
+        agreed = deletes;
         stats = before;
 
         if (options.override !== true) {
@@ -695,7 +724,7 @@ export async function runMirror(
                     const lost = collapseAgainst(before, await look());
                     const problem =
                         lost === null
-                            ? emptyCopy
+                            ? (emptyCopy ?? foreign)
                             : `the source had ${lost.previousFiles} files when this run started and has ${lost.files ?? "an unknown number of"} now - ` +
                               "refusing to continue the mirror";
                     if (problem !== null) {
@@ -1216,7 +1245,13 @@ export async function runTarget(
             let completeNow: string[] | null = null;
             try {
                 const listed = await deps.store.listComplete();
-                historyInsertion = detectHistoryInsertion(listed, await deps.previousHistory(listed));
+                // The first run in an archive with snapshots that have little in common with its source: they are of
+                // another target, whose `destination` was copied along, and retention deleted 11 of its 12. A run that
+                // went on with an unfinished one did not count what that one had copied.
+                const older = listed.filter((name) => name < snapName).at(-1);
+                const strange = resumed || stats === null || stats.filesTransferred * 2 > stats.totalFiles - (result.stats?.folders ?? 0);
+                const mark = (await deps.previousHistory(listed)) ?? (older !== undefined && strange ? { newest: older, count: 0 } : null);
+                historyInsertion = detectHistoryInsertion(listed, mark);
                 completeCount = listed.filter((name) => name <= snapName).length;
                 completeNow = listed;
             } catch (error) {
@@ -1227,11 +1262,7 @@ export async function runTarget(
                 deps.log.warn(`could not list the snapshots after saving, so old ones were not pruned - ${describeError(error)}`);
             }
             if (historyInsertion) {
-                const added = historyInsertion.count - historyInsertion.previousCount;
-                const problem = `${added} older snapshot${added === 1 ? "" : "s"} appeared that this backupkit did not make - retention skipped`;
-                const hint =
-                    `the source may have planted them. Review with \`backupkit prune ${target.name} --dry-run\`, delete what is not yours, ` +
-                    `or accept them with \`backupkit prune ${target.name} --force\``;
+                const [problem, hint] = insertionProblem({ target: target.name, historyInsertion });
                 problems.push(`${problem}; ${hint}`);
                 deps.log.error(problem, {
                     previousNewest: sanitize(historyInsertion.previousNewest),
@@ -1239,6 +1270,12 @@ export async function runTarget(
                     count: historyInsertion.count,
                     hint,
                 });
+            }
+
+            // While the lock is held: a `prune` that waits for it goes by what the reports say, and
+            // deleted full snapshots after a source had shrunk in the run just before it.
+            if (contentCollapse !== null || historyInsertion) {
+                await deps.saved(outcome());
             }
 
             // Retention after every successful promote. The floor against

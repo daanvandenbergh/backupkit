@@ -15,8 +15,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { TransferError } from "../../shared/errors.js";
-import type { dryRunStats, runTransfer, TransferResult } from "../../rsync/rsync.js";
+import { SshError, TransferError } from "../../shared/errors.js";
+import type { dryRunStats, RsyncStats, runTransfer, TransferResult } from "../../rsync/rsync.js";
 import { runMirror, type MirrorRunnerDeps, type TargetRunOptions } from "../internal/target-runner.js";
 import { captureLogger, makeExecResult, makeRemote, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
 import type { RunStats } from "../types.js";
@@ -248,7 +248,7 @@ describe("runMirror pipeline", () => {
                 makeDeps({
                     now: () => NOW,
                     lastRunAt: async () => LAST,
-                    mirroredBefore: async () => "yes" as const,
+                    mirroredBefore: async () => "whole" as const,
                     previousStats: async () => previous(12),
                     estimate: async () => (looks.length > 1 ? looks.shift() : looks[0]) as (typeof looks)[number],
                     transfer: async (params) => {
@@ -312,7 +312,7 @@ describe("runMirror pipeline", () => {
         it.each([
             { name: "the first run ever", looks: [look(10)], over: { lastRunAt: async () => null } },
             { name: "--force with its name", looks: [look(10)], options: { force: true, override: true } },
-            { name: "something is there, though nothing of the source", looks: [look(9, 1)] },
+            { name: "every file is new, and those of the last run are still there", looks: [look(9, 11)] },
             { name: "most of the source is new", looks: [look(8)] },
             // Nothing was ever in it: a source that has just got its first files.
             { name: "the copy was empty before", looks: [look(9)], over: { previousStats: async () => previous(1) } },
@@ -342,7 +342,8 @@ describe("runMirror pipeline", () => {
                 mirrorTarget({ destination: dir, dst: { kind: "local", path: dir } }),
                 makeDeps({
                     log,
-                    estimate: async () => makeStats({ createdFiles, deletedFiles }),
+                    // Never fewer than before: that is another guard.
+                    estimate: async () => makeStats({ totalFiles: 9999, createdFiles, deletedFiles }),
                     transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ deletedFiles }) }), seen),
                     snapshotsThere: async () => (await readdir(dir)).filter((name) => name.endsWith("Z")),
                     ...over,
@@ -351,6 +352,78 @@ describe("runMirror pipeline", () => {
             );
             return { report, lines, transfers: seen.length };
         }
+
+        /** The last run on record left so many files and folders there. */
+        const left = (files: number) => async () => ({ filesTransferred: 0, bytesTransferred: 0, totalFiles: files + 1, deltaBytes: 0 });
+
+        // Another disk with the same name is mounted in the same place, or the first run went to the bare mount
+        // point. The reports said "a mirror was here before", and 40 photos were deleted.
+        it.each([
+            { name: "another disk with files", created: 9, deleted: 40, had: 100 },
+            { name: "one with more than was left", created: 9, deleted: 200, had: 100 },
+            { name: "one with a few names in common", created: 5, deleted: 40, had: 9 },
+            { name: "one after a run that wrote nothing", created: 9, deleted: 40, had: 0 },
+            { name: "a run that was cut off", created: 9, deleted: 40, had: 100, before: "part" as const },
+        ])("is looked at by every run: $name", async ({ created, deleted, had, before = "whole" as const }) => {
+            const { report, transfers } = await run(created, deleted, {}, { mirroredBefore: async () => before, previousStats: left(had) });
+            expect([report.status, transfers]).toEqual(["failed", 0]);
+            expect(report.error).toContain(`is not a copy of the source: a mirror would delete ${deleted} files and folders in it. Nothing was changed.`);
+        });
+
+        it.each([
+            { name: "every file has a new name", created: 9, deleted: 9, had: 9 },
+            { name: "so had they when a run was cut off", created: 7, deleted: 9, had: 9, before: "part" as const },
+            { name: "somebody has looked into it with Finder", created: 9, deleted: 10, had: 9 },
+            { name: "one file could not be copied", created: 9, deleted: 8, had: 9 },
+            { name: "a hundredth of a large one is something else", created: 9, deleted: 1009, had: 1000 },
+            { name: "a hundredth of a large one is gone", created: 9, deleted: 991, had: 1000 },
+        ])("is our own copy when $name", async ({ created, deleted, had, before = "whole" as const }) => {
+            const over = { mirroredBefore: async () => before, previousStats: left(had) };
+            expect((await run(created, deleted, {}, over)).report.status).toBe("success");
+            // And with twice as much beside it, it is not.
+            expect((await run(created, deleted + 2 * had, {}, over)).report.status).toBe("failed");
+        });
+
+        // A target with another name saved them there meanwhile, and no report of this one knows.
+        it("snapshots that came after a whole mirror are not its own, those after one that was cut off can be", async () => {
+            await mkdir(join(dir, "2026-08-01T000000Z"));
+            const over = { mirroredBefore: async () => "whole" as const, previousStats: left(9) };
+            expect((await run(0, 3, {}, over)).report.error).toContain("is not only a copy of the source: a mirror would delete 3 files and folders in it, with 1 snapshot. ");
+            expect((await run(0, 1, {}, over)).report.status).toBe("success");
+            expect((await run(0, 3, {}, { ...over, mirroredBefore: async () => "part" as const })).report.status).toBe("success");
+        });
+
+        // The first run began on the bare mount point, and the disk came back while it waited for the network.
+        it("is looked at again by a retry, which may delete what the first look said", async () => {
+            const looks = (second: Partial<RsyncStats>) => {
+                const estimates = [makeStats({ createdFiles: 9, deletedFiles: 0 }), makeStats(second)];
+                return {
+                    estimate: async () => estimates.shift() as RsyncStats,
+                    transfer: async (params: { recheck?: () => Promise<void> }) => {
+                        await params.recheck?.();
+                        return makeTransferResult();
+                    },
+                };
+            };
+            expect((await run(0, 0, {}, looks({ createdFiles: 9, deletedFiles: 40 }))).report.error).toContain("would delete 40 files and folders");
+            expect((await run(0, 0, { override: true, force: true }, looks({ createdFiles: 9, deletedFiles: 40 }))).report.status).toBe("success");
+            expect((await run(0, 0, {}, looks({ createdFiles: 5 }))).report.status).toBe("success");
+            // What the first attempt copied is no reason to ask where the snapshots in it come from: the source.
+            await mkdir(join(dir, "2026-08-01T000000Z"));
+            const again = { ...looks({ createdFiles: 5, deletedFiles: 1 }), mirroredBefore: async () => "whole" as const, previousStats: left(1) };
+            again.estimate = ((estimates) => async () => estimates.shift() as RsyncStats)([makeStats({ createdFiles: 9, deletedFiles: 1 }), makeStats({ createdFiles: 5, deletedFiles: 1 })]);
+            expect((await run(0, 0, {}, again)).report.status).toBe("success");
+        });
+
+        it("a server that cannot be asked for snapshots: the way out is said, unless it is only away", async () => {
+            const refused = async (): Promise<string[]> => Promise.reject(new SshError("remote listing failed (exit 126)", { retriable: false }));
+            expect((await run(4, 2, {}, { snapshotsThere: refused })).report.error).toBe(
+                `it cannot be seen whether there are snapshots in ${dir}, and a mirror would delete 2 files and folders in it: remote listing failed (exit 126). ` +
+                    "If they can go, run `backupkit run --force persistance`",
+            );
+            const away = async (): Promise<string[]> => Promise.reject(new SshError("connection timed out", { retriable: true }));
+            expect((await run(4, 2, {}, { snapshotsThere: away })).report.error).toBe("connection timed out");
+        });
 
         it.each([
             { name: "a run", options: {} },
@@ -364,20 +437,20 @@ describe("runMirror pipeline", () => {
                 status: "failed",
                 error:
                     `${dir} is not a copy of the source: a mirror would delete 200 files and folders in it, with 1 snapshot. ` +
-                    'Nothing was changed. Is "destination" right? If they can go, run `backupkit run --force persistance`',
+                    'Nothing was changed. Is "destination" right, and is it the right disk? If they can go, run `backupkit run --force persistance`',
             });
             expect(lines.filter((line) => line.includes("is not a copy of the source"))).toHaveLength(1);
         });
 
         // The older copy next to them had more in common with the source than they had files.
-        it("a copy with snapshots next to it is not only a copy, unless version 2.5.0 may have made it", async () => {
+        it("a copy with snapshots next to it is not only a copy, unless a run that was cut off may have put them there", async () => {
             await mkdir(join(dir, "2026-08-01T000000Z"));
             expect((await run(0, 1)).report.error).toContain("is not only a copy of the source: a mirror would delete 1 file or folder in it, with 1 snapshot. ");
             expect((await run(0, 0)).report.status).toBe("success");
             // A mirror of an archive has the snapshots that are in its source.
-            const maybe = { mirroredBefore: async () => "maybe" as const };
-            expect((await run(4, 5, {}, maybe)).report.status).toBe("success");
-            expect((await run(4, 6, {}, maybe)).report.error).toContain("is not a copy of the source");
+            const part = { mirroredBefore: async () => "part" as const };
+            expect((await run(4, 5, {}, part)).report.status).toBe("success");
+            expect((await run(4, 6, {}, part)).report.error).toContain("is not a copy of the source");
         });
 
         it("nobody is asked for snapshots when nothing would be deleted, and one that cannot say fails the run", async () => {
@@ -394,7 +467,7 @@ describe("runMirror pipeline", () => {
         });
 
         it.each([
-            { name: "it was mirrored to before", created: 9, deleted: 200, over: { mirroredBefore: async () => "yes" as const } },
+            { name: "it has what the last run left there, and every file is new since", created: 9, deleted: 200, over: { mirroredBefore: async () => "whole" as const, previousStats: left(200) } },
             // Copied by hand, or by a run that was killed before it could be recorded.
             { name: "as much of it is in the source", created: 4, deleted: 5 },
             { name: "there is nothing else in it", created: 9, deleted: 0 },
@@ -429,7 +502,7 @@ describe("runMirror pipeline", () => {
     // Every other guard looks before the transfer. This is what is left when the
     // disk goes away during it.
     it("limits what the transfer may delete to what the look before it said, plus a little", async () => {
-        const estimates = [makeStats({ totalFiles: 300, deletedFiles: 7 }), makeStats({ totalFiles: 290, deletedFiles: 40 })];
+        const estimates = [makeStats({ totalFiles: 300, entries: 300, deletedFiles: 7 }), makeStats({ totalFiles: 290, entries: 290, deletedFiles: 40 })];
         const limits: (number | undefined)[] = [];
         await runMirror(
             mirrorTarget(),

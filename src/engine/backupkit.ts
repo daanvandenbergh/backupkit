@@ -65,6 +65,7 @@ import {
     aheadOf,
     forgetAhead,
     forgetReport,
+    insertionProblem,
     KIND_CAVEAT,
     latestBackup,
     mayBeEmpty,
@@ -1051,7 +1052,7 @@ export class Backupkit {
         if (fromElsewhere) {
             // Two configs can both have made one of this name.
             const own = new Set((await this.reportsOf(target)).map((report) => report.runId));
-            const here = formatEndpoint(target.dst);
+            const here = this.aboutTarget(target).archive;
             return reports.filter((report) => (report.archive ?? here) === here || !own.has(report.runId));
         }
         const kinds = [...this.kindsOf(target)];
@@ -1060,13 +1061,15 @@ export class Backupkit {
     }
 
     /** What every report has to say of the target it is about, or it would count for another archive or mode. */
-    private aboutTarget(target: ResolvedTarget): Pick<TargetRunReport, "archive" | "mode"> {
-        return { archive: formatEndpoint(target.dst), mode: target.mode };
+    private aboutTarget({ dst, mode }: ResolvedTarget): Required<Pick<TargetRunReport, "archive" | "mode">> {
+        // Two servers behind one router differ in nothing else, and the second had "had its backup".
+        const port = dst.kind === "remote" && dst.remote.kind === "explicit" && dst.remote.port !== 22 ? ` (port ${dst.remote.port})` : "";
+        return { archive: `${formatEndpoint(dst)}${port}`, mode };
     }
 
     /** The run reports of `reportsOf` as they are on disk. */
     private async recorded(target: ResolvedTarget, fromElsewhere = false): Promise<TargetRunReport[]> {
-        const archive = fromElsewhere ? undefined : formatEndpoint(target.dst);
+        const archive = fromElsewhere ? undefined : this.aboutTarget(target).archive;
         const reports = await readTargetReports(this.config.stateDir, target.name, this.log, this.deps.now(), archive);
         return fromElsewhere ? reports : ofMode(reports, target.mode);
     }
@@ -1233,7 +1236,11 @@ export class Backupkit {
         this.stampLastSuccess(report);
         Object.assign(report, this.aboutTarget(target));
         try {
-            const earlier = await this.reportsOf(target);
+            // Without what this run has written down of itself already.
+            const earlier = (await this.reportsOf(target)).filter(({ runId }) => runId !== report.runId);
+            if (report.contentCollapse && report.snapshot !== null) {
+                report.contentCollapse.since = openCollapse(earlier)?.since ?? report.snapshot;
+            }
             if (report.lastSuccessAt !== undefined) {
                 report.baselineFiles = newestStats(earlier, this.deps.now())?.totalFiles;
                 report.openCollapse = openCollapse(earlier) ?? undefined;
@@ -2042,7 +2049,7 @@ export class Backupkit {
             if (target.dst.kind === "local") {
                 await this.sortFor(target, store, names);
             }
-            const caveats = await this.caveatsFor(target);
+            const caveats = await this.caveatsFor(target, names);
             for (const name of names) {
                 const createdAt = parseSnapshotName(name);
                 if (createdAt !== null) {
@@ -2053,8 +2060,8 @@ export class Backupkit {
         return infos;
     }
 
-    /** What is wrong with each of a target's snapshots, by name, as far as its run reports still know, or somebody has looked. */
-    private async caveatsFor(target: ResolvedTarget): Promise<Map<string, string>> {
+    /** What is wrong with each of `names`, a target's snapshots, as far as its run reports still know, or somebody has looked. */
+    private async caveatsFor(target: ResolvedTarget, names: readonly string[]): Promise<Map<string, string>> {
         const caveats = new Map<string, string>();
         // The snapshots are what was asked for: another user's run history must
         // not stand between them and a restore.
@@ -2062,6 +2069,12 @@ export class Backupkit {
             this.log.warn("cannot tell which snapshots are incomplete", { target: target.name, error: describeError(error) });
             return [];
         });
+        // Those of a source that has shrunk, also when their own reports are gone: `restore latest` put back
+        // a fifth of the files without a word, two weeks after the first of them.
+        const open = openCollapse(await this.reportsOf(target).catch(() => []));
+        for (const name of open?.since === undefined ? [] : names.filter((name) => name >= (open.since as string))) {
+            caveats.set(name, `possibly NOT complete - it has far fewer files than an earlier one, which had ${open?.previousFiles}`);
+        }
         // Whatever its report is read as by now, a snapshot that is there was saved.
         for (const report of reports) {
             const caveat = snapshotCaveat(report);
@@ -2215,7 +2228,7 @@ export class Backupkit {
                 { target: target.name },
             );
         }
-        const caveat = (await this.caveatsFor(target)).get(snapshot);
+        const caveat = (await this.caveatsFor(target, [snapshot])).get(snapshot);
         if (caveat !== undefined) {
             this.log.warn(`snapshot ${snapshot} is ${caveat}`, { target: target.name });
         }
@@ -2478,13 +2491,14 @@ export class Backupkit {
     ): Promise<TargetPruneReport> {
         const store = this.storeFor(target, "unattended");
         const errors: string[] = [];
-        const targetReports = await this.reportsOf(target);
-        // The snapshots of an archive that was moved here have their reports at the old place.
-        const everyReport = await this.reportsOf(target, true);
-        /** Why this listing may not be pruned; empty when it may be. */
-        const refusals = (complete: string[], contents: ArchiveContents): string[] => {
+        /** Why this listing may not be pruned; empty when it may be. The reports are read as late as the listing: a run may just have ended. */
+        const refusals = async (complete: string[], contents: ArchiveContents): Promise<string[]> => {
             const stuck = this.onlyFuture(target, complete, contents);
-            return stuck !== null ? [stuck] : options.force === true ? [] : this.pruneRefusals(target, complete, contents, targetReports, everyReport);
+            if (stuck !== null || options.force === true) {
+                return stuck === null ? [] : [stuck];
+            }
+            // The snapshots of an archive that was moved here have their reports at the old place.
+            return this.pruneRefusals(target, complete, contents, await this.reportsOf(target), await this.reportsOf(target, true));
         };
 
         // --dry-run is READ-ONLY, so it takes no lock: it writes nothing
@@ -2498,7 +2512,7 @@ export class Backupkit {
             // A refusal must still SHOW the plan: --dry-run is the review
             // step the refusal message sends the operator to, and a
             // refusal that also refuses to explain itself is a dead end.
-            errors.push(...refusals(complete, contents));
+            errors.push(...(await refusals(complete, contents)));
             const plan = planPruning(complete, contents, target.retention, this.deps.now());
             return { target: target.name, plan, executed: false, errors };
         }
@@ -2521,7 +2535,7 @@ export class Backupkit {
         const plan = await store.withLock(async () => {
             const complete = await store.listComplete();
             const contents = await this.sortFor(target, store, complete);
-            errors.push(...refusals(complete, contents));
+            errors.push(...(await refusals(complete, contents)));
             if (errors.length > 0) {
                 return { keep: [], prune: [] };
             }
@@ -2563,9 +2577,14 @@ export class Backupkit {
                 }
             }
             // The message about a source that has shrunk sends people here.
-            if (errors.length === 0) {
+            if (options.force === true && errors.length === 0) {
                 await this.correctHistory(target, async (reports) => {
                     const files = await acceptShrink(this.config.stateDir, reports);
+                    if (files === null && openCollapse(reports) !== null) {
+                        this.log.warn("the smaller source is not accepted yet: how many files its last backup has is not known. The next one counts them", {
+                            target: target.name,
+                        });
+                    }
                     if (files !== null) {
                         this.log.info(`the smaller source is accepted: later backups are compared with its ${files} files`, {
                             target: target.name,
@@ -2653,6 +2672,11 @@ export class Backupkit {
         const insertion = detectHistoryInsertion(complete, mark);
         if (insertion === null || mark === null) {
             return refusals;
+        }
+        if (mark.count === 0) {
+            const problems = insertionProblem({ target: target.name, historyInsertion: insertion });
+            this.log.error(`not pruning - ${problems[0]}`, { target: target.name });
+            return [...refusals, problems.join("; ")];
         }
         const suspects = unattestedBelow(complete, everyReport, mark);
         this.log.error("not pruning - snapshots appeared below the previous run's newest", {

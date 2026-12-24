@@ -23,7 +23,7 @@ import { Backupkit, type BackupkitDeps } from "../backupkit.js";
 import { forgetAhead, readTargetReports, REPORTS_KEPT, writeTargetReport } from "../internal/reports.js";
 import { REMIND_MS } from "../internal/scheduler.js";
 import type { TargetRunReport } from "../types.js";
-import { captureLogger, makeConfig, makeExecResult, makeKit, makeReport, makeStats, makeTarget, makeTransferResult, type KitFixture } from "./fakes.js";
+import { captureLogger, makeConfig, makeExecResult, makeKit, makeRemote, makeReport, makeStats, makeTarget, makeTransferResult, type KitFixture } from "./fakes.js";
 
 describe("run history", () => {
     const fixtures: KitFixture[] = [];
@@ -1285,10 +1285,15 @@ describe("run history", () => {
                 for (let run = 1; run <= 55; run += 1) {
                     fixture.clock.now = new Date(Date.UTC(2026, 7, 5, run));
                     const [report] = (await engine(fixture).run({ force: true })).targets;
-                    expect([report.status, report.contentCollapse]).toEqual(["warning", { previousFiles: 101, files: 21 }]);
+                    expect([report.status, report.contentCollapse]).toEqual(["warning", { previousFiles: 101, files: 21, since: "2026-08-04T120000Z" }]);
                 }
                 expect((await names(fixture.destination)).slice(0, 2)).toEqual(["2026-08-02T120000Z", "2026-08-03T120000Z"]);
                 expect((await engine(fixture).status())[0].lastWarning).toContain("no old ones are deleted");
+                // Of 56 snapshots with 21 files the reports know 50, and the one without a mark was the one to pick.
+                const caveats = (await engine(fixture).listSnapshots()).map(({ caveat }) => caveat);
+                expect(caveats.slice(0, 2)).toEqual([null, null]);
+                expect(caveats.slice(2, 8)).toEqual(Array(6).fill("possibly NOT complete - it has far fewer files than an earlier one, which had 101"));
+                expect(new Set(caveats.slice(8))).toEqual(new Set(["possibly NOT complete - it has 21 files, an earlier one had 101"]));
                 await engine(fixture).prune({ force: true });
                 expect((await engine(fixture).status())[0].lastWarning).toBeNull();
                 expect((await engine(fixture).listSnapshots()).map(({ caveat }) => caveat)).toEqual([null, null]);
@@ -1320,10 +1325,57 @@ describe("run history", () => {
                     await engine(fixture, { transfer: badTransfer }).run({ force: true });
                 }
                 expect((await reports(fixture)).every((report) => report.status === "failed")).toBe(true);
+                // `status` had nothing but the failure to say, and `restore latest` put back the 21 files without a word.
+                expect((await engine(fixture).status())[0]).toMatchObject({ lastError: expect.any(String), lastWarning: expect.stringContaining("21 files where an earlier one had 101") });
+                expect((await engine(fixture).listSnapshots()).map(({ caveat }) => caveat?.slice(0, 21) ?? null)).toEqual([null, null, "possibly NOT complete"]);
                 expect((await engine(fixture).prune()).targets[0]).toMatchObject({ executed: false, errors: [expect.stringContaining("21 files where an earlier one had 101")] });
                 expect((await engine(fixture).prune({ force: true })).targets[0]).toMatchObject({ executed: true, errors: [] });
                 fixture.clock.now = new Date("2026-08-09T12:00:00Z");
                 expect((await engine(fixture).run({ force: true })).targets[0].status).toBe("success");
+                expect((await engine(fixture).status())[0].lastWarning).toBeNull();
+            });
+
+            // It had read the reports, and waited for the lock of the run that found the shrink.
+            it("nor when that run ends while it waits for the lock", async () => {
+                const fixture = await kit({ target: { retention: { keepLast: 3 } } });
+                files = 101;
+                for (const day of [1, 2, 3]) {
+                    at(fixture, day);
+                    await engine(fixture).run({ force: true });
+                }
+                files = 21;
+                at(fixture, 4);
+                const lock = LocalSnapshotStore.prototype.withLock;
+                const waits = vi.spyOn(LocalSnapshotStore.prototype, "withLock").mockImplementationOnce(async function (this: LocalSnapshotStore, body) {
+                    // Up to where the run lets go of its lock: what it does after that comes too late.
+                    const write = vi.spyOn(Backupkit.prototype as unknown as { persistReport: () => Promise<void> }, "persistReport").mockResolvedValue();
+                    await engine(fixture).run({ force: true });
+                    write.mockRestore();
+                    return lock.call(this, body) as never;
+                });
+                const { log, lines } = captureLogger("info");
+                const [pruned] = (await engine(fixture, { logger: log }).prune()).targets;
+                waits.mockRestore();
+                expect(pruned).toMatchObject({ executed: false, errors: [expect.stringContaining("21 files where an earlier one had 101")] });
+                expect(lines.join("\n")).not.toContain("accepted");
+                expect(await names(fixture.destination)).toHaveLength(4);
+            });
+
+            it("a prune without --force accepts nothing, whatever a report says by then", async () => {
+                const fixture = await shrunk();
+                const refusals = vi.spyOn(Backupkit.prototype as unknown as { pruneRefusals: () => string[] }, "pruneRefusals").mockReturnValue([]);
+                await engine(fixture).prune();
+                refusals.mockRestore();
+                expect((await next(fixture)).status).toBe("warning");
+            });
+
+            it("a shrink without a count cannot be accepted, and that is said", async () => {
+                const fixture = await shrunk();
+                const [last] = (await reports(fixture)).slice(-1);
+                await writeTargetReport(fixture.stateDir, { ...last, contentCollapse: { previousFiles: 101, files: null } });
+                const { log, lines } = captureLogger("info");
+                expect((await engine(fixture, { logger: log }).prune({ force: true })).targets[0].errors).toEqual([]);
+                expect(lines.filter((line) => line.includes("accepted"))).toEqual([expect.stringContaining("the smaller source is not accepted yet")]);
             });
 
             // It said to run `backupkit prune`, and went on saying so for 50 runs after it.
@@ -1340,7 +1392,7 @@ describe("run history", () => {
                 // From here on it is what a later shrink is measured against.
                 files = 3;
                 at(fixture, 6);
-                expect((await engine(fixture).run({ force: true })).targets[0].contentCollapse).toEqual({ previousFiles: 21, files: 3 });
+                expect((await engine(fixture).run({ force: true })).targets[0].contentCollapse).toEqual({ previousFiles: 21, files: 3, since: "2026-08-06T120000Z" });
             });
 
             it("also when there is nothing to delete, or no retention", async () => {
@@ -1372,7 +1424,7 @@ describe("run history", () => {
                 // Both reasons at once: --force overrules both.
                 expect((await engine(fixture).prune()).targets[0].errors).toEqual([expect.stringContaining("21 files"), expect.stringContaining("snapshot(s) appeared")]);
                 expect((await next(fixture)).status).toBe("warning");
-                expect((await reports(fixture)).at(-1)?.contentCollapse).toEqual({ previousFiles: 101, files: 21 });
+                expect((await reports(fixture)).at(-1)?.contentCollapse).toEqual({ previousFiles: 101, files: 21, since: "2026-08-04T120000Z" });
             });
 
             it.skipIf(process.getuid?.() === 0)("a prune that fails accepts nothing", async () => {
@@ -1466,6 +1518,64 @@ describe("run history", () => {
             fixture.clock.now = new Date("2026-08-11T12:00:00Z");
             expect((await again(fixture, { logger: log }, over).run()).targets).toMatchObject([{ status: "success", error: null }]);
             expect(lines).toEqual([]);
+        });
+
+        // The block of `web` was copied to make `db`, and its `destination` with it: 11 of the 12 snapshots of `web`
+        // were deleted by the first run of `db`.
+        it("the archive of another target: its snapshots stay until somebody says that they may go", async () => {
+            const all = (files: number): Partial<BackupkitDeps> => ({
+                transfer: async (params) => {
+                    await mkdir(join(params.spec.dst.path, "docs"), { recursive: true });
+                    return makeTransferResult({ stats: makeStats({ totalFiles: 10, filesTransferred: files }) });
+                },
+            });
+            const fixture = await kit({ target: { retention: { keepLast: 9 } } });
+            const day = (at: string): void => void (fixture.clock.now = new Date(`2026-08-${at}T12:00:00Z`));
+            for (const at of ["01", "02", "03", "04"]) {
+                day(at);
+                await again(fixture, all(3)).run();
+            }
+            const db = (files: number) => again(fixture, all(files), { name: "db", retention: { keepLast: 2 } });
+            const left = async (): Promise<number> => (await readdir(fixture.destination)).filter((name) => name.endsWith("Z")).length;
+            const said = "there are 4 older snapshots here that no run of this target is known to have made - no old ones are deleted; " +
+                "is \"destination\" right? Give each target its own, or accept them with `backupkit prune db --force`";
+            day("05");
+            expect((await db(10).run()).targets[0]).toMatchObject({ status: "warning", error: said });
+            // Nor by the next one, which has nearly everything in common with the first.
+            day("06");
+            expect((await db(0).run()).targets[0]).toMatchObject({ status: "warning", error: said });
+            expect((await db(0).prune()).targets[0]).toMatchObject({ executed: false, errors: [said] });
+            expect(await left()).toBe(6);
+            expect((await db(0).status())[0].lastWarning).toBe(said);
+            expect((await db(0).prune({ force: true })).targets[0]).toMatchObject({ executed: true, errors: [] });
+            // It asked for the same again until the next backup.
+            expect((await db(0).status())[0].lastWarning).toBeNull();
+            day("07");
+            expect((await db(0).run()).targets[0]).toMatchObject({ status: "success", error: null });
+            expect(await left()).toBe(2);
+        });
+
+        it("a target with a new name goes on with its own archive", async () => {
+            const fixture = await kit({ target: { retention: { keepLast: 2 } } });
+            for (const at of ["01", "02", "03"]) {
+                fixture.clock.now = new Date(`2026-08-${at}T12:00:00Z`);
+                const [report] = (await again(fixture, {}, at === "03" ? { name: "www" } : {}).run()).targets;
+                expect(report).toMatchObject({ status: "success", error: null });
+            }
+            expect((await readdir(fixture.destination)).filter((name) => name.endsWith("Z"))).toHaveLength(2);
+        });
+
+        // Two servers behind one router: the second had "had its backup", and then lost what was on it.
+        it("another port is another server", async () => {
+            const over: Partial<ResolvedTarget> = { mode: "mirror", retention: null, minFree: null, direction: "push", jail: false };
+            const fixture = await kit({ target: over });
+            const on = async (port: number) =>
+                again(fixture, source(10), { ...over, dst: { kind: "remote", remote: { ...(await makeRemote(fixture.root)), port }, path: "/srv/www" } });
+            await (await on(22)).run({ force: true });
+            await (await on(2202)).run({ force: true });
+            const archives = (await reports(fixture)).map(({ archive }) => archive);
+            expect(archives).toEqual([expect.stringMatching(/^[^ ]+:\/srv\/www$/), expect.stringMatching(/^[^ ]+:\/srv\/www \(port 2202\)$/)]);
+            expect((await (await on(2203)).status())[0].lastResult).toBeNull();
         });
 
         it("a moved mirror runs once, and is not refused", async () => {
@@ -1802,6 +1912,17 @@ describe("run history", () => {
                 await writeTargetReport(fixture.stateDir, { ...report, stats: makeStats({ totalFiles: 1 }) as unknown as TargetRunReport["stats"] });
             }
             expect((await again(fixture).check()).errors).toEqual([]);
+        });
+
+        // Right after the upgrade: the snapshots can be those of its source, an archive.
+        it.each([[undefined, 0], ["/elsewhere", 1]])("snapshots in a mirror that 2.5.0 may have made are no error (run after it at: %s)", async (archive, errors) => {
+            const fixture = await kit({ target: { mode: "mirror", retention: null, minFree: null } });
+            await mkdir(join(fixture.destination, "2026-08-01T120000Z"));
+            await writeTargetReport(fixture.stateDir, makeReport({ runId: "2026-08-08T120000Z_web", snapshot: null, finishedAt: "2026-08-08T12:00:00.000Z" }));
+            if (archive !== undefined) {
+                await writeTargetReport(fixture.stateDir, makeReport({ runId: "2026-08-09T120000Z_web", snapshot: null, archive, mode: "mirror", finishedAt: "2026-08-09T12:00:00.000Z" }));
+            }
+            expect((await again(fixture).check()).errors).toHaveLength(errors);
         });
 
         it("is right for a target that was never backed up", async () => {

@@ -753,18 +753,17 @@ describe("lastWroteMirror", () => {
 
     it.each([
         { name: "no run at all", reports: [], mirror: "no" as const },
-        { name: "a mirror that finished", reports: [{ snapshot: null }], mirror: "yes" as const },
-        { name: "a mirror that was cut off", reports: [{ status: "failed" as const, snapshot: null, attempts }], mirror: "yes" as const },
+        { name: "a mirror that finished", reports: [{ snapshot: null }], mirror: "whole" as const },
+        { name: "a mirror that was cut off", reports: [{ status: "failed" as const, snapshot: null, attempts }], mirror: "part" as const },
         { name: "a mirror that was refused, after snapshots", reports: [{ status: "failed" as const, snapshot: null, attempts: [] }, { snapshot }], mirror: "no" as const },
         { name: "a snapshot that was cut off", reports: [{ status: "failed" as const, snapshot, attempts }, { snapshot: null }], mirror: "no" as const },
-        { name: "a mirror after snapshots", reports: [{ snapshot: null }, { snapshot }], mirror: "yes" as const },
-        { name: "nothing but failures since a mirror", reports: [{ status: "failed" as const, snapshot: null, attempts: [], lastSuccessAt: "2026-08-01T00:00:00.000Z" }], mirror: "yes" as const },
+        { name: "a whole mirror, before one that was refused", reports: [{ status: "failed" as const, snapshot: null, attempts: [], lastSuccessAt: "2026-08-01T00:00:00.000Z" }, { snapshot: null }], mirror: "whole" as const },
+        { name: "a mirror after snapshots", reports: [{ snapshot: null }, { snapshot }], mirror: "whole" as const },
+        { name: "nothing but failures since a mirror", reports: [{ status: "failed" as const, snapshot: null, attempts: [], lastSuccessAt: "2026-08-01T00:00:00.000Z" }], mirror: "part" as const },
         { name: "nothing but failures of one that never was made", reports: [{ status: "failed" as const, snapshot: null, attempts: [], lastSuccessAt: null }], mirror: "no" as const },
         { name: "a skip", reports: [{ status: "skipped" as const, reason: "window" as const, snapshot: null, attempts: [] }], mirror: "no" as const },
     ])("$name: $mirror", ({ reports, mirror }) => {
-        expect(lastWroteMirror(reports.map((report) => makeReport({ archive: "/a", ...report })))).toBe(mirror);
-        // Version 2.5.0 did not say where.
-        expect(lastWroteMirror(reports.map((report) => makeReport(report)))).toBe(mirror === "yes" ? "maybe" : "no");
+        expect(lastWroteMirror(reports.map((report) => makeReport(report)))).toBe(mirror);
     });
 
     it("a report without attempts, as somebody else may have written it, is no reason to stop", () => {
@@ -970,7 +969,9 @@ describe("newestStats - the content-collapse baseline", () => {
         it("the last backup has the last word on it", () => {
             const collapse = { previousFiles: 101, files: 21 };
             const failed = makeReport({ status: "failed", stats: null, baselineFiles: 101, openCollapse: collapse });
-            expect(openCollapse([failed, small])).toEqual(collapse);
+            expect(openCollapse([failed, small])).toEqual({ ...collapse, since: small.snapshot });
+            // The runs before it said the same.
+            expect(openCollapse([{ ...small, contentCollapse: { ...collapse, since: "2026-08-01T000000Z" } }])).toEqual({ ...collapse, since: "2026-08-01T000000Z" });
             expect(openCollapse([failed, { ...small, collapseAccepted: true }])).toBeNull();
             expect(openCollapse([failed, withFiles(101)])).toBeNull();
             expect(openCollapse([makeReport({ status: "failed", stats: null })])).toBeNull();

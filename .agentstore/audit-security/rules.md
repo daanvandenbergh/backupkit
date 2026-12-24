@@ -1566,9 +1566,12 @@ the sink, not the file.
     The same goes for the MODE. A mirror that became a snapshot target in the same folder was "already backed
     up", and then failed for ever because its archive was EMPTY. So the report has the mode as well
     (`aboutTarget`), and `ofMode` ends the history where the other mode last wrote.
-    A report of 2.5.0 names no archive. It is about that of the first run after it, and it is never proof that a mirror may
-    delete what it finds (`lastWroteMirror` says "maybe"): with such reports, a new `destination` with 40 photos in it
-    was emptied as the old copy.
+    A report of 2.5.0 names no archive. It is about that of the first run after it, and nothing more.
+    And NO report is proof of what is in a folder NOW. "The last run was a mirror too" switched off the look at what a mirror
+    deletes, and a second disk with the name of the first, a disk mounted over the folder of the first run, and another
+    server behind the same address were emptied, with "Success". So every run looks, a retry as well (`foreignFolder`), and
+    compares with how much the last run left there. The same for snapshots: the first run of a target deletes none that have
+    little in common with its source (`historyInsertion` with a `previousCount` of 0).
     ✗ `newestStats(await readTargetReports(stateDir, target.name, log, now), now)`
     ✓ `newestStats(await this.reportsOf(target), now)`
     ```hunt
@@ -1576,8 +1579,9 @@ the sink, not the file.
     expect: >= 37
     witness: src/engine/backupkit.ts
     ```
-    *graduated: `src/engine/tests/run-history.test.ts` ("a report about another archive") and
-    `src/engine/tests/reports.test.ts` ("of another archive").*
+    *graduated: `src/engine/tests/run-history.test.ts` ("a report about another archive"),
+    `src/engine/tests/reports.test.ts` ("of another archive") and `src/engine/tests/mirror-runner.test.ts`
+    ("is looked at by every run").*
 101. What the other machine printed is read with patterns that take time in proportion to its length. The
     source of a pull can be in somebody else's hands, and `exec` keeps 16 MiB of what it says. With two
     parts that can match the same text (`.* with .*:`), the time goes with the square: one line of 240,000

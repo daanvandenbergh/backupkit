@@ -286,14 +286,14 @@ export function ofMode(reports: readonly TargetRunReport[], mode: "snapshot" | "
 
 /**
  * Whether the last run that wrote something to the destination wrote a mirror
- * there, and no snapshot. A failed run that hands on when the last one was counts
- * as well: after 50 of those there is no other left. "maybe" when only version
- * 2.5.0 did: its reports do not say where. For seven weeks after the upgrade a
- * new `destination` with something else in it was emptied as if it were the old one.
+ * there, and no snapshot: a "whole" one, or "part" of one when it was cut off. A
+ * failed run that hands on when the last one was counts as well: after 50 of those
+ * there is no other left. It says nothing about what is in that place now (`foreignFolder`).
  */
-export function lastWroteMirror(reports: readonly TargetRunReport[]): "yes" | "maybe" | "no" {
+export function lastWroteMirror(reports: readonly TargetRunReport[]): "whole" | "part" | "no" {
     const mirrors = ofMode(reports, "mirror").filter((report) => wrote(report) || typeof report.lastSuccessAt === "string");
-    return mirrors.some((report) => report.archive !== undefined) ? "yes" : mirrors.length > 0 ? "maybe" : "no";
+    const last = mirrors.find(wrote);
+    return last !== undefined && completed(last) ? "whole" : mirrors.length > 0 ? "part" : "no";
 }
 
 /** Whether the snapshot of a run has far fewer files than an earlier one, and nobody has said since that this is right. */
@@ -459,7 +459,8 @@ export function newestStats(reports: readonly TargetRunReport[], now: Date = new
 export function openCollapse(reports: readonly TargetRunReport[]): NonNullable<TargetRunReport["contentCollapse"]> | null {
     const saved = reports.find(completed);
     if (saved !== undefined) {
-        return shrunk(saved) ? (saved.contentCollapse ?? null) : null;
+        const collapse = shrunk(saved) ? (saved.contentCollapse ?? null) : null;
+        return collapse === null ? null : { since: saved.snapshot ?? undefined, ...collapse };
     }
     return reports.find((report) => typeof report.baselineFiles === "number")?.openCollapse ?? null;
 }
@@ -490,10 +491,14 @@ export async function acceptShrink(stateDir: string, reports: readonly TargetRun
         if ((report.contentCollapse?.files ?? 0) < files * COLLAPSE_FRACTION) {
             continue;
         }
-        const others = report.error?.split("; ").filter((problem) => problem !== collapseProblem(report)).join("; ");
-        await writeTargetReport(stateDir, { ...report, error: others || null, collapseAccepted: true });
+        await writeTargetReport(stateDir, { ...report, error: without(report.error, [collapseProblem(report)]), collapseAccepted: true });
     }
     return files;
+}
+
+/** The error of a report without `problems`, which somebody has dealt with. */
+function without(error: string | null, problems: readonly (string | null)[]): string | null {
+    return error?.split("; ").filter((problem) => !problems.includes(problem)).join("; ") || null;
 }
 
 /** What a run says that saved far fewer files than an earlier one, or null when it did not. */
@@ -506,6 +511,24 @@ export function collapseProblem({ target, contentCollapse }: Pick<TargetRunRepor
         ? "could not measure this run's file count - retention skipped"
         : `this snapshot has ${files} files where an earlier one had ${previousFiles} - no old ones are deleted until you accept that ` +
               `with \`backupkit prune ${target} --force\``;
+}
+
+/** What a run says that found older snapshots which its target did not make, and what to do about it. */
+export function insertionProblem({ target, historyInsertion }: Pick<TargetRunReport, "target" | "historyInsertion">): string[] {
+    if (!historyInsertion) {
+        return [];
+    }
+    const added = historyInsertion.count - historyInsertion.previousCount;
+    const accept = `or accept them with \`backupkit prune ${target} --force\``;
+    return historyInsertion.previousCount === 0
+        ? [
+              `there ${added === 1 ? "is 1 older snapshot" : `are ${added} older snapshots`} here that no run of this target is known to have made - no old ones are deleted`,
+              `is "destination" right? Give each target its own, ${accept}`,
+          ]
+        : [
+              `${added} older snapshot${added === 1 ? "" : "s"} appeared that this backupkit did not make - retention skipped`,
+              `the source may have planted them. Review with \`backupkit prune ${target} --dry-run\`, delete what is not yours, ${accept}`,
+          ];
 }
 
 /** A known point in a target's history: how much of it existed, and up to which name. */
@@ -626,7 +649,8 @@ export async function acceptHistory(
 ): Promise<void> {
     const report = historyReport(reports, complete);
     if (report !== undefined) {
-        await writeTargetReport(stateDir, { ...report, historyAccepted: mark });
+        // `status` went on asking for the `prune` that had just been done.
+        await writeTargetReport(stateDir, { ...report, error: without(report.error, insertionProblem(report)), historyAccepted: mark });
     }
 }
 
@@ -856,6 +880,11 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
             lastWarning = [caveat, report.error].filter((text) => typeof text === "string").join("; ") || snapshotCaveat(report);
         }
         break;
+    }
+    // Its report is gone after 50 runs that failed, and `status` said nothing more about it.
+    const open = reports.some(completed) ? null : openCollapse(reports);
+    if (open !== null) {
+        lastWarning = collapseProblem({ target: reports[0].target, contentCollapse: open });
     }
     return {
         consecutiveFailures,
