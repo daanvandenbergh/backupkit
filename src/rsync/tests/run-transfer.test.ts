@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1044,9 +1044,55 @@ describe("runTransfer: retry wiring", () => {
         // root may do it all the same.
         it.skipIf(process.getuid?.() === 0)("the backup starts over when that cannot be done", async () => {
             chmodSync(dir, 0o555);
-            const { discards } = await run([res({ stdout: listing(3) })], "resumed");
+            const { discards } = await run([res({ stdout: listing(3) }), res({ stdout: listing(2) })], "resumed");
             chmodSync(dir, 0o755);
             expect(discards()).toBe(1);
+        });
+
+        // A first backup with everything in a folder like `Bücher` never got further than one connection brought it.
+        describe("a whole one that an interrupted run left", () => {
+            beforeEach(() => utimesSync(join(dir, HALF), 1_600_000_000, 1_600_000_000));
+
+            it("stays, and is not copied again", async () => {
+                const { ok, there, discards, looks } = await run([res({ stdout: listing(3) }), res({ stdout: listing(2) })], "resumed");
+                expect({ there, discards: discards() }).toEqual({ there: [true], discards: 0 });
+                expect(ok).toMatchObject({ status: "success", mergedNames: 0 });
+                expect(looks[0].args).not.toContain("--link-dest=../2026-08-09T031500Z");
+                expect((await run([res({ exitCode: 12 }), res({ stdout: listing(3) }), res({ stdout: listing(2) })], "fresh")).there).toEqual([true, true]);
+            });
+
+            it("goes, with all others, when the source no longer has it", async () => {
+                const { ok, there, discards } = await run([res({ stdout: listing(2) })], "resumed");
+                expect({ there, discards: discards() }).toEqual({ there: [true, false], discards: 0 });
+                expect(ok).toMatchObject({ status: "success", mergedNames: 0 });
+                expect(existsSync(join(dir, "kept"))).toBe(true);
+            });
+
+            // `KEPT` is missing, which made the count right.
+            it("also when a name that the disk merged makes up for it", async () => {
+                const { ok, there } = await run([res({ stdout: listing(3) })], "resumed");
+                expect(there.slice(0, 2)).toEqual([true, false]);
+                expect(ok).toMatchObject({ status: "warning", mergedNames: 1 });
+            });
+
+            it("and the backup starts over when there is still something too many", async () => {
+                writeFileSync(join(dir, "extra"), "x");
+                const { there, discards } = await run([res({ stdout: listing(2) })], "resumed");
+                expect({ there, discards: discards() }).toEqual({ there: [true, false, false], discards: 1 });
+            });
+
+            // The disk of the source is not mounted: what was sent is all there is.
+            it("but not when the source is empty, and the run tells how much there was", async () => {
+                const { ok, there, discards } = await run([res({ stdout: listing(1) })], "resumed");
+                expect({ there, discards: discards() }).toEqual({ there: [true], discards: 0 });
+                expect(ok?.stats?.deletedFiles).toBe(2);
+            });
+
+            it("a stop while it counts is a stop", async () => {
+                const { ok, err } = await run([res({ stdout: listing(3) }), res({ exitCode: null, signal: "SIGTERM" })], "resumed", true, undefined, new AbortController());
+                expect(ok).toBeUndefined();
+                expect(err).toMatchObject({ code: "transfer", retriable: false });
+            });
         });
 
         it("a run that nothing interrupted keeps what it copied, and so does any other disk", async () => {
@@ -1058,7 +1104,7 @@ describe("runTransfer: retry wiring", () => {
             const { ok, there, linked, lines, spec } = await run([res({ exitCode: 12 }), res({ stdout: listing(2) })], "mirror");
             expect({ there, linked }).toEqual({ there: [true, true], linked: [true, true] });
             expect(ok).toMatchObject({ status: "success", extrasLeft: true });
-            expect(lines.filter((line) => line.includes("INFO") && line.includes("1 file or folder is still in the copy that the source no longer has"))).toHaveLength(1);
+            expect(lines.filter((line) => line.includes("INFO") && line.includes("1 file or folder is still in the copy that the source does not have"))).toHaveLength(1);
             // The check has nothing to say about it either.
             const { fn } = queuedExec([res({ stdout: LISTED })]);
             expect((await settle(verifyTransfer({ rsyncBin: "/bin/rsync", spec, transferred: ok as TransferResult, log: captureLogger().log, execFn: fn }))).ok).toEqual([]);
@@ -1142,7 +1188,7 @@ describe("runTransfer: retry wiring", () => {
                 const [copy, look] = results(0);
                 const { looks, spec } = await run([copy, look, copy, look], "mirror");
                 expect(spec.rewritesNames).toBe(true);
-                expect(looks[0].args.filter((arg) => arg.startsWith("--filter="))).toEqual([]);
+                expect(looks[0].args.filter((arg) => /^--filter=(P,p (\*|\._)|R)/.test(arg))).toEqual([]);
                 expect(looks[0].args).toEqual(expect.arrayContaining([...REWRITTEN_PATTERNS.map((name) => `--exclude=${name}`), "--ignore-errors"]));
             });
 
@@ -1394,8 +1440,32 @@ describe("runTransfer: retry wiring", () => {
         const { fn } = queuedExec([res({ exitCode: 23, stderr })]);
         const { log, lines } = captureLogger();
         const { ok } = await settle(runTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), retryAttempts: 5, log, execFn: fn }));
-        expect(ok).toMatchObject({ status: "warning", skippedFiles: ["cur"] });
-        expect(lines.some((l) => l.includes("could not copy cur (what has this name in the copy could not be deleted)"))).toBe(true);
+        // `verify` failed every run on what the transfer had named.
+        expect(ok).toMatchObject({ status: "warning", skippedFiles: ["cur"], leftOut: ["cur"] });
+        const said = lines.filter((l) => l.includes("could not copy cur (what has this name in the copy could not be deleted)"));
+        expect(said).toHaveLength(1);
+        expect(said[0]).toContain("Delete what has that name from the copy yourself, or add it to this target's exclude list");
+        expect(said[0]).not.toContain("readable");
+    });
+
+    it("and says to look at the source as well when that is where another one failed", async () => {
+        const stderr = `rsync: [sender] send_files failed to open "/src/s": Permission denied (13)\ncould not make way for new regular file: cur`;
+        const { fn } = queuedExec([res({ exitCode: 23, stderr })]);
+        const { log, lines } = captureLogger();
+        await settle(runTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), retryAttempts: 5, log, execFn: fn }));
+        expect(lines.some((l) => l.includes("Check that they exist and are readable"))).toBe(true);
+    });
+
+    // One line of the other machine made this one read a private key and send it, as rules for the next pass.
+    it.each(["snapshot", "mirror"])("a file name that is no path ends the run, and rsync is not started again (%s)", async (kind) => {
+        for (const name of ["x\\#000.- /root/.ssh/id_ed25519", "../2026-01-01T000000Z"]) {
+            const { fn, calls } = queuedExec([res({ stderr: `ERROR: ${name} failed verification -- update discarded.` })]);
+            const staging = kind === "mirror" ? undefined : { resumed: false, discard: async () => undefined };
+            const { ok, err } = await settle(runTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), retryAttempts: 5, log: captureLogger().log, execFn: fn, staging }));
+            expect(ok).toBeUndefined();
+            expect(err).toMatchObject({ code: "transfer", retriable: false });
+            expect(calls).toHaveLength(1);
+        }
     });
 
     // It failed every run: the check found missing what the transfer had named.

@@ -10,6 +10,7 @@
 import { sanitize } from "../../shared/sanitize.js";
 import {
     describeTransientSshStderr,
+    JAIL_REFUSED,
     matchPermanentSshPattern,
     type PermanentSshPattern,
 } from "../../ssh/classify.js";
@@ -69,12 +70,7 @@ const HARD_FAIL_EXIT_CODES = new Set([1, 2, 4, 5, 6]);
  * two were confused here once already.
  */
 const STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
-    {
-        needle: /backupkit-remote: rejected/,
-        meaning:
-            "the backup server's backupkit-remote jail REFUSED this command - the jail script there and this client " +
-            'disagree about the command shape; run "sudo backupkit jail install" on the server to update it',
-    },
+    JAIL_REFUSED,
     { needle: /No space left on device/, meaning: "the destination filesystem is FULL" },
     { needle: /Read-only file system/, meaning: "the destination filesystem is mounted read-only" },
     { needle: /Disk quota exceeded/, meaning: "the destination account is over its disk quota" },
@@ -84,7 +80,7 @@ const STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
     },
     {
         needle: /change_dir "([^"]*)" failed/,
-        meaning: "the SOURCE directory could not be entered - it does not exist, or this user may not read it",
+        meaning: "the SOURCE directory could not be entered - it does not exist, is a file, or this user may not read it",
     },
     {
         needle: /link_stat "([^"]*)" failed/,
@@ -209,6 +205,9 @@ const NOT_DELETED = /^rsync: (\[generator\] (opendir "|delete_file: )|delete_fil
  * of that name there. One of the few lines without "rsync: " in front.
  */
 const NO_ROOM = /^could not make way for new [a-z ]+: (.*)$/;
+
+/** The reason that `skippedPaths` gives for such a file. */
+export const IN_THE_WAY = "what has this name in the copy could not be deleted";
 
 /**
  * Whether the line is about a file whose content did arrive: only metadata is
@@ -375,7 +374,11 @@ export function damagedFiles(stderr: string, sourceRoot: string): string[] | nul
     for (const line of stderrLines(stderr)) {
         const failed = /^ERROR: (.*) failed verification -- update/.exec(line);
         if (failed !== null) {
-            damaged.add(unescapeName(failed[1]));
+            const path = relativePath(unescapeName(failed[1]));
+            if (path === null) {
+                return null;
+            }
+            damaged.add(path);
             continue;
         }
         const misread = MISREAD.exec(line);
@@ -405,6 +408,8 @@ export interface UncopiedPaths {
     vanished: string[];
     /** Files the destination could not store, each once, relative to the destination; null for one that cannot be placed under it. */
     unstorable: (string | null)[];
+    /** Files that did not get their place because what has their name in the copy could not be deleted. */
+    blocked: string[];
     /** How many of `unstorable` are folders. rsync says nothing of what is in those. */
     unmade: number;
     /**
@@ -431,6 +436,7 @@ export function uncopiedPaths(stderr: string, sourceRoot: string, destinationRoo
         unopened: [],
         vanished: [],
         unstorable: [],
+        blocked: [],
         unmade: 0,
         hidesNames: false,
         linksRefused: false,
@@ -456,6 +462,9 @@ export function uncopiedPaths(stderr: string, sourceRoot: string, destinationRoo
             paths.unclear = true;
         }
     }
+    paths.blocked = stderrLines(stderr)
+        .map((line) => relativePath(unescapeName(NO_ROOM.exec(line)?.[1] ?? "")))
+        .filter((path) => path !== null);
     // rsync reports a name that it cannot link once for every try.
     const seen = new Set<string>();
     paths.unstorable = paths.unstorable.filter((path) => path === null || (!seen.has(path) && seen.add(path)));
@@ -538,7 +547,7 @@ export function skippedPaths(stderr: string): SkippedPath[] {
                 unlisted !== undefined
                     ? unlisted.reason
                     : noRoom !== undefined
-                      ? "what has this name in the copy could not be deleted"
+                      ? IN_THE_WAY
                       : NAME_TAKEN.test(line)
                         ? "the disk of the copy takes this name, or that of its folder, for another one"
                         : reason,
@@ -548,13 +557,25 @@ export function skippedPaths(stderr: string): SkippedPath[] {
 }
 
 /**
+ * The byte string `path` when it is a path below some folder, else null. Every
+ * name that rsync printed passes this before anybody uses it as a path: the
+ * other machine writes these lines, and it may be in somebody else's hands. A
+ * NUL in one ended its rule in the file of `withExcludeFile`, and what followed
+ * was a rule of its own, which sent a private key to the source. A `../` led the
+ * clean-up of an unfinished copy to an older snapshot, and deleted that.
+ */
+export function relativePath(path: string): string | null {
+    return path.includes("\0") || path.split("/").some((part) => ["", ".", ".."].includes(part)) ? null : path;
+}
+
+/**
  * A path as rsync printed it, relative to `sourceRoot`; null when it is not
  * below it. With `--xattrs`, rsync prints `/src/./file`.
  */
 function below(sourceRoot: string, printed: string): string | null {
     const path = unescapeName(printed).replaceAll("/./", "/");
     const root = Buffer.from(sourceRoot.endsWith("/") ? sourceRoot : `${sourceRoot}/`, "utf8").toString("latin1");
-    return path.startsWith(root) && path.length > root.length ? path.slice(root.length) : null;
+    return path.startsWith(root) && path.length > root.length ? relativePath(path.slice(root.length)) : null;
 }
 
 /**
@@ -575,13 +596,13 @@ function unescapeName(name: string): string {
  * whatever the destination has under such a name.
  */
 export function nonRegularPaths(stdout: string): string[] {
-    return [...stdout.matchAll(/^skipping non-regular file "(.*)"$/gm)].map((match) => unescapeName(match[1]));
+    return [...stdout.matchAll(/^skipping non-regular file "(.*)"$/gm)].map((match) => relativePath(unescapeName(match[1]))).filter((path) => path !== null);
 }
 
 /** The path in an `--itemize-changes` line about a file with other content, as a byte string, or null for any other line. */
 export function changedPath(line: string): string | null {
     const name = /^[<>]f\S{9} (.*)$/.exec(line)?.[1];
-    return name === undefined ? null : unescapeName(name);
+    return name === undefined ? null : relativePath(unescapeName(name));
 }
 
 /**
@@ -590,7 +611,7 @@ export function changedPath(line: string): string | null {
  */
 export function extraPath(line: string): string | null {
     const name = /^\*deleting {3}(.*?)\/?$/.exec(line)?.[1];
-    return name === undefined ? null : unescapeName(name);
+    return name === undefined ? null : relativePath(unescapeName(name));
 }
 
 /** One thing that a checksum pass found different at the two ends. */

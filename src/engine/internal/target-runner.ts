@@ -32,6 +32,7 @@ import {
     type Difference,
     type dryRunStats,
     fitToDisk,
+    hasKept,
     type RsyncStats,
     type runTransfer,
     type TransferAttempt,
@@ -561,7 +562,10 @@ export async function runMirror(
             spec.mirror = { maxDelete: deletionLimit(estimated) };
             // Nothing to delete and everything to create, up to the destination
             // directory itself: there is nothing in it, or it is not there.
-            const nothingThere = estimated.deletedFiles === 0 && estimated.createdFiles >= estimated.entries - 1;
+            const nothingThere =
+                estimated.deletedFiles === 0 &&
+                estimated.createdFiles >= estimated.entries - 1 &&
+                !(spec.rewritesNames === true && (await hasKept(spec.dst.path)));
             emptyCopy =
                 last !== null && hadFiles && nothingThere && estimated.entries > 1
                     ? emptyDestination(`the copy ${sanitize(formatEndpoint(target.dst))}`, last, target)
@@ -678,7 +682,7 @@ export async function runMirror(
             changing = checked.changing;
         }
 
-        const nothing = nothingCopied(result, "the copy was not updated");
+        const nothing = nothingCopied(result, deleted === 0 ? "the copy was not updated" : `the copy has no new files, and lost ${deleted} that the source no longer has`);
         if (nothing !== null) {
             logRunFailure(deps, new Error(nothing), nothing, start);
             return report("failed", null, nothing);

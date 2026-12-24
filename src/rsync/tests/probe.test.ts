@@ -253,7 +253,7 @@ describe("probeRemoteRsync", () => {
         const runner = fakeRunner([res({ exitCode, stderr })]);
         const outcome = await settle(probeRemoteRsync({ identity: "me@nas:22", runRemote: runner.run, remoteRsyncBin: null }));
         expect(String((outcome.err as Error).message)).toContain(
-            `the push jail on me@nas:22 did not run rsync - run "sudo backupkit jail install" on the server [the server said: ${stderr}]`,
+            `the push jail on me@nas:22 did not run rsync - run "sudo backupkit jail install" on the server, or copy the script there again [the server said: ${stderr}]`,
         );
     });
 

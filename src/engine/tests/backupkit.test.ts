@@ -1855,6 +1855,36 @@ describe("Backupkit", () => {
         expect(said()).toBe(2);
     });
 
+    // The first `--force` pass can take hours, and what was added to the config meanwhile got no backup and no word.
+    it("also one that was changed before the scheduler began, after the config was read", async () => {
+        const { log, lines } = captureLogger();
+        const fixture = track(await makeKit({ deps: { tickMs: 20, logger: log } }));
+        const config = join(fixture.root, "config.jsonc");
+        await writeFile(config, "{}", { mode: 0o600 });
+        const { kit } = fixture;
+        await kit.preflight();
+        await utimes(config, new Date(), new Date(1_700_000_000_000));
+        const started = kit.start();
+        const said = () => lines.filter((line) => line.includes("WARN") && line.includes("the config was changed")).length;
+        await vi.waitFor(() => expect(said()).toBe(1), 10_000);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(said()).toBe(1);
+        await kit.stop();
+        await started;
+    });
+
+    // `check` passed, and the first run failed.
+    it("check: a push whose source is not there, or is a file, is not ready", async () => {
+        const fixture = track(await makeKit());
+        expect((await fixture.kit.check()).ok).toBe(true);
+        await rm(fixture.source, { recursive: true });
+        expect(await fixture.kit.check()).toMatchObject({ ok: false, errors: [`target web: the source ${fixture.source} does not exist`] });
+        await writeFile(fixture.source, "x");
+        expect((await fixture.kit.check()).errors).toEqual([expect.stringContaining("is a file")]);
+        fixture.target.enabled = false;
+        expect((await fixture.kit.check()).ok).toBe(true);
+    });
+
     it("a stop that lands before the scheduler exists prevents the loop from starting", async () => {
         const fixture = track(await makeKit({ deps: { tickMs: 20 } }));
         await fixture.kit.stop();

@@ -116,18 +116,22 @@ export const REWRITTEN_PATTERNS: readonly string[] = ["*[! -~]*", "*%[89A-F][0-9
 export const REWRITTEN = /[^ -~]|%[89A-F][0-9A-F]/;
 
 /**
- * What a MIRROR keeps on a disk that lists names in another way than it was
+ * What rsync keeps on a disk that lists names in another way than it was
  * given them: HFS+, and exFAT and FAT on a Mac, list `é` as an `e` with an
  * accent. rsync finds a file under both, so an unchanged one stays. But when it
  * looks for files to delete, the source seems not to have any of these names.
  * It deleted them all and copied them again on each run: a link that dropped in
  * between left a mirror without them, and one that could not be read that day
- * was gone for good.
+ * was gone for good. And a first backup that was interrupted began again with
+ * everything in such a folder, each time.
  *
  * So there a name outside ASCII is never deleted by itself, also when the
- * source no longer has it. `p`: with the folder it is in, it is. rsync's own
- * unfinished files, `.name.AbC123`, still have to go. A hidden file such as
- * `.é.config` looks like one of those, so six lower-case letters are left alone.
+ * source no longer has it. `p`: with the folder it is in, it is. In a mirror it
+ * stays; in a snapshot `deleteRewritten` takes away what may be half a file, and
+ * `runTransfer` notices one too many.
+ * rsync's own unfinished files, `.name.AbC123`, still have to go. Hidden files
+ * such as `.é.config` and `.é.202412` look like one of those, so six lower-case
+ * letters and six digits are left alone.
  * HFS+ lists what is not valid UTF-8 as `%E9`, and has the same trouble with it.
  *
  * Not `--iconv`: Apple's converter silently turns an emoji into another sign,
@@ -135,9 +139,24 @@ export const REWRITTEN = /[^ -~]|%[89A-F][0-9A-F]/;
  */
 const KEEP_REWRITTEN: readonly string[] = REWRITTEN_PATTERNS.flatMap((name) => [
     `P,p ${name}.${"[a-z]".repeat(6)}`,
+    `P,p ${name}.${"[0-9]".repeat(6)}`,
     `R .${name}.${"[0-9A-Za-z]".repeat(6)}`,
     `P,p ${name}`,
 ]);
+
+/**
+ * What a MIRROR keeps at its top: folders that belong to the disk itself, when
+ * the copy is a whole one. Nobody may delete most of them, and saying so made a
+ * warning of every run. The source's own are copied like anything else.
+ */
+const KEEP_DISK_FOLDERS: readonly string[] = [
+    ".Spotlight-V100",
+    ".Trashes",
+    ".fseventsd",
+    ".TemporaryItems",
+    ".DocumentRevisions-V100",
+    "lost+found",
+].map((name) => `P,p /${name}`);
 
 /**
  * What a MIRROR keeps where macOS stores attributes in `._name` files: rsync
@@ -251,10 +270,12 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     for (const pattern of spec.exclude) {
         args.push(`--exclude=${pattern}`);
     }
-    if (spec.mirror !== undefined) {
-        const kept = [...(spec.rewritesNames === true ? KEEP_REWRITTEN : []), ...(spec.sidecars === true ? [KEEP_SIDECARS] : [])];
-        args.push(...kept.map((rule) => `--filter=${rule}`));
-    }
+    const kept = [
+        ...(spec.rewritesNames === true ? KEEP_REWRITTEN : []),
+        ...(spec.mirror !== undefined && spec.sidecars === true ? [KEEP_SIDECARS] : []),
+        ...(spec.mirror !== undefined ? KEEP_DISK_FOLDERS : []),
+    ];
+    args.push(...kept.map((rule) => `--filter=${rule}`));
     // --rsync-path selects the server binary on the FAR side, so it is honored
     // only for a pull (remote SOURCE). A push destination is the jailed archive
     // server whose forced command (`backupkit-remote`) already fixes the server

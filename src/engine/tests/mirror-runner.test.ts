@@ -10,13 +10,27 @@
  * archive.
  */
 
-import { describe, expect, it } from "vitest";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
 
 import { TransferError } from "../../shared/errors.js";
 import type { dryRunStats, runTransfer, TransferResult } from "../../rsync/rsync.js";
 import { runMirror, type MirrorRunnerDeps } from "../internal/target-runner.js";
 import { captureLogger, makeExecResult, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
 import type { RunStats } from "../types.js";
+
+/** What a test says about the disk of the copy, instead of asking it. */
+const fit = vi.hoisted((): { rewritesNames?: boolean } => ({}));
+vi.mock("../../rsync/rsync.js", async (importOriginal) => {
+    const real = await importOriginal<typeof import("../../rsync/rsync.js")>();
+    return {
+        ...real,
+        fitToDisk: async (spec: Parameters<typeof real.fitToDisk>[0]) =>
+            fit.rewritesNames === undefined ? real.fitToDisk(spec) : { ...spec, rewritesNames: fit.rewritesNames },
+    };
+});
 
 /** Fixed run instant. */
 const NOW = new Date("2026-08-10T12:00:00.000Z");
@@ -224,10 +238,10 @@ describe("runMirror pipeline", () => {
         /** A look at a source of 10 entries that finds `created` of them not in the copy. */
         const look = (createdFiles: number, deletedFiles = 0) => makeStats({ totalFiles: 12, entries: 10, createdFiles, deletedFiles });
         /** One run after an earlier one; reports how often it transferred. */
-        const run = async (looks: ReturnType<typeof look>[], over: Partial<MirrorRunnerDeps> = {}, options = {}) => {
+        const run = async (looks: ReturnType<typeof look>[], over: Partial<MirrorRunnerDeps> = {}, options = {}, target = mirrorTarget()) => {
             const seen: unknown[] = [];
             const report = await runMirror(
-                mirrorTarget(),
+                target,
                 makeDeps({
                     now: () => NOW,
                     lastRunAt: async () => LAST,
@@ -244,6 +258,37 @@ describe("runMirror pipeline", () => {
             );
             return { report, transfers: seen.length };
         };
+
+        // It had deleted files, and said that the copy was not updated.
+        it.each([
+            [0, "the copy was not updated"],
+            [3, "the copy has no new files, and lost 3 that the source no longer has"],
+        ])("a run that copied nothing and deleted %i says so", async (deletedFiles, said) => {
+            const nothing = makeTransferResult({ status: "warning", skippedFiles: ["/src/a"], skippedCount: 1, stored: 1, stats: makeStats({ deletedFiles }) });
+            const { report } = await run([look(0)], { transfer: fakeTransfer(nothing) });
+            expect(report).toMatchObject({ status: "failed", error: `nothing could be copied: /src/a - ${said}` });
+        });
+
+        // Its only folder was `Bücher`, now called `Books`. A name like the old one is never deleted on such a
+        // disk, so the look at it counted no deletions, and every run said that the full copy was empty.
+        it("one full of names that are never deleted is not empty", async () => {
+            const dir = await mkdtemp(join(tmpdir(), "backupkit-kept-"));
+            try {
+                const target = (path: string) => mirrorTarget({ destination: path, dst: { kind: "local", path } });
+                /** A run on a disk that keeps such names, or on another one. */
+                const status = async (rewritesNames: boolean) => {
+                    fit.rewritesNames = rewritesNames;
+                    return (await run([look(9)], {}, {}, target(dir))).report.status;
+                };
+                expect(await status(true)).toBe("failed");
+                await mkdir(join(dir, "B\u00fccher"));
+                expect(await status(true)).toBe("success");
+                expect(await status(false)).toBe("failed");
+            } finally {
+                fit.rewritesNames = undefined;
+                await rm(dir, { recursive: true });
+            }
+        });
 
         it.each([
             { name: "empty", looks: [look(9)] },

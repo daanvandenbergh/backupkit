@@ -219,6 +219,7 @@ describe("buildArgs: modes in a snapshot", () => {
 
 describe("buildArgs: a disk that lists names in another way", () => {
     const spec: TransferSpec = { src: explicitRemote("/s"), dst: local("/d"), options: defaultOptions(), exclude: ["*.tmp"], sshTokens: ["ssh"], linkDestBase: null, fakeSuper: false };
+    const DISK_FOLDERS = [".Spotlight-V100", ".Trashes", ".fseventsd", ".TemporaryItems", ".DocumentRevisions-V100", "lost+found"].map((name) => `--filter=P,p /${name}`);
     const kept = (over: Partial<TransferSpec>): string[][] =>
         MODES.map((mode) => buildArgs({ ...spec, ...over }, mode).filter((arg) => arg.startsWith("--filter=") || arg.startsWith("--exclude=")));
 
@@ -227,21 +228,32 @@ describe("buildArgs: a disk that lists names in another way", () => {
             expect(rules).toEqual([
                 "--exclude=*.tmp",
                 "--filter=P,p *[! -~]*.[a-z][a-z][a-z][a-z][a-z][a-z]",
+                "--filter=P,p *[! -~]*.[0-9][0-9][0-9][0-9][0-9][0-9]",
                 `--filter=R .*[! -~]*.${"[0-9A-Za-z]".repeat(6)}`,
                 "--filter=P,p *[! -~]*",
                 "--filter=P,p *%[89A-F][0-9A-F]*.[a-z][a-z][a-z][a-z][a-z][a-z]",
+                "--filter=P,p *%[89A-F][0-9A-F]*.[0-9][0-9][0-9][0-9][0-9][0-9]",
                 `--filter=R .*%[89A-F][0-9A-F]*.${"[0-9A-Za-z]".repeat(6)}`,
                 "--filter=P,p *%[89A-F][0-9A-F]*",
                 "--filter=P,p ._*",
+                ...DISK_FOLDERS,
             ]);
         }
-        expect(kept({ mirror: { maxDelete: 0 }, rewritesNames: false, sidecars: true })).toEqual(MODES.map(() => ["--exclude=*.tmp", "--filter=P,p ._*"]));
-        expect(kept({ mirror: { maxDelete: 0 } })).toEqual(MODES.map(() => ["--exclude=*.tmp"]));
+        expect(kept({ mirror: { maxDelete: 0 }, rewritesNames: false, sidecars: true })).toEqual(MODES.map(() => ["--exclude=*.tmp", "--filter=P,p ._*", ...DISK_FOLDERS]));
     });
 
-    // Half a file of an interrupted run may not stay in one.
-    it("a snapshot protects nothing", () => {
-        expect(kept({ rewritesNames: true, sidecars: true })).toEqual(MODES.map(() => ["--exclude=*.tmp"]));
+    // Nobody may delete them, and every run was a warning because of that.
+    it("a mirror leaves the folders of the disk itself, at its top, on this machine and on a server", () => {
+        for (const dst of [local("/d"), explicitRemote("/d")]) {
+            expect(kept({ src: local("/s"), dst, mirror: { maxDelete: 0 } })).toEqual(MODES.map(() => ["--exclude=*.tmp", ...DISK_FOLDERS]));
+        }
+    });
+
+    // Without this, a first backup that was interrupted began again with everything in a folder like `Bücher`.
+    it("an unfinished snapshot keeps such names too, and only those", () => {
+        const [rules] = kept({ mirror: { maxDelete: 0 }, rewritesNames: true });
+        expect(kept({ rewritesNames: true, sidecars: true })).toEqual(MODES.map(() => rules.filter((rule) => !DISK_FOLDERS.includes(rule))));
+        expect(kept({ sidecars: true })).toEqual(MODES.map(() => ["--exclude=*.tmp"]));
     });
 
     // Apple's converter turns every emoji into another sign, and two other signs into `/` and `..`.

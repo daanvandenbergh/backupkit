@@ -199,6 +199,15 @@ describe("describeRemoteStderr", () => {
         expect(describeRemoteStderr(tail)).toContain(expected);
     });
 
+    // `status` cuts at 300 characters, and the advice that was left could not help a target that shares its key.
+    it("a refusal by the jail names the key first, and all three causes", () => {
+        const said = describeRemoteStderr("backupkit-remote: rejected") as string;
+        expect(said.slice(0, 260)).toContain("first line with a key only");
+        for (const part of ["each push target needs its own key", 'run "sudo backupkit jail install" on the server, or copy it there again', "a symlink"]) {
+            expect(said).toContain(part);
+        }
+    });
+
     it("is null when the tail says nothing recognisable", () => {
         expect(describeRemoteStderr("")).toBeNull();
         expect(describeRemoteStderr("some unrelated chatter")).toBeNull();

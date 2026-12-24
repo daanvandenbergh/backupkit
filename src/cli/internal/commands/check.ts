@@ -92,6 +92,17 @@ export async function checkCommand(argv: string[], deps: CliDeps): Promise<numbe
             deps.stdout(`# target ${jail.target} via remote ${jail.remote}`);
             deps.stdout(jail.line);
         }
+        const seen = new Set<string>();
+        for (const jail of report.jailLines.filter((entry) => entry.sharesKeyWith.length > 0)) {
+            if (!seen.has(jail.target)) {
+                const names = [jail.target, ...jail.sharesKeyWith];
+                names.forEach((name) => seen.add(name));
+                deps.stdout(
+                    `Warning: targets ${names.join(", ")} log in with the same key. The server looks at the first line with that key only, ` +
+                        `so the jail refuses all of them but one. Give each its own entry in "remotes", with its own key.`,
+                );
+            }
+        }
         deps.stdout(
             "To install the jail, run on the archive server: npm install -g @daanvandenbergh/backupkit && sudo backupkit jail install",
         );

@@ -222,6 +222,7 @@ What changes for a mirror:
 - A pull mirror run without root does not keep the owners of files: they belong to the user that runs backupkit. A snapshot records them on the side and `restore` puts them back, but a mirror is there to be used as it is.
 - A run that is stopped halfway leaves every file either old or new, never half-copied. A large file that did not finish is sent again from the start.
 - On a Mac disk that is not APFS, a file or folder with an accent, an emoji or another sign that English does not have in its name is never deleted from the copy. [Why, and what to do about it](/retention/#disks-that-write-accents-in-their-own-way).
+- When the copy is a whole disk, the folders that belong to the disk itself stay: `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems`, `.DocumentRevisions-V100` and `lost+found` at the top of the destination are never deleted.
 - When a folder in the source could not be read, rsync stops deleting. The run is a warning that says so, and files the source no longer has can stay in the copy until a run can read everything. A file that could not be read keeps its older version in the copy, if there is one.
 - A file that has become a socket, a pipe or a device is deleted from the copy, unless `preserveDevices` is on.
 

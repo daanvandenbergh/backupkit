@@ -7,8 +7,8 @@
  * methods.
  */
 
-import { closeSync, constants as fsConstants, openSync, type Stats, unwatchFile, watchFile, writeFileSync } from "node:fs";
-import { access, lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { closeSync, constants as fsConstants, openSync, writeFileSync } from "node:fs";
+import { access, lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, posix, resolve, sep } from "node:path";
 
@@ -23,7 +23,7 @@ import { sanitize } from "../shared/sanitize.js";
 import { formatSnapshotName, parseSnapshotName } from "../shared/snapshot-name.js";
 import type { Endpoint, ResolvedRemote } from "../shared/types.js";
 import { findEncryptedKeys, loadKeys, type LoadKeysResult } from "../ssh/agent.js";
-import { sshStderrTail } from "../ssh/classify.js";
+import { JAIL_REFUSED, sshStderrTail } from "../ssh/classify.js";
 import { quoteShellArg } from "../ssh/internal/quote.js";
 import {
     checkDestinationRoot,
@@ -74,7 +74,18 @@ import {
     writeTargetReport,
 } from "./internal/reports.js";
 import { type ArchiveContents, newestBackup, type SnapshotKind, sortArchive } from "./internal/contents.js";
-import { answers, checkPlace, checkServerPlace, holds, noAnswer, OWN_DISK_MS, placeOf, remoteIdentity } from "./internal/places.js";
+import {
+    answers,
+    checkPlace,
+    checkServerPlace,
+    holds,
+    modifiedAt,
+    noAnswer,
+    OWN_DISK_MS,
+    placeOf,
+    remoteIdentity,
+    sourceProblem,
+} from "./internal/places.js";
 import { backoffUntil, BackoffTracker, isOverdue, nextDueAt, REMIND_MS, Scheduler } from "./internal/scheduler.js";
 import { deletePlanned, planPruning, runMirror, runTarget, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
 import type {
@@ -344,6 +355,9 @@ export class Backupkit {
     /** Set once the preflight has judged `logging.file`; until then the sink only buffers. */
     private logFileTrusted = false;
 
+    /** When each config file was last changed, as this process read it; see `lookAtConfig`. Null until the first preflight. */
+    private configTimes: Map<string, number> | null = null;
+
     /** Lines logged before that judgement, flushed by it (capped at PENDING_LOG_LINES_MAX). */
     private readonly pendingLogLines: string[] = [];
 
@@ -570,9 +584,13 @@ export class Backupkit {
     /** The actual preflight work of `prepare`. */
     private async runPreflight(remotes: ResolvedRemote[], requireKeys: boolean, signal: AbortSignal): Promise<void> {
         if (!this.logFileTrusted) {
+            const configFiles = [this.config.configPath, ...this.config.includedFiles];
+            this.configTimes ??= new Map(
+                await Promise.all(configFiles.map(async (file) => [file, await stat(file).then((found) => found.mtimeMs, () => 0)] as const)),
+            );
             await checkFilePermissions(
                 {
-                    configFiles: [this.config.configPath, ...this.config.includedFiles],
+                    configFiles,
                     stateDir: this.config.stateDir,
                     runtimeDir: this.runtimeDir,
                     loggingFile: this.config.logging.file,
@@ -603,6 +621,23 @@ export class Backupkit {
         }
         if (requireKeys && this.isInteractive()) {
             await this.requireRemotes(signal);
+        }
+    }
+
+    /**
+     * Say so when a config file has changed since this process read it. `check`
+     * and `run` read the new one and say that all is well, while a target that
+     * was added to it gets no backup and not a line here. Not `watchFile`: that
+     * looks at the files in this process, and with four of them on a share whose
+     * server was gone no target was started any more, without a word (rule 87).
+     */
+    private async lookAtConfig(signal: AbortSignal): Promise<void> {
+        for (const [file, before] of this.configTimes ?? []) {
+            const now = await modifiedAt(file, signal);
+            if (now !== null && now !== before) {
+                this.configTimes?.set(file, now);
+                this.log.warn("the config was changed, but this scheduler goes on with the old one - stop it and start it again");
+            }
         }
     }
 
@@ -711,6 +746,30 @@ export class Backupkit {
                     signal,
                 });
             await checkServerPlace(target, this.config, run, log);
+        }
+    }
+
+    /**
+     * Why the push jail turns this target away, or null. The jail answers
+     * `rsync --version` for any key it holds, also one that it holds in the
+     * folder of another target, so this asks something about the target's own.
+     * Any other answer than a refusal is fine: the folder may not be there yet.
+     */
+    private async jailProblem({ dst }: ResolvedTarget): Promise<string | null> {
+        if (dst.kind !== "remote") {
+            return null;
+        }
+        try {
+            const { stderr } = await runRemote(dst.remote, ["df", "-Pk", "--", dst.path], {
+                sshBin: this.sshBin(),
+                context: "unattended",
+                authSock: this.authSockFor(dst.remote),
+                log: this.log,
+                timeoutMs: 20_000,
+            });
+            return JAIL_REFUSED.needle.test(stderr) ? JAIL_REFUSED.meaning : null;
+        } catch (error) {
+            return describeError(error);
         }
     }
 
@@ -1791,15 +1850,13 @@ export class Backupkit {
             this.log.info("stopped before the scheduler started");
             return;
         }
-        // `check` and `run` read the new config and say that all is well, while a
-        // target that was added to it gets no backup and not a line here.
-        const changed = (now: Stats, before: Stats): void => {
-            if (now.mtimeMs !== 0 && now.mtimeMs !== before.mtimeMs) {
-                this.log.warn("the config was changed, but this scheduler goes on with the old one - stop it and start it again");
-            }
+        let looking: Promise<void> | null = null;
+        /** Look at the config files, unless the last look is still waiting for a disk. */
+        const look = (): void => {
+            looking ??= this.lookAtConfig(signal).finally(() => (looking = null));
         };
-        const configFiles = [this.config.configPath, ...this.config.includedFiles];
-        configFiles.forEach((file) => watchFile(file, { persistent: false, interval: this.deps.tickMs ?? 30_000 }, changed));
+        look();
+        const watch = setInterval(look, this.deps.tickMs ?? 30_000);
         this.scheduler = new Scheduler({
             targets: this.config.targets.filter((t) => t.enabled),
             log: this.log,
@@ -1823,7 +1880,7 @@ export class Backupkit {
             },
         });
         this.startPromise = this.scheduler.start().finally(() => {
-            configFiles.forEach((file) => unwatchFile(file, changed));
+            clearInterval(watch);
             this.scheduler = null;
             this.startPromise = null;
             this.abortController = null;
@@ -2720,9 +2777,30 @@ export class Backupkit {
         // Only now: a server's host key may just have been pinned, and one that
         // did not answer need not be waited for again.
         const answered = new Set(remoteChecks.filter((row) => row.reachable).map((row) => row.remote));
-        await checkRoots(this.config.targets.filter((target) => target.dst.kind === "remote" && answered.has(target.dst.remote.name)));
+        const pushes = this.config.targets.filter((target) => target.dst.kind === "remote" && answered.has(target.dst.remote.name));
+        await checkRoots(pushes);
+        for (const target of this.config.targets.filter(({ enabled, src }) => enabled && src.kind === "local")) {
+            const why = await sourceProblem(target.src.path);
+            if (why !== null) {
+                errors.push(`target ${target.name}: ${why}`);
+            }
+        }
+        for (const target of pushes.filter(({ enabled, jail }) => enabled && jail)) {
+            const why = await this.jailProblem(target);
+            if (why !== null) {
+                errors.push(`target ${target.name}: ${why}`);
+            }
+        }
 
         const jailLines: JailLine[] = [];
+        /** The targets by the key and account they log in with. */
+        const byKey = new Map<string, string[]>();
+        /** Add the line for `target`, that logs in to `remote` with `key`. */
+        const addLine = (target: ResolvedTarget, remote: ResolvedRemote, key: string, line: string): void => {
+            const account = `${remoteIdentity(remote)} ${key}`;
+            byKey.set(account, [...(byKey.get(account) ?? []), target.name]);
+            jailLines.push({ target: target.name, remote: remote.name, line, sharesKeyWith: byKey.get(account) as string[] });
+        };
         for (const target of this.config.targets) {
             if (target.dst.kind !== "remote" || !target.jail) {
                 continue;
@@ -2734,21 +2812,27 @@ export class Backupkit {
             }
             const prefix = jailCommandPrefix(target.destination);
             if (remote.kind === "alias") {
-                jailLines.push({
-                    target: target.name,
-                    remote: remote.name,
-                    line: `${prefix} <append the public key your ssh_config uses for "${remote.alias}": ssh-add -L, or the .pub of its IdentityFile>`,
-                });
+                addLine(
+                    target,
+                    remote,
+                    "",
+                    `${prefix} <append the public key your ssh_config uses for "${remote.alias}": ssh-add -L, or the .pub of its IdentityFile>`,
+                );
                 continue;
             }
             try {
                 const pub = sanitize((await readFile(`${remote.identityFile}.pub`, "utf8")).split("\n")[0].trim());
-                jailLines.push({ target: target.name, remote: remote.name, line: `${prefix} ${pub}` });
+                // The rest is a comment.
+                addLine(target, remote, pub.split(/\s+/).slice(0, 2).join(" "), `${prefix} ${pub}`);
             } catch {
                 const message = `cannot read ${remote.identityFile}.pub for the jail line - run "backupkit check" interactively to generate it`;
                 errors.push(message);
-                jailLines.push({ target: target.name, remote: remote.name, line: `${prefix} <${message}>` });
+                addLine(target, remote, remote.identityFile, `${prefix} <${message}>`);
             }
+        }
+        for (const jail of jailLines) {
+            const [others] = [...byKey.values()].filter((names) => names.includes(jail.target));
+            jail.sharesKeyWith = others.filter((name) => name !== jail.target);
         }
 
         return { ok: errors.length === 0, localRsync, sshOk, remotes: remoteChecks, jailLines, encryptedKeys, errors };

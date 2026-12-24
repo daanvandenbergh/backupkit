@@ -215,9 +215,11 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
 - **What is accepted.** On HFS+, exFAT and FAT a mirror never deletes a name outside ASCII. When the
   source has both `Été` and `été`, one file covers the other, and one such name that the source no longer
   has makes up for it in the count: nobody is told. If one of the two is a hard link as well, its other
-  names can have the wrong content until the next run.
+  names can have the wrong content until the next run. The same goes for the snapshot of a first backup
+  that was interrupted, when the source deleted such a file, already copied in full, before it was resumed:
+  that file is in the snapshot too. Half a file never is.
 - **Why it is not fixed.** It takes a full list of the names in the source, on every run.
-- **Compensating controls.** Snapshots are not affected, and `rsync.verify` finds both. The docs name the
+- **Compensating controls.** No other snapshot is affected, and `rsync.verify` finds both. The docs name the
   disk formats, and advise APFS for a mirror.
 - **wrong_if:** a mirror gets a list of the names in its source for another reason.
 

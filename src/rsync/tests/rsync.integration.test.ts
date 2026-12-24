@@ -5,7 +5,7 @@
  * Skips loudly when no rsync >= 3.2.5 is installed locally.
  */
 
-import { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -175,6 +175,57 @@ describe.skipIf(rsyncProbe === null)("rsync integration (real local rsync)", () 
             expect(await readdir(join(mirror, "r\u00e9sum\u00e9"))).toEqual(["cafe\u0301.txt"]);
             expect(await run(mirror, { rewritesNames: true })).toEqual([]);
             expect((await run(mirror, {})).some((line) => line.startsWith("*deleting"))).toBe(true);
+        }, 30_000);
+
+        // The same for a first backup that was interrupted: everything in such a folder was sent again, each time.
+        it.skipIf(process.platform !== "darwin")("an unfinished snapshot is resumed with such a name, and half a file is not", async () => {
+            const staging = join(root, "2026-08-10T031500Z.partial");
+            await mkdir(join(srcDir, "B\u00fccher"));
+            for (const name of ["whole", "caf\u00e9.half"]) {
+                await writeFile(join(srcDir, "B\u00fccher", name), "0123456789");
+            }
+            await run(staging, { mirror: undefined });
+            const folder = join(staging, "Bu\u0308cher");
+            // The disk of a Mac lists a name as it was given.
+            await rename(join(staging, "B\u00fccher"), join(staging, "other"));
+            await rename(join(staging, "other"), folder);
+            await writeFile(join(folder, "caf\u00e9.half"), "01234");
+            // Gone at the source by now. rsync left no date on it, which says that it is half.
+            await writeFile(join(folder, "gon\u00e9"), "01234");
+            await utimes(join(folder, "gon\u00e9"), 0, 0);
+            const copied: string[] = [];
+            const result = await runTransfer({
+                rsyncBin: (rsyncProbe as { bin: string }).bin,
+                spec: spec(srcDir, staging, { rewritesNames: true }),
+                retryAttempts: 1,
+                log: silentLog,
+                staging: { resumed: true, discard: async () => Promise.reject(new Error("started over")) },
+                execFn: async (cmd, args, options) => {
+                    const done = await exec(cmd, ["--itemize-changes", ...args], options);
+                    copied.push(...done.stdout.split("\n").filter((line) => /^(\*deleting|[<>]f)/.test(line)));
+                    return done;
+                },
+            });
+            expect(result).toMatchObject({ status: "success", mergedNames: 0 });
+            expect(copied).toHaveLength(1);
+            expect(copied[0]).toContain(".half");
+            expect((await readdir(folder)).sort()).toEqual(["caf\u00e9.half", "whole"]);
+            expect(await readFile(join(folder, "caf\u00e9.half"), "utf8")).toBe("0123456789");
+        }, 30_000);
+
+        // A mirror at the top of a disk: nobody may delete these, and every run was a warning.
+        it("leaves the folders that the disk itself has at the top, and only there", async () => {
+            const mirror = join(root, "mirror");
+            await run(mirror, {});
+            for (const path of [".Trashes", "lost+found", "sub/.Trashes", "old"]) {
+                await mkdir(join(mirror, path));
+                await writeFile(join(mirror, path, "x"), "x");
+            }
+            await mkdir(join(srcDir, "lost+found"));
+            await writeFile(join(srcDir, "lost+found", "own"), "x");
+            await run(mirror, { exclude: [".Trashes"] });
+            expect(await extras(mirror)).toEqual([".Trashes", ".Trashes/x"]);
+            expect(existsSync(join(mirror, "lost+found", "own"))).toBe(true);
         }, 30_000);
 
         // exFAT on a Mac: every run said that it had deleted these.

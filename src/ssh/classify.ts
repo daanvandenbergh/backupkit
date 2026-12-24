@@ -167,6 +167,20 @@ export function describeTransientSshStderr(stderrTail: string): string | null {
 const ARCHIVE_BUSY = /backupkit-remote: another transfer into this archive is still running/;
 
 /**
+ * What a refusal by the push jail means. Which of the three it is the jail does
+ * not say, and `status` shows the first 300 characters: the cause that a new
+ * jail script does not help against comes first.
+ */
+export const JAIL_REFUSED: { needle: RegExp; meaning: string } = {
+    needle: /backupkit-remote: rejected/,
+    meaning:
+        "the backup server's backupkit-remote jail REFUSED this command. Is the line for this key in authorized_keys there the one " +
+        "of this target? A server looks at the first line with a key only, so each push target needs its own key. Or the jail script " +
+        'is out of date: run "sudo backupkit jail install" on the server, or copy it there again. Or a folder in that path is a ' +
+        "symlink, which the jail never follows: delete the symlink on the server",
+};
+
+/**
  * What a REMOTE SHELL command's stderr says, in the reader's terms.
  *
  * `mkdir`, `mv`, `rm`, `ls`, `find` and `df` on the archive host fail with a
@@ -181,17 +195,11 @@ const ARCHIVE_BUSY = /backupkit-remote: another transfer into this archive is st
  * sanitized.
  */
 const REMOTE_STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
-    {
-        needle: /backupkit-remote: rejected/,
-        meaning:
-            "the backup server's backupkit-remote jail REFUSED this command - the jail script there and this client " +
-            'disagree about the command shape; run "sudo backupkit jail install" on the server to reinstall it. If that ' +
-            "does not help, a folder in that path is a symlink, which the jail never follows: delete the symlink on the server",
-    },
+    JAIL_REFUSED,
     {
         // Not the archive's path, which the two rows below would say. The spelling of zsh comes last.
         needle: /backupkit-remote: (No such file|Permission denied|(command )?not found)|(no such file or directory|permission denied): \S*backupkit-remote/,
-        meaning: 'the jail script this key has to go through does not run on the backup server - run "sudo backupkit jail install" there',
+        meaning: 'the jail script this key has to go through does not run on the backup server - run "sudo backupkit jail install" there, or copy it there again',
     },
     {
         needle: ARCHIVE_BUSY,

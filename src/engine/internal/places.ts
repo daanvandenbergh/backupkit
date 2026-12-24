@@ -7,7 +7,7 @@
  * asks the disk, for a push `checkServerPlace` asks the server.
  */
 
-import { realpath, stat } from "node:fs/promises";
+import { access, constants, realpath, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import type { ResolvedConfig, ResolvedTarget } from "../../config/types.js";
@@ -90,6 +90,28 @@ export async function answers(path: string, patienceMs = ANSWER_MS, signal?: Abo
         signal?.addEventListener("abort", giveUp, { once: true });
         void look.answer.then(done);
     });
+}
+
+/** When the file at `path` was last changed, or null when it is not there, or its disk does not answer. */
+export async function modifiedAt(path: string, signal?: AbortSignal): Promise<number | null> {
+    return (await answers(path, undefined, signal)) ? stat(path).then((found) => found.mtimeMs, () => null) : null;
+}
+
+/** Why the folder at `path` cannot be the source of a push, or null. rsync says the same, but only once a backup is due. */
+export async function sourceProblem(path: string): Promise<string | null> {
+    if (!(await answers(path, OWN_DISK_MS))) {
+        return noAnswer(path);
+    }
+    try {
+        if (!(await stat(path)).isDirectory()) {
+            return `the source ${path} is a file - name the folder that it is in`;
+        }
+        await access(path, constants.R_OK | constants.X_OK);
+        return null;
+    } catch (error) {
+        const { code } = error as NodeJS.ErrnoException;
+        return code === "ENOENT" || code === "ENOTDIR" ? `the source ${path} does not exist` : `the source ${path} cannot be read by this user (${code})`;
+    }
 }
 
 /** What is said about a disk that gave no answer. */

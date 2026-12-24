@@ -31,6 +31,7 @@ import {
     type ExitClass,
     extraPath,
     goesRound,
+    IN_THE_WAY,
     isMetadataOnly,
     isNotDeleted,
     lostItsBasis,
@@ -48,7 +49,16 @@ import {
     uncopiedPaths,
     unreadableDifferences,
 } from "./internal/classify.js";
-import { deleteRewritten, existing, hasSidecar, listsDecomposed, mergedNames, sidecarsAmong, withExcludeFile } from "./internal/local-files.js";
+import {
+    deleteRewritten,
+    existing,
+    hasSidecar,
+    listsDecomposed,
+    mergedNames,
+    sidecarsAmong,
+    type Sweep,
+    withExcludeFile,
+} from "./internal/local-files.js";
 import { parseStats2, type RsyncStats } from "./internal/stats.js";
 
 export { buildArgs, type BuildMode, type TransferOptions, type TransferSpec } from "./internal/args.js";
@@ -61,7 +71,7 @@ export {
     onlySidecars,
     readableName,
 } from "./internal/classify.js";
-export { mergedNames, withoutSidecars } from "./internal/local-files.js";
+export { hasKept, mergedNames, withoutSidecars } from "./internal/local-files.js";
 export { parseStats2, type RsyncStats } from "./internal/stats.js";
 
 /** The exec/ spawn function shape, injectable for tests (fake exec, no real child). */
@@ -213,7 +223,7 @@ export function probeRemoteRsync(params: {
         // where that is missing or old, installing rsync changes nothing. One that
         // works and finds no rsync has its name in the message all the same.
         const jail = /backupkit-remote/.test(tail) && !/rsync: (command )?not found/.test(tail);
-        const fix = `${jail ? 'run "sudo backupkit jail install" on the server' : install}${tail === "" ? "" : ` [the server said: ${tail}]`}`;
+        const fix = `${jail ? 'run "sudo backupkit jail install" on the server, or copy the script there again' : install}${tail === "" ? "" : ` [the server said: ${tail}]`}`;
         if (jail) {
             refuse(`the push jail on ${params.identity} did not run rsync - ${fix}`);
         }
@@ -385,8 +395,10 @@ export async function runTransfer(params: {
     let sweeping = false;
     /** Whether the staging directory has something of an interrupted pass that rsync was to clean up. */
     let interrupted = params.staging?.resumed === true;
-    /** Whether the next pass finds what an interrupted one left; see `deleteRewritten`. */
-    let untidy = interrupted;
+    /** What the next pass has to sweep away on a disk where rsync cannot, after an interruption; see `deleteRewritten`. */
+    let sweep: Sweep | undefined = interrupted ? "half" : undefined;
+    /** Whether everything with such a name has been swept away since then. */
+    let swept = false;
     /** Whether owners and modes are still recorded with --fake-super: off for good once the disk refuses. */
     let fakeSuper = params.spec.fakeSuper;
     /** Whether a pass that lost files has been repeated since the last interruption. */
@@ -457,8 +469,8 @@ export async function runTransfer(params: {
         const how = { fakeSuper, separateLinks: links === "apart", wholeFiles: merges };
         const unwanted = [...(params.staging === undefined ? [] : leftOut), ...vanished, ...(replaced ?? [])];
         if (params.staging !== undefined && params.spec.rewritesNames === true) {
-            await deleteRewritten(params.spec.dst.path, untidy ? undefined : unwanted).catch(params.staging.discard);
-            untidy = false;
+            await deleteRewritten(params.spec.dst.path, unwanted, sweep).catch(params.staging.discard);
+            sweep = undefined;
         }
         const result = await withExcludeFile(
             unwanted,
@@ -510,7 +522,8 @@ export async function runTransfer(params: {
         if (!cls.promote) {
             leftovers = params.staging === undefined ? null : "anywhere";
             interrupted = params.staging !== undefined;
-            untidy = interrupted;
+            sweep = interrupted ? "half" : undefined;
+            swept = false;
             sweeping = false;
             adding = false;
             settled = false;
@@ -644,11 +657,13 @@ export async function runTransfer(params: {
         // ponytail: not for two such names that the disk took for one, `Été` and
         // `été`, next to one that was kept. That takes a list of the ones in the source.
         let merged = surplus;
-        if (mirrored && (notAllDeleted || (params.spec.rewritesNames === true && copied.files > 0))) {
+        const doubtful = params.spec.rewritesNames === true && (params.staging === undefined ? copied.files > 0 : interrupted);
+        if (counts && (doubtful || (mirrored && notAllDeleted))) {
             // After a read error it lists everything that is only in the copy, so nothing is kept from it there.
             const exclude = params.spec.rewritesNames === true ? [...params.spec.exclude, ...REWRITTEN_PATTERNS] : params.spec.exclude;
-            const all = notAllDeleted ? { rewritesNames: false, sidecars: false } : {};
-            const look = await dryRunStats({ ...params, spec: { ...params.spec, ...how, ...all, exclude, ignoreErrors: true } }).catch((error: unknown) => {
+            const all = mirrored && notAllDeleted;
+            const other = { exclude, ignoreErrors: true, linkDestBase: null, ...(all ? { rewritesNames: false, sidecars: false } : {}) };
+            const look = await dryRunStats({ ...params, spec: { ...params.spec, ...how, ...other } }).catch((error: unknown) => {
                 // A stop: nobody may take this run for one that was finished.
                 if (params.signal?.aborted === true) {
                     throw error;
@@ -656,17 +671,30 @@ export async function runTransfer(params: {
                 return null;
             });
             if (look !== null) {
-                const seen = notAllDeleted
+                const seen = all
                     ? mergedNames(dst.path, look.entries + look.deletedFiles, look.createdFiles, uncopied.unreadable)
                     : mergedNames(dst.path, look.entries, look.createdFiles, undefined, REWRITTEN);
                 merged = Math.max(merged, await seen);
             }
         }
         // rsync was to delete these and did not say that it could not: one can
-        // be half a file.
-        const extras = surplus + absent - older < 0;
+        // be half a file. A name that is missing makes up for one of them.
+        const tooMany = older - absent - surplus + (mirrored ? 0 : Math.max(0, merged));
+        const extras = tooMany > 0;
         if (extras && interrupted && !adding && !stale && vanished.size === 0) {
-            return startOver();
+            if (params.spec.rewritesNames !== true || swept) {
+                return startOver();
+            }
+            // It could not delete a name that this disk lists in its own way.
+            // Not when the source is empty: that can be a disk that is not mounted.
+            if (stats !== null && stats.entries > 1) {
+                swept = true;
+                sweep = "all";
+                return pass();
+            }
+        }
+        if (stats !== null && extras && params.staging !== undefined) {
+            stats.deletedFiles += tooMany;
         }
         // rsync links a further name to the PATH of the file it copied. When the
         // disk merges two names, that path can be the other file by then, and
@@ -727,13 +755,17 @@ export async function runTransfer(params: {
                 .join(", ");
             const more = skipped.length > 5 ? ` and ${skipped.length - 5} more` : "";
             const one = skipped.length === 1;
+            const them = one ? "it" : "them";
+            const advice = skipped.every((entry) => entry.reason === IN_THE_WAY)
+                ? `Delete what has ${one ? "that name" : "those names"} from the copy yourself`
+                : `Check that ${one ? "it exists and is readable" : "they exist and are readable"}`;
             const missing =
                 params.staging === undefined
                     ? "so the copy has at most an older version"
                     : `so ${one ? "it is" : "they are"} not in this backup`;
             params.log.warn(
                 (one ? `could not copy ${shown}, ${missing}. ` : `could not copy ${skipped.length} paths, ${missing}: ${shown}${more}. `) +
-                    `Check that ${one ? "it exists and is readable" : "they exist and are readable"}, or add ${one ? "it" : "them"} to this target's exclude list.`,
+                    `${advice}, or add ${them} to this target's exclude list.`,
             );
         }
         const undeleted = lines.find(isNotDeleted);
@@ -768,10 +800,10 @@ export async function runTransfer(params: {
         const incomplete = skipped.length > 0 || leftOut.size > 0 || nameless > 0;
         // Not a warning: that would be on every run from the first such file on.
         if (extras && params.staging === undefined && params.spec.rewritesNames === true && !incomplete && !notAllDeleted) {
-            const count = older - absent - surplus;
             params.log.info(
-                `${count} ${count === 1 ? "file or folder is" : "files or folders are"} still in the copy that the source no longer has: ` +
-                    "on this disk a mirror never deletes a name with an accent, an emoji or another sign that English does not have",
+                `${tooMany} ${tooMany === 1 ? "file or folder is" : "files or folders are"} still in the copy that the source does not have: ` +
+                    "on this disk a mirror never deletes a name with an accent, an emoji or another sign that English does not have, " +
+                    "nor the folders that macOS keeps at the top of a disk",
             );
         }
         if (nameless > 0) {
@@ -801,7 +833,7 @@ export async function runTransfer(params: {
                 stats === null || stats.entries === 0
                     ? null
                     : stats.entries - stats.folders - unopened - (uncopied.unstorable.length - uncopied.unmade),
-            leftOut: [...leftOut, ...uncopied.unreadable, ...uncopied.vanished, ...uncopied.unstorable.filter((path) => path !== null)],
+            leftOut: [...leftOut, ...uncopied.unreadable, ...uncopied.vanished, ...uncopied.unstorable.filter((path) => path !== null), ...uncopied.blocked],
             // In a snapshot these are whole files: `leftovers` has seen to the others.
             extrasLeft: notAllDeleted || (params.staging === undefined && (undeleted !== undefined || params.spec.rewritesNames === true)),
             how,

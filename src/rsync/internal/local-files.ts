@@ -5,9 +5,12 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, statfs, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, stat, statfs, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+
+import { REWRITTEN } from "./args.js";
+import { relativePath } from "./classify.js";
 
 /**
  * An rsync pattern matching exactly one path under the transfer root.
@@ -40,6 +43,9 @@ export async function withExcludeFile<T>(
 
 /** Run `fn` with a private file of rsync filter rules, one per byte string, that is gone afterwards. */
 async function withRuleFile<T>(rules: string[], fn: (file: string) => Promise<T>): Promise<T> {
+    if (rules.some((rule) => rule.includes("\0"))) {
+        throw new Error("a file name with a NUL in it cannot be left out");
+    }
     const dir = await mkdtemp(join(tmpdir(), "backupkit-"));
     try {
         const file = join(dir, "left-out");
@@ -79,16 +85,25 @@ export async function listsDecomposed(dir: string): Promise<boolean> {
 /** A name that a disk can have listed decomposed: with an accent as a letter of its own, or a Korean syllable in parts. */
 const DECOMPOSED = /\p{M}|[\u1100-\u11ff]/u;
 
+/** The latest date that a disk makes of the start of 1970: FAT and exFAT begin at 1980, in local time. */
+const NO_DATE_MS = Date.UTC(1980, 0, 3);
+
+/** What `deleteRewritten` looks for: files that may be half, or everything. */
+export type Sweep = "half" | "all";
+
 /**
  * Delete from the folder `dir`, on a disk that lists names decomposed, what
- * rsync would and cannot: `paths` - byte strings relative to it - or, without
- * those, everything with a name that may be listed decomposed.
+ * rsync would and cannot: `paths` - byte strings relative to it - and, of what
+ * has a name that `KEEP_REWRITTEN` keeps, everything or the files that may be
+ * half. rsync gives a file the date it has at the source when it is complete.
+ * Half a file has none (the start of 1970) or, from an older rsync and on FAT,
+ * that of the last write: after `dir` was made.
  *
  * macOS 15 on exFAT says there is no such file when a listed name is to be
  * deleted, and rsync takes that for done: half a file of an interrupted run was
  * saved as a good one. Renaming works, so these get another name first.
  */
-export async function deleteRewritten(dir: string, paths?: Iterable<string>): Promise<void> {
+export async function deleteRewritten(dir: string, paths: Iterable<string>, sweep?: Sweep): Promise<void> {
     const doomed: string[] = [];
     /**
      * Give `path` a name that can be deleted, and return that. The old one when
@@ -116,12 +131,32 @@ export async function deleteRewritten(dir: string, paths?: Iterable<string>): Pr
             }
             throw error;
         });
-    const todo = paths === undefined ? [dir] : [];
-    for (const path of await existing(dir, [...(paths ?? [])])) {
+    const todo: string[] = [];
+    for (const path of await existing(dir, [...paths])) {
         const now = await renamed(join(dir, Buffer.from(path, "latin1").toString("utf8")));
         // Never into a symlink: this emptied the live folder that one pointed to.
         if ((await lstat(now).catch(() => null))?.isDirectory() === true) {
             todo.push(now);
+        }
+    }
+    if (sweep !== undefined) {
+        // Room for a clock that counts in steps of two seconds, as that of FAT.
+        const born = (await stat(dir).catch(() => null))?.birthtimeMs ?? 0;
+        const half = async (path: string): Promise<boolean> => {
+            const written = (await lstat(path).catch(() => null))?.mtimeMs ?? 0;
+            return written < NO_DATE_MS || written >= born - 2000;
+        };
+        const folders = [dir];
+        for (let next = folders.pop(); next !== undefined; next = folders.pop()) {
+            for (const entry of await inside(next)) {
+                const path = join(next, entry.name);
+                const doom = REWRITTEN.test(entry.name) && (sweep === "all" || (entry.isFile() && (await half(path))));
+                const now = doom ? await renamed(path) : path;
+                if (entry.isDirectory()) {
+                    // What is in a folder that goes has to go with it.
+                    (doom ? todo : folders).push(now);
+                }
+            }
         }
     }
     for (let next = todo.pop(); next !== undefined; next = todo.pop()) {
@@ -141,13 +176,13 @@ export async function deleteRewritten(dir: string, paths?: Iterable<string>): Pr
 /**
  * Those of `paths` - byte strings relative to `dir` - that exist there. Not one
  * behind a symlink: what that points to is not in the copy, and can be the data
- * that is being backed up.
+ * that is being backed up. And not one that leads out of it (`relativePath`).
  */
 export async function existing(dir: string, paths: string[]): Promise<string[]> {
     const root = Buffer.from(`${dir}/`).toString("latin1");
     const look = (path: string) => lstat(Buffer.from(root + path, "latin1")).catch(() => null);
     const found: string[] = [];
-    for (const path of paths) {
+    for (const path of paths.filter((entry) => relativePath(entry) !== null)) {
         let there = (await look(path)) !== null;
         for (let folder = dirname(path); there && folder !== "."; folder = dirname(folder)) {
             there = (await look(folder))?.isDirectory() === true;
@@ -174,13 +209,38 @@ async function ignoresCase(dir: string): Promise<boolean> {
     return one !== null && other !== null && one.ino === other.ino && one.dev === other.dev;
 }
 
+/** The `._name` file for the attributes of the folder it is in: that of the top folder of a disk, which has no other place for them. */
+const OWN_SIDECAR = "._.";
+
+/** Whether `dir` is the top folder of a disk. Anywhere else a `._.` came with the source. */
+async function isTop(dir: string): Promise<boolean> {
+    const [here, above] = await Promise.all([dir, dirname(dir)].map((path) => stat(path).catch(() => null)));
+    return here !== null && above !== null && here.dev !== above.dev;
+}
+
 /**
  * Whether macOS keeps the attributes of `dir` in a `._name` file next to it, as
  * it does on exFAT and some network disks. Then every `._name` below it is, or
- * is treated as, such a file as well.
+ * is treated as, such a file as well. For the top folder of a disk it is one
+ * inside. Without that, all of them counted as files that a mirror was about to
+ * delete, and as many real ones could go before its limit was reached: all 300
+ * of a mirror whose source went away.
  */
 export async function hasSidecar(dir: string): Promise<boolean> {
-    return process.platform === "darwin" && (await lstat(join(dirname(dir), `._${basename(dir)}`)).catch(() => null)) !== null;
+    if (process.platform !== "darwin") {
+        return false;
+    }
+    const place = (await isTop(dir)) ? join(dir, OWN_SIDECAR) : join(dirname(dir), `._${basename(dir)}`);
+    return (await lstat(place).catch(() => null)) !== null;
+}
+
+/**
+ * Whether the mirror in `dir` has something at its top that is never deleted for
+ * its name (`KEEP_REWRITTEN`). A dry run does not say so: with everything else
+ * in the source new, a full mirror looked like an empty one.
+ */
+export async function hasKept(dir: string): Promise<boolean> {
+    return (await readdir(dir).catch(() => [])).some((name) => REWRITTEN.test(name));
 }
 
 /**
@@ -200,7 +260,8 @@ export async function sidecarsAmong(dir: string, extras: string[]): Promise<Set<
     if (owners.size === 0 || !(await mayHaveSidecars(dir))) {
         return new Set();
     }
-    return new Set((await existing(dir, [...owners.keys()])).map((owner) => owners.get(owner) as string));
+    const found = (await existing(dir, [...owners.keys()])).map((owner) => owners.get(owner) as string);
+    return new Set([...found, ...(extras.includes(OWN_SIDECAR) && (await isTop(dir)) ? [OWN_SIDECAR] : [])]);
 }
 
 /**
@@ -212,6 +273,7 @@ export async function sidecarsAmong(dir: string, extras: string[]): Promise<Set<
 async function countEntries(dir: string, locked: readonly string[], skip?: RegExp): Promise<{ entries: number; sidecars: number }> {
     const count = { entries: 1, sidecars: 0 };
     const closed = new Set(locked.map((path) => join(dir, Buffer.from(path, "latin1").toString("utf8")).normalize()));
+    const top = await isTop(dir);
     const todo = [dir];
     for (let next = todo.pop(); next !== undefined; next = todo.pop()) {
         const here = next;
@@ -221,7 +283,7 @@ async function countEntries(dir: string, locked: readonly string[], skip?: RegEx
             }
             throw error;
         });
-        const names = new Set(found.map((entry) => entry.name));
+        const names = new Set([...(top && here === dir ? ["."] : []), ...found.map((entry) => entry.name)]);
         for (const entry of found.filter(({ name }) => skip?.test(name) !== true)) {
             count.entries += entry.isFile() || entry.isDirectory() || entry.isSymbolicLink() ? 1 : 0;
             count.sidecars += entry.name.startsWith("._") && names.has(entry.name.slice(2)) ? 1 : 0;

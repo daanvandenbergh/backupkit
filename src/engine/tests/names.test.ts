@@ -77,7 +77,7 @@ describe.each(["snapshot", "mirror"] as const)("a disk that lists names in anoth
         expect(new Set([...estimate, ...transfer])).toEqual(new Set([true]));
         expect(transfer).toHaveLength(1);
         // Only the check: nothing has to be tried first.
-        expect(spawned.map((args) => [args.includes("--checksum"), args.includes("--filter=P,p *[! -~]*")])).toEqual([[true, mode === "mirror"]]);
+        expect(spawned.map((args) => [args.includes("--checksum"), args.includes("--filter=P,p *[! -~]*")])).toEqual([[true, true]]);
         // Nothing of the question stays in the archive.
         expect(await readdir(archive)).toEqual([]);
     });

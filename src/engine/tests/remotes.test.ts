@@ -337,6 +337,7 @@ describe.skipIf(process.getuid?.() === 0)("the files of one remote", () => {
         it("prints no authorized_keys line from a .pub that others can write", async () => {
             const fixture = await makeKit({
                 remote: "dst",
+                ssh: "exit 0",
                 target: { jail: true },
                 deps: { loadKeysFn: async () => ({ sock: null, failures: new Map() }), probeRemote: async () => "3.2.7" },
             });

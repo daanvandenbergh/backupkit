@@ -1,9 +1,9 @@
-import { chmod, mkdtemp, mkdir, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { deleteRewritten, listsDecomposed } from "../internal/local-files.js";
+import { deleteRewritten, hasKept, listsDecomposed } from "../internal/local-files.js";
 import { fitToDisk, type TransferSpec } from "../rsync.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -129,9 +129,53 @@ describe("deleteRewritten", () => {
             basename(path).normalize("NFC") === basename(path) ? real.rm(path, options) : undefined) as unknown as typeof rm);
     });
 
-    it("deletes every name that can be listed in another way, and nothing else", async () => {
-        await deleteRewritten(dir);
-        expect(await left()).toEqual(["a", "docs", "docs/b", "\ud83d\ude80"]);
+    it("deletes everything with a name that rsync keeps, and nothing else", async () => {
+        await writeFile(join(dir, "docs", "caf%E9"), "x");
+        await deleteRewritten(dir, [], "all");
+        expect(await left()).toEqual(["a", "docs", "docs/b"]);
+    });
+
+    // A first backup with everything in `Bücher` began again after each interruption, and never got further.
+    describe("after an interruption", () => {
+        /** Give a file the date that it has at the source, or the one that rsync leaves on half a file. */
+        const date = (path: string, when: string) => utimes(join(dir, path), new Date(when), new Date(when));
+        const WHOLE = ["a", `caf${APART}`, "docs/b", `docs/.caf${APART}.AbC123`, `docs/r${APART}sum${APART}/c`, "\ud83d\ude80"];
+
+        beforeEach(async () => {
+            await Promise.all(WHOLE.map((path) => date(path, "2020-01-01T00:00:00Z")));
+        });
+
+        it("only what can be half a file goes, in any folder", async () => {
+            const before = await left();
+            await deleteRewritten(dir, [], "half");
+            expect(await left()).toEqual(before);
+            for (const [path, when] of [
+                [`caf${APART}`, "1970-01-01T00:00:00Z"],
+                // The earliest date of exFAT and FAT, in the west.
+                [`docs/.caf${APART}.AbC123`, "1980-01-01T12:00:00Z"],
+                // An older rsync, and FAT: the date of the last write.
+                ["\ud83d\ude80", new Date(Date.now() + 1000).toISOString()],
+                // rsync itself can replace these.
+                ["a", "1970-01-01T00:00:00Z"],
+                [`docs/r${APART}sum${APART}/c`, "1970-01-01T00:00:00Z"],
+            ]) {
+                await date(path, when);
+            }
+            await deleteRewritten(dir, [], "half");
+            expect(await left()).toEqual(before.filter((path) => ![`caf${APART}`, `docs/.caf${APART}.AbC123`, "\ud83d\ude80"].includes(path)));
+        });
+
+        it("and what this pass leaves out goes too", async () => {
+            await deleteRewritten(dir, ["docs/b"], "half");
+            expect(await left()).not.toContain("docs/b");
+            expect(await left()).toContain(`caf${APART}`);
+        });
+
+        it("a symlink has no such date, and is never half", async () => {
+            await symlink("a", join(dir, `l${APART}`));
+            await deleteRewritten(dir, [], "half");
+            expect(await left()).toContain(`l${APART}`);
+        });
     });
 
     it("or only the given ones, whatever their name", async () => {
@@ -139,6 +183,19 @@ describe("deleteRewritten", () => {
         expect(await left()).toEqual(["a", "docs", `docs/.caf${APART}.AbC123`, `docs/r${APART}sum${APART}`, `docs/r${APART}sum${APART}/c`, "\u1112\u1161", "\ud83d\ude80"].sort());
         await deleteRewritten(dir, []);
         expect(await left()).toHaveLength(7);
+    });
+
+    // The other machine said so. This deleted an older snapshot, and another target's folder.
+    it("nothing outside the folder, whatever path is given", async () => {
+        const older = join(dir, "..", `${basename(dir)}-older`);
+        await writeFile(older, "x");
+        try {
+            await deleteRewritten(join(dir, "docs"), [`../../${basename(older)}`, "../a", "b/../../a", "/b"], "half");
+            expect(await real.readdir(dirname(dir))).toContain(basename(older));
+            expect(await left()).toEqual(expect.arrayContaining(["a", "docs/b"]));
+        } finally {
+            await real.rm(older);
+        }
     });
 
     // A symlink in the copy can point to the very data that is being backed up.
@@ -149,10 +206,16 @@ describe("deleteRewritten", () => {
         try {
             await writeFile(join(live, `caf${APART}`), "x");
             await writeFile(join(live, "docs", `caf${APART}`), "x");
-            for (const paths of [["link"], [bytes(`link/caf${APART}`), bytes(`link/docs/caf${APART}`), "link/docs"], [bytes(`l${APART}`)], undefined]) {
+            for (const [paths, sweep] of [
+                [["link"]],
+                [[bytes(`link/caf${APART}`), bytes(`link/docs/caf${APART}`), "link/docs"]],
+                [[bytes(`l${APART}`)]],
+                [[], "half"],
+                [[], "all"],
+            ] as [string[], ("half" | "all")?][]) {
                 await symlink(live, join(dir, "link"));
                 await symlink(live, join(dir, `l${APART}`));
-                await deleteRewritten(dir, paths);
+                await deleteRewritten(dir, paths, sweep);
                 expect((await real.readdir(live, { recursive: true })).sort()).toEqual([`caf${APART}`, "docs", `docs/caf${APART}`]);
                 await real.rm(join(dir, "link"), { force: true });
                 await real.rm(join(dir, `l${APART}`), { force: true });
@@ -164,18 +227,29 @@ describe("deleteRewritten", () => {
 
     it.skipIf(process.getuid?.() === 0)("does not pass over a folder it may not look into", async () => {
         await chmod(join(dir, "docs"), 0);
-        await expect(deleteRewritten(dir)).rejects.toThrow("EACCES");
+        await expect(deleteRewritten(dir, [], "half")).rejects.toThrow("EACCES");
         await chmod(join(dir, "docs"), 0o755);
-        await expect(deleteRewritten(join(dir, "gone"))).resolves.toBeUndefined();
+        await expect(deleteRewritten(join(dir, "gone"), [], "all")).resolves.toBeUndefined();
     });
 
     // FAT finds no file under the name it lists, but rsync can delete that one.
     it("leaves to rsync what cannot be renamed because it is not found, and says so of anything else", async () => {
         vi.mocked(rename).mockRejectedValue(Object.assign(new Error("not found"), { code: "ENOENT" }));
         const before = await left();
-        await deleteRewritten(dir);
+        await deleteRewritten(dir, [], "all");
         expect(await left()).toEqual(before);
         vi.mocked(rename).mockRejectedValue(Object.assign(new Error("not allowed"), { code: "EACCES" }));
-        await expect(deleteRewritten(dir)).rejects.toThrow("not allowed");
+        await expect(deleteRewritten(dir, [], "all")).rejects.toThrow("not allowed");
+    });
+});
+
+describe("hasKept", () => {
+    it("sees a name that a mirror never deletes, at its top", async () => {
+        await mkdir(join(dir, "docs"));
+        await writeFile(join(dir, "docs", COMPOSED), "x");
+        expect(await hasKept(dir)).toBe(false);
+        await mkdir(join(dir, `B${APART}cher`));
+        expect(await hasKept(dir)).toBe(true);
+        expect(await hasKept(join(dir, "gone"))).toBe(false);
     });
 });

@@ -42,7 +42,9 @@ The cost is that the source host now holds a key that reaches the archive. To li
 restrict,command="/usr/local/bin/backupkit-remote '/srv/backups/nas-www'" ssh-ed25519 AAAA...
 ```
 
-The directory it names is that target's `destination` - its archive root, holding its snapshots directly - so the key is confined to one target's archive and cannot reach another's. A second push target gets a second line with its own root.
+The directory it names is that target's `destination` - its archive root, holding its snapshots directly - so the key is confined to one target's archive and cannot reach another's.
+
+**Each push target behind the jail needs its own key.** The server looks at the first line with a key only, so with one key for two targets, every command of the second one ends up in the jail of the first and is refused. Give the second target its own entry in `remotes`, with the same `host` and `user` but another `identityFile`, and it gets its own line. `backupkit check` warns about targets that share a key.
 
 `restrict` turns off port forwarding, agent forwarding, PTY allocation, and X11. The forced command then allows only the `rsync --server` transfers and the few directory operations backupkit actually needs, all confined to the directory you name. Everything else is rejected. The [Security Model](/security-model/) covers exactly what it lets through.
 
@@ -52,7 +54,7 @@ This is strongly recommended but not required - see [running without the jail](#
 
 `backupkit-remote` lives on the archive server, and the pushing client cannot update it. That is deliberate: a key confined by the jail must never be able to rewrite its own jail.
 
-The script also validates commands against the exact grammar the client sends, so a stale copy on the server rejects pushes from a newer client. The rejection is a bare `backupkit-remote: rejected` on the wire - backupkit recognises it and logs *the backup server's backupkit-remote jail REFUSED this command ... run "sudo backupkit jail install" on the server to reinstall it*, rather than the transport error rsync reports. The jail says the same about a path with a symlink in it, such as a `<snapshot>.partial` that somebody replaced by one: the message then names the path, and the symlink has to be deleted on the server. It is also treated as permanent: a refusal is not retried, because the identical command can only be refused again.
+The script also validates commands against the exact grammar the client sends, so a stale copy on the server rejects pushes from a newer client. The rejection is a bare `backupkit-remote: rejected` on the wire - backupkit recognises it and logs *the backup server's backupkit-remote jail REFUSED this command*, with the possible causes, rather than the transport error rsync reports. The jail says the same about a path with a symlink in it, such as a `<snapshot>.partial` that somebody replaced by one: the message then names the path, and the symlink has to be deleted on the server. It is also treated as permanent: a refusal is not retried, because the identical command can only be refused again.
 
 The easy fix is to install backupkit on the archive server too, and run this after every package update there:
 
@@ -88,7 +90,7 @@ Three reasons to do that:
 - **The host will not let you install one.** Storage appliances and hosted "storage box" products often offer rsync over ssh but no way to install a script or set a forced command.
 - **The target is a mirror.** A `"mode": "mirror"` push has no choice, and the validator refuses the pair rather than letting it fail at run time.
 
-Backups run exactly the same either way. The client always sends plain `rsync` plus ordinary POSIX commands; the jail only checks them and then runs them unchanged. For an unjailed target, `backupkit check` prints a warning in place of the `authorized_keys` line: `Warning: push target <name> has the jail disabled ("jail": false) - its key gets whatever access the server grants it.` `check` cannot tell whether a key is really restricted to the jail, so that is entirely on you. What it does report is a key whose jail script is missing on the server or out of date.
+Backups run exactly the same either way. The client always sends plain `rsync` plus ordinary POSIX commands; the jail only checks them and then runs them unchanged. For an unjailed target, `backupkit check` prints a warning in place of the `authorized_keys` line: `Warning: push target <name> has the jail disabled ("jail": false) - its key gets whatever access the server grants it.` `check` cannot tell whether a key is really restricted to the jail, so that is entirely on you. What it does report is a jail script that is missing on the server, and a key that is in the jail of another folder than the one of its target. Whether the script is out of date only the server can tell: run `backupkit jail status` there.
 
 What you give up is containment. An unjailed key can do anything the account can, including deleting the whole archive with one command from a compromised source host. That is the exact scenario versioned backups exist for, so use the jail where you can - or better, [pull](#why-pull-is-the-default).
 

@@ -11,6 +11,7 @@ import {
     isNotDeleted,
     noAttributes,
     nonRegularPaths,
+    relativePath,
     onlySidecars,
     describeRsyncStderr,
     type Difference,
@@ -426,12 +427,17 @@ describe("uncopiedPaths", () => {
         ["the destination's own directory", 'rsync: [generator] opendir "/s/sub" failed: Permission denied (13)', { unclear: true }],
         ["a path that is not in the source", 'rsync: [sender] opendir "/elsewhere" failed: Permission denied (13)', { unclear: true }],
         ["the source itself", 'rsync: [sender] opendir "/s/" failed: Permission denied (13)', { unclear: true }],
+        ["what has no place in the copy", "could not make way for new regular file: caf\\#303\\#251/x\ncould not make way for new symlink: ../y", { blocked: ["caf\xc3\xa9/x"] }],
+        // The other machine wrote these. None is a path in the source, so what rsync meant is anybody's guess.
+        ["a name with a NUL", 'file has vanished: "/s/x\\#000.- /root/.ssh/id"', { hidesNames: true, unclear: true }],
+        ["one that leads out of the source", 'file has vanished: "/s/a/../../x"\nrsync: [sender] opendir "/s/.." failed: Permission denied (13)', { hidesNames: true, unclear: true }],
     ])("%s", (_label, stderr, expected) => {
         expect(uncopiedPaths(stderr, "/s", "/d")).toEqual({
             unreadable: [],
             unopened: [],
             vanished: [],
             unstorable: [],
+            blocked: [],
             unmade: 0,
             hidesNames: false,
             linksRefused: false,
@@ -465,6 +471,41 @@ describe("skippedPaths", () => {
 
     it("says nothing about metadata, or about a file rsync copied after all", () => {
         expect(skippedPaths(`rsync: [generator] failed to set times on "/d/a": Operation not permitted (1)\nrsync: [sender] read errors mapping "/s/log": x (96)\n${SUMMARY}`)).toEqual([]);
+    });
+});
+
+// A server in somebody else's hands writes what it wants here. With a NUL, a
+// name became two filter rules, and the second one read any file of this machine
+// and sent it over. With `../`, the clean-up deleted an older snapshot.
+describe("a name that is no path in the copy", () => {
+    const BAD = ["x\\#000.- /root/.ssh/id_ed25519", "../2026-01-01T000000Z", "a/../../x", "/etc/passwd", "a//b", "./a", "a/.", "..", ".", "a/", ""];
+
+    it.each(BAD)("%j is never used as one", (name) => {
+        expect(damagedFiles(`ERROR: ${name} failed verification -- update discarded.`, "/s")).toBeNull();
+        expect(nonRegularPaths(`skipping non-regular file "${name}"\nskipping non-regular file "ok"\n`)).toEqual(["ok"]);
+        expect(changedPath(`>f+++++++++ ${name}`)).toBeNull();
+        const { unreadable, vanished, unopened, unstorable, blocked } = uncopiedPaths(
+            [
+                `rsync: [sender] send_files failed to open "/s/${name}": Permission denied (13)`,
+                `file has vanished: "/s/${name}"`,
+                `rsync: [generator] symlink "/d/${name}" -> "x" failed: Operation not permitted (1)`,
+                `could not make way for new regular file: ${name}`,
+            ].join("\n"),
+            "/s",
+            "/d",
+        );
+        // The last pattern drops "/./" on purpose: with --xattrs rsync prints it itself.
+        const told = [...unreadable, ...vanished, ...unopened, ...unstorable, ...blocked].filter((path) => path !== null);
+        expect(told.filter((path) => path !== "a")).toEqual([]);
+        expect(blocked).toEqual([]);
+    });
+
+    it("names with dots in them are fine", () => {
+        for (const name of ["..a", "a..", "...", "a/.b", "a/..b/c.", " ", "\n"]) {
+            expect(relativePath(name)).toBe(name);
+        }
+        expect(extraPath("*deleting   ../x")).toBeNull();
+        expect(extraPath("*deleting   ..x/")).toBe("..x");
     });
 });
 

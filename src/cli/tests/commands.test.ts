@@ -968,6 +968,7 @@ describe("check", () => {
                     target: "push-www",
                     remote: "example",
                     line: 'restrict,command="/usr/local/bin/backupkit-remote /srv/backups" ssh-ed25519 AAAA',
+                    sharesKeyWith: [],
                 },
             ],
             encryptedKeys: [],
@@ -984,6 +985,19 @@ describe("check", () => {
         expect(text).toContain("Push jail (recommended, optional)");
         expect(text).toContain('set "jail": false');
         expect(text).toContain("Check passed - backupkit is ready.");
+        expect(text).not.toContain("log in with the same key");
+    });
+
+    // Two lines with one key: the server uses the first only, and nothing said so.
+    it("warns once for each group of targets that share a key", async () => {
+        const h = fakeDeps();
+        const line = (target: string, ...sharesKeyWith: string[]) => ({ target, remote: "srv", line: `restrict ${target}`, sharesKeyWith });
+        h.engine.checkReport = { ...h.engine.checkReport, jailLines: [line("a", "c"), line("b"), line("c", "a"), line("d", "e"), line("e", "d")] };
+        expect(await main(["check"], h.deps)).toBe(0);
+        expect(h.out.filter((entry) => entry.startsWith("Warning:"))).toEqual([
+            expect.stringMatching(/^Warning: targets a, c log in with the same key\..*Give each its own entry in "remotes", with its own key\.$/),
+            expect.stringContaining("targets d, e log in"),
+        ]);
     });
 
     it("prints a note for each jail-disabled push target instead of a jail line", async () => {

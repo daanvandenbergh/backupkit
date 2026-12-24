@@ -1282,12 +1282,14 @@ the sink, not the file.
     (`historyOf`, and the look for a lock in `status`, which `start` shows before it schedules anything).
     The SOURCE of a push is asked in the same way (`sourceGate`): rsync waits for a dead share for as long
     as it is gone, whatever its own time limit is. And the program that asks is a `background` one:
-    not even SIGKILL ends it there, and `run` had printed its last line and stayed.
-    ✗ `await placeOf(other.dst.path)`   / ✗ `if (!target.enabled && !(await answers(dst.path)))`
+    not even SIGKILL ends it there, and `run` had printed its last line and stayed. The config files are
+    no exception: `watchFile` holds a file thread for each of them, and with four on a dead share no target
+    was started any more, without a word (`modifiedAt`).
+    ✗ `watchFile(configPath, changed)`   / ✗ `await placeOf(other.dst.path)`   / ✗ `if (!target.enabled && !(await answers(dst.path)))`
     ✓ `await placeOfOther(other.dst.path)`   / ✓ `if (!(await answers(dst.path, OWN_DISK_MS, signal)))`
     ```hunt
-    rg -n "placeOf(Other)?\(|answers\(" src/engine --glob '!**/tests/**'
-    expect: >= 14
+    rg -n "placeOf(Other)?\(|answers\(|modifiedAt\(|sourceProblem\(|watchFile\(" src/engine --glob '!**/tests/**'
+    expect: >= 20
     witness: src/engine/internal/places.ts
     ```
     *graduated: `src/engine/tests/places-hung.test.ts` - expect: no answer in time, and a program that
@@ -1331,7 +1333,10 @@ the sink, not the file.
     a mirror and copied them again: a link that dropped in between left a mirror without them, and the
     older copy of an unreadable one was gone for good. So a spec for a LOCAL copy goes through
     `fitToDisk` before the first look at it, and a mirror there protects every name outside ASCII from
-    deletion (`KEEP_REWRITTEN`), in every rsync of the run. A snapshot never does: half a file has to go.
+    deletion (`KEEP_REWRITTEN`), in every rsync of the run. An unfinished snapshot does too, or a first
+    backup of a folder such as `Bücher` begins again after every interruption: `deleteRewritten` then takes
+    away what can be half a file (see 91). A dry run says nothing of such names, so "nothing to delete"
+    does not mean that the copy is empty (`hasKept`).
     When nobody can find out what the disk does, the answer is yes. And no name is ever converted
     (`--iconv`): Apple's converter makes another sign of every emoji without an error, and `/` or `..`
     of two others.
@@ -1352,7 +1357,10 @@ the sink, not the file.
     interrupted run was saved as a good one. A count is no proof either: a file too many and two names
     that the disk merged give exactly the right number. So on such a disk `deleteRewritten` removes them
     itself, after another name that can be deleted, before every pass that finds an interrupted one or
-    leaves files out. For any other name the count must keep its sign: BELOW what rsync listed is a
+    leaves files out. After an interruption that is every file without the date it has at the source: rsync
+    sets that when a file is complete, half a file has the start of 1970 (1980 on exFAT) or, from an older
+    rsync and on FAT, the date of the last write. Everything with such a name goes when there is still
+    something too many. For any other name the count must keep its sign: BELOW what rsync listed is a
     merged name, ABOVE it is something that should not be there, and after an interruption that means
     starting over. In a mirror what it kept counts too (an older version of a file that could not be
     copied, what the source deleted when rsync stopped deleting, and a name that is never deleted there):
@@ -1361,14 +1369,15 @@ the sink, not the file.
     and the names that a disk rewrites are left out on both sides. After a read error that dry run keeps
     nothing back (no protected name, no `._` file of macOS) and what it would delete is added.
     ✗ `return Math.max(0, listed - absent - entries);`   / ✗ `mergedNames(dir, listed, absent)` in a mirror
-    ✓ `const extras = surplus + absent - older < 0; if (extras && interrupted ...) { return startOver(); }`
+    ✓ `const extras = tooMany > 0; if (extras && interrupted ...) { if (swept) return startOver(); sweep = "all"; ... }`
     ✓ `mergedNames(dir, look.entries, look.createdFiles, undefined, REWRITTEN)`
     ```hunt
-    rg -n "mergedNames\(|extras|surplus|interrupted\b|untidy|deleteRewritten\(|look\." src/rsync --glob '!**/tests/**'
+    rg -n "mergedNames\(|extras|surplus|tooMany|interrupted\b|sweep\b|swept|deleteRewritten\(|look\." src/rsync --glob '!**/tests/**'
     expect: >= 39
     witness: src/rsync/rsync.ts
     ```
-    *graduated: `src/rsync/tests/run-transfer.test.ts` ("what an interrupted run left under such a name
+    *graduated: `src/rsync/tests/names.test.ts` ("only what can be half a file goes, in any folder"),
+    `src/rsync/tests/run-transfer.test.ts` ("what an interrupted run left under such a name
     is gone before rsync starts", "a mirror that could not read all of the source still counts the
     names that the disk merged", "one that is left does not hide a name that is missing") and
     `src/rsync/tests/local-files.test.ts` ("an entry too many counts below zero").*
@@ -1479,3 +1488,22 @@ the sink, not the file.
     ```
     *graduated: `src/rsync/tests/names.test.ts` ("never touches what a symlink points to"),
     `src/rsync/tests/local-files.test.ts` ("finds what is there, whatever it is, by its exact bytes").*
+99. A name that rsync printed was written by the other machine, which may be in somebody else's hands: a
+    source that is pulled, or the server that is pushed to. It is a path in the copy only after
+    `relativePath` said so. `unescapeName` makes a real NUL of `\#000`, and the rule file is separated by
+    NULs: `x\#000.- /root/.ssh/id_ed25519` was a name and a second rule, "merge that file", and the next
+    pass sent the private key over as patterns. `../2026-01-01T000000Z` made the clean-up for HFS+ and exFAT
+    delete an older snapshot. So what `classify.ts` returns as a path passed `relativePath`, a name that did
+    not is as good as unknown (the run fails, or starts over), and `withRuleFile` and `existing` refuse one
+    themselves.
+    ✗ `damaged.add(unescapeName(failed[1]));`   / ✗ `rm(join(dir, printed))`
+    ✓ `const path = relativePath(unescapeName(failed[1])); if (path === null) { return null; }`
+    ```hunt
+    rg -n "unescapeName\(|relativePath\(|withRuleFile\(|withExcludeFile\(|below\(" src --glob '!**/tests/**'
+    expect: >= 22
+    witness: src/rsync/internal/classify.ts
+    ```
+    *graduated: `src/rsync/tests/classify.test.ts` ("a name that is no path in the copy"),
+    `src/rsync/tests/local-files.test.ts` ("never writes a name with a NUL"),
+    `src/rsync/tests/names.test.ts` ("nothing outside the folder, whatever path is given") and
+    `src/rsync/tests/run-transfer.test.ts` ("a file name that is no path ends the run").*

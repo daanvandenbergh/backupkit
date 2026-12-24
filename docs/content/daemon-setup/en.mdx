@@ -265,9 +265,9 @@ An exit code names a *class* of failure; the line that says *which* failure is i
 
 | What the tool said | What backupkit logs |
 | --- | --- |
-| `rsync error: ... (code 12) at io.c(228)` after `backupkit-remote: rejected` | the backup server's jail refused the command - reinstall it with `sudo backupkit jail install` on that server (and it is **not** retried, because a refusal cannot succeed on a second try) |
+| `rsync error: ... (code 12) at io.c(228)` after `backupkit-remote: rejected` | the backup server's jail refused the command: this target [shares its key with another one](/push-vs-pull/#when-to-use-push), the jail script there is out of date (`sudo backupkit jail install` on that server), or a folder in the path is a symlink. It is **not** retried, because a refusal cannot succeed on a second try |
 | `rsync: [receiver] write failed on "...": No space left on device (28)` | the destination filesystem is FULL |
-| `rsync: change_dir "/srv/data" failed: No such file or directory (2)` | the SOURCE directory could not be entered - it does not exist, or this user may not read it |
+| `rsync: change_dir "/srv/data" failed: No such file or directory (2)` | the SOURCE directory could not be entered - it does not exist, is a file, or this user may not read it |
 | `rsync: --link-dest arg does not exist` | the previous snapshot this run was going to hard-link against is gone; the next run makes a full copy |
 | `EXDEV: cross-device link, rename ...` | source and destination are on different filesystems - an archive root must be one filesystem |
 | `ENOSPC: no space left on device` | the filesystem is full |

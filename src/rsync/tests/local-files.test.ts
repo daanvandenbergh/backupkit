@@ -11,8 +11,9 @@ import { verifyTransfer } from "../rsync.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
     const real = await importOriginal<typeof import("node:fs/promises")>();
-    return { ...real, lstat: vi.fn(real.lstat), statfs: vi.fn(real.statfs) };
+    return { ...real, lstat: vi.fn(real.lstat), stat: vi.fn(real.stat), statfs: vi.fn(real.statfs) };
 });
+const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
 
 /** Run the rest of a test as if on `platform`. */
 function pretend(platform: NodeJS.Platform): void {
@@ -49,6 +50,14 @@ describe("withExcludeFile", () => {
         expect(await withExcludeFile([], async (file = "") => readFile(file, "latin1"), ["b"])).toBe("-,sr /b");
     });
 
+    // The rules are apart by a NUL: what came after one in a name was a rule of its own.
+    it("never writes a name with a NUL", async () => {
+        const ran = vi.fn(async () => undefined);
+        await expect(withExcludeFile(["a", "x\0.- /root/.ssh/id"], ran)).rejects.toThrow("NUL");
+        await expect(withExcludeFile([], ran, ["x\0- *"])).rejects.toThrow("NUL");
+        expect(ran).not.toHaveBeenCalled();
+    });
+
     it("cleans up when the pass fails", async () => {
         let file = "";
         const failed = withExcludeFile(["a"], async (path = "") => {
@@ -73,6 +82,8 @@ describe("existing", () => {
             expect(await existing(dir, ["caf\xc3\xa9", "link", "sub", "gone", "sub/gone", "sub/in"])).toEqual(["caf\xc3\xa9", "link", "sub", "sub/in"]);
             // It is not in this folder, wherever the symlink leads to.
             expect(await existing(dir, ["way", "way/in", "link/in", "caf\xc3\xa9/in"])).toEqual(["way"]);
+            // And nothing outside it is. The one with a slash in front never ended.
+            expect(await existing(join(dir, "sub"), ["../link", "in/../../link", "/in", "..", ".", "", "in"])).toEqual(["in"]);
         } finally {
             await rm(dir, { recursive: true });
         }
@@ -97,6 +108,7 @@ describe("mergedNames", () => {
         vi.restoreAllMocks();
         vi.mocked(statfs).mockReset();
         vi.mocked(lstat).mockReset();
+        vi.mocked(stat).mockReset();
         await rm(dir, { recursive: true, force: true });
     });
 
@@ -166,6 +178,36 @@ describe("mergedNames", () => {
 
         afterEach(async () => {
             await rm(join(dirname(dir), `._${basename(dir)}`), { force: true });
+        });
+
+        // The top folder of a disk has nothing next to it. Its own file, `._.`, was not seen, so each `._name`
+        // counted as a file to delete, and a mirror could lose as many real ones before its limit was reached.
+        describe("at the top of a disk", () => {
+            beforeEach(async () => {
+                await writeFile(join(dir, "._."), "x");
+                vi.mocked(stat).mockImplementation((async (path: string) => ({ dev: path === dir ? 2 : 1 })) as unknown as typeof stat);
+            });
+
+            it("they are known by the one inside, which is not a copied file either", async () => {
+                expect(await hasSidecar(dir)).toBe(true);
+                expect(await mergedNames(dir, 5)).toBe(0);
+                expect(await mergedNames(dir, 7)).toBe(2);
+                expect(await sidecarsAmong(dir, ["._.", "._readme", "sub/._."])).toEqual(new Set(["._.", "._readme"]));
+            });
+
+            it("not without that one", async () => {
+                await rm(join(dir, "._."));
+                expect(await hasSidecar(dir)).toBe(false);
+            });
+
+            it("anywhere else it came with the source", async () => {
+                vi.mocked(stat).mockImplementation(real.stat);
+                expect(await hasSidecar(dir)).toBe(false);
+                expect(await mergedNames(dir, 6)).toBe(0);
+                expect(await sidecarsAmong(dir, ["._.", "._readme"])).toEqual(new Set(["._readme"]));
+                vi.mocked(stat).mockRejectedValue(new Error("EIO"));
+                expect(await hasSidecar(dir)).toBe(false);
+            });
         });
 
         it("they do not hide the names that were merged", async () => {

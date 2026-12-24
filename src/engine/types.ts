@@ -279,6 +279,11 @@ export interface JailLine {
      * append-your-key instruction for alias remotes.
      */
     line: string;
+    /**
+     * The other push targets with the jail enabled that log in to the same account with
+     * the same key. sshd uses the first line with a key only, so all but one are refused.
+     */
+    sharesKeyWith: string[];
 }
 
 /** The readiness report `check()` returns. */

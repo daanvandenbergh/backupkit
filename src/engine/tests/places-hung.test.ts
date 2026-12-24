@@ -4,14 +4,14 @@
  * Its own file, because the program that asks the disk is replaced here.
  */
 
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { exec, type ExecResult } from "../../exec/exec.js";
 import { Backupkit } from "../backupkit.js";
-import { answers, checkPlace } from "../internal/places.js";
+import { answers, checkPlace, modifiedAt, sourceProblem } from "../internal/places.js";
 import { captureLogger, type KitFixture, makeConfig, makeExecResult, makeKit, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
 
 vi.mock("../../exec/exec.js", async (original) => ({ ...(await original<object>()), exec: vi.fn() }));
@@ -148,6 +148,32 @@ describe("of a whole configuration", () => {
         await expect(kit.restore({ target: "web", snapshot: "latest", output: join(root, "out"), dryRun: true })).resolves.toMatchObject({ target: "web" });
     });
 
+    // `watchFile` looked at the config in this process. With four files on a dead share no target was started any more, without a word.
+    it("the dead share of the config stops no backup, and no stop", async () => {
+        const { kit, destination, root } = fixture;
+        const files = ["config.jsonc", "a.jsonc", "b.jsonc", "c.jsonc", "d.jsonc"].map((name) => join(root, name));
+        for (const file of files) {
+            await writeFile(file, "{}", { mode: 0o600 });
+        }
+        Object.assign((kit as unknown as { config: object }).config, { configPath: files[0], includedFiles: files.slice(1) });
+        const asked: string[] = [];
+        vi.mocked(exec).mockImplementation((_bin, args) => {
+            const file = files.find((path) => args[1] === `${path}/.`);
+            if (file === undefined) {
+                return Promise.resolve(makeExecResult());
+            }
+            asked.push(file);
+            return new Promise(() => undefined);
+        });
+        const started = kit.start();
+        await vi.waitFor(async () => expect((await readdir(destination)).length).toBeGreaterThan(1), 10_000);
+        // One at a time: the others wait for it.
+        expect(asked).toEqual([files[0]]);
+        await kit.stop();
+        await started;
+        expect(asked).toEqual([files[0]]);
+    });
+
     // One after another, three archives on one share kept `start` busy for a minute and a half.
     it("the archives of all targets are asked at once, and a stop ends that", async () => {
         const { clock, root, stateDir } = fixture;
@@ -201,6 +227,30 @@ it("is asked once at a time, given up on when that cannot be ended, and asked ag
     await Promise.resolve();
     vi.mocked(exec).mockResolvedValueOnce(makeExecResult());
     expect(await check()).toBe("refused");
+});
+
+describe("modifiedAt and sourceProblem", () => {
+    it("look at a file or folder only after its disk answered", async () => {
+        const file = join(root, "file");
+        await writeFile(file, "x");
+        vi.mocked(exec).mockResolvedValue(makeExecResult({ exitCode: 1 }));
+        expect(await modifiedAt(file)).toBe((await stat(file)).mtimeMs);
+        expect(await modifiedAt(join(root, "gone"))).toBeNull();
+        expect(await sourceProblem(root)).toBeNull();
+        expect(await sourceProblem(file)).toBe(`the source ${file} is a file - name the folder that it is in`);
+        expect(await sourceProblem(join(root, "gone"))).toBe(`the source ${join(root, "gone")} does not exist`);
+        expect(await sourceProblem(join(file, "in"))).toBe(`the source ${join(file, "in")} does not exist`);
+        vi.mocked(exec).mockResolvedValue(makeExecResult({ exitCode: null, timedOut: true }));
+        expect(await modifiedAt(file)).toBeNull();
+        expect(await sourceProblem(root)).toBe(`the disk of ${root} does not answer - a network share whose server is gone?`);
+    });
+
+    it.skipIf(process.getuid?.() === 0)("name a source that this user may not list", async () => {
+        vi.mocked(exec).mockResolvedValue(makeExecResult());
+        await chmod(join(root, "web"), 0o300);
+        expect(await sourceProblem(join(root, "web"))).toBe(`the source ${join(root, "web")} cannot be read by this user (EACCES)`);
+        await chmod(join(root, "web"), 0o700);
+    });
 });
 
 describe("answers", () => {

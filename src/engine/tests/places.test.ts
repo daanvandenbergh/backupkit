@@ -10,6 +10,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { ResolvedConfig, ResolvedTarget } from "../../config/types.js";
@@ -218,7 +219,7 @@ describe("two push destinations on one server", () => {
         await expect(kit.prune({ targets: ["web"], force: true })).rejects.toThrow(says);
         await expect(kit.listSnapshots({ targets: ["web"] })).rejects.toThrow(says);
         const { errors } = await kit.check();
-        expect(errors.map((error) => error.split(":")[0])).toEqual(["target web", "target clone"]);
+        expect(errors.filter((error) => error.includes("same folder")).map((error) => error.split(":")[0])).toEqual(["target web", "target clone"]);
         expect(ran).toEqual([]);
         expect(await readdir(join(root, "server", "web"))).toEqual(["2026-08-01T120000Z"]);
     });
@@ -270,9 +271,67 @@ describe("two push destinations on one server", () => {
         deps.probeRemote = async () => {
             throw new Error("no answer");
         };
-        expect((await kit.check()).errors.filter((error) => error.startsWith("target"))).toEqual([]);
+        expect((await kit.check()).errors.filter((error) => error.startsWith("target web"))).toEqual([]);
         expect((await kit.run({ targets: ["web"], force: true })).targets).toMatchObject([{ status: "failed", reason: "remote-unavailable" }]);
         expect(asked()).toBe(false);
+    });
+
+    // sshd uses the first line with a key. Both lines had the same one, so the second target was never backed up, and `check` passed.
+    describe("in the push jail", () => {
+        /** The jail, for the folder of `web`, whatever target logs in. */
+        const JAIL = `for last; do :; done; SSH_ORIGINAL_COMMAND="$last" exec /bin/sh '${fileURLToPath(new URL("../../snapshots/internal/backupkit-remote.sh", import.meta.url))}' "$PWD/server/web"`;
+        const jailed = { mode: "snapshot" as const, jail: true };
+
+        it("`check` fails for the target that the jail turns away, and names the cause that they share a key", async () => {
+            const { kit, target, root } = await pair({ ...jailed, src: { kind: "local", path: "/" } }, JAIL);
+            target.jail = true;
+            const { ok, errors, jailLines } = await kit.check();
+            expect(ok).toBe(false);
+            // It has no .pub here either.
+            expect(errors.filter((error) => error.startsWith("target"))).toEqual([expect.stringMatching(/^target clone: .*jail REFUSED this command.*each push target needs its own key/)]);
+            expect(jailLines.map(({ target: name, sharesKeyWith }) => [name, sharesKeyWith])).toEqual([["web", ["clone"]], ["clone", ["web"]]]);
+            // A question, and nothing else.
+            expect(await readdir(join(root, "server"))).toEqual(["link", "web"]);
+        });
+
+        it("a disabled one is not asked about", async () => {
+            const { kit, target } = await pair({ ...jailed, enabled: false }, JAIL);
+            target.jail = true;
+            expect((await kit.check()).errors.filter((error) => error.startsWith("target"))).toEqual([]);
+        });
+
+        it("one that is allowed in, or whose folder is not there yet, is fine", async () => {
+            const { kit, target, root } = await pair({ enabled: false }, JAIL);
+            target.jail = true;
+            await rm(join(root, "server", "web"), { recursive: true });
+            expect((await kit.check()).errors.filter((error) => error.startsWith("target"))).toEqual([]);
+        });
+
+        it("a connection that is refused is said for that target", async () => {
+            const { kit, target } = await pair({ enabled: false }, 'echo "Permission denied (publickey)." >&2; exit 255');
+            target.jail = true;
+            expect((await kit.check()).errors).toContainEqual(expect.stringMatching(/^target web: .*refused the SSH key/));
+        });
+
+        it("another account, or another key, shares nothing", async () => {
+            for (const remote of [{ user: "other" }, { host: "other.test" }]) {
+                const { kit, target } = await pair({ ...jailed, enabled: false }, JAIL, remote);
+                target.jail = true;
+                expect((await kit.check()).jailLines.map((line) => line.sharesKeyWith)).toEqual([[], []]);
+            }
+            const { kit, target, root } = await pair({ ...jailed, enabled: false }, JAIL);
+            target.jail = true;
+            const key = join(root, "other.key");
+            const { dst } = (kit as unknown as { config: { targets: ResolvedTarget[] } }).config.targets[1];
+            (dst as { remote: { identityFile: string } }).remote.identityFile = key;
+            const own = (target.dst as { remote: { identityFile: string } }).remote.identityFile;
+            await writeFile(`${own}.pub`, "ssh-ed25519 AAAA me@one\n");
+            await writeFile(`${key}.pub`, "ssh-ed25519 BBBB me@one\n");
+            expect((await kit.check()).jailLines.map((line) => line.sharesKeyWith)).toEqual([[], []]);
+            // The same key under another name, with another comment.
+            await writeFile(`${key}.pub`, "ssh-ed25519  AAAA me@two\n");
+            expect((await kit.check()).jailLines.map((line) => line.sharesKeyWith)).toEqual([["clone"], ["web"]]);
+        });
     });
 
     describe("checkServerPlace", () => {
