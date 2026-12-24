@@ -797,7 +797,9 @@ export class Backupkit {
         try {
             complete = await this.audibly(target, "the archive has still not answered", async () => {
                 await this.checkRoot(target);
-                await this.retryKey(target);
+                if (target.dst.kind === "remote") {
+                    await this.retryKey(target);
+                }
                 return this.storeFor(target, "unattended").listComplete();
             });
         } catch (error) {

@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResolvedTarget } from "../../config/types.js";
 import { SshError, TransferError } from "../../shared/errors.js";
 import type { ResolvedRemote } from "../../shared/types.js";
+import { LocalSnapshotStore } from "../../snapshots/internal/local-store.js";
 import type { RemoteEndpoint } from "../../ssh/reach.js";
 import { defaultPermissionDeps } from "../../ssh/permissions.js";
 import { Backupkit, type BackupkitDeps } from "../backupkit.js";
@@ -226,6 +227,39 @@ describe("run history", () => {
             expect((await fixture.kit.run()).targets).toMatchObject([{ status: "success" }]);
             // A loaded key is not loaded again.
             expect(asked).toHaveLength(loads);
+        });
+
+        // A push target lists its archive over SSH before the run itself starts.
+        it("a push target tries its key again to look whether it is due", async () => {
+            let loads = 0;
+            const remote = { kind: "explicit", name: "srv", user: "b", host: "h", port: 22, identityFile: "/k", hostKeyPolicy: "strict" };
+            const fixture = await kit({
+                target: { direction: "push", dst: { kind: "remote", remote: remote as never, path: "/srv/web" } },
+                deps: {
+                    loadKeysFn: async () => {
+                        loads += 1;
+                        return { sock: "/s", failures: new Map([["srv", "ssh-add timed out"]]) };
+                    },
+                },
+            });
+            expect((await fixture.kit.run()).targets).toMatchObject([{ status: "failed", reason: "due-check-failed" }]);
+            // At startup, and once more before the archive was asked.
+            expect(loads).toBe(2);
+        });
+
+        it("the run is on record while old snapshots are being deleted", async () => {
+            const fixture: KitFixture = await kit({ target: { retention: { keepLast: 1 } } });
+            await fixture.kit.run();
+            fixture.clock.now = new Date("2026-08-11T12:00:00Z");
+            const during: (string | null)[] = [];
+            const remove = vi.spyOn(LocalSnapshotStore.prototype, "remove").mockImplementation(async () => {
+                during.push(...(await reports(fixture)).map((r) => r.snapshot));
+            });
+            await fixture.kit.run();
+            remove.mockRestore();
+            expect(during).toContain("2026-08-11T120000Z");
+            // The final report replaced it.
+            expect(await reports(fixture)).toHaveLength(2);
         });
 
         // The signal handler is wired before the pass; the first Ctrl-C was lost
