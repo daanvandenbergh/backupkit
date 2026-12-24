@@ -14,7 +14,7 @@ import type { ResolvedConfig } from "../../../config/types.js";
 import { ConfigError } from "../../../shared/errors.js";
 import { sanitize } from "../../../shared/sanitize.js";
 import type { CliDeps } from "../context.js";
-import { parseFlags, UsageError } from "../context.js";
+import { givenConfigFlag, parseFlags, UsageError } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
 import { formatStatusRows } from "../commands/status.js";
 import {
@@ -37,17 +37,14 @@ const VERBS = ["install", "uninstall", "start", "stop", "restart", "status"] as 
 /** One lifecycle verb. */
 type Verb = (typeof VERBS)[number];
 
-/**
- * The command for a verb, with the `--config` this one was given. Without it the
- * command looks for a config of its own, and may install another one.
- */
-function commandFor(verb: Verb, configArg: string | undefined): string {
-    return `sudo backupkit service ${verb}${configArg === undefined ? "" : ` --config ${configArg}`}`;
+/** The command for a verb, with the config that this one was given. */
+function commandFor(verb: Verb, configArg: string | undefined, deps: CliDeps): string {
+    return `sudo backupkit service ${verb}${givenConfigFlag(configArg, deps)}`;
 }
 
 /** The message printed when a lifecycle verb finds no installed unit. */
-const notInstalled = (configArg: string | undefined): string =>
-    `The backupkit service is not installed. Register it with: ${commandFor("install", configArg)}`;
+const notInstalled = (configArg: string | undefined, deps: CliDeps): string =>
+    `The backupkit service is not installed. Register it with: ${commandFor("install", configArg, deps)}`;
 
 /** The installed unit-definition path for the current platform. */
 function unitPath(deps: CliDeps): string {
@@ -251,15 +248,14 @@ async function install(deps: CliDeps, configArg?: string): Promise<number> {
     if (!serviceNode(deps.nodeBin, deps.env.PATH).lasting) {
         deps.stderr(
             `Warning: the service runs ${deps.nodeBin}, a path that goes away when Node is upgraded, and backups would then stop at the next reboot. ` +
-                "Run `sudo backupkit service install` again after every Node upgrade.",
+                `Run \`${commandFor("install", config.configPath, deps)}\` again after every Node upgrade.`,
         );
     }
     const running = deps.platform === "darwin" ? await launchdLoaded(deps) : !(await systemdStopped(deps));
-    const named = configArg === undefined ? undefined : config.configPath;
     deps.stdout(
         running
-            ? `Service installed. It is still running as it was started before - apply this with: ${commandFor("restart", named)}`
-            : `Service installed. Start it with: ${commandFor("start", named)}`,
+            ? `Service installed. It is still running as it was started before - apply this with: ${commandFor("restart", config.configPath, deps)}`
+            : `Service installed. Start it with: ${commandFor("start", config.configPath, deps)}`,
     );
     return 0;
 }
@@ -293,7 +289,7 @@ async function uninstall(deps: CliDeps): Promise<number> {
 /** Start the installed unit; "already running" is a success. The unit is re-derived from the config first. */
 async function start(deps: CliDeps, configArg?: string): Promise<number> {
     if (!isInstalled(deps)) {
-        deps.stderr(notInstalled(configArg));
+        deps.stderr(notInstalled(configArg, deps));
         return 1;
     }
     const synced = await syncUnits(deps, configArg);
@@ -325,7 +321,7 @@ async function start(deps: CliDeps, configArg?: string): Promise<number> {
 /** Stop the installed unit; "already stopped" is a success. */
 async function stop(deps: CliDeps, configArg?: string): Promise<number> {
     if (!isInstalled(deps)) {
-        deps.stderr(notInstalled(configArg));
+        deps.stderr(notInstalled(configArg, deps));
         return 1;
     }
     if (deps.platform === "darwin") {
@@ -359,7 +355,7 @@ async function stop(deps: CliDeps, configArg?: string): Promise<number> {
  */
 async function restart(deps: CliDeps, configArg?: string): Promise<number> {
     if (!isInstalled(deps)) {
-        deps.stderr(notInstalled(configArg));
+        deps.stderr(notInstalled(configArg, deps));
         return 1;
     }
     const { config } = deps.loadContext(configArg);
@@ -403,9 +399,9 @@ async function restart(deps: CliDeps, configArg?: string): Promise<number> {
  * and is passed through untouched.
  */
 async function statusHeader(deps: CliDeps, configArg: string | undefined): Promise<string> {
-    const stopped = `Service: installed, not running (start it with: ${commandFor("start", configArg)})`;
+    const stopped = `Service: installed, not running (start it with: ${commandFor("start", configArg, deps)})`;
     if (!isInstalled(deps)) {
-        return `Service: not installed (register it with: ${commandFor("install", configArg)})`;
+        return `Service: not installed (register it with: ${commandFor("install", configArg, deps)})`;
     }
     if (deps.platform === "darwin") {
         const result = await deps.execFn("launchctl", ["print", `system/${LAUNCHD_LABEL}`]);
@@ -436,7 +432,7 @@ async function status(deps: CliDeps, configArg?: string): Promise<number> {
     const { config, engine } = deps.loadContext(configArg);
     if (deps.euid !== 0 && isInstalled(deps)) {
         // The table goes by one user's run history, and the service has root's.
-        deps.stdout(`This table is from ${config.stateDir}. For what the service did, run: ${commandFor("status", configArg)}`);
+        deps.stdout(`This table is from ${config.stateDir}. For what the service did, run: ${commandFor("status", configArg, deps)}`);
     }
     for (const line of formatStatusRows(await engine.status())) {
         deps.stdout(line);
@@ -457,7 +453,7 @@ export async function serviceCommand(argv: string[], deps: CliDeps): Promise<num
     }
     const configArg = values.config as string | undefined;
     if (verb !== "status" && deps.euid !== 0) {
-        deps.stderr(`"backupkit service ${verb}" needs root. Run: ${commandFor(verb, configArg)}`);
+        deps.stderr(`"backupkit service ${verb}" needs root. Run: ${commandFor(verb, configArg, deps)}`);
         return 1;
     }
     switch (verb) {

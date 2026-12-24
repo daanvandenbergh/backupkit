@@ -6,7 +6,7 @@
  * the state or the keys of backupkit itself.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { ResolvedConfig, ResolvedTarget } from "../../config/types.js";
 import { exec } from "../../exec/exec.js";
+import { SshError } from "../../shared/errors.js";
 import { checkPlace, checkServerPlace, holds, placeOf, remoteIdentity } from "../internal/places.js";
 import { captureLogger, makeConfig, makeKit, makeRemote, makeTarget, type KitFixture } from "./fakes.js";
 
@@ -244,7 +245,6 @@ describe("two push destinations on one server", () => {
     it.each([
         ["has no stat", 'for last; do :; done; PATH=/nowhere; eval "$last"'],
         ["takes no such command", 'echo "Command not found. Try: help"; exit 1'],
-        ["cannot be reached", "exit 255"],
     ])("stop no backup on a server that %s", async (_label, ssh) => {
         const { kit, target, ran } = await pair({}, ssh);
         target.mode = "mirror";
@@ -252,6 +252,17 @@ describe("two push destinations on one server", () => {
         await kit.run({ targets: ["web"], force: true });
         expect(ran).toHaveLength(1);
     }, 30_000);
+
+    // Going on after a drop of a moment left the mirror unchecked, and with a
+    // server that is away every wait and every warning came twice.
+    it("a server that cannot be reached then ends the run, as the server's problem", async () => {
+        const { kit, target, ran, root } = await pair({}, 'echo x >> asked; echo "Permission denied (publickey)." >&2; exit 255');
+        target.mode = "mirror";
+        const { targets } = await kit.run({ targets: ["web"], force: true });
+        expect(targets).toMatchObject([{ status: "failed", reason: "remote-unavailable", error: expect.stringContaining("refused the SSH key") }]);
+        expect(ran).toEqual([]);
+        expect(readFileSync(join(root, "asked"), "utf8")).toBe("x\n");
+    });
 
     it("a server that did not answer before is not asked", async () => {
         const { kit, asked } = await pair();
@@ -316,6 +327,17 @@ describe("two push destinations on one server", () => {
         ])("goes on with a debug line at %s", async (_label, one, reply) => {
             const lines = await compare(one, "a dir", reply);
             expect(lines).toEqual([expect.stringMatching(/DEBUG the server does not say which folders the destinations are/)]);
+        });
+
+        // A folder of the other target can lie on a disk of the server that hangs.
+        it("goes on when a server that was reached does not answer in time, and not when it cannot be reached", async () => {
+            /** `compare`, with an ssh that fails in this way. */
+            const failing = (noConnection: boolean) =>
+                compare("a dir", "b", () => {
+                    throw new SshError("gave up", { retriable: true, noConnection });
+                });
+            expect(await failing(false)).toEqual([expect.stringMatching(/DEBUG could not compare the destinations on the server/)]);
+            await expect(failing(true)).rejects.toThrow("gave up");
         });
     });
 

@@ -125,6 +125,18 @@ describe("ssh agent lifecycle (fake binaries)", () => {
         expect(await readFile(sock, "utf8")).toBe("theirs\n");
     });
 
+    // The stop ended the question as well, and that was taken for "nobody answers".
+    it("a stop never removes the socket of an agent that may be alive", async () => {
+        const sock = agentSocketPath(runtimeDir);
+        await writeFile(sock, "live");
+        const behaviors = { "ssh-add": [{ exit: 0, sleepMs: 3000 }], "ssh-agent": [{ exit: 1, stderr: "Address already in use" }] };
+        for (const signal of [AbortSignal.abort(), AbortSignal.timeout(300)]) {
+            await expect(ensureAgent(deps(behaviors, { signal }))).rejects.toThrow("stopped before it could ask the agent");
+        }
+        expect(await readFile(sock, "utf8")).toBe("live");
+        expect((await fake.calls()).filter((c) => c.bin === "ssh-agent")).toEqual([]);
+    });
+
     // On Linux the last logout removes $XDG_RUNTIME_DIR with the socket in it.
     it("makes the folder of the socket again, for its owner only", async () => {
         await rm(runtimeDir, { recursive: true });
@@ -245,7 +257,7 @@ describe("ssh agent lifecycle (fake binaries)", () => {
             "ssh-keygen": [{ exit: 0, stdout: "256 SHA256:CCCC c (ED25519)\n" }, LOCKED],
         }));
         expect(failures.get("example")).toMatch(
-            /is encrypted and not loaded; run "backupkit check" in a terminal, then restart the service/,
+            /is encrypted and not loaded; run "backupkit check" in a terminal$/,
         );
         const addCalls = (await fake.calls()).filter((c) => c.bin === "ssh-add");
         expect(addCalls.map((c) => c.argv)).toEqual([["-l"], ["-l"]]);
@@ -306,6 +318,22 @@ describe("ssh agent lifecycle (fake binaries)", () => {
         ]);
         expect(await readFile(pubPath, "utf8")).toBe(pub);
         expect(((await stat(pubPath)).mode & 0o777)).toBe(0o644);
+    });
+
+    // Such as a secret that is mounted read-only. Its backups were refused for ever, for a file that ssh does not need.
+    it.each([
+        ["does not stop a key without a passphrase", [{ exit: 0, stdout: "ssh-ed25519 DDDD c\n" }], undefined],
+        ["stops one that needs its .pub", [LOCKED, { exit: 255, stderr: "k is not a key file." }, { stdout: "ssh-rsa UUUU c\n" }], expect.stringMatching(/id\.pub could not be written: /)],
+    ])("a folder that cannot be written to %s", async (_label, keygen, failure) => {
+        const secrets = join(fake.dir, "secrets");
+        const key = join(secrets, "id");
+        await mkdir(secrets);
+        await writeFile(key, "FAKE PRIVATE KEY\n", { mode: 0o600 });
+        await chmod(secrets, 0o500);
+        const { failures } = await loadKeys([explicitRemote(key, null)], deps({ "ssh-add": [{ exit: 0 }, { exit: 1 }, { exit: 0 }], "ssh-keygen": keygen }, { hasTty: true }));
+        await chmod(secrets, 0o700);
+        expect(failures.get("example")).toEqual(failure);
+        expect((await fake.calls()).filter((c) => c.bin === "ssh-add").map((c) => c.argv)).toContainEqual([key]);
     });
 
     it("a DANGLING symlink at <key>.pub never gets followed: no victim file, an actionable per-remote failure", async () => {

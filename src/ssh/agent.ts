@@ -145,6 +145,12 @@ export async function ensureAgent(deps: AgentDeps): Promise<string> {
     /** Whether an agent answers at the socket, which is then adopted. */
     const adopt = async (): Promise<boolean> => {
         const { exitCode } = await runTool("ssh-add", ["-l"], { ...env, SSH_AUTH_SOCK: sock }, deps);
+        if (exitCode === null) {
+            // A stop ended the question. Taken for "no answer", it removed the
+            // socket of an agent that was alive, and nobody could reach the
+            // keys in it any more.
+            throw new SshError("ssh-add was stopped before it could ask the agent");
+        }
         if (exitCode !== 0 && exitCode !== 1) {
             return false;
         }
@@ -201,9 +207,10 @@ async function fileExists(path: string): Promise<boolean> {
  * backupkit runs under (root, for the daemon). With O_EXCL the kernel refuses
  * both the dangling symlink and a racing writer. Either outcome means we did
  * NOT generate this sidecar, so it fails loudly rather than treating a file of
- * unknown provenance as ours.
+ * unknown provenance as ours. Any other failure - a folder that is read-only,
+ * as secrets often are - only matters when the file is `needed`.
  */
-async function writePubSidecar(pubPath: string, content: string): Promise<void> {
+async function writePubSidecar(pubPath: string, content: string, needed: boolean): Promise<void> {
     try {
         await writeFile(pubPath, content, { mode: 0o644, flag: "wx" });
     } catch (error) {
@@ -214,7 +221,9 @@ async function writePubSidecar(pubPath: string, content: string): Promise<void> 
                     `process won); inspect and remove it, then retry`,
             );
         }
-        throw new SshError(`${pubPath} could not be written: ${describeError(error)}`);
+        if (needed) {
+            throw new SshError(`${pubPath} could not be written: ${describeError(error)}`);
+        }
     }
 }
 
@@ -363,7 +372,7 @@ async function primeKey(
     const probe = await probeUnencrypted(key, deps);
     if (probe.exitCode === 0) {
         if (!hasPub) {
-            await writePubSidecar(pubPath, probe.stdout);
+            await writePubSidecar(pubPath, probe.stdout, false);
             if (await isLoaded()) {
                 return;
             }
@@ -387,19 +396,19 @@ async function primeKey(
         if (!hasPub) {
             throw new SshError(
                 `key ${key} is encrypted and has no ${pubPath} sidecar; ` +
-                    `run "backupkit check" in a terminal to generate it, then restart the service`,
+                    `run "backupkit check" in a terminal to generate it`,
             );
         }
         if (remote.passphrase.kind === "prompt") {
             throw new SshError(
-                `key ${key} is encrypted and not loaded; run "backupkit check" in a terminal, then restart the service`,
+                `key ${key} is encrypted and not loaded; run "backupkit check" in a terminal`,
             );
         }
     }
     const env = remote.passphrase?.kind === "file" ? { ...agentEnv, ...askpassEnv(remote.passphrase.value) } : agentEnv;
     await (remote.passphrase?.kind === "file" ? sshAdd : sshAddAsking)(key, env, deps);
     if (!hasPub) {
-        await writePubSidecar(pubPath, await publicHalf(key, env, deps));
+        await writePubSidecar(pubPath, await publicHalf(key, env, deps), true);
     }
 }
 

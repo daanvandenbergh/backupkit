@@ -79,6 +79,16 @@ export function configFlag(configPath: string): string {
     return dirname(configPath) === SYSTEM_CONFIG_DIR ? "" : ` --config ${configPath}`;
 }
 
+/**
+ * `configFlag` for a command that was given a config by `--config` or
+ * `$BACKUPKIT_CONFIG`, which sudo does not pass on. Without it the printed
+ * command looks for a config of its own, and may install another one.
+ */
+export function givenConfigFlag(configArg: string | undefined, deps: Pick<CliDeps, "env">): string {
+    const given = configArg ?? (deps.env.BACKUPKIT_CONFIG || undefined);
+    return given === undefined ? "" : configFlag(given);
+}
+
 /** Filesystem seam for the service/init commands (fake-able; tests never touch /etc). */
 export interface FileOps {
     /** True when a filesystem entry exists at the path. */

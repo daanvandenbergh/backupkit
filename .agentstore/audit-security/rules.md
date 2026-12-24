@@ -1221,8 +1221,8 @@ the sink, not the file.
     ✗ `await placeOf(other.dst.path)`
     ✓ `await placeOfOther(other.dst.path)`
     ```hunt
-    rg -n "placeOf(Other)?\(" src/engine --glob '!**/tests/**'
-    expect: >= 8
+    rg -n "placeOf(Other)?\(|answers\(" src/engine --glob '!**/tests/**'
+    expect: >= 11
     witness: src/engine/internal/places.ts
     ```
     *graduated: `src/engine/tests/places-hung.test.ts` - expect: no answer in time, and a program that
@@ -1245,15 +1245,21 @@ the sink, not the file.
 89. A program that ended by SIGINT at a terminal says that somebody pressed Ctrl-C, and it can say so
     before our own handler has run. Taken for a failure, a stop was recorded as a failed backup, and the
     next runs waited "after a failure". Whoever starts a program that a person can interrupt waits for
-    our own stop first (`hearStop`).
+    our own stop first (`hearStop`). And a program that a signal ended has not ANSWERED (`exitCode` is
+    null). `ssh-add -l` that a stop had killed read as "no agent there": the socket of a live agent was
+    removed, with typed keys in it. The same for `ls` on a dead share (87) read as "it answers".
     ✗ `if (result.exitCode !== 0) { throw new SshError("ssh-add failed"); }`
     ✓ `await hearStop(result, deps.signal);` before it, then `deps.signal.aborted` decides
+    ✗ `return exitCode === 0 || exitCode === 1;`   / ✗ `(result) => !result.timedOut`
+    ✓ `if (exitCode === null) { throw new SshError(...); }`   / ✓ `(result) => result.exitCode !== null`
     ```hunt
-    rg -n "hearStop\(|await exec\(|stdio: \"inherit\"" src/ssh/agent.ts
-    expect: >= 5
+    rg -n "hearStop\(|await exec\(|exec\(\"ls\"|stdio: \"inherit\"|exitCode [!=]== null" src/ssh/agent.ts src/engine/internal/places.ts
+    expect: >= 8
     witness: src/ssh/agent.ts
     ```
-    *graduated: `src/ssh/tests/agent.fake.test.ts` ("a tool that ended by Ctrl-C").*
+    *graduated: `src/ssh/tests/agent.fake.test.ts` ("a tool that ended by Ctrl-C", "a stop never removes
+    the socket of an agent that may be alive") and `src/engine/tests/places-hung.test.ts` ("counts as not
+    there when the program that asks was ended by a signal").*
 90. A disk can list another name than it was given, and then every rsync on it needs the same option.
     HFS+, exFAT and FAT on a Mac list `é` as `e` and an accent. rsync took each such file in a mirror
     for one the source does not have, deleted all of them and copied them again: a link that dropped in

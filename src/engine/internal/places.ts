@@ -12,7 +12,7 @@ import { dirname } from "node:path";
 
 import type { ResolvedConfig, ResolvedTarget } from "../../config/types.js";
 import { exec, type ExecResult } from "../../exec/exec.js";
-import { ConfigError, describeError } from "../../shared/errors.js";
+import { ConfigError, describeError, SshError } from "../../shared/errors.js";
 import type { Logger } from "../../shared/logger.js";
 import type { ResolvedRemote } from "../../shared/types.js";
 
@@ -54,13 +54,14 @@ const asked = new Map<string, Promise<boolean>>();
  * a look at it by this process holds one of Node's few file threads for as long
  * as that lasts: after the backup the process could not even end. So another
  * program goes first, one at a time per path. When that one cannot be killed
- * either it is given up on, and until it ends the answer is no at once.
+ * either it is given up on, and until it ends the answer is no at once. One that
+ * a signal ended has not answered: Ctrl-C reaches it too.
  */
-async function answers(path: string): Promise<boolean> {
+export async function answers(path: string): Promise<boolean> {
     let answer = asked.get(path);
     if (answer === undefined) {
         answer = exec("ls", ["-d", `${path}/.`], { timeoutMs: ANSWER_MS })
-            .then((result) => !result.timedOut, () => true)
+            .then((result) => result.exitCode !== null, () => true)
             .finally(() => asked.delete(path));
         asked.set(path, answer);
     }
@@ -180,7 +181,8 @@ const PLACES_SCRIPT =
  * Only for a target without the jail (the caller's to see to): the jail allows
  * no such command, and fixes the folder itself. A server that cannot answer - no
  * `stat`, a shell that takes few commands, a folder that is not there yet - is
- * no reason to refuse a backup.
+ * no reason to refuse a backup. One that cannot be reached is: what comes next
+ * needs it as well, and after a drop of a moment that would go on unchecked.
  */
 export async function checkServerPlace(
     target: ResolvedTarget,
@@ -206,6 +208,9 @@ export async function checkServerPlace(
         // A login shell may say something of its own first.
         places = stdout.split("\n").filter((line) => line.startsWith("=")).map((line) => line.slice(1).split(" ").filter((id) => id !== ""));
     } catch (error) {
+        if (error instanceof SshError && error.noConnection) {
+            throw error;
+        }
         log.debug("could not compare the destinations on the server", { target: target.name, error: describeError(error) });
         return;
     }

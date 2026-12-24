@@ -78,10 +78,14 @@ export class SshError extends BackupkitError {
     /** True when the failure is transient (classifier-decided) and may be retried. */
     readonly retriable: boolean;
 
-    /** Construct an ssh error; `retriable` defaults to false (permanent). */
-    constructor(message: string, options?: { retriable?: boolean }) {
+    /** True when ssh itself failed, so the command never ran: no connection, or a refused one. */
+    readonly noConnection: boolean;
+
+    /** Construct an ssh error; `retriable` defaults to false (permanent), and so does `noConnection`. */
+    constructor(message: string, options?: { retriable?: boolean; noConnection?: boolean }) {
         super("ssh", message);
         this.retriable = options?.retriable ?? false;
+        this.noConnection = options?.noConnection ?? false;
     }
 }
 

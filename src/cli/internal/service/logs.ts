@@ -9,13 +9,13 @@
  */
 
 import type { CliDeps } from "../context.js";
-import { parseFlags, UsageError } from "../context.js";
+import { givenConfigFlag, parseFlags, UsageError } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
 import { LAUNCHD_PLIST_PATH, MACOS_LOG_FILES, SYSTEMD_UNIT_PATH } from "./units.js";
 
 /** Printed when the service is genuinely not registered yet. */
-const NOT_INSTALLED =
-    "No daemon logs found - the service is not installed. Register it with: sudo backupkit service install";
+const notInstalled = (flag: string): string =>
+    `No daemon logs found - the service is not installed. Register it with: sudo backupkit service install${flag}`;
 
 /**
  * Printed when the service IS installed but no log file exists yet - a
@@ -57,10 +57,11 @@ export async function logsCommand(argv: string[], deps: CliDeps): Promise<number
         throw new UsageError(`--lines takes a whole number, got "${lines}"`);
     }
     const follow = values.follow === true;
+    const flag = givenConfigFlag(values.config as string | undefined, deps);
 
     if (deps.platform === "darwin") {
         if (!deps.files.exists(LAUNCHD_PLIST_PATH)) {
-            deps.stderr(NOT_INSTALLED);
+            deps.stderr(notInstalled(flag));
             return 1;
         }
         const files = MACOS_LOG_FILES.filter((file) => deps.files.exists(file));
@@ -86,7 +87,7 @@ export async function logsCommand(argv: string[], deps: CliDeps): Promise<number
     // unregistered unit reports the spec'd missing-source message instead of
     // journalctl's silent "-- No entries --" success (exit 0).
     if (!deps.files.exists(SYSTEMD_UNIT_PATH)) {
-        deps.stderr(NOT_INSTALLED);
+        deps.stderr(notInstalled(flag));
         return 1;
     }
     try {

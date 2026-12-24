@@ -48,6 +48,14 @@ describe("Linux (journalctl)", () => {
         expect(h.execCalls).toEqual([]);
     });
 
+    it("repeats --config in the command that installs it", async () => {
+        for (const platform of ["linux", "darwin"]) {
+            const h = fakeDeps({ platform });
+            await main(["logs", "--config", "/srv/x.jsonc"], h.deps);
+            expect(h.err[0]).toMatch(/Register it with: sudo backupkit service install --config \/srv\/x\.jsonc$/);
+        }
+    });
+
     it("reports the not-installed message with exit 1 when the unit was never installed", async () => {
         const h = fakeDeps();
         expect(await main(["logs"], h.deps)).toBe(1);

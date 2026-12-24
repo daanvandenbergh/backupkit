@@ -499,9 +499,22 @@ describe("macOS lifecycle", () => {
 
     // The bare verb looks for a config of its own, and can switch the service to it.
     it("install --config repeats it in the next command", async () => {
-        const h = fakeDeps({ platform: "darwin", execResults: [notLoaded()] });
+        const h = fakeDeps({ platform: "darwin", execResults: [notLoaded()], config: { ...defaultConfig(), configPath: "/srv/x.jsonc" } });
+        h.deps.nodeBin = "/gone/node/28.1.0/bin/node";
         await main(["service", "install", "--config", "x.jsonc"], h.deps);
-        expect(h.out).toEqual(["Service installed. Start it with: sudo backupkit service start --config /etc/backupkit/config.jsonc"]);
+        expect(h.out).toEqual(["Service installed. Start it with: sudo backupkit service start --config /srv/x.jsonc"]);
+        expect(h.err).toEqual([expect.stringContaining("Run `sudo backupkit service install --config /srv/x.jsonc` again after every Node upgrade.")]);
+    });
+
+    // sudo does not pass the variable on, and a root service looks in /etc/backupkit by itself.
+    it.each([
+        ["/srv/x.jsonc", " --config /srv/x.jsonc"],
+        ["/etc/backupkit/config.jsonc", ""],
+        ["", ""],
+    ])("a config from $BACKUPKIT_CONFIG=%s is named in the command to run", async (path, flag) => {
+        const h = fakeDeps({ platform: "darwin", euid: 501, env: { BACKUPKIT_CONFIG: path } });
+        await main(["service", "install"], h.deps);
+        expect(h.err[0]).toMatch(new RegExp(`Run: sudo backupkit service install${flag}$`));
     });
 
     // After an upgrade "start" answered "already running", and the old version went on.

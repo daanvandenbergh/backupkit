@@ -69,7 +69,7 @@ import {
     unattestedBelow,
     writeTargetReport,
 } from "./internal/reports.js";
-import { checkPlace, checkServerPlace, holds, placeOf, remoteIdentity } from "./internal/places.js";
+import { answers, checkPlace, checkServerPlace, holds, placeOf, remoteIdentity } from "./internal/places.js";
 import { backoffUntil, BackoffTracker, isOverdue, nextDueAt, REMIND_MS, Scheduler } from "./internal/scheduler.js";
 import { planPruning, runMirror, runTarget, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
 import type {
@@ -681,6 +681,11 @@ export class Backupkit {
     private async checkRoot(target: ResolvedTarget, signal?: AbortSignal): Promise<void> {
         const { dst } = target;
         if (dst.kind === "local") {
+            // Often that is why it is disabled. A target that does run waits for
+            // its own disk, because a slow one can need more time than this.
+            if (!target.enabled && !(await answers(dst.path))) {
+                throw new ConfigError(`the disk of ${dst.path} does not answer - a network share whose server is gone?`);
+            }
             await checkDestinationRoot(dst.path, this.deps.permissionDeps);
             await checkPlace(target, this.config, this.runtimeDir);
         } else if (!target.jail) {
@@ -1212,29 +1217,34 @@ export class Backupkit {
             await this.remoteRsyncFor(target, remote, signal);
             return null;
         } catch (error) {
-            const message = describeError(error);
-            if (signal?.aborted === true) {
-                // Ctrl-C is no failure of the target's: counted as one, it made
-                // the next start wait 15 minutes before trying again.
-                return this.syntheticReport(target, "aborted", "aborted", message);
-            }
-            // Level follows the CAUSE, same rule as the scheduler's due check:
-            // an unreachable host is a warning the next attempt may well fix,
-            // a refused key or a changed host key is an error that needs a
-            // human. Logging both at error level is what made a night of flaky
-            // Wi-Fi read exactly like a broken configuration.
-            const transient = isTransientFailure(error);
-            this.log.failure(
-                transient ? "warn" : "error",
-                // The wrapper stays SHORT because the `error` field is the
-                // payload: on a human line it is appended to this sentence, and
-                // a wrapper that restates the cause turns one fact into two
-                // clauses that say the same thing.
-                transient ? "backup server not reachable - will retry" : "cannot use this backup server",
-                { target: target.name, remote: remote.name, error: message },
-            );
-            return this.syntheticReport(target, "failed", "remote-unavailable", message);
+            return this.serverFailure(target, remote, error, signal);
         }
+    }
+
+    /** The report, after its log line, of a run that ended because the server of its target could not be used. */
+    private serverFailure(target: ResolvedTarget, remote: ResolvedRemote, error: unknown, signal?: AbortSignal): TargetRunReport {
+        const message = describeError(error);
+        if (signal?.aborted === true) {
+            // Ctrl-C is no failure of the target's: counted as one, it made
+            // the next start wait 15 minutes before trying again.
+            return this.syntheticReport(target, "aborted", "aborted", message);
+        }
+        // Level follows the CAUSE, same rule as the scheduler's due check:
+        // an unreachable host is a warning the next attempt may well fix,
+        // a refused key or a changed host key is an error that needs a
+        // human. Logging both at error level is what made a night of flaky
+        // Wi-Fi read exactly like a broken configuration.
+        const transient = isTransientFailure(error);
+        this.log.failure(
+            transient ? "warn" : "error",
+            // The wrapper stays SHORT because the `error` field is the
+            // payload: on a human line it is appended to this sentence, and
+            // a wrapper that restates the cause turns one fact into two
+            // clauses that say the same thing.
+            transient ? "backup server not reachable - will retry" : "cannot use this backup server",
+            { target: target.name, remote: remote.name, error: message },
+        );
+        return this.syntheticReport(target, "failed", "remote-unavailable", message);
     }
 
     /** `checkRoot` as a gate before the pipeline: null when the archive root is usable, else the failed report. */
@@ -1243,6 +1253,9 @@ export class Backupkit {
             await this.checkRoot(target, signal);
             return null;
         } catch (error) {
+            if (target.dst.kind === "remote" && error instanceof SshError) {
+                return this.serverFailure(target, target.dst.remote, error, signal);
+            }
             const message = describeError(error);
             this.log.failure("error", "cannot use the destination folder", { target: target.name, error: message });
             return this.syntheticReport(target, "failed", "destination-unavailable", message);
@@ -1936,10 +1949,11 @@ export class Backupkit {
             // `restore web --output /srv/B/out` write straight into target B's
             // archive root. Every ResolvedConfig path is already normalized, so
             // the literal prefix comparison is the correct fallback.
-            const realRoot = await realpath(root).catch(() => resolve(root));
+            const there = await answers(root);
+            const realRoot = there ? await realpath(root).catch(() => resolve(root)) : resolve(root);
             // By place as well: a disk that does not tell upper from lower case
             // takes the root under either name, and keeps the one that was typed.
-            if (realParent === realRoot || realParent.startsWith(realRoot + sep) || holds(await placeOf(root), outputPlace)) {
+            if (realParent === realRoot || realParent.startsWith(realRoot + sep) || holds(there ? await placeOf(root) : null, outputPlace)) {
                 throw new RestoreError(`output ${output} resolves inside the archive root ${root} - choose a path outside every archive`);
             }
         }
@@ -2404,10 +2418,10 @@ export class Backupkit {
      * rejected outright until `backupkit jail install` is rerun there (which
      * `jail status`, and every command's drift warning, already say).
      */
-    private async legacyLayoutErrors(): Promise<string[]> {
+    private async legacyLayoutErrors(targets: ResolvedTarget[]): Promise<string[]> {
         const errors: string[] = [];
-        for (const target of this.config.targets) {
-            if (target.mode !== "snapshot" || target.dst.kind !== "local") {
+        for (const target of targets) {
+            if (target.mode !== "snapshot") {
                 continue;
             }
             const legacy = join(target.dst.path, target.name);
@@ -2448,10 +2462,14 @@ export class Backupkit {
             return { ok: false, localRsync: null, sshOk: false, untested: true, remotes: [], jailLines: [], encryptedKeys: [], errors };
         }
 
-        /** One bad root is no reason to refuse to run the others, but it is one to fail the check. Not for a disabled target: that one stops no backup. */
-        const checkRoots = async (targets: ResolvedTarget[]): Promise<void> => {
+        /**
+         * Which of `targets` have a root that can be used. One bad root is no reason to refuse to run the others, but it is one
+         * to fail the check. Not for a disabled target: that one stops no backup.
+         */
+        const checkRoots = async (targets: ResolvedTarget[]): Promise<ResolvedTarget[]> => {
+            const usable: ResolvedTarget[] = [];
             for (const target of targets) {
-                await this.checkRoot(target).catch((error: unknown) => {
+                await this.checkRoot(target).then(() => usable.push(target), (error: unknown) => {
                     if (target.enabled) {
                         errors.push(`target ${target.name}: ${describeError(error)}`);
                     } else {
@@ -2459,11 +2477,12 @@ export class Backupkit {
                     }
                 });
             }
+            return usable;
         };
-        await checkRoots(this.config.targets.filter((target) => target.dst.kind === "local"));
+        const localRoots = await checkRoots(this.config.targets.filter((target) => target.dst.kind === "local"));
 
         // Only past the gate: this reads directories the config names.
-        errors.push(...(await this.legacyLayoutErrors()));
+        errors.push(...(await this.legacyLayoutErrors(localRoots)));
 
         // Which of the two ways to schedule this config supports. Reported, not
         // judged: an encrypted key is a valid setup that belongs to

@@ -243,6 +243,7 @@ export async function runRemote(
                 const tail = sshStderrTail(result.stderr);
                 throw new SshError(await sshFailureMessage(remote, tail, { sshBin: options.sshBin, env }), {
                     retriable: !isPermanentSshStderr(tail),
+                    noConnection: true,
                 });
             }
             return result;
