@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, rm, stat, statfs, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, statfs, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -68,7 +68,11 @@ describe("existing", () => {
             await writeFile(join(dir, "caf\u00e9"), "x");
             await symlink("nowhere", join(dir, "link"));
             await mkdir(join(dir, "sub"));
-            expect(await existing(dir, ["caf\xc3\xa9", "link", "sub", "gone", "sub/gone"])).toEqual(["caf\xc3\xa9", "link", "sub"]);
+            await writeFile(join(dir, "sub", "in"), "x");
+            await symlink("sub", join(dir, "way"));
+            expect(await existing(dir, ["caf\xc3\xa9", "link", "sub", "gone", "sub/gone", "sub/in"])).toEqual(["caf\xc3\xa9", "link", "sub", "sub/in"]);
+            // It is not in this folder, wherever the symlink leads to.
+            expect(await existing(dir, ["way", "way/in", "link/in", "caf\xc3\xa9/in"])).toEqual(["way"]);
         } finally {
             await rm(dir, { recursive: true });
         }
@@ -124,6 +128,28 @@ describe("mergedNames", () => {
         expect(await mergedNames(dir, 6)).toBe(1);
     });
 
+    it.skipIf(process.getuid?.() === 0)("a folder locked at the source and so in the copy counts as empty, any other one ends the count", async () => {
+        pretend("darwin");
+        await mkdir(join(dir, "caf\u00e9"));
+        await chmod(join(dir, "caf\u00e9"), 0);
+        try {
+            expect(await mergedNames(dir, 7, 0, ["caf\xc3\xa9"])).toBe(1);
+            expect(await mergedNames(dir, 7, 0, ["sub"])).toBe(0);
+            expect(await mergedNames(dir, 7)).toBe(0);
+        } finally {
+            await chmod(join(dir, "caf\u00e9"), 0o755);
+        }
+    });
+
+    it("leaves out names it is told to, with what is in them", async () => {
+        pretend("darwin");
+        await mkdir(join(dir, "caf\u00e9"));
+        await writeFile(join(dir, "caf\u00e9", "a"), "x");
+        await writeFile(join(dir, "sub", "\u00e9"), "x");
+        expect(await mergedNames(dir, 5)).toBe(-3);
+        expect(await mergedNames(dir, 5, 0, [], /[^ -~]/)).toBe(0);
+    });
+
     describe("on a disk where macOS keeps attributes in `._name` files", () => {
         /** Pretend that the disk of the copy is another kind than the system disk, or the same. */
         const otherDisk = (other: boolean): void => {
@@ -163,6 +189,13 @@ describe("mergedNames", () => {
             expect(await mergedNames(dir, 7)).toBe(-1);
         });
 
+        // After a read error rsync is asked for everything that only the copy has, and lists these as well.
+        it("they count when rsync has listed them too", async () => {
+            await writeFile(join(dirname(dir), `._${basename(dir)}`), "x");
+            expect(await mergedNames(dir, 8, 0, [])).toBe(0);
+            expect(await mergedNames(dir, 9, 0, [])).toBe(1);
+        });
+
         it("one without its `name` is a file too", async () => {
             await writeFile(join(dir, "._orphan"), "x");
             expect(await mergedNames(dir, 6)).toBe(0);
@@ -191,7 +224,7 @@ describe("mergedNames", () => {
                     linkDestBase: null,
                     fakeSuper: false,
                 },
-                transferred: { status: "success", attempts: [], stats: null, skippedFiles: [], skippedCount: 0, mergedNames: 0, stored: null, leftOut: [], extrasLeft: false, how: { fakeSuper: false } },
+                transferred: { status: "success", attempts: [], stats: null, skippedFiles: [], skippedCount: 0, mergedNames: 0, stored: null, storedFiles: null, leftOut: [], extrasLeft: false, how: { fakeSuper: false } },
                 log: new Logger({ level: "error", stdout: { write() {} }, stderr: { write() {} } }),
                 execFn: async () => ({
                     exitCode: 0,

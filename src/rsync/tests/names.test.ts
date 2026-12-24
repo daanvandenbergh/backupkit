@@ -1,23 +1,21 @@
-import { mkdtemp, mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ExecResult } from "../../exec/exec.js";
-import { Logger } from "../../shared/logger.js";
-import { hasDecomposed, isDecomposed, listsDecomposed, spellings } from "../internal/local-files.js";
-import { type ExecFn, fitToDisk, nameOptions, type TransferSpec } from "../rsync.js";
+import { deleteRewritten, listsDecomposed } from "../internal/local-files.js";
+import { fitToDisk, type TransferSpec } from "../rsync.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
     const real = await importOriginal<typeof import("node:fs/promises")>();
-    return { ...real, mkdir: vi.fn(real.mkdir), readdir: vi.fn(real.readdir) };
+    return { ...real, mkdir: vi.fn(real.mkdir), readdir: vi.fn(real.readdir), rename: vi.fn(real.rename), rm: vi.fn(real.rm) };
 });
+const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
 
-const ICONV = "--iconv=UTF-8-MAC,UTF-8";
 /** `é` as one character, as Linux writes it. */
 const COMPOSED = "\u00e9";
 /** `é` as an `e` with an accent added to it, as HFS+ lists it. */
-const DECOMPOSED = "e\u0301";
+const APART = "e\u0301";
 
 let dir = "";
 
@@ -25,11 +23,10 @@ let dir = "";
  * Pretend to run on a Mac with a disk of another kind: `list` turns the real
  * names in a folder into the ones that such a disk shows.
  */
-async function pretend(list: (names: string[]) => string[], platform: NodeJS.Platform = "darwin"): Promise<void> {
+function pretend(list: (names: string[]) => string[], platform: NodeJS.Platform = "darwin"): void {
     vi.spyOn(process, "platform", "get").mockReturnValue(platform);
-    const real = (await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")).readdir;
     vi.mocked(readdir).mockImplementation((async (path: string, options?: { withFileTypes: true }) =>
-        options === undefined ? list(await real(path)) : real(path, options)) as unknown as typeof readdir);
+        options === undefined ? list(await real.readdir(path)) : real.readdir(path, options)) as unknown as typeof readdir);
 }
 
 /** What HFS+, exFAT and FAT do on a Mac. */
@@ -41,194 +38,144 @@ beforeEach(async () => {
 
 afterEach(async () => {
     vi.restoreAllMocks();
-    vi.mocked(readdir).mockReset();
-    vi.mocked(mkdir).mockReset();
-    const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
     vi.mocked(readdir).mockImplementation(real.readdir);
     vi.mocked(mkdir).mockImplementation(real.mkdir);
-    await rm(dir, { recursive: true, force: true });
-});
-
-describe("isDecomposed", () => {
-    it.each([
-        ["the name as it was made", [COMPOSED], false],
-        ["the same name with its accent apart", [DECOMPOSED], true],
-        ["both, so the disk keeps them apart", [COMPOSED, DECOMPOSED], false],
-        ["other names only", ["a", "b"], false],
-        ["nothing", [], false],
-    ])("%s", (_label, names, expected) => {
-        expect(isDecomposed(COMPOSED, names)).toBe(expected);
-    });
+    vi.mocked(rename).mockImplementation(real.rename);
+    vi.mocked(rm).mockImplementation(real.rm);
+    await real.rm(dir, { recursive: true, force: true });
 });
 
 describe("listsDecomposed", () => {
     it("asks the disk, and leaves nothing behind", async () => {
-        const real = (await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")).readdir;
-        await pretend(asMacDisk);
+        pretend(asMacDisk);
         expect(await listsDecomposed(dir)).toBe(true);
-        await pretend((names) => names);
+        pretend((names) => names);
         expect(await listsDecomposed(dir)).toBe(false);
-        expect(await real(dir)).toEqual([]);
+        expect(await real.readdir(dir)).toEqual([]);
     });
 
     it("only a Mac does it", async () => {
-        await pretend(asMacDisk, "linux");
+        pretend(asMacDisk, "linux");
         expect(await listsDecomposed(dir)).toBe(false);
         expect(mkdir).not.toHaveBeenCalled();
     });
 
-    it("names are taken as listed where it cannot try", async () => {
-        await pretend(asMacDisk);
-        expect(await listsDecomposed(join(dir, "gone"))).toBe(false);
+    // After "no" a mirror on a full disk deleted every name with an accent, and copied them again.
+    it("the answer is yes where it cannot try", async () => {
+        pretend((names) => names);
+        expect(await listsDecomposed(join(dir, "gone"))).toBe(true);
+        vi.mocked(mkdir).mockRejectedValue(Object.assign(new Error("no space left on device"), { code: "ENOSPC" }));
+        expect(await listsDecomposed(dir)).toBe(true);
+        vi.mocked(mkdir).mockImplementation(real.mkdir);
         vi.mocked(readdir).mockRejectedValue(new Error("EIO"));
-        expect(await listsDecomposed(dir)).toBe(false);
-        const real = (await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")).readdir;
-        expect(await real(dir)).toEqual([]);
+        expect(await listsDecomposed(dir)).toBe(true);
+        expect(await real.readdir(dir)).toEqual([]);
     });
 });
-
-describe("hasDecomposed", () => {
-    it("looks at every level, and at nothing but names", async () => {
-        await mkdir(join(dir, "sub", "deep"), { recursive: true });
-        await writeFile(join(dir, "sub", "plain"), DECOMPOSED);
-        expect(await hasDecomposed(dir)).toBe(false);
-        await writeFile(join(dir, "sub", "deep", `caf${DECOMPOSED}`), "x");
-        expect(await hasDecomposed(dir)).toBe(true);
-    });
-
-    it("a folder nobody can look into may have one", async () => {
-        expect(await hasDecomposed(join(dir, "gone"))).toBe(true);
-    });
-});
-
-describe("spellings", () => {
-    /** The byte string of a text, as rsync's own output gives it. */
-    const bytes = (text: string): string => Buffer.from(text, "utf8").toString("latin1");
-
-    it("a name without accents has one", () => {
-        expect(spellings("docs/a [1].txt")).toEqual(["docs/a [1].txt"]);
-    });
-
-    it.each([COMPOSED, DECOMPOSED])("both ways to write an accent, the given one first (%#)", (given) => {
-        const all = spellings(bytes(`caf${given}/x`));
-        expect(all[0]).toBe(bytes(`caf${given}/x`));
-        expect(new Set(all)).toEqual(new Set([bytes(`caf${COMPOSED}/x`), bytes(`caf${DECOMPOSED}/x`)]));
-    });
-
-    // U+2126 (ohm) and U+F900 are such signs: a Mac disk keeps them.
-    it("signs that a Mac disk leaves alone stay as they are in one of them", () => {
-        for (const sign of ["\u2126", "\uf900"]) {
-            expect(spellings(bytes(`${sign}${COMPOSED}`))).toContain(bytes(`${sign}${DECOMPOSED}`));
-        }
-    });
-
-    it("a name that is not UTF-8 keeps its bytes", () => {
-        expect(spellings("caf\xe9")[0]).toBe("caf\xe9");
-    });
-});
-
-/** One finished rsync. */
-function res(overrides: Partial<ExecResult> = {}): ExecResult {
-    return { exitCode: 0, signal: null, stdout: "", stderr: "", timedOut: false, durationMs: 1, truncated: false, ...overrides };
-}
-
-/** An rsync that always ends in `result`, and the arguments it was called with. */
-function rsync(result: ExecResult): { execFn: ExecFn; calls: (readonly string[])[] } {
-    const calls: (readonly string[])[] = [];
-    return { execFn: async (_bin, args) => (calls.push(args), result), calls };
-}
-
-/** What an rsync without iconv says: the one here, and the one at the other end. */
-const CANNOT = [
-    res({ exitCode: 4, stderr: "rsync: --iconv=UTF-8-MAC,UTF-8: this rsync was built without iconv support" }),
-    res({ exitCode: 1, stderr: "rsync: --iconv=UTF-8: unknown option\nrsync error: syntax or usage error (code 1)" }),
-];
 
 describe("fitToDisk", () => {
-    const lines: string[] = [];
-    const log = new Logger({ level: "debug", stdout: { write: (line) => void lines.push(line) }, stderr: { write: (line) => void lines.push(line) } });
-
     /** A pull into `dir`, as a mirror or as a snapshot in it. */
     const spec = (kind: "mirror" | "snapshot"): TransferSpec => ({
         src: { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: "/src" },
         dst: { kind: "local", path: kind === "mirror" ? dir : join(dir, "2026-08-10T031500Z.partial") },
-        options: { compress: false, bwlimit: null, ioTimeoutSec: 600, xattrs: false, preserveOwnership: true, preserveDevices: false, remoteRsyncBin: "/opt/rsync" },
-        exclude: ["*.tmp"],
+        options: { compress: false, bwlimit: null, ioTimeoutSec: 600, xattrs: false, preserveOwnership: true, preserveDevices: false, remoteRsyncBin: null },
+        exclude: [],
         sshTokens: ["ssh"],
-        linkDestBase: kind === "mirror" ? null : "2026-08-09T031500Z",
+        linkDestBase: null,
         fakeSuper: true,
         ...(kind === "mirror" ? { mirror: { maxDelete: 0 } } : {}),
     });
 
-    beforeEach(() => void (lines.length = 0));
-
-    it.each(["mirror", "snapshot"] as const)("converts names for a disk that decomposes them (%s)", async (kind) => {
-        await pretend(asMacDisk);
-        const { execFn, calls } = rsync(res());
-        expect(await fitToDisk({ rsyncBin: "/bin/rsync", spec: spec(kind), log, execFn })).toEqual({ ...spec(kind), decomposed: true });
-        // The real source and ssh, but nothing that could touch the copy.
-        expect(calls).toHaveLength(1);
-        expect(calls[0]).toEqual(expect.arrayContaining([ICONV, "--dry-run", "--exclude=*", "--rsync-path=/opt/rsync", "srv:/src/"]));
-        expect(calls[0].join(" ")).not.toContain(dir);
-        expect(calls[0].join(" ")).not.toContain("--link-dest");
+    it.each(["mirror", "snapshot"] as const)("says how the disk lists names (%s)", async (kind) => {
+        pretend(asMacDisk);
+        expect(await fitToDisk(spec(kind))).toEqual({ ...spec(kind), rewritesNames: true, sidecars: false });
+        pretend((names) => names);
+        expect(await fitToDisk(spec(kind))).toEqual({ ...spec(kind), rewritesNames: false, sidecars: false });
     });
 
-    it("any other disk needs nothing, and no rsync is started for it", async () => {
-        await pretend((names) => names);
-        const { execFn, calls } = rsync(res());
-        expect(await fitToDisk({ rsyncBin: "/bin/rsync", spec: spec("mirror"), log, execFn })).toEqual(spec("mirror"));
-        expect(calls).toEqual([]);
-    });
-
-    it("nothing is known about a disk on another machine", async () => {
-        await pretend(asMacDisk);
-        const push: TransferSpec = { ...spec("mirror"), src: { kind: "local", path: "/src" }, dst: spec("mirror").src };
-        expect(await fitToDisk({ rsyncBin: "/bin/rsync", spec: push, log, execFn: rsync(res()).execFn })).toEqual(push);
-        expect(mkdir).not.toHaveBeenCalled();
-    });
-
-    it("a failure that is about something else is left to the run itself", async () => {
-        await pretend(asMacDisk);
-        for (const other of [res({ exitCode: 255, stderr: "Connection refused" }), res({ exitCode: 23, stderr: 'rsync: change_dir "/iconv" failed' })]) {
-            expect(await fitToDisk({ rsyncBin: "/bin/rsync", spec: spec("mirror"), log, execFn: rsync(other).execFn })).toMatchObject({ decomposed: true });
+    it("and whether macOS keeps attributes in files there", async () => {
+        const beside = join(dirname(dir), `._${basename(dir)}`);
+        await writeFile(beside, "x");
+        try {
+            pretend(asMacDisk);
+            expect(await fitToDisk(spec("mirror"))).toMatchObject({ sidecars: true });
+        } finally {
+            await real.rm(beside);
         }
     });
 
-    describe.each(CANNOT)("an rsync that cannot convert names (exit $exitCode)", (result) => {
-        it("a snapshot is made as it is", async () => {
-            await pretend(asMacDisk);
-            await writeFile(join(dir, `caf${DECOMPOSED}`), "x");
-            expect(await fitToDisk({ rsyncBin: "/bin/rsync", spec: spec("snapshot"), log, execFn: rsync(result).execFn })).toEqual(spec("snapshot"));
-            expect(lines.some((line) => line.includes("DEBUG") && line.includes("cannot convert names"))).toBe(true);
-        });
-
-        it("a mirror is refused as soon as its copy has a name with an accent, before anything is deleted", async () => {
-            await pretend(asMacDisk);
-            const run = () => fitToDisk({ rsyncBin: "/bin/rsync", spec: spec("mirror"), log, execFn: rsync(result).execFn });
-            expect(await run()).toEqual(spec("mirror"));
-            await writeFile(join(dir, `caf${DECOMPOSED}`), "x");
-            await expect(run()).rejects.toMatchObject({ code: "transfer", retriable: false, message: expect.stringContaining("Nothing was changed") as string });
-        });
+    it("nothing is known about a disk on another machine", async () => {
+        pretend(asMacDisk);
+        const push: TransferSpec = { ...spec("mirror"), src: { kind: "local", path: "/src" }, dst: spec("mirror").src };
+        expect(await fitToDisk(push)).toEqual(push);
+        expect(mkdir).not.toHaveBeenCalled();
     });
 });
 
-describe("nameOptions", () => {
-    it("reads names from a disk that decomposes them as they were at the source", async () => {
-        await pretend(asMacDisk);
-        const { execFn, calls } = rsync(res());
-        expect(await nameOptions("/bin/rsync", dir, execFn)).toEqual([ICONV]);
-        expect(calls[0]).toEqual(expect.arrayContaining([ICONV, "--dry-run"]));
+describe("deleteRewritten", () => {
+    /** Every path below `dir`, sorted. */
+    const left = async (): Promise<string[]> => (await real.readdir(dir, { recursive: true })).sort();
+    /** The byte string of a text, as rsync's own output gives it. */
+    const bytes = (text: string): string => Buffer.from(text, "utf8").toString("latin1");
+
+    beforeEach(async () => {
+        await mkdir(join(dir, "docs", `r${APART}sum${APART}`), { recursive: true });
+        await mkdir(join(dir, "\u1112\u1161"));
+        for (const name of ["a", `caf${APART}`, "docs/b", `docs/.caf${APART}.AbC123`, `docs/r${APART}sum${APART}/c`, "\ud83d\ude80"]) {
+            await writeFile(join(dir, name), "x");
+        }
+        // As exFAT on macOS 15: a listed name with an accent is "not there" when it is to be deleted, and nobody says so.
+        vi.mocked(rm).mockImplementation((async (path: string, options?: object) =>
+            basename(path).normalize("NFC") === basename(path) ? real.rm(path, options) : undefined) as unknown as typeof rm);
     });
 
-    it("gives them as the disk lists them when this rsync cannot convert", async () => {
-        await pretend(asMacDisk);
-        expect(await nameOptions("/bin/rsync", dir, rsync(CANNOT[0]).execFn)).toEqual([]);
+    it("deletes every name that can be listed in another way, and nothing else", async () => {
+        await deleteRewritten(dir);
+        expect(await left()).toEqual(["a", "docs", "docs/b", "\ud83d\ude80"]);
     });
 
-    it("any other disk needs nothing", async () => {
-        await pretend((names) => names);
-        const { execFn, calls } = rsync(res());
-        expect(await nameOptions("/bin/rsync", dir, execFn)).toEqual([]);
-        expect(calls).toEqual([]);
+    it("or only the given ones, whatever their name", async () => {
+        await deleteRewritten(dir, [bytes(`caf${APART}`), "docs/b", "gone"]);
+        expect(await left()).toEqual(["a", "docs", `docs/.caf${APART}.AbC123`, `docs/r${APART}sum${APART}`, `docs/r${APART}sum${APART}/c`, "\u1112\u1161", "\ud83d\ude80"].sort());
+        await deleteRewritten(dir, []);
+        expect(await left()).toHaveLength(7);
+    });
+
+    // A symlink in the copy can point to the very data that is being backed up.
+    // Deleting it by name emptied the folder that it pointed to.
+    it("never touches what a symlink points to", async () => {
+        const live = join(dir, "..", `${basename(dir)}-live`);
+        await mkdir(join(live, "docs"), { recursive: true });
+        try {
+            await writeFile(join(live, `caf${APART}`), "x");
+            await writeFile(join(live, "docs", `caf${APART}`), "x");
+            for (const paths of [["link"], [bytes(`link/caf${APART}`), bytes(`link/docs/caf${APART}`), "link/docs"], [bytes(`l${APART}`)], undefined]) {
+                await symlink(live, join(dir, "link"));
+                await symlink(live, join(dir, `l${APART}`));
+                await deleteRewritten(dir, paths);
+                expect((await real.readdir(live, { recursive: true })).sort()).toEqual([`caf${APART}`, "docs", `docs/caf${APART}`]);
+                await real.rm(join(dir, "link"), { force: true });
+                await real.rm(join(dir, `l${APART}`), { force: true });
+            }
+        } finally {
+            await real.rm(live, { recursive: true });
+        }
+    });
+
+    it.skipIf(process.getuid?.() === 0)("does not pass over a folder it may not look into", async () => {
+        await chmod(join(dir, "docs"), 0);
+        await expect(deleteRewritten(dir)).rejects.toThrow("EACCES");
+        await chmod(join(dir, "docs"), 0o755);
+        await expect(deleteRewritten(join(dir, "gone"))).resolves.toBeUndefined();
+    });
+
+    // FAT finds no file under the name it lists, but rsync can delete that one.
+    it("leaves to rsync what cannot be renamed because it is not found, and says so of anything else", async () => {
+        vi.mocked(rename).mockRejectedValue(Object.assign(new Error("not found"), { code: "ENOENT" }));
+        const before = await left();
+        await deleteRewritten(dir);
+        expect(await left()).toEqual(before);
+        vi.mocked(rename).mockRejectedValue(Object.assign(new Error("not allowed"), { code: "EACCES" }));
+        await expect(deleteRewritten(dir)).rejects.toThrow("not allowed");
     });
 });

@@ -13,13 +13,16 @@ import {
     nonRegularPaths,
     onlySidecars,
     describeRsyncStderr,
+    type Difference,
     type ExitClass,
     extraPath,
+    parseDifference,
     sawVanished,
     skippedPaths,
     sourceGone,
     spoiledBy,
     uncheckedBy,
+    unreadableDifferences,
     uncopiedPaths,
 } from "../internal/classify.js";
 
@@ -269,7 +272,6 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
         'rsync: [generator] stat "/d/build/y" failed: Not a directory (20)',
         'rsync: [receiver] mkstemp "/d/a/.b.tzdAFW" failed: No such file or directory (2)',
         'rsync: [receiver] rename "/d/.Ab.bmyivZ" -> "Ab": Is a directory (21)',
-        "[sender] cannot convert filename: caf\\#351 (Illegal byte sequence)",
         // exFAT on a Mac: the content of such a file is there, its own attributes nobody may read.
         'rsync: [receiver] get_xattr_names: llistxattr("/d/._x.AbCdEf",1024) failed: Operation not permitted (1)',
         'rsync: [generator] get_xattr_names: llistxattr("/d/sub/._x",1024) failed: Operation not permitted (1)',
@@ -363,6 +365,12 @@ describe("uncopiedPaths", () => {
         // Cut at the first quote, this was `docs/` - and all of docs was left out.
         ["quotes in the name", 'rsync: [sender] send_files failed to open "/s/docs/"Draft".pdf": Permission denied (13)', { unreadable: ['docs/"Draft".pdf'], unopened: ['docs/"Draft".pdf'], hidesNames: true }],
         ["a quote right behind a slash", 'file has vanished: "/s/docs/"x""', { vanished: ['docs/"x"'], hidesNames: true }],
+        // Counted twice, it hid a name that the disk had merged.
+        [
+            "a link that was refused twice",
+            'rsync: [generator] link "/d/two" => one failed: Operation not supported (45)\nrsync: [generator] link "/d/.two.a1B2c3" => one failed: Operation not supported (45)',
+            { unstorable: ["two"], linksRefused: true },
+        ],
         // Byte for byte, or the exclude does not match: é is two bytes, \351 alone is not UTF-8.
         ["an escaped name", 'rsync: [sender] opendir "/s/caf\\#303\\#251" failed: Permission denied (13)', { unreadable: ["caf\xc3\xa9"] }],
         ["a name that is not UTF-8", 'rsync: [sender] opendir "/s/caf\\#351" failed: Permission denied (13)', { unreadable: ["caf\xe9"] }],
@@ -381,6 +389,11 @@ describe("uncopiedPaths", () => {
             'rsync: [generator] link "/d/b" => a failed: Operation not supported (45)\nrsync: [generator] symlink "/d/l" -> "x" failed: Operation not supported (45)',
             { unstorable: ["b", "l"], linksRefused: true },
         ],
+        [
+            "a folder that could not be made there",
+            'rsync: [generator] recv_generator: mkdir "/d/z" failed: File name too long (63)\n*** Skipping any contents from this failed directory ***',
+            { unstorable: ["z"], unmade: 1 },
+        ],
         // It links to a name of its own first when there is a file in the way.
         [
             "a link that was to replace a file: not the name rsync made up for it",
@@ -395,7 +408,7 @@ describe("uncopiedPaths", () => {
         [
             "and one whose folder is not there, because a file has that name",
             'rsync: [receiver] mkstemp "/d/a/.b.tzdAFW" failed: No such file or directory (2)\nrsync: [generator] recv_generator: mkdir "/d/a/B" failed: No such file or directory (2)\nrsync: [generator] link "/d/A" => a/z failed: No such file or directory (2)',
-            { unstorable: ["a/b", "a/B", "A"], hidesNames: true, linksRefused: true },
+            { unmade: 1, unstorable: ["a/b", "a/B", "A"], hidesNames: true, linksRefused: true },
         ],
         ["one that cannot be placed at the destination still counts", 'rsync: [generator] symlink "/real/d/l" -> "x" failed: Operation not supported (45)', { unstorable: [null] }],
         [
@@ -419,6 +432,7 @@ describe("uncopiedPaths", () => {
             unopened: [],
             vanished: [],
             unstorable: [],
+            unmade: 0,
             hidesNames: false,
             linksRefused: false,
             unclear: false,
@@ -445,8 +459,6 @@ describe("skippedPaths", () => {
         ['recv_files: "/d/BUILD" is a directory', "/d/BUILD", "the disk of the copy takes this name, or that of its folder, for another one"],
         ['rsync: [receiver] rename "/d/.Ab.bmyivZ" -> "Ab": Is a directory (21)', "/d/Ab", "the disk of the copy takes this name, or that of its folder, for another one"],
         ['rsync: [generator] link "/d/.two.56036" => one failed: Operation not supported (45)', "/d/two", "Operation not supported"],
-        ["[sender] cannot convert filename: caf\\#351 (1).txt (Illegal byte sequence)", "caf\\#351 (1).txt", "the name is not valid UTF-8, and this disk needs that"],
-        ["[sender] cannot convert symlink data for: sub/l (Illegal byte sequence)", "sub/l", "the name is not valid UTF-8, and this disk needs that"],
     ])("%s", (line, path, reason) => {
         expect(skippedPaths(line)).toEqual([{ path, reason }]);
     });
@@ -483,12 +495,30 @@ describe("a mirror's deletions", () => {
 });
 
 describe("uncheckedBy: whether an exit 23 of a checksum pass still compared everything", () => {
-    it("does not take a file it could not read for one that matched", () => {
-        const unread = 'rsync: [sender] send_files failed to open "/s/a": Permission denied (13)';
+    it("does not take a file it could not read in full for one that matched", () => {
+        const unread = 'rsync: [sender] read errors mapping "/s/a": Input/output error (5)';
         const metadata = 'rsync: [sender] failed to read xattr rsync.%stat for "/s/a": Permission denied (13)';
         expect(uncheckedBy(`${metadata}\n${unread}\n${SUMMARY}`)).toBe(unread);
         expect(uncheckedBy(`${metadata}\n${SUMMARY}`)).toBeNull();
         expect(uncheckedBy(SUMMARY)).not.toBeNull();
+    });
+});
+
+describe("unreadableDifferences: what a checksum pass was not allowed to read", () => {
+    it("names each one, relative to the source, and nothing that could be read", () => {
+        const stderr = [
+            'rsync: [sender] opendir "/s/caf\\#303\\#251" failed: Permission denied (13)',
+            'rsync: [sender] send_files failed to open "/s/a": Permission denied (13)',
+            'rsync: [sender] failed to read xattr rsync.%stat for "/s/b": Permission denied (13)',
+            SUMMARY,
+        ].join("\n");
+        const named = (...names: string[]) => names.map((name) => ({ line: `${name} (could not be read)`, name, stamp: "unreadable", damaged: false }));
+        expect(unreadableDifferences(stderr, "/s", [])).toEqual(named("caf\u00e9", "a"));
+        // New ones, which rsync lists as well.
+        const listed = ["cd+++++++++ caf\\#303\\#251/", ">f+++++++++ b"].map((line) => parseDifference(line) as Difference);
+        expect(unreadableDifferences(stderr, "/s", listed)).toEqual(named("a"));
+        expect(uncheckedBy(stderr)).toBeNull();
+        expect(unreadableDifferences(SUMMARY, "/s", [])).toEqual([]);
     });
 });
 
@@ -587,17 +617,20 @@ describe("goesRound", () => {
         ["the words about a real file", "could not make way for new regular file: .bashrc", false],
         ["a name linked to another", 'rsync: [generator] link "/d/xy/q" => y/q failed: Operation not supported (45)', false],
         ["a name linked to one with the same end", 'rsync: [generator] link "/d/b/LICENSE" => a/LICENSE failed: Operation not supported (45)', false],
+        ["a name linked to the end of its own path", 'rsync: [generator] link "/d/2026-08-11T000000Z.partial/a/b/foo" => b/foo failed: Operation not supported (45)', false],
+        ["a name with an accent linked to itself", 'rsync: [generator] link "/d/2026-08-11T000000Z.partial/caf\\#303\\#251" => caf\\#303\\#251 failed: No such file or directory (2)', true],
+        ["a path outside the copy, that ends the same", 'rsync: [generator] link "/private/d/y/q" => y/q failed: No such file or directory (2)', true],
         ["nothing", "", false],
     ])("%s", (_, stderr, expected) => {
-        expect(goesRound(stderr)).toBe(expected);
+        expect(goesRound(stderr, "/d/2026-08-11T000000Z.partial")).toBe(expected);
     });
 
     // It is asked for every part of what a remote sends.
     it("is quick, whatever a remote sends", () => {
         const start = Date.now();
         for (const part of ['rsync: [generator] link "/', "could not make way for new ", 'rsync: [generator] link "a" => ']) {
-            goesRound(part + "/a => ".repeat(100_000));
-            goesRound(`${part}\n`.repeat(20_000));
+            goesRound(part + "/a => ".repeat(100_000), "/");
+            goesRound(`${part}\n`.repeat(20_000), "/");
         }
         expect(Date.now() - start).toBeLessThan(1000);
     });

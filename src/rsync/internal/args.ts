@@ -85,8 +85,10 @@ export interface TransferSpec {
      * are then the only ones there are.
      */
     fakeSuper: boolean | "refused";
-    /** True when the disk on this side lists names decomposed; see `DECOMPOSED_NAMES`. */
-    decomposed?: boolean;
+    /** True when the disk of the copy, here, may list names in another way than it was given them; see `KEEP_REWRITTEN`. */
+    rewritesNames?: boolean;
+    /** True when macOS keeps attributes in `._name` files on the disk of the copy, here; see `hasSidecar`. */
+    sidecars?: boolean;
     /**
      * Set when the destination is a MIRROR: a live tree with nothing to fall
      * back on, instead of the `.partial` of a snapshot.
@@ -107,17 +109,41 @@ export interface TransferSpec {
 /** Argv flavor: "estimate" = transfer + --dry-run; "verify" = transfer + --dry-run --checksum and a line for every difference. */
 export type BuildMode = "transfer" | "estimate" | "verify";
 
+/** The names that `KEEP_REWRITTEN` is about, as rsync patterns: on such a disk nobody can tell whether the source has one of them. */
+export const REWRITTEN_PATTERNS: readonly string[] = ["*[! -~]*", "*%[89A-F][0-9A-F]*"];
+
+/** The same for a path. */
+export const REWRITTEN = /[^ -~]|%[89A-F][0-9A-F]/;
+
 /**
- * The rsync option for a disk on THIS side that lists every accent as a letter
- * of its own (`e` + accent, "decomposed"), however the name was written: HFS+,
- * and exFAT and FAT on a Mac. Linux writes `é` as one character, so
- * without this rsync took every such file in the copy for one the source does
- * not have. It deleted and copied all of them again on each run: a link that
- * dropped in between left a mirror without them, and one that could not be read
- * that day was gone for good. On exFAT that delete does nothing and rsync does
- * not notice, so half a file of an interrupted run was saved as a good one.
+ * What a MIRROR keeps on a disk that lists names in another way than it was
+ * given them: HFS+, and exFAT and FAT on a Mac, list `é` as an `e` with an
+ * accent. rsync finds a file under both, so an unchanged one stays. But when it
+ * looks for files to delete, the source seems not to have any of these names.
+ * It deleted them all and copied them again on each run: a link that dropped in
+ * between left a mirror without them, and one that could not be read that day
+ * was gone for good.
+ *
+ * So there a name outside ASCII is never deleted by itself, also when the
+ * source no longer has it. `p`: with the folder it is in, it is. rsync's own
+ * unfinished files, `.name.AbC123`, still have to go. A hidden file such as
+ * `.é.config` looks like one of those, so six lower-case letters are left alone.
+ * HFS+ lists what is not valid UTF-8 as `%E9`, and has the same trouble with it.
+ *
+ * Not `--iconv`: Apple's converter silently turns an emoji into another sign,
+ * and two signs of which nobody would think into `/` and `..`.
  */
-export const DECOMPOSED_NAMES = "--iconv=UTF-8-MAC,UTF-8";
+const KEEP_REWRITTEN: readonly string[] = REWRITTEN_PATTERNS.flatMap((name) => [
+    `P,p ${name}.${"[a-z]".repeat(6)}`,
+    `R .${name}.${"[0-9A-Za-z]".repeat(6)}`,
+    `P,p ${name}`,
+]);
+
+/**
+ * What a MIRROR keeps where macOS stores attributes in `._name` files: rsync
+ * saw those as extra ones too, and every run reported them as deleted.
+ */
+const KEEP_SIDECARS = "P,p ._*";
 
 /** Ensure a formatted endpoint ends with exactly one "/" (rsync contents-of semantics). */
 function withTrailingSlash(formatted: string): string {
@@ -214,9 +240,6 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     if (o.xattrs) {
         args.push("--xattrs");
     }
-    if (spec.decomposed === true) {
-        args.push(DECOMPOSED_NAMES);
-    }
     if (o.bwlimit !== null) {
         args.push(`--bwlimit=${o.bwlimit}`);
     }
@@ -227,6 +250,10 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     }
     for (const pattern of spec.exclude) {
         args.push(`--exclude=${pattern}`);
+    }
+    if (spec.mirror !== undefined) {
+        const kept = [...(spec.rewritesNames === true ? KEEP_REWRITTEN : []), ...(spec.sidecars === true ? [KEEP_SIDECARS] : [])];
+        args.push(...kept.map((rule) => `--filter=${rule}`));
     }
     // --rsync-path selects the server binary on the FAR side, so it is honored
     // only for a pull (remote SOURCE). A push destination is the jailed archive

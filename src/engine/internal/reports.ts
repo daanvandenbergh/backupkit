@@ -219,8 +219,8 @@ export function mayBeEmpty(report: TargetRunReport): boolean {
  * read any more lists as many as ever, and retention went on until the last
  * snapshot with files was gone.
  */
-export function savedFiles(stats: RunStats, missing: Pick<TargetRunReport, "skippedFiles" | "skippedCount" | "mergedNames">): number {
-    return stats.totalFiles - (missing.skippedCount ?? missing.skippedFiles.length) - (missing.mergedNames ?? 0);
+export function savedFiles(stats: RunStats, missing: Pick<TargetRunReport, "skippedFiles" | "skippedCount" | "mergedNames" | "stored">): number {
+    return missing.stored ?? stats.totalFiles - (missing.skippedCount ?? missing.skippedFiles.length) - (missing.mergedNames ?? 0);
 }
 
 /** Whether a report shows by itself that there have been files in the archive. */

@@ -22,6 +22,7 @@ import type { ResolvedTarget } from "../../config/types.js";
 import type { ExecOptions, ExecResult } from "../../exec/exec.js";
 import { describeError, isBackupkitError, isTransientFailure, SnapshotStoreError, TransferError } from "../../shared/errors.js";
 import type { Logger } from "../../shared/logger.js";
+import { sleep } from "../../shared/retry.js";
 import { sanitize } from "../../shared/sanitize.js";
 import { formatBytes, formatDuration, formatEndpoint, formatUtc } from "../../shared/format.js";
 import { formatSnapshotName, parseSnapshotName } from "../../shared/snapshot-name.js";
@@ -264,16 +265,20 @@ function emptySource(files: number, hasFiles: boolean, previous: RunStats | null
 
 /**
  * Why a finished transfer is no backup, or null: not one of the files it found
- * could be copied. As a warning it counted as the last successful backup, an
+ * could be copied. Folders alone are none either: with 24 unreadable dumps in 3
+ * folders, three empty folders became the newest backup every day. As a warning it counted as the last successful backup, an
  * empty snapshot became `latest`, and the empty copy of a mirror looked like an
  * unmounted disk to every later run.
  */
 function nothingCopied(result: TransferResult, kept: string): string | null {
     const lost = result.skippedCount;
-    return lost > 0 && result.stored !== null && result.stored <= 1
+    return lost > 0 && ((result.stored ?? 2) <= 1 || (result.storedFiles ?? 1) <= 0)
         ? `nothing could be copied: ${result.skippedFiles.slice(0, 3).join(", ")}${lost > 3 ? ` and ${lost - 3} more` : ""} - ${kept}`
         : null;
 }
+
+/** How long `checkCopy` waits, so that a file that is written to after the copy gets another time: a second, and some room. */
+const NEXT_SECOND_MS = 1100;
 
 /** What `checkCopy` found. */
 interface CheckedCopy {
@@ -293,14 +298,23 @@ interface CheckedCopy {
  * time do not explain it, or are the ones of the first time: the second copy
  * should have settled that. Anything else is changing. Once only: each time
  * takes as long as reading both sides in full.
+ *
+ * rsync compares times in whole seconds. A database that was written to right
+ * after the second copy, in the same second, looked like a damaged file. So the
+ * second check waits for the next one, unless `signal` stops the run.
  */
-async function checkCopy(check: () => Promise<Difference[]>, copyAgain: () => Promise<TargetRunReport | null>): Promise<CheckedCopy> {
+async function checkCopy(
+    check: () => Promise<Difference[]>,
+    copyAgain: () => Promise<TargetRunReport | null>,
+    signal?: AbortSignal,
+): Promise<CheckedCopy> {
     const first = await check();
     const failed = first.length === 0 ? null : await copyAgain();
     if (first.length === 0 || failed !== null) {
         return { failed, wrong: [], changing: null };
     }
     const before = new Map(first.map((entry) => [entry.name, entry.stamp]));
+    await sleep(NEXT_SECOND_MS, signal);
     const second = await check();
     const wrong = second.filter((entry) => entry.damaged || before.get(entry.name) === entry.stamp);
     const names = second.filter((entry) => !wrong.includes(entry)).map((entry) => entry.name);
@@ -527,11 +541,7 @@ export async function runMirror(
 
         const execWithSignal: ExecFn = (bin, args, execOptions) =>
             deps.execFn(bin, args, { ...execOptions, signal: options.signal });
-        const spec = await fitToDisk({
-            ...deps,
-            spec: { ...specFor(target, target.dst, null, deps.sshTokens), mirror: { maxDelete: 0 } },
-            execFn: execWithSignal,
-        });
+        const spec = await fitToDisk({ ...specFor(target, target.dst, null, deps.sshTokens), mirror: { maxDelete: 0 } });
 
         // The estimate is NOT optional here the way the disk guard's is: it is
         // the collapse guard's only view of the source, and it is the last point
@@ -655,6 +665,7 @@ export async function runMirror(
                     result = await copy(stats);
                     return null;
                 },
+                options.signal,
             );
             const failure = verifyFailure(checked.wrong);
             if (failure !== null) {
@@ -697,7 +708,7 @@ export async function runMirror(
 }
 
 /** The report fields that say which source files are not in the copy. */
-type MissingFiles = Pick<TargetRunReport, "skippedFiles" | "skippedCount" | "mergedNames">;
+type MissingFiles = Pick<TargetRunReport, "skippedFiles" | "skippedCount" | "mergedNames" | "stored">;
 
 /** Those fields for one finished transfer. */
 function missingFiles(result: TransferResult): MissingFiles {
@@ -706,6 +717,7 @@ function missingFiles(result: TransferResult): MissingFiles {
         skippedFiles,
         ...(result.skippedCount > skippedFiles.length ? { skippedCount: result.skippedCount } : {}),
         ...(result.mergedNames > 0 ? { mergedNames: result.mergedNames } : {}),
+        ...(result.stored === null ? {} : { stored: result.stored }),
     };
 }
 
@@ -891,11 +903,7 @@ export async function runTarget(
             // is in flight (spec section 6: no pass may overrun TimeoutStopSec).
             const execWithSignal: ExecFn = (bin, args, execOptions) =>
                 deps.execFn(bin, args, { ...execOptions, signal: options.signal });
-            const spec = await fitToDisk({
-                ...deps,
-                spec: specFor(target, partialEndpoint(target, snapName), newest, deps.sshTokens),
-                execFn: execWithSignal,
-            });
+            const spec = await fitToDisk(specFor(target, partialEndpoint(target, snapName), newest, deps.sshTokens));
 
             // Dry-run: estimate only - no claim, no transfer, no writes; retention planned, not executed.
             if (options.dryRun === true) {
@@ -1056,6 +1064,7 @@ export async function runTarget(
                         result = await copy(stats);
                         return nothingToSave(result);
                     },
+                    options.signal,
                 );
                 const failure = verifyFailure(checked.wrong);
                 if (failure !== null) {

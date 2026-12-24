@@ -277,7 +277,7 @@ export function makeConfig(params: {
 
 /** Fixed stats block for fake transfers/estimates. */
 export function makeStats(overrides: Partial<RsyncStats> = {}): RsyncStats {
-    return { filesTransferred: 3, totalFiles: 10, totalTransferredSize: 1000, createdFiles: 0, deletedFiles: 0, entries: 10, ...overrides };
+    return { filesTransferred: 3, totalFiles: 10, totalTransferredSize: 1000, createdFiles: 0, deletedFiles: 0, entries: 10, folders: 0, ...overrides };
 }
 
 /** A successful TransferResult fixture. */
@@ -290,7 +290,8 @@ export function makeTransferResult(overrides: Partial<TransferResult> = {}): Tra
         skippedFiles: [],
         skippedCount: overrides.skippedFiles?.length ?? 0,
         mergedNames: 0,
-        stored: 100,
+        stored: null,
+        storedFiles: null,
         leftOut: [],
         extrasLeft: false,
         how: { fakeSuper: false },

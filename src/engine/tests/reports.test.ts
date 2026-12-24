@@ -638,6 +638,17 @@ describe("snapshotCaveat", () => {
 });
 
 describe("newestStats - the content-collapse baseline", () => {
+    // 10 files, 4 of them unreadable: a run that went on with an unfinished one
+    // left those out from the start, and they were subtracted a second time.
+    it("goes by what the run says is in the snapshot, and only without that by the count of the source", () => {
+        const of = (over: Partial<TargetRunReport>) =>
+            newestStats([makeReport({ status: "warning", skippedFiles: ["/a", "/b", "/c", "/d"], stats: { filesTransferred: 0, bytesTransferred: 0, totalFiles: 7, deltaBytes: 0 }, ...over })])?.totalFiles;
+        expect(of({ stored: 7 })).toBe(7);
+        expect(of({})).toBe(3);
+        // A mirror is compared with its source.
+        expect(of({ stored: 5, snapshot: null })).toBe(7);
+    });
+
     // A verify-failed run saved nothing but does carry stats. Trusting them
     // made a collapsed source its own baseline, and the next run pruned the
     // last good snapshot.

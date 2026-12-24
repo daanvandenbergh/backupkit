@@ -208,3 +208,22 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
 - **Compensating controls.** A clock that is behind is caught (`clockIsBehind`). A holder on the same
   host is asked by pid, not by age. Two machines that back up to one archive are not the normal case.
 - **wrong_if:** the jail gets a way to tell the time.
+
+## A12. Two names outside ASCII that a Mac disk takes for one, in a mirror next to one that was kept
+
+- **Rule in play:** invariant 90 (a disk that lists another name than it was given).
+- **What is accepted.** On HFS+, exFAT and FAT a mirror never deletes a name outside ASCII. When the
+  source has both `Été` and `été`, one file covers the other, and one such name that the source no longer
+  has makes up for it in the count: nobody is told. If one of the two is a hard link as well, its other
+  names can have the wrong content until the next run.
+- **Why it is not fixed.** It takes a full list of the names in the source, on every run.
+- **Compensating controls.** Snapshots are not affected, and `rsync.verify` finds both. The docs name the
+  disk formats, and advise APFS for a mirror.
+- **wrong_if:** a mirror gets a list of the names in its source for another reason.
+
+## A13. A snapshot with `rsync.xattrs` of a symlink `BUILD` next to a folder `build`, on a disk that ignores case
+
+- **Rule in play:** invariant 96 (a disk that takes two names for one).
+- **What is accepted.** Every run fails, with rsync's own error, until one of the two gets another name.
+- **Why it is not fixed.** Nothing wrong is saved, and nothing is lost: the earlier snapshots stay.
+- **wrong_if:** the run ends in anything but a failure.

@@ -18,7 +18,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     return { ...real, readdir: vi.fn(async (path: string) => (await real.readdir(path)).map((name) => name.normalize("NFD"))) };
 });
 
-describe.each(["snapshot", "mirror"] as const)("a disk that lists names decomposed (%s)", (mode) => {
+describe.each(["snapshot", "mirror"] as const)("a disk that lists names in another way (%s)", (mode) => {
     let archive = "";
 
     beforeEach(async () => {
@@ -31,9 +31,9 @@ describe.each(["snapshot", "mirror"] as const)("a disk that lists names decompos
         await rm(archive, { recursive: true, force: true });
     });
 
-    /** One run into `archive`; whether each estimate and transfer converted names, and the arguments of every rsync it spawned itself. */
-    async function run(dryRun: boolean, trial = makeExecResult()) {
-        const converted: { estimate: unknown[]; transfer: unknown[] } = { estimate: [], transfer: [] };
+    /** One run into `archive`; what each estimate and transfer knew of the disk, and the arguments of every rsync it spawned itself. */
+    async function run(dryRun: boolean) {
+        const known: { estimate: unknown[]; transfer: unknown[] } = { estimate: [], transfer: [] };
         const spawned: string[][] = [];
         const deps: MirrorRunnerDeps = {
             log: captureLogger().log,
@@ -41,9 +41,10 @@ describe.each(["snapshot", "mirror"] as const)("a disk that lists names decompos
             rsyncBin: "/fake/rsync",
             sshTokens: [],
             env: undefined,
-            estimate: async ({ spec }: { spec: TransferSpec }) => (converted.estimate.push(spec.decomposed), makeStats()),
-            transfer: async ({ spec }: { spec: TransferSpec }) => (converted.transfer.push(spec.decomposed), makeTransferResult({ how: { fakeSuper: false, decomposed: spec.decomposed } })),
-            execFn: async (_bin, args) => (spawned.push([...args]), args.includes("--checksum") ? makeExecResult() : trial),
+            estimate: async ({ spec }: { spec: TransferSpec }) => (known.estimate.push(spec.rewritesNames), makeStats()),
+            transfer: async ({ spec }: { spec: TransferSpec }) => (known.transfer.push(spec.rewritesNames), makeTransferResult()),
+            // The check finds the listed name of a file, as a name that the source does not have.
+            execFn: async (_bin, args) => (spawned.push([...args]), makeExecResult({ stdout: "*deleting   cafe\\#314\\#201\n" })),
             previousStats: async () => null,
             lastRunAt: async () => null,
         };
@@ -66,19 +67,17 @@ describe.each(["snapshot", "mirror"] as const)("a disk that lists names decompos
                       },
                       { dryRun },
                   );
-        return { report, ...converted, spawned };
+        return { report, ...known, spawned };
     }
 
-    it("every rsync of a run converts names, the look before it and the check after it too", async () => {
+    it("every rsync of a run knows, the look before it and the check after it too", async () => {
         const { report, estimate, transfer, spawned } = await run(false);
-        expect(report.status).toBe("success");
+        expect(report).toMatchObject({ status: "success", error: null });
+        expect(estimate.length).toBeGreaterThan(0);
         expect(new Set([...estimate, ...transfer])).toEqual(new Set([true]));
         expect(transfer).toHaveLength(1);
-        // It is tried once, and then the check.
-        expect(spawned.map((args) => [args.includes("--checksum"), args.includes("--iconv=UTF-8-MAC,UTF-8")])).toEqual([
-            [false, true],
-            [true, true],
-        ]);
+        // Only the check: nothing has to be tried first.
+        expect(spawned.map((args) => [args.includes("--checksum"), args.includes("--filter=P,p *[! -~]*")])).toEqual([[true, mode === "mirror"]]);
         // Nothing of the question stays in the archive.
         expect(await readdir(archive)).toEqual([]);
     });
@@ -87,12 +86,5 @@ describe.each(["snapshot", "mirror"] as const)("a disk that lists names decompos
         const { estimate, transfer } = await run(true);
         expect(new Set(estimate)).toEqual(new Set([true]));
         expect(transfer).toEqual([]);
-    });
-
-    it("an rsync that cannot convert names is not asked again", async () => {
-        const { report, transfer, spawned } = await run(false, makeExecResult({ exitCode: 1, stderr: "rsync: --iconv=UTF-8: unknown option" }));
-        expect(report.status).toBe("success");
-        expect(transfer).toEqual([undefined]);
-        expect(spawned.filter((args) => args.some((arg) => arg.startsWith("--iconv")))).toHaveLength(1);
     });
 });

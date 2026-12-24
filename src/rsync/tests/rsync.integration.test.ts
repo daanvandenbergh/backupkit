@@ -5,7 +5,7 @@
  * Skips loudly when no rsync >= 3.2.5 is installed locally.
  */
 
-import { chmod, link, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -113,6 +113,82 @@ describe.skipIf(rsyncProbe === null)("rsync integration (real local rsync)", () 
         expect(existsSync(join(mirror, "stale.txt"))).toBe(false);
         expect(await readFile(join(mirror, "a.txt"), "utf8")).toBe("alpha v1\n");
     }, 30_000);
+
+    // HFS+ and exFAT list `é` as an `e` with an accent, so the source seems not to have such a file.
+    describe("a mirror on a disk that lists names in another way", () => {
+        /** Run a mirror into `mirror`; the lines about what it deleted, copied or changed. */
+        const run = async (mirror: string, overrides: Partial<TransferSpec>): Promise<string[]> => {
+            const lines: string[] = [];
+            const execFn: ExecFn = async (cmd, args, options) => {
+                const result = await exec(cmd, ["--itemize-changes", ...args], options);
+                lines.push(...result.stdout.split("\n").filter((line) => /^(\*deleting|[<>ch][fdL]) */.test(line)));
+                return result;
+            };
+            const result = await runTransfer({
+                rsyncBin: (rsyncProbe as { bin: string }).bin,
+                spec: spec(srcDir, mirror, { mirror: { maxDelete: 100 }, ...overrides }),
+                retryAttempts: 1,
+                log: silentLog,
+                execFn,
+            });
+            expect(result.status).toBe("success");
+            return lines;
+        };
+        /** Every path in `mirror` that is not in the source. */
+        const extras = async (mirror: string): Promise<string[]> =>
+            (await readdir(mirror, { recursive: true })).filter((path) => !existsSync(join(srcDir, path))).sort();
+
+        it("keeps only what has such a name itself: not other files, not a folder that is gone, not an unfinished file", async () => {
+            const mirror = join(root, "mirror");
+            await run(mirror, { rewritesNames: true });
+            const APART = "e\u0301";
+            const stay = [`.${APART}.config`, "caf%E9", `gon${APART}`, `gon${APART}/x`, `gon${APART}.txt`, "\ud83d\ude80"];
+            await mkdir(join(mirror, `gon${APART}`));
+            await mkdir(join(mirror, "gone", `d${APART}j${APART}`), { recursive: true });
+            for (const name of [
+                ...stay.filter((name) => name !== `gon${APART}`),
+                "plain.txt",
+                "100%.txt",
+                ".plain.Xy12Zz",
+                `.caf${APART}.txt.AbC123`,
+                ".\ud83d\ude80.0a1B2c",
+                `gone/${APART}.txt`,
+                `gone/d${APART}j${APART}/x`,
+            ]) {
+                await writeFile(join(mirror, name), "x");
+            }
+            await run(mirror, { rewritesNames: true });
+            expect(await extras(mirror)).toEqual([...stay].sort());
+            // Any other disk: a mirror has nothing that the source does not have.
+            await run(mirror, {});
+            expect(await extras(mirror)).toEqual([]);
+        }, 30_000);
+
+        // The disk of a Mac finds both ways to write a name, and lists the one it was given.
+        it.skipIf(process.platform !== "darwin")("leaves a file that did not change alone", async () => {
+            const mirror = join(root, "mirror");
+            await mkdir(join(srcDir, "r\u00e9sum\u00e9"));
+            await writeFile(join(srcDir, "r\u00e9sum\u00e9", "caf\u00e9.txt"), "x");
+            await run(mirror, {});
+            await rename(join(mirror, "r\u00e9sum\u00e9", "caf\u00e9.txt"), join(mirror, "r\u00e9sum\u00e9", "other"));
+            await rename(join(mirror, "r\u00e9sum\u00e9", "other"), join(mirror, "r\u00e9sum\u00e9", "cafe\u0301.txt"));
+            expect(await readdir(join(mirror, "r\u00e9sum\u00e9"))).toEqual(["cafe\u0301.txt"]);
+            expect(await run(mirror, { rewritesNames: true })).toEqual([]);
+            expect((await run(mirror, {})).some((line) => line.startsWith("*deleting"))).toBe(true);
+        }, 30_000);
+
+        // exFAT on a Mac: every run said that it had deleted these.
+        it("keeps the `._` files of macOS, and those of a deleted file go with it", async () => {
+            const mirror = join(root, "mirror");
+            await run(mirror, { sidecars: true });
+            await mkdir(join(mirror, "gone"));
+            for (const name of ["._a.txt", "sub/._b.txt", "gone/x", "gone/._x"]) {
+                await writeFile(join(mirror, name), "x");
+            }
+            expect((await run(mirror, { sidecars: true })).filter((line) => line.includes("._") && !line.includes("gone/"))).toEqual([]);
+            expect(await extras(mirror)).toEqual(["._a.txt", "sub/._b.txt"]);
+        }, 30_000);
+    });
 
     // The account on a push server is not root: it cannot remove a file from a
     // directory that is read-only, so a Go module cache in the source made every

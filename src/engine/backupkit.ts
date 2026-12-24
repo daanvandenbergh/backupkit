@@ -40,7 +40,6 @@ import {
     dryRunStats,
     MERGED_NAMES,
     mergedNames,
-    nameOptions,
     onlySidecars,
     parseStats2,
     probeLocalRsync,
@@ -2180,9 +2179,6 @@ export class Backupkit {
             recorded.push("--xattrs");
         }
         const { bin } = await this.localRsync();
-        if (target.dst.kind === "local") {
-            recorded.push(...(await nameOptions(bin, target.dst.path, this.deps.execFn)));
-        }
         // The copy: never --delete, symlinks copied as symlinks, awaited and exit-checked.
         const preview = [dryRun ? "--dry-run" : "--partial", "--info=stats2"];
         const unfinished = dryRun ? "" : ` - whatever was copied is in ${output}; delete that before you try again`;

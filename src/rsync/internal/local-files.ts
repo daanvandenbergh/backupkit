@@ -5,7 +5,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, rm, rmdir, statfs, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, statfs, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -51,18 +51,13 @@ async function withRuleFile<T>(rules: string[], fn: (file: string) => Promise<T>
 }
 
 /**
- * Whether a disk that was given the name `made` and then listed `names` in the
- * same folder lists names decomposed: an accent as a letter of its own,
- * whatever it was given.
- */
-export function isDecomposed(made: string, names: readonly string[]): boolean {
-    return !names.includes(made) && names.includes(made.normalize("NFD"));
-}
-
-/**
- * Whether the disk under the folder `dir` lists names decomposed (see
- * `DECOMPOSED_NAMES`), found out by making a folder there and removing it
- * again. False where that is not possible: names are then taken as listed.
+ * Whether the disk under the folder `dir` lists names decomposed - an accent as
+ * a letter of its own, whatever it was given - as HFS+, exFAT and FAT do on a
+ * Mac. Found out by making a folder there and removing it again.
+ *
+ * True where that is not possible (the disk is full, or this user may not write
+ * to `dir`). Then a mirror keeps a file too many, and `verify` does not count
+ * one. After a wrong "no" the mirror deletes files that the source still has.
  */
 export async function listsDecomposed(dir: string): Promise<boolean> {
     if (process.platform !== "darwin") {
@@ -72,50 +67,92 @@ export async function listsDecomposed(dir: string): Promise<boolean> {
     try {
         await mkdir(join(dir, made));
         try {
-            return isDecomposed(made, await readdir(dir));
+            return !(await readdir(dir)).includes(made);
         } finally {
             await rmdir(join(dir, made)).catch(() => undefined);
         }
     } catch {
-        return false;
+        return true;
     }
 }
 
-/** Whether anything at or below `dir` has a name that is listed decomposed. A folder that cannot be listed counts as one. */
-export async function hasDecomposed(dir: string): Promise<boolean> {
-    const todo = [dir];
-    for (let next = todo.pop(); next !== undefined; next = todo.pop()) {
-        const found = await readdir(next, { withFileTypes: true }).catch(() => null);
-        if (found === null || found.some((entry) => entry.name !== entry.name.normalize("NFC"))) {
-            return true;
+/** A name that a disk can have listed decomposed: with an accent as a letter of its own, or a Korean syllable in parts. */
+const DECOMPOSED = /\p{M}|[\u1100-\u11ff]/u;
+
+/**
+ * Delete from the folder `dir`, on a disk that lists names decomposed, what
+ * rsync would and cannot: `paths` - byte strings relative to it - or, without
+ * those, everything with a name that may be listed decomposed.
+ *
+ * macOS 15 on exFAT says there is no such file when a listed name is to be
+ * deleted, and rsync takes that for done: half a file of an interrupted run was
+ * saved as a good one. Renaming works, so these get another name first.
+ */
+export async function deleteRewritten(dir: string, paths?: Iterable<string>): Promise<void> {
+    const doomed: string[] = [];
+    /**
+     * Give `path` a name that can be deleted, and return that. The old one when
+     * macOS does not find it: a `._name` has moved along with its file, and on
+     * FAT it is the other way round, where rsync can delete it as it is.
+     */
+    const renamed = async (path: string): Promise<string> => {
+        const plain = join(dirname(path), `.deleting-${randomUUID()}`);
+        try {
+            await rename(path, plain);
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+                return path;
+            }
+            throw error;
         }
-        todo.push(...found.filter((entry) => entry.isDirectory()).map((entry) => join(next as string, entry.name)));
+        doomed.push(plain);
+        return plain;
+    };
+    /** What is in the folder `path`, or nothing when it is gone. Rejects when this user may not look into it. */
+    const inside = (path: string) =>
+        readdir(path, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === "ENOENT") {
+                return [];
+            }
+            throw error;
+        });
+    const todo = paths === undefined ? [dir] : [];
+    for (const path of await existing(dir, [...(paths ?? [])])) {
+        const now = await renamed(join(dir, Buffer.from(path, "latin1").toString("utf8")));
+        // Never into a symlink: this emptied the live folder that one pointed to.
+        if ((await lstat(now).catch(() => null))?.isDirectory() === true) {
+            todo.push(now);
+        }
     }
-    return false;
+    for (let next = todo.pop(); next !== undefined; next = todo.pop()) {
+        for (const entry of await inside(next)) {
+            const path = join(next, entry.name);
+            const now = DECOMPOSED.test(entry.name) ? await renamed(path) : path;
+            if (entry.isDirectory()) {
+                todo.push(now);
+            }
+        }
+    }
+    for (const path of doomed.reverse()) {
+        await rm(path, { recursive: true, force: true });
+    }
 }
 
 /**
- * The byte string `path` in every way its accents can be written: as it is,
- * all composed, and all decomposed the way a Mac disk does it, which leaves
- * some signs alone. For a rule that has to match at both ends of a transfer
- * with `DECOMPOSED_NAMES`: rsync converts names, but not what is in a filter.
- *
- * ponytail: not a path that mixes the two, such as a folder that came from a
- * Mac with a file in it that did not. A rule for one matches nothing, which
- * costs a pass more and leaves the file named as not copied.
+ * Those of `paths` - byte strings relative to `dir` - that exist there. Not one
+ * behind a symlink: what that points to is not in the copy, and can be the data
+ * that is being backed up.
  */
-export function spellings(path: string): string[] {
-    const text = Buffer.from(path, "latin1").toString("utf8");
-    const decomposed = text.replace(/[^\u2000-\u2fff\uf900-\ufaff\u{2f800}-\u{2faff}]+/gu, (part) => part.normalize("NFD"));
-    return [...new Set([path, ...[text.normalize("NFC"), decomposed].map((form) => Buffer.from(form, "utf8").toString("latin1"))])];
-}
-
-/** Those of `paths` - byte strings relative to `dir` - that exist there. */
 export async function existing(dir: string, paths: string[]): Promise<string[]> {
     const root = Buffer.from(`${dir}/`).toString("latin1");
+    const look = (path: string) => lstat(Buffer.from(root + path, "latin1")).catch(() => null);
     const found: string[] = [];
     for (const path of paths) {
-        if ((await lstat(Buffer.from(root + path, "latin1")).catch(() => null)) !== null) {
+        let there = (await look(path)) !== null;
+        for (let folder = dirname(path); there && folder !== "."; folder = dirname(folder)) {
+            there = (await look(folder))?.isDirectory() === true;
+        }
+        if (there) {
             found.push(path);
         }
     }
@@ -168,15 +205,24 @@ export async function sidecarsAmong(dir: string, extras: string[]): Promise<Set<
 
 /**
  * How many files, directories and symlinks there are at and below `dir`, itself
- * included, and how many of those are a `._name` next to a `name`.
+ * included, and how many of those are a `._name` next to a `name`. One of the
+ * folders `locked` counts as empty when it cannot be listed; any other rejects.
+ * Leaves out names that match `skip`, with everything in them.
  */
-async function countEntries(dir: string): Promise<{ entries: number; sidecars: number }> {
+async function countEntries(dir: string, locked: readonly string[], skip?: RegExp): Promise<{ entries: number; sidecars: number }> {
     const count = { entries: 1, sidecars: 0 };
+    const closed = new Set(locked.map((path) => join(dir, Buffer.from(path, "latin1").toString("utf8")).normalize()));
     const todo = [dir];
     for (let next = todo.pop(); next !== undefined; next = todo.pop()) {
-        const found = await readdir(next, { withFileTypes: true });
+        const here = next;
+        const found = await readdir(here, { withFileTypes: true }).catch((error: unknown) => {
+            if (closed.has(here.normalize())) {
+                return [];
+            }
+            throw error;
+        });
         const names = new Set(found.map((entry) => entry.name));
-        for (const entry of found) {
+        for (const entry of found.filter(({ name }) => skip?.test(name) !== true)) {
             count.entries += entry.isFile() || entry.isDirectory() || entry.isSymbolicLink() ? 1 : 0;
             count.sidecars += entry.name.startsWith("._") && names.has(entry.name.slice(2)) ? 1 : 0;
             if (entry.isDirectory()) {
@@ -190,8 +236,13 @@ async function countEntries(dir: string): Promise<{ entries: number; sidecars: n
 /**
  * How many of the `listed` entries a finished transfer went through are not in
  * `dir` because the disk gave two of them the same name, 0 when none are.
- * `absent` of them were not copied for a reason rsync did report. Below zero
- * when `dir` has that many entries too many, which rsync should have deleted.
+ * `absent` of them are missing for a reason rsync did report. Below zero when
+ * `dir` has that many entries too many, which rsync should have deleted.
+ *
+ * `locked` is for when `listed` has everything that is only in `dir` too, also
+ * the files that macOS made: the source paths that could not be read, as byte
+ * strings. A folder among them may be locked in `dir` as well. Names that match
+ * `skip` are not counted, so they may not be in `listed` either.
  *
  * On a disk that ignores case - every ordinary Mac volume, exFAT, most SMB
  * shares - `README` and `readme` from a Linux source land in one file: rsync
@@ -204,16 +255,16 @@ async function countEntries(dir: string): Promise<{ entries: number; sidecars: n
  * ponytail: says how many, not which - that takes the source's full file list.
  * The docs have the command that lists them.
  */
-export async function mergedNames(dir: string, listed: number, absent = 0): Promise<number> {
+export async function mergedNames(dir: string, listed: number, absent = 0, locked?: readonly string[], skip?: RegExp): Promise<number> {
     const mac = process.platform === "darwin";
     try {
         if (!mac && !(await ignoresCase(dir))) {
             return 0;
         }
-        const { entries, sidecars } = await countEntries(dir);
+        const { entries, sidecars } = await countEntries(dir, locked ?? [], skip);
         // Files that macOS made itself hide exactly as many merged ones - but a
         // server that Macs save to is full of ones that came with the source.
-        const madeByMac = sidecars > 0 && (await mayHaveSidecars(dir)) && (entries > listed || (await hasSidecar(dir)));
+        const madeByMac = locked === undefined && sidecars > 0 && (await mayHaveSidecars(dir)) && (entries > listed || (await hasSidecar(dir)));
         return listed - absent - (madeByMac ? entries - sidecars : entries);
     } catch {
         // A directory in the copy that this user may not list: no count, no claim.

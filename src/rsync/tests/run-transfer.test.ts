@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,6 +15,7 @@ import {
     type TransferSpec,
 } from "../rsync.js";
 import { TransferError } from "../../shared/errors.js";
+import { REWRITTEN_PATTERNS } from "../internal/args.js";
 
 /** A parsable stats2 stdout for successful attempts. */
 const STATS_OUT = [
@@ -960,113 +961,214 @@ describe("runTransfer: retry wiring", () => {
         });
     });
 
-    // A disk that lists `é` as `e` and an accent, and the rsync option for it.
-    describe("names that the disk lists decomposed", () => {
-        const COMPOSED = "caf\xc3\xa9";
-        const APART = "cafe\xcc\x81";
-        const UNREADABLE = 'rsync: [sender] send_files failed to open "/src/caf\\#303\\#251": Permission denied (13)';
-        const converted = (calls: Call[]): boolean[] => calls.map(({ args }) => args.includes("--iconv=UTF-8-MAC,UTF-8"));
+    // A disk that lists `é` as `e` and an accent, whatever it was given.
+    describe("names that the disk lists in another way", () => {
+        const HALF = "cafe\u0301.bin";
+        const LISTED = "*deleting   cafe\\#314\\#201.bin\n";
+        const SKIPPED = "IO error encountered -- skipping file deletion\n";
+        /** rsync's own count of `entries` files and folders in the source. */
+        const listing = (entries: number): string => STATS_OUT.replace(/^Number of files: [^\n]*/, `Number of files: ${entries} (reg: ${entries - 1}, dir: 1)`);
+        let dir = "";
 
-        /** Run over scripted results with `decomposed` set. */
-        async function run(results: ExecResult[], kind: "fresh" | "resumed" | "mirror", dst = localSpec().dst) {
+        beforeEach(() => {
+            dir = mkdtempSync(join(tmpdir(), "backupkit-extra-"));
+            writeFileSync(join(dir, "kept"), "x");
+            writeFileSync(join(dir, HALF), "half of a fi");
+            vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+        });
+
+        afterEach(() => {
+            vi.restoreAllMocks();
+            rmSync(dir, { recursive: true });
+        });
+
+        /**
+         * Run over scripted results, in which the first pass writes the file `write`, and the first look at the
+         * source after it ends in a `stop`; `there` is what each pass found of the half file, `linked` whether it
+         * linked names.
+         */
+        async function run(results: ExecResult[], kind: "fresh" | "resumed" | "mirror", rewritesNames = true, write?: string, stop?: AbortController) {
             const { fn, calls } = queuedExec(results);
             const { log, lines } = captureLogger();
+            const there: boolean[] = [];
             let discards = 0;
+            const spec: TransferSpec = { ...localSpec(), dst: { kind: "local", path: dir }, rewritesNames, sidecars: true, ...(kind === "mirror" ? { mirror: { maxDelete: 0 } } : {}) };
             const outcome = await settle(
                 runTransfer({
                     rsyncBin: "/bin/rsync",
-                    spec: { ...localSpec(), dst, decomposed: true },
+                    spec,
                     retryAttempts: 5,
                     log,
-                    execFn: fn,
+                    execFn: async (...args) => {
+                        if (!args[1].includes("--dry-run")) {
+                            there.push(existsSync(join(dir, HALF)));
+                            if (write !== undefined && there.length === 1) {
+                                writeFileSync(join(dir, write), "x");
+                            }
+                        }
+                        if (args[1].includes("--dry-run")) {
+                            stop?.abort();
+                        }
+                        return fn(...args);
+                    },
+                    signal: stop?.signal,
                     staging: kind === "mirror" ? undefined : { resumed: kind === "resumed", discard: async () => void (discards += 1) },
                 }),
             );
-            return { ...outcome, calls, lines, discards: () => discards };
+            const passes = calls.filter(({ args }) => !args.includes("--dry-run"));
+            const looks = calls.filter(({ args }) => args.includes("--dry-run"));
+            return { ...outcome, lines, there, looks, spec, linked: passes.map(({ args }) => args.includes("-H")), discards: () => discards };
         }
 
-        // rsync converts names, but not the ones in a rule: the copy lost the only version it had.
-        it("a rule about one path has it in both spellings, also for `verify`", async () => {
-            const unread = res({ exitCode: 23, stderr: UNREADABLE });
-            const { ok, calls } = await run([unread, unread, res()], "mirror");
-            expect(calls.at(-1)?.kept).toEqual([`/${COMPOSED}`, `/${APART}`]);
-            expect(new Set(converted(calls))).toEqual(new Set([true]));
-            const { fn, calls: checks } = queuedExec([res({ stdout: "*deleting   cafe\\#314\\#201\n*deleting   other\n" })]);
-            const found = await settle(verifyTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), transferred: ok as TransferResult, log: captureLogger().log, execFn: fn }));
-            expect(checks[0].excludes).toEqual([`/${COMPOSED}`, `/${APART}`]);
-            expect(converted(checks)).toEqual([true]);
-            expect(found.ok?.map((entry) => entry.name)).toEqual(["other"]);
+        // On exFAT macOS answers "no such file" to the name it lists. rsync takes that for done, and a name
+        // that the disk merged makes the count right again: the half file was saved as a good one.
+        it("what an interrupted run left under such a name is gone before rsync starts", async () => {
+            const { ok, there, discards } = await run([res({ stdout: listing(2) })], "resumed");
+            expect({ there, discards: discards() }).toEqual({ there: [false], discards: 0 });
+            expect(ok?.status).toBe("success");
         });
 
-        it("any other disk gets the path once", async () => {
-            const unread = res({ exitCode: 23, stderr: UNREADABLE });
-            const { fn, calls } = queuedExec([unread, unread, res()]);
-            await settle(runTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), retryAttempts: 5, log: captureLogger().log, execFn: fn }));
-            expect(calls.at(-1)?.kept).toEqual([`/${COMPOSED}`]);
+        it("also when the interruption was in this run", async () => {
+            expect((await run([res({ exitCode: 12 }), res({ stdout: listing(2) })], "fresh")).there).toEqual([true, false]);
         });
 
-        const NOT_UTF8 = "[sender] cannot convert filename: caf\\#351 (Illegal byte sequence)";
-
-        it("a name that cannot be converted: a snapshot does without converting, and misses nothing", async () => {
-            const { ok, calls } = await run([res({ exitCode: 23, stderr: NOT_UTF8 }), res()], "fresh");
-            expect(converted(calls)).toEqual([true, false]);
-            expect(ok).toMatchObject({ status: "success", how: { decomposed: false } });
-        });
-
-        it("a mirror would lose its copies on the way, so it names such a file", async () => {
-            const { ok, calls, lines } = await run([res({ exitCode: 23, stderr: NOT_UTF8 })], "mirror");
-            expect(converted(calls)).toEqual([true]);
+        it("and what a pass itself wrote of a file that the next one leaves out", async () => {
+            rmSync(join(dir, HALF));
+            const stderr = "ERROR: cafe\\#314\\#201.bin failed verification -- update discarded.";
+            const { ok, there } = await run([res({ exitCode: 23, stderr, stdout: listing(3) }), res({ stdout: listing(2) })], "fresh", true, HALF);
+            expect(there.length).toBeGreaterThan(1);
+            expect(new Set(there)).toEqual(new Set([false]));
             expect(ok).toMatchObject({ status: "warning", skippedCount: 1 });
-            expect(lines.some((line) => line.includes("the name is not valid UTF-8"))).toBe(true);
         });
 
-        // macOS answers "no such file" when exFAT is asked to delete the name it lists, and rsync says nothing.
-        describe("and does not delete", () => {
-            let dir = "";
-            const ONE = STATS_OUT.replace(/^Number of files: [^\n]*/, "Number of files: 2 (reg: 1, dir: 1)");
+        // root may do it all the same.
+        it.skipIf(process.getuid?.() === 0)("the backup starts over when that cannot be done", async () => {
+            chmodSync(dir, 0o555);
+            const { discards } = await run([res({ stdout: listing(3) })], "resumed");
+            chmodSync(dir, 0o755);
+            expect(discards()).toBe(1);
+        });
 
-            beforeEach(() => {
-                dir = mkdtempSync(join(tmpdir(), "backupkit-extra-"));
-                writeFileSync(join(dir, "kept"), "x");
-                writeFileSync(join(dir, "half"), "half of a fi");
-                vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+        it("a run that nothing interrupted keeps what it copied, and so does any other disk", async () => {
+            expect((await run([res({ stdout: listing(3) })], "fresh")).there).toEqual([true]);
+            expect((await run([res({ stdout: listing(3) })], "resumed", false)).there).toEqual([true]);
+        });
+
+        it("a mirror never loses one, and says so without a warning", async () => {
+            const { ok, there, linked, lines, spec } = await run([res({ exitCode: 12 }), res({ stdout: listing(2) })], "mirror");
+            expect({ there, linked }).toEqual({ there: [true, true], linked: [true, true] });
+            expect(ok).toMatchObject({ status: "success", extrasLeft: true });
+            expect(lines.filter((line) => line.includes("INFO") && line.includes("1 file or folder is still in the copy that the source no longer has"))).toHaveLength(1);
+            // The check has nothing to say about it either.
+            const { fn } = queuedExec([res({ stdout: LISTED })]);
+            expect((await settle(verifyTransfer({ rsyncBin: "/bin/rsync", spec, transferred: ok as TransferResult, log: captureLogger().log, execFn: fn }))).ok).toEqual([]);
+        });
+
+        // `KEPT` is missing, and the file that the source no longer has makes the count right again.
+        it("one that is left does not hide a name that is missing", async () => {
+            const look = res({ stdout: listing(3) });
+            const { ok, linked, looks } = await run([res({ stdout: listing(3) }), look, res({ stdout: listing(3) }), look], "mirror");
+            expect(linked).toEqual([true, false]);
+            expect(ok).toMatchObject({ status: "warning", mergedNames: 1 });
+            // Only the names that the disk lists as they are can be compared.
+            expect(looks[0].excludes).toEqual(["*[! -~]*", "*%[89A-F][0-9A-F]*"]);
+        });
+
+        it("nor is one missing that came after the copy, or that nobody can tell about", async () => {
+            for (const look of [res({ stdout: `Number of created files: 1\n${listing(3)}` }), res({ exitCode: 12 })]) {
+                const { ok, linked } = await run([res({ stdout: listing(3) }), look], "mirror");
+                expect(linked).toEqual([true]);
+                expect(ok).toMatchObject({ status: "success", mergedNames: 0 });
+            }
+        });
+
+        it("a stop during that look is a stop, not a finished run", async () => {
+            const { ok, err } = await run([res({ stdout: listing(3) }), res({ exitCode: null, signal: "SIGTERM" })], "mirror", true, undefined, new AbortController());
+            expect(ok).toBeUndefined();
+            expect(err).toMatchObject({ code: "transfer", retriable: false });
+        });
+
+        it("a run that copied nothing does not look again", async () => {
+            const { looks } = await run([res({ stdout: listing(3).replace("transferred: 12", "transferred: 0") })], "mirror");
+            expect(looks).toEqual([]);
+        });
+
+        it("a mirror with nothing too many takes one pass and says nothing", async () => {
+            const { ok, linked, lines } = await run([res({ stdout: listing(3) }), res({ stdout: listing(2) })], "mirror");
+            expect(linked).toEqual([true]);
+            expect(ok?.status).toBe("success");
+            expect(lines.some((line) => line.includes("still in the copy"))).toBe(false);
+        });
+
+        it("a mirror does not call it deleted at the source when it could not be read", async () => {
+            const { lines } = await run([res({ exitCode: 23, stderr: 'rsync: [sender] opendir "/src/cafe\\#314\\#201.bin" failed: Permission denied (13)', stdout: listing(2) })], "mirror");
+            expect(lines.some((line) => line.includes("still in the copy"))).toBe(false);
+        });
+
+        // `verify` never passed for such a snapshot: rsync sees the listed name as one that the source does not have.
+        it("`verify` of a snapshot does not count one as a difference, and still finds the others", async () => {
+            const check = async (rewritesNames: boolean) => {
+                const { ok, spec } = await run([res({ stdout: listing(3) })], "fresh", rewritesNames);
+                const { fn } = queuedExec([res({ stdout: `${LISTED}*deleting   caf%E9\n*deleting   other\n>fc........ caf\\#303\\#251\n` })]);
+                const found = await settle(verifyTransfer({ rsyncBin: "/bin/rsync", spec, transferred: ok as TransferResult, log: captureLogger().log, execFn: fn }));
+                return found.ok?.map((entry) => entry.name);
+            };
+            expect(await check(true)).toEqual(["other", "caf\\#303\\#251"]);
+            expect(await check(false)).toEqual(["cafe\\#314\\#201.bin", "caf%E9", "other", "caf\\#303\\#251"]);
+        });
+
+        // What the source deleted stays then, and hid that `README` and `readme` had become one file. `README`
+        // had other names too, and one of those got the content of `readme`.
+        describe("a mirror that could not read all of the source still counts the names that the disk merged", () => {
+            const LOCKED = 'rsync: [sender] opendir "/src/private" failed: Permission denied (13)';
+            const results = (deletions: number) => [
+                res({ exitCode: 23, stderr: LOCKED, stdout: SKIPPED + listing(4) }),
+                res({ exitCode: 23, stderr: LOCKED, stdout: `Number of deleted files: ${deletions}\n${listing(4)}` }),
+            ];
+            /** Alternates between the copy and the look at what it kept. */
+            const mirror = async (deletions: number) => {
+                const [copy, look] = results(deletions);
+                return run([copy, look, copy, look], "mirror", false);
+            };
+
+            it.each([[0, 1], [1, 2]])("with %i kept files", async (deletions, merged) => {
+                const { ok, linked } = await mirror(deletions);
+                expect(linked).toEqual([true, false]);
+                expect(ok).toMatchObject({ status: "warning", mergedNames: merged });
             });
 
-            afterEach(() => {
-                vi.restoreAllMocks();
-                rmSync(dir, { recursive: true });
+            // Kept from that look, a name with an accent hid a merged one, and the files of macOS were taken for merged ones.
+            it("for which rsync lists everything that only the copy has", async () => {
+                const [copy, look] = results(0);
+                const { looks, spec } = await run([copy, look, copy, look], "mirror");
+                expect(spec.rewritesNames).toBe(true);
+                expect(looks[0].args.filter((arg) => arg.startsWith("--filter="))).toEqual([]);
+                expect(looks[0].args).toEqual(expect.arrayContaining([...REWRITTEN_PATTERNS.map((name) => `--exclude=${name}`), "--ignore-errors"]));
             });
 
-            it("half a file of an interrupted run is not saved: the backup starts over", async () => {
-                const { ok, calls, lines, discards } = await run([res({ stdout: ONE })], "resumed", { kind: "local", path: dir });
-                expect(calls).toHaveLength(2);
-                expect(discards()).toBe(1);
-                expect(ok?.status).toBe("success");
-                expect(lines.some((line) => line.includes("starting this backup over"))).toBe(true);
+            it("not when every name is there", async () => {
+                writeFileSync(join(dir, "third"), "x");
+                const { ok } = await mirror(0);
+                expect(ok).toMatchObject({ status: "warning", mergedNames: 0 });
             });
 
-            it("also when the interruption was in this run", async () => {
-                const { calls, discards } = await run([res({ exitCode: 12 }), res({ stdout: ONE })], "fresh", { kind: "local", path: dir });
-                expect(calls).toHaveLength(3);
-                expect(discards()).toBe(1);
+            // The copy got the mode of the source with it.
+            it.skipIf(process.getuid?.() === 0)("also when nobody may look into the folder in the copy either", async () => {
+                mkdirSync(join(dir, "private"));
+                writeFileSync(join(dir, "private", "old"), "x");
+                chmodSync(join(dir, "private"), 0);
+                const listed = res({ exitCode: 23, stderr: LOCKED, stdout: SKIPPED + listing(5) });
+                const { ok } = await run([listed, listed, listed, listed], "mirror", false);
+                chmodSync(join(dir, "private"), 0o755);
+                expect(ok).toMatchObject({ status: "warning", mergedNames: 1 });
             });
+        });
 
-            it("a run that nothing interrupted has nothing to doubt", async () => {
-                const { calls, discards } = await run([res({ stdout: ONE })], "fresh", { kind: "local", path: dir });
-                expect(calls).toHaveLength(1);
-                expect(discards()).toBe(0);
-            });
-
-            it("a mirror says that it has a file too many, and `verify` does not fail on it", async () => {
-                const { ok, lines } = await run([res({ stdout: ONE })], "mirror", { kind: "local", path: dir });
-                expect(ok).toMatchObject({ status: "warning", extrasLeft: true });
-                expect(lines.some((line) => line.includes("the copy still has 1 file or folder that the source no longer has"))).toBe(true);
-            });
-
-            it("but not when it kept the file itself, because that could not be read", async () => {
-                const { lines } = await run([res({ exitCode: 23, stderr: 'rsync: [sender] opendir "/src/half" failed: Permission denied (13)', stdout: ONE })], "mirror", { kind: "local", path: dir });
-                expect(lines.some((line) => line.includes("the copy still has"))).toBe(false);
-            });
+        it("a file that a mirror has an older version of is not one that is missing", async () => {
+            const gone = 'file has vanished: "/src/kept"';
+            // Four names in the source, one of them gone since: the disk has three, and `kept` is one of those.
+            const { ok } = await run([res({ exitCode: 24, stderr: gone, stdout: listing(4) })], "mirror", false);
+            expect(ok).toMatchObject({ mergedNames: 1 });
         });
     });
 
@@ -1081,6 +1183,29 @@ describe("runTransfer: retry wiring", () => {
             const { ok } = await settle(runTransfer({ rsyncBin: "/bin/rsync", spec, retryAttempts: 5, log: captureLogger().log, execFn: fn, staging: { resumed: false, discard: async () => undefined } }));
             expect(calls.map(({ args }) => args.includes("-H"))).toEqual([true, false]);
             expect(ok).toMatchObject({ status: "warning", mergedNames: 1, how: { separateLinks: true } });
+        } finally {
+            platform.mockRestore();
+            rmSync(dir, { recursive: true });
+        }
+    });
+
+    // The folder `build` and `BUILD`, another name of a file: the pass that copies every name by itself names
+    // `BUILD`. It was counted once more as a merged name.
+    it.each([
+        ["is not one that the disk merged as well", 3, 0, ""],
+        // A file was deleted at the source since, and this pass deletes nothing: it makes up for a name.
+        ["does not hide another one that is", 2, 1, ""],
+        ["does not hide one when a folder was locked since", 3, 1, '\nrsync: [sender] opendir "/src/private" failed: Permission denied (13)'],
+    ])("a name that is reported as not copied %s", async (_label, listed, mergedNames, more) => {
+        const dir = mkdtempSync(join(tmpdir(), "backupkit-merged-"));
+        const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+        try {
+            mkdirSync(join(dir, "build"));
+            const stdout = (entries: number): string => STATS_OUT.replace(/^Number of files: [^\n]*/, `Number of files: ${entries} (reg: ${entries - 1}, dir: 1)`);
+            const { fn } = queuedExec([res({ stdout: stdout(3) }), res({ stdout: stdout(listed), exitCode: 23, stderr: `recv_files: "${dir}/BUILD" is a directory${more}` })]);
+            const spec: TransferSpec = { ...localSpec(), dst: { kind: "local", path: dir } };
+            const { ok } = await settle(runTransfer({ rsyncBin: "/bin/rsync", spec, retryAttempts: 5, log: captureLogger().log, execFn: fn, staging: { resumed: false, discard: async () => undefined } }));
+            expect(ok).toMatchObject({ status: "warning", skippedCount: more === "" ? 1 : 2, mergedNames });
         } finally {
             platform.mockRestore();
             rmSync(dir, { recursive: true });
@@ -1320,14 +1445,15 @@ describe("runTransfer: retry wiring", () => {
     // Every line of rsync used to count as a file that is not there, so three
     // complaints about owners hid three merged files.
     it.each([
-        { name: "two files short", files: 5, stderr: "", merged: 2, stored: 3 },
-        { name: "complaints about owners explain nothing", files: 5, stderr: 'rsync: [receiver] chown "/d/a" failed: Operation not permitted (1)', merged: 2, stored: 3 },
+        { name: "two files short", files: 5, stderr: "", merged: 2, stored: 3, storedFiles: 4 },
+        { name: "complaints about owners explain nothing", files: 5, stderr: 'rsync: [receiver] chown "/d/a" failed: Operation not permitted (1)', merged: 2, stored: 3, storedFiles: 4 },
         {
             name: "one could not be opened, one could not be stored",
             files: 5,
             stderr: 'rsync: [sender] send_files failed to open "/src/x": Permission denied (13)\nrsync: [receiver] mkstemp "/d/.y.AbCdEf" failed: File name too long (63)',
             merged: 0,
             stored: 3,
+            storedFiles: 2,
         },
         {
             name: "a folder that could not be made took an unknown number with it",
@@ -1335,18 +1461,20 @@ describe("runTransfer: retry wiring", () => {
             stderr: 'rsync: [generator] recv_generator: mkdir "/d/z" failed: File name too long (63)\n*** Skipping any contents from this failed directory ***',
             merged: 0,
             stored: 8,
+            storedFiles: 7,
         },
-    ])("names the disk merged: $name", async ({ files, stderr, merged, stored }) => {
+    ])("names the disk merged: $name", async ({ files, stderr, merged, stored, storedFiles }) => {
         const dir = mkdtempSync(join(tmpdir(), "backupkit-count-"));
+        const unmade = stderr.includes("mkdir") ? 1 : 0;
         const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
         try {
             writeFileSync(join(dir, "a"), "x");
             writeFileSync(join(dir, "b"), "x");
-            const stdout = STATS_OUT.replace(/^Number of files: [^\n]*/m, `Number of files: ${files} (reg: ${files - 1}, dir: 1)`);
+            const stdout = STATS_OUT.replace(/^Number of files: [^\n]*/m, `Number of files: ${files} (reg: ${files - 1 - unmade}, dir: ${1 + unmade})`);
             const { fn } = queuedExec([res({ exitCode: stderr === "" ? 0 : 23, stdout, stderr })]);
             const spec: TransferSpec = { ...localSpec(), dst: { kind: "local", path: dir } };
             const { ok } = await settle(runTransfer({ rsyncBin: "/bin/rsync", spec, retryAttempts: 5, log: captureLogger().log, execFn: fn }));
-            expect(ok).toMatchObject({ mergedNames: merged, stored });
+            expect(ok).toMatchObject({ mergedNames: merged, stored, storedFiles });
         } finally {
             platform.mockRestore();
             rmSync(dir, { recursive: true });
@@ -1439,7 +1567,7 @@ describe("dryRunStats", () => {
         const { fn, calls } = queuedExec([res()]);
         const { log } = captureLogger();
         const outcome = await settle(dryRunStats({ rsyncBin: "/bin/rsync", spec: localSpec(), log, execFn: fn }));
-        expect(outcome.ok).toEqual({ filesTransferred: 12, totalFiles: 100, totalTransferredSize: 4096, deletedFiles: 0, createdFiles: 0, entries: 100 });
+        expect(outcome.ok).toEqual({ filesTransferred: 12, totalFiles: 100, totalTransferredSize: 4096, deletedFiles: 0, createdFiles: 0, entries: 100, folders: 10 });
         // The stats are the last thing rsync prints, after a line for every socket.
         expect(calls[0].options?.maxCapturedChars).toBe(16 * 1024 * 1024);
         expect(calls[0].args).toContain("--dry-run");
@@ -1504,6 +1632,7 @@ describe("verifyTransfer", () => {
         skippedCount: 0,
         mergedNames: 0,
         stored: null,
+        storedFiles: null,
         leftOut: [],
         extrasLeft: false,
         how: { fakeSuper: false },
@@ -1552,7 +1681,7 @@ describe("verifyTransfer", () => {
     it.each([
         { exitCode: 12, stderr: "rsync: connection unexpectedly closed (0 bytes received so far) [sender]", passes: 3 },
         { exitCode: 11, stderr: "rsync: read error: Input/output error (5)", passes: 1 },
-        { exitCode: 23, stderr: 'rsync: [sender] send_files failed to open "/src/new": Permission denied (13)', passes: 1 },
+        { exitCode: 23, stderr: 'rsync: [sender] read errors mapping "/src/new": Input/output error (5)', passes: 1 },
         { exitCode: 23, stderr: 'rsync: [sender] change_dir "/src" failed: No such file or directory (2)', passes: 1 },
         { exitCode: 23, stderr: "", passes: 1 },
     ])("exit $exitCode ($stderr) and no change lines: not verified, and not 'differences' either", async ({ exitCode, stderr, passes }) => {
@@ -1583,6 +1712,19 @@ describe("verifyTransfer", () => {
         const { ok, calls } = await verify([res({ stdout })], done({ leftOut: ["closed", "a b"] }));
         expect(calls[0].excludes).toEqual(["/closed", "/a b"]);
         expect(ok?.map((entry) => entry.line)).toEqual(["*deleting   closed-too"]);
+    });
+
+    // A folder that can no longer be read costs a warning. Together with `verify` it was no backup at all.
+    it("names what it was not allowed to read, once, next to what differs", async () => {
+        const stderr = [
+            'rsync: [sender] opendir "/src/private" failed: Permission denied (13)',
+            'rsync: [sender] send_files failed to open "/src/n\\#303\\#251w": Permission denied (13)',
+        ].join("\n");
+        const { ok } = await verify([res({ exitCode: 23, stderr, stdout: ">f+++++++++ n\\#303\\#251w [4 2026/08/10-03:15:00]\n" })]);
+        expect(ok).toEqual([
+            { line: "private (could not be read)", name: "private", stamp: "unreadable", damaged: false },
+            { line: ">f+++++++++ n\\#303\\#251w", name: "n\\#303\\#251w", stamp: "4 2026/08/10-03:15:00", damaged: false },
+        ]);
     });
 
     it("a mirror that could not delete still finds a changed file", async () => {

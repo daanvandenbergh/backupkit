@@ -1325,38 +1325,53 @@ the sink, not the file.
     *graduated: `src/ssh/tests/agent.fake.test.ts` ("a tool that ended by Ctrl-C", "a stop never removes
     the socket of an agent that may be alive") and `src/engine/tests/places-hung.test.ts` ("counts as not
     there when the program that asks was ended by a signal").*
-90. A disk can list another name than it was given, and then every rsync on it needs the same option.
-    HFS+, exFAT and FAT on a Mac list `é` as `e` and an accent. rsync took each such file in a mirror
-    for one the source does not have, deleted all of them and copied them again: a link that dropped in
-    between left a mirror without them. So a spec for a LOCAL copy goes through `fitToDisk` before the
-    first look at it, and a restore through `nameOptions`. rsync does not convert the names in a filter
-    rule, so a rule about one path has it in both spellings - in one of them only, the older copy of an
-    unreadable file was deleted.
-    ✗ `const spec = specFor(target, target.dst, null, sshTokens);`   / ✗ `withExcludeFile(leftOut, run)`
-    ✓ `const spec = await fitToDisk({ ...deps, spec: specFor(...) })`   / ✓ `leftOut.flatMap(spellings)`
+90. A disk can list another name than it was given. HFS+, exFAT and FAT on a Mac list `é` as `e` and an
+    accent, and HFS+ lists a byte that is not UTF-8 as `%E9`. rsync finds such a file under both names,
+    but when it looks for files to delete, the source seems not to have it. It deleted all of them from
+    a mirror and copied them again: a link that dropped in between left a mirror without them, and the
+    older copy of an unreadable one was gone for good. So a spec for a LOCAL copy goes through
+    `fitToDisk` before the first look at it, and a mirror there protects every name outside ASCII from
+    deletion (`KEEP_REWRITTEN`), in every rsync of the run. A snapshot never does: half a file has to go.
+    When nobody can find out what the disk does, the answer is yes. And no name is ever converted
+    (`--iconv`): Apple's converter makes another sign of every emoji without an error, and `/` or `..`
+    of two others.
+    ✗ `const spec = specFor(target, target.dst, null, sshTokens);`   / ✗ `catch { return false; }`
+    ✓ `const spec = await fitToDisk(specFor(...))`   / ✓ `catch { return true; }` in `listsDecomposed`
+    ✗ `args.push("--iconv=UTF-8-MAC,UTF-8")`
     ```hunt
-    rg -n "specFor\(|fitToDisk\(|nameOptions\(|DECOMPOSED_NAMES|spellings|rules\(" src/rsync src/engine --glob '!**/tests/**'
-    expect: >= 25
+    rg -n "specFor\(|fitToDisk\(|listsDecomposed\(|KEEP_REWRITTEN|REWRITTEN\b|rewritesNames|iconv" src/rsync src/engine --glob '!**/tests/**'
+    expect: >= 22
     witness: src/rsync/rsync.ts
     ```
-    *graduated: `src/rsync/tests/names.test.ts`, `src/rsync/tests/run-transfer.test.ts` ("names that
-    the disk lists decomposed") and `src/engine/tests/restore.test.ts` ("asks for the names of the
-    source").*
+    *graduated: `src/rsync/tests/names.test.ts` ("the answer is yes where it cannot try"),
+    `src/rsync/tests/args.test.ts` ("a disk that lists names in another way"),
+    `src/rsync/tests/rsync.integration.test.ts` ("keeps only what has such a name itself") and
+    `src/engine/tests/names.test.ts`.*
 91. rsync saying that it deleted something does not mean that it is gone. On exFAT, macOS answers "no
     such file" when the listed name is to be deleted, and rsync does not report that: half a file of an
-    interrupted run was saved as a good one. A count of the copy BELOW what rsync listed is a merged
-    name, and one ABOVE it is something that should not be there. After an interruption that means
-    starting over; the count must keep its sign.
-    ✗ `return Math.max(0, listed - absent - entries);`
-    ✓ `const extras = merged + absent < 0; if (extras && interrupted ...) { return startOver(); }`
+    interrupted run was saved as a good one. A count is no proof either: a file too many and two names
+    that the disk merged give exactly the right number. So on such a disk `deleteRewritten` removes them
+    itself, after another name that can be deleted, before every pass that finds an interrupted one or
+    leaves files out. For any other name the count must keep its sign: BELOW what rsync listed is a
+    merged name, ABOVE it is something that should not be there, and after an interruption that means
+    starting over. In a mirror what it kept counts too (an older version of a file that could not be
+    copied, what the source deleted when rsync stopped deleting, and a name that is never deleted there):
+    it hid a merged name, and a hard link then got the content of another file. So where a mirror may
+    have such entries, the count comes from one more dry run: what it lists, less what it would create,
+    and the names that a disk rewrites are left out on both sides. After a read error that dry run keeps
+    nothing back (no protected name, no `._` file of macOS) and what it would delete is added.
+    ✗ `return Math.max(0, listed - absent - entries);`   / ✗ `mergedNames(dir, listed, absent)` in a mirror
+    ✓ `const extras = surplus + absent - older < 0; if (extras && interrupted ...) { return startOver(); }`
+    ✓ `mergedNames(dir, look.entries, look.createdFiles, undefined, REWRITTEN)`
     ```hunt
-    rg -n "mergedNames\(|extras|interrupted\b" src/rsync --glob '!**/tests/**'
-    expect: >= 29
+    rg -n "mergedNames\(|extras|surplus|interrupted\b|untidy|deleteRewritten\(|look\." src/rsync --glob '!**/tests/**'
+    expect: >= 39
     witness: src/rsync/rsync.ts
     ```
-    *graduated: `src/rsync/tests/run-transfer.test.ts` ("half a file of an interrupted run is not
-    saved: the backup starts over") and `src/rsync/tests/local-files.test.ts` ("an entry too many
-    counts below zero").*
+    *graduated: `src/rsync/tests/run-transfer.test.ts` ("what an interrupted run left under such a name
+    is gone before rsync starts", "a mirror that could not read all of the source still counts the
+    names that the disk merged", "one that is left does not hide a name that is missing") and
+    `src/rsync/tests/local-files.test.ts` ("an entry too many counts below zero").*
 92. A further name of a file (a hard link) is only linked where the disk keeps all names apart and has
     hard links. rsync links to the PATH of the file it copied. On a disk that ignores case another file
     had that path by then, and `INSTALL.txt` got the text of `readme` - in a backup that named one
@@ -1367,7 +1382,7 @@ the sink, not the file.
     ✓ `relink &&= !merges && !uncopied.linksRefused;`   / ✓ `buildArgs({ ...spec, ...how }, "verify")`
     ```hunt
     rg -n "relink|linksRefused|separateLinks|merges\b|\.\.\.how" src/rsync --glob '!**/tests/**'
-    expect: >= 23
+    expect: >= 25
     witness: src/rsync/rsync.ts
     ```
     *graduated: `src/rsync/tests/run-transfer.test.ts` ("where the disk merged names, every name is
@@ -1377,15 +1392,19 @@ the sink, not the file.
     difference "changing" would hide a bad disk. So copy and compare once more. What differs then is a
     failure when content differs at the same size and time, or when size and time are those of the
     first check. Only the rest is saved, as a warning that names it.
+    rsync compares whole SECONDS, so the second check waits for the next one: a database written to
+    right after the copy looked like a bad disk. What the check may not read is a difference like any
+    other - it appeared after the copy, so the second copy names it.
     ✗ `second.length > 0 ? warn(second) : ok()`   / ✗ `first.length > 0 ? fail(first) : ok()`
     ✓ `const wrong = second.filter((entry) => entry.damaged || before.get(entry.name) === entry.stamp);`
     ```hunt
-    rg -n "checkCopy\(|verifyFailure\(|\.damaged|\.stamp|parseDifference" src/rsync src/engine --glob '!**/tests/**'
-    expect: >= 18
+    rg -n "checkCopy\(|verifyFailure\(|\.damaged|\.stamp|parseDifference|unreadableDifferences|NEXT_SECOND_MS" src/rsync src/engine --glob '!**/tests/**'
+    expect: >= 25
     witness: src/engine/internal/target-runner.ts
     ```
     *graduated: `src/engine/tests/target-runner.test.ts` ("verify and a source that changes") and
-    `src/engine/tests/snapshot-integrity.test.ts` ("a log file that is always written to").*
+    `src/engine/tests/snapshot-integrity.test.ts` ("a log file that is always written to", "a folder
+    that is locked between the copy and the check").*
 94. What backupkit adds to the mode of a file in an archive is for its OWNER only. An archive written
     without root and without attributes cannot keep a mode such as 0000 on the side, and nobody could
     read `/etc/shadow` back from it. `u+r` solves that; `+r` or `a+r` would open every private file of
@@ -1444,3 +1463,19 @@ the sink, not the file.
     ```
     *graduated: `src/snapshots/tests/store.test.ts` ("the command that a store advises names its
     target").*
+98. Code that renames, deletes or changes something in a copy never goes through a symlink, not at the
+    end of a path and not half way. A symlink in the copy is the one of the source, and an absolute one
+    then points to the live data on this very machine. `readdir(path)`, `lstat("a/link/b")` and
+    `rename("a/link/b")` all follow it. The clean-up for exFAT took the name of a symlink that rsync
+    had reported, listed "its" content and deleted that from the folder it pointed to. So a path that
+    rsync printed goes through `existing`, which wants every parent to be a real folder, and a walk
+    goes on only into what `lstat`, or a `dirent` of `withFileTypes`, calls a folder.
+    ✗ `todo.push(join(dir, printed)); for (const entry of await readdir(todo.pop()))`
+    ✓ `for (const path of await existing(dir, paths)) if ((await lstat(path)).isDirectory()) todo.push(path)`
+    ```hunt
+    rg -n "readdir\(|rename\(|\brm\(|existing\(" src/rsync src/snapshots/internal/local-store.ts --glob '!**/tests/**'
+    expect: >= 28
+    witness: src/rsync/internal/local-files.ts
+    ```
+    *graduated: `src/rsync/tests/names.test.ts` ("never touches what a symlink points to"),
+    `src/rsync/tests/local-files.test.ts` ("finds what is there, whatever it is, by its exact bytes").*

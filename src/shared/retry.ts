@@ -80,7 +80,7 @@ function isAborted(signal: AbortSignal | undefined): boolean {
  * unit's `TimeoutStopSec`, and a graceful stop must not sit in a sleep it
  * already knows is pointless.
  */
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted === true) {
         return Promise.resolve();
     }

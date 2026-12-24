@@ -71,7 +71,7 @@ cd /var/www && find . \
     | sort -f | uniq -di
 ```
 
-Renaming one of each pair always helps. For upper and lower case, so does a destination that keeps them apart, such as a case-sensitive APFS volume or disk image. For accents that takes a disk that macOS did not format, on a Linux server for example. This check only runs when the backup is on the machine that runs backupkit. With `rsync.verify` on, such a source fails the check instead of being saved. Of two folders such as `Docs` and `docs`, a mirror keeps the files of only one.
+Renaming one of each pair always helps. For upper and lower case, so does a destination that keeps them apart, such as a case-sensitive APFS volume or disk image. For accents that takes a disk that macOS did not format, on a Linux server for example. This check only runs when the backup is on the machine that runs backupkit. With `rsync.verify` on, such a source fails the check instead of being saved. Of two folders such as `Docs` and `docs`, a mirror keeps the files of only one. A mirror that may not read part of its source also counts a name of which only the case changed, because its copy keeps the old name until a run can read everything. When `docs/private` is a file and `Docs/private` a folder, the file can get the time of the folder, also in older snapshots, which share the file as long as it does not change. What is in it stays right.
 
 Version 2.5.0 and older could save a snapshot in the situations marked "saves nothing" above. Those snapshots are not re-checked; `backupkit restore <target> <snapshot> --output <path>` and a look at the result is the way to be sure of one you depend on. One kind is recognised: the snapshot it saved while the source was missing, or while an empty folder was in its place because a disk was not mounted.
 
@@ -80,11 +80,19 @@ Version 2.5.0 and older could save a snapshot in the situations marked "saves no
 
 ### Disks that write accents in their own way
 
-On a Mac, a disk with the format Mac OS Extended (HFS+), exFAT or FAT lists every accent the second way, however the source writes it. When the archive is on such a disk, backupkit lets rsync convert the names. So a file that did not change stays in place, and `restore` gives back the names with each accent as one character, as Linux and Windows write them. APFS keeps names as they are.
+On a Mac, a disk with the format Mac OS Extended (HFS+), exFAT or FAT lists every accent the second way, however the source writes it. Backupkit still finds a file that did not change, and leaves it in place. APFS keeps names as they are, so it is the better format for an archive, and above all for a mirror.
 
-- Both sides need an rsync that can convert names: `rsync --version` then lists `iconv`. Without it snapshots are still made, and `restore` gives back the names as the disk lists them. A mirror stops as soon as its copy has such a name, because every run would delete those files and copy them again.
-- A name that is not valid UTF-8 cannot be converted. A mirror names such a file in a warning; a snapshot is then made without converting.
-- Backupkit can only do this for a disk on the machine that runs it. If you push to a Mac, use an APFS disk there.
+**A snapshot** on such a disk is complete. `restore` gives back each name as the disk lists it, so `é` comes back as an `e` with an accent added to it. On a Mac you notice nothing. A program on Linux that asks for the name with `é` as one character does not find the file until you rename it. In a name that is not valid UTF-8, HFS+ writes such a byte as `%E9`, and that stays too.
+
+**A mirror** on such a disk cannot tell whether the source still has a name with an accent, an emoji or any other sign that English does not have. A name with a code such as `%C3` in it counts as one too, because HFS+ writes some names like that. So it never deletes such a file or folder, also not when you deleted it at the source or added it to `exclude`:
+
+- When you delete a whole folder at the source and its own name is a plain one, it is deleted with everything in it. On exFAT it stays when it has such a name in it, because macOS does not delete these there.
+- The log says how many of them are left. Delete them yourself when you want to be rid of them. If macOS says that there is no such file, rename it first.
+- One of them can hide that the disk took two such names for one, `Été` and `été` for example. So can any file that stays because part of the source could not be read. Other names that are [missing for that reason](#names-that-a-disk-treats-as-the-same) are counted all the same. That costs one more look at the source after a run that copied something.
+- A file called `._<name>` is not deleted by itself either where macOS keeps attributes in such files, as on exFAT.
+- When the power goes off during a run, the unfinished file (`.<name>.AbC123`) of such a name can stay on exFAT.
+
+Backupkit can only find out about a disk on the machine that runs it. If you push to a Mac, use an APFS disk there.
 
 ## A snapshot survives if any rule claims it
 

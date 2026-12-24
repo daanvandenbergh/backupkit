@@ -28,6 +28,8 @@ export interface RsyncStats {
      * even when they are not copied. 0 when not printed.
      */
     entries: number;
+    /** How many of `entries` are directories. 0 when not printed. */
+    folders: number;
 }
 
 /**
@@ -71,16 +73,14 @@ export function parseStats2(output: string): RsyncStats | null {
     }
     // "Number of files: 9 (reg: 6, dir: 2, link: 1)", from the last block for the same reason as above.
     const kinds = [...output.matchAll(/^Number of files: [0-9,]+ \((.*)\)/gm)].at(-1)?.[1] ?? "";
-    const entries = [...kinds.matchAll(/(?:reg|dir|link): ([0-9,]+)/g)].reduce(
-        (sum, kind) => sum + Number(kind[1].replaceAll(",", "")),
-        0,
-    );
+    const count = (kind: RegExp): number => [...kinds.matchAll(kind)].reduce((sum, [, found]) => sum + Number(found.replaceAll(",", "")), 0);
     return {
         filesTransferred,
         totalFiles,
         totalTransferredSize,
         createdFiles: statValue(output, "Number of created files") ?? 0,
         deletedFiles: statValue(output, "Number of deleted files") ?? 0,
-        entries,
+        entries: count(/(?:reg|dir|link): ([0-9,]+)/g),
+        folders: count(/dir: ([0-9,]+)/g),
     };
 }

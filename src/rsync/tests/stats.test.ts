@@ -27,6 +27,7 @@ describe("parseStats2", () => {
             deletedFiles: 2,
             createdFiles: 5,
             entries: 120433,
+            folders: 20432,
         });
     });
 
@@ -34,7 +35,7 @@ describe("parseStats2", () => {
     // that have to be on the disk afterwards.
     it("counts as entries only what a copy can hold", () => {
         const output = FULL_STATS.replace("(reg: 100,001, dir: 20,432)", "(reg: 100,001, dir: 20,400, link: 30, dev: 1, special: 1)");
-        expect(parseStats2(output)).toMatchObject({ totalFiles: 120433, entries: 120431 });
+        expect(parseStats2(output)).toMatchObject({ totalFiles: 120433, entries: 120431, folders: 20400 });
     });
 
     it("parses small ungrouped values", () => {
@@ -43,7 +44,7 @@ describe("parseStats2", () => {
             "Number of regular files transferred: 2",
             "Total transferred file size: 999 bytes",
         ].join("\n");
-        expect(parseStats2(output)).toEqual({ filesTransferred: 2, totalFiles: 3, totalTransferredSize: 999, deletedFiles: 0, createdFiles: 0, entries: 3 });
+        expect(parseStats2(output)).toEqual({ filesTransferred: 2, totalFiles: 3, totalTransferredSize: 999, deletedFiles: 0, createdFiles: 0, entries: 3, folders: 1 });
     });
 
     it("parses an all-zero dry-run (nothing to transfer)", () => {
@@ -52,7 +53,7 @@ describe("parseStats2", () => {
             "Number of regular files transferred: 0",
             "Total transferred file size: 0 bytes",
         ].join("\n");
-        expect(parseStats2(output)).toEqual({ filesTransferred: 0, totalFiles: 10, totalTransferredSize: 0, deletedFiles: 0, createdFiles: 0, entries: 10 });
+        expect(parseStats2(output)).toEqual({ filesTransferred: 0, totalFiles: 10, totalTransferredSize: 0, deletedFiles: 0, createdFiles: 0, entries: 10, folders: 1 });
     });
 
     it("survives transfer noise before the stats block", () => {
@@ -83,6 +84,7 @@ describe("parseStats2", () => {
             deletedFiles: 2,
             createdFiles: 5,
             entries: 120433,
+            folders: 20432,
         });
     });
 

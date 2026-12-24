@@ -11,7 +11,7 @@ import { LockHeldError, SshError, TransferError } from "../../shared/errors.js";
 import type { dryRunStats, runTransfer } from "../../rsync/rsync.js";
 import type { TransferResult } from "../../rsync/rsync.js";
 import { sortArchive } from "../internal/contents.js";
-import { runTarget, type TargetRunnerDeps } from "../internal/target-runner.js";
+import { runTarget, type TargetRunnerDeps, type TargetRunOptions } from "../internal/target-runner.js";
 import type { TargetRunReport } from "../types.js";
 import { allGood, captureLogger, FakeStore, makeExecResult, makeReport, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
 
@@ -481,6 +481,20 @@ describe("runTarget pipeline", () => {
         expect(report.stats).toEqual({ filesTransferred: 3, bytesTransferred: 999, totalFiles: 10, deltaBytes: 4242 });
     });
 
+    // One of two files cannot be read and the other one is deleted in time: only the top folder is left. Or only folders are.
+    it.each([[1, 1, "failed"], [4, 0, "failed"], [2, 1, "warning"], [null, null, "warning"]] as const)(
+        "a transfer that lost files and has %s entries in the copy, of which %s no folder: %s",
+        async (stored, storedFiles, status) => {
+            const store = new FakeStore();
+            const transfer = fakeTransfer(makeTransferResult({ status: "warning", skippedFiles: ["/s/a"], stored, storedFiles }));
+            expect((await runTarget(makeTarget(), makeDeps(store, { transfer }))).status).toBe(status);
+            expect(store.names).toEqual(status === "failed" ? [] : [SNAP]);
+            // Nothing is missing, so that is all there is.
+            const whole = fakeTransfer(makeTransferResult({ stored, storedFiles }));
+            expect((await runTarget(makeTarget(), makeDeps(new FakeStore(), { transfer: whole }))).status).toBe("success");
+        },
+    );
+
     it("promotes on a warning transfer and caps skippedFiles at 100", async () => {
         const store = new FakeStore();
         const report = await runTarget(
@@ -540,22 +554,26 @@ describe("runTarget pipeline", () => {
         const ROTTEN = ">fc........ photo.jpg [9 2026/08/01-00:00:00]\n";
 
         /** One run in which the checks find `checks`, one after another, and the transfers return `transfers`. */
-        async function run(checks: string[], transfers: TransferResult[] = [makeTransferResult()]) {
+        async function run(checks: string[], transfers: TransferResult[] = [makeTransferResult()], options: TargetRunOptions = {}) {
             const store = new FakeStore();
             const { log, lines } = captureLogger();
             const staged: unknown[] = [];
+            const times: number[] = [];
             let checked = 0;
             const deps = makeDeps(store, {
                 log,
-                execFn: async () => makeExecResult({ stdout: checks[(checked += 1) - 1] }),
+                execFn: async () => (times.push(performance.now()), makeExecResult({ stdout: checks[(checked += 1) - 1] })),
                 transfer: async (params) => {
+                    times.push(performance.now());
                     staged.push({ resumed: params.staging?.resumed, files: params.staging?.files });
                     return transfers[Math.min(staged.length, transfers.length) - 1];
                 },
                 previousStats: async () => ({ filesTransferred: 1, bytesTransferred: 1, totalFiles: 10, deltaBytes: 1 }),
             });
-            const report = await runTarget(makeTarget({ rsync: { ...makeTarget().rsync, verify: true } }), deps);
-            return { report, checked, staged, saved: store.names.includes(SNAP), lines };
+            const report = await runTarget(makeTarget({ rsync: { ...makeTarget().rsync, verify: true } }), deps, options);
+            /** The time between every copy or check and the next one. */
+            const waits = times.slice(1).map((time, i) => time - times[i]);
+            return { report, checked, staged, saved: store.names.includes(SNAP), lines, waits };
         }
 
         it("a file that was written to once is copied again, and everything is verified", async () => {
@@ -586,6 +604,25 @@ describe("runTarget pipeline", () => {
         it("does not list hundreds of them", async () => {
             const many = (time: number): string => Array.from({ length: 7 }, (_, i) => `>f..t...... f${i} [1 2026/08/10-12:00:0${time}]\n`).join("");
             expect((await run([many(1), many(2)])).report.error).toContain("f0, f1, f2, f3, f4 and 2 more kept changing");
+        });
+
+        // rsync compares whole seconds: a database written to right after the copy, in the
+        // same one, had other content at the same size and time, and no backup was ever saved.
+        it("a file written to right after the second copy has another time by the second check", async () => {
+            const { report, waits } = await run([LOG(10), LOG(20)]);
+            expect(report.status).toBe("warning");
+            // copy, check, copy, check: only the last one waits.
+            expect(waits.map((ms) => ms > 1000)).toEqual([false, false, true]);
+            // And nothing waits when there is nothing to check again.
+            expect((await run([""])).waits.map((ms) => ms > 1000)).toEqual([false]);
+        });
+
+        it("a stop does not wait for that", async () => {
+            const controller = new AbortController();
+            setTimeout(() => controller.abort(), 300);
+            const { waits } = await run([LOG(10), LOG(20)], undefined, { signal: controller.signal });
+            expect(waits).toHaveLength(3);
+            expect(waits[2]).toBeLessThan(1000);
         });
 
         // Copying it again should have settled it: two names that this disk takes for one, for example.

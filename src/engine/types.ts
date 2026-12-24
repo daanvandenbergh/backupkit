@@ -63,6 +63,13 @@ export interface TargetRunReport {
      * destination disk treats those as the same. Absent when none are.
      */
     mergedNames?: number;
+    /**
+     * How many files and folders of the source are in the copy, the top folder
+     * included. Not `stats.totalFiles` without the missing ones: a run that goes
+     * on with an unfinished one does not count those that it left out before.
+     * Absent when rsync did not say, and in reports of version 2.5.0.
+     */
+    stored?: number;
     /** Sanitized error message when the run did not succeed cleanly, or null. */
     error: string | null;
     /**

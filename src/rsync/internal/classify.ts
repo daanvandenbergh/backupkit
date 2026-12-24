@@ -184,7 +184,6 @@ const CANNOT_STORE =
 /** Lines about a source path that rsync left out of its own list, relative to the source, and what is wrong with it. */
 const UNLISTED: readonly { line: RegExp; reason: string }[] = [
     { line: /^(?:filename overflows max-path len by \d+|skipping overly long name): (.*)$/, reason: "the path is too long for rsync" },
-    { line: /^\[sender\] cannot convert (?:filename|symlink data for): (.*) \([^()]*\)$/, reason: "the name is not valid UTF-8, and this disk needs that" },
 ];
 
 /**
@@ -247,21 +246,21 @@ export function noAttributes(stderr: string): boolean {
     return stderrLines(stderr).some((line) => /^rsync: (\[\w+\] )?failed to write xattr .*: Operation not supported \(\d+\)$/.test(line));
 }
 
-/** Whether rsync left files out because their names are not valid UTF-8, which it can only convert when they are; see `decomposed` in `TransferSpec`. */
-export function sawUnconvertible(stderr: string): boolean {
-    return stderrLines(stderr).some((line) => line.startsWith("[sender] cannot convert "));
-}
-
 /**
  * Whether rsync goes round among the names of one file (hard links), as 3.4.4
  * does when a disk takes the folders `Docs` and `docs` for one: it deleted a
  * name there that others were to be linked to. It then works on a name that is
  * not in its list (`.`) or links one to itself, and ends in exit 2 or never.
+ * `destinationRoot` tells `a/foo`, linked to `foo`, from a name linked to itself.
  */
-export function goesRound(stderr: string): boolean {
+export function goesRound(stderr: string, destinationRoot: string): boolean {
     return (
         /^could not make way for new [a-z ]+: \.$/m.test(stderr) ||
-        [...stderr.matchAll(/^rsync: \[generator\] link "([^"\n]+)" => ([^"\n]+) failed: /gm)].some(([, path, name]) => path.endsWith(`/${name}`))
+        [...stderr.matchAll(/^rsync: \[generator\] link "([^"\n]+)" => ([^"\n]+) failed: /gm)].some(([, path, name]) => {
+            const linked = below(destinationRoot, path);
+            // Not a path that is expected here: rather a pass too many than one without end.
+            return linked === null ? path.endsWith(`/${name}`) : linked === unescapeName(name);
+        })
     );
 }
 
@@ -404,8 +403,10 @@ export interface UncopiedPaths {
     unopened: string[];
     /** Files that were gone by the time rsync got to them. */
     vanished: string[];
-    /** Files the destination could not store, relative to the destination; null for one that cannot be placed under it. */
+    /** Files the destination could not store, each once, relative to the destination; null for one that cannot be placed under it. */
     unstorable: (string | null)[];
+    /** How many of `unstorable` are folders. rsync says nothing of what is in those. */
+    unmade: number;
     /**
      * Whether rsync gave up on a file it had begun with. Every other name of
      * that file (a hard link) may then be missing as well, or still have its
@@ -430,6 +431,7 @@ export function uncopiedPaths(stderr: string, sourceRoot: string, destinationRoo
         unopened: [],
         vanished: [],
         unstorable: [],
+        unmade: 0,
         hidesNames: false,
         linksRefused: false,
         unclear: false,
@@ -449,20 +451,42 @@ export function uncopiedPaths(stderr: string, sourceRoot: string, destinationRoo
             }
         } else if (unstorable !== null) {
             paths.unstorable.push(below(destinationRoot, unstorable));
+            paths.unmade += / mkdir "/.test(line) ? 1 : 0;
         } else if (printed !== null || (line.startsWith("rsync: ") && !contentArrived(line) && !MISREAD.test(line))) {
             paths.unclear = true;
         }
     }
+    // rsync reports a name that it cannot link once for every try.
+    const seen = new Set<string>();
+    paths.unstorable = paths.unstorable.filter((path) => path === null || (!seen.has(path) && seen.add(path)));
     return paths;
 }
 
 /**
  * The stderr line of an exit 23 that means a checksum pass did not get to
- * compare everything, or null. What the transfer had already left out is
- * excluded from that pass, so a file it cannot read is one it did not check.
+ * compare everything, or null. Not a folder it could not look into, which is a
+ * difference: see `unreadableDifferences`.
  */
 export function uncheckedBy(stderr: string): string | null {
-    return spoiledBy(stderr, true) ?? stderrLines(stderr).find((line) => UNREADABLE.test(line) || MISREAD.test(line)) ?? null;
+    return spoiledBy(stderr, true) ?? stderrLines(stderr).find((line) => MISREAD.test(line)) ?? null;
+}
+
+/**
+ * What a checksum pass could not read below `sourceRoot`, as differences. What
+ * the transfer had left out is excluded from that pass, so this appeared - or
+ * was locked - after it: another transfer has to see it. Not what is in `listed`,
+ * the differences that rsync printed itself.
+ */
+export function unreadableDifferences(stderr: string, sourceRoot: string, listed: readonly Difference[]): Difference[] {
+    const names = new Set(listed.map((entry) => readableName(unescapeName(entry.name)).replace(/\/$/, "")));
+    return stderrLines(stderr)
+        .filter((line) => UNREADABLE.test(line))
+        .map((line) => {
+            const printed = unreadablePath(line) as string;
+            const name = readableName(below(sourceRoot, printed) ?? printed);
+            return { line: `${name} (could not be read)`, name, stamp: "unreadable", damaged: false };
+        })
+        .filter((entry) => !names.has(entry.name));
 }
 
 /** The path of a line about an unreadable source file, as rsync printed it, or null for any other line. */

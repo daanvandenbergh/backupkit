@@ -217,13 +217,37 @@ describe("buildArgs: modes in a snapshot", () => {
     });
 });
 
-describe("buildArgs: a disk that lists names decomposed", () => {
-    it("every rsync converts names, or none does", () => {
-        const spec: TransferSpec = { src: explicitRemote("/s"), dst: local("/d"), options: defaultOptions(), exclude: [], sshTokens: ["ssh"], linkDestBase: null, fakeSuper: false };
-        for (const mode of MODES) {
-            expect(buildArgs({ ...spec, decomposed: true }, mode)).toContain("--iconv=UTF-8-MAC,UTF-8");
-            expect(buildArgs({ ...spec, decomposed: false }, mode).join(" ")).not.toContain("iconv");
-            expect(buildArgs(spec, mode).join(" ")).not.toContain("iconv");
+describe("buildArgs: a disk that lists names in another way", () => {
+    const spec: TransferSpec = { src: explicitRemote("/s"), dst: local("/d"), options: defaultOptions(), exclude: ["*.tmp"], sshTokens: ["ssh"], linkDestBase: null, fakeSuper: false };
+    const kept = (over: Partial<TransferSpec>): string[][] =>
+        MODES.map((mode) => buildArgs({ ...spec, ...over }, mode).filter((arg) => arg.startsWith("--filter=") || arg.startsWith("--exclude=")));
+
+    it("a mirror keeps such names there, in every rsync of the run, after what the user leaves out", () => {
+        for (const rules of kept({ mirror: { maxDelete: 0 }, rewritesNames: true, sidecars: true })) {
+            expect(rules).toEqual([
+                "--exclude=*.tmp",
+                "--filter=P,p *[! -~]*.[a-z][a-z][a-z][a-z][a-z][a-z]",
+                `--filter=R .*[! -~]*.${"[0-9A-Za-z]".repeat(6)}`,
+                "--filter=P,p *[! -~]*",
+                "--filter=P,p *%[89A-F][0-9A-F]*.[a-z][a-z][a-z][a-z][a-z][a-z]",
+                `--filter=R .*%[89A-F][0-9A-F]*.${"[0-9A-Za-z]".repeat(6)}`,
+                "--filter=P,p *%[89A-F][0-9A-F]*",
+                "--filter=P,p ._*",
+            ]);
+        }
+        expect(kept({ mirror: { maxDelete: 0 }, rewritesNames: false, sidecars: true })).toEqual(MODES.map(() => ["--exclude=*.tmp", "--filter=P,p ._*"]));
+        expect(kept({ mirror: { maxDelete: 0 } })).toEqual(MODES.map(() => ["--exclude=*.tmp"]));
+    });
+
+    // Half a file of an interrupted run may not stay in one.
+    it("a snapshot protects nothing", () => {
+        expect(kept({ rewritesNames: true, sidecars: true })).toEqual(MODES.map(() => ["--exclude=*.tmp"]));
+    });
+
+    // Apple's converter turns every emoji into another sign, and two other signs into `/` and `..`.
+    it("no rsync converts names", () => {
+        for (const mirror of [undefined, { maxDelete: 0 }]) {
+            MODES.forEach((mode) => expect(buildArgs({ ...spec, mirror, rewritesNames: true }, mode).join(" ")).not.toContain("iconv"));
         }
     });
 });

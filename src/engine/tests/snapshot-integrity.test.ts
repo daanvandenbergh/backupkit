@@ -8,7 +8,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -403,6 +403,42 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
         expect(differs.error).toMatch(/ c$/);
     });
 
+    // A folder was "not compared", and that failed the run. A file only cost a warning.
+    it.each(["snapshot", "mirror"])("verify: a folder that is locked between the copy and the check costs a warning, like a file (%s)", async (mode) => {
+        const run = mode === "mirror" ? mirror : backup;
+        const report = await run(
+            async (call, copy) => {
+                const result = await copy();
+                if (call === 1) {
+                    await mkdir(join(src, "private"), { mode: 0o000 });
+                    await writeFile(join(src, "shadow"), "x", { mode: 0o000 });
+                }
+                return result;
+            },
+            { verify: true },
+        );
+        expect(report).toMatchObject({ status: "warning", reason: null });
+        expect(report.skippedFiles.map((path) => path.slice(src.length)).sort()).toEqual(["/private", "/shadow"]);
+        expect(await readFile(join(archive, mode === "mirror" ? "" : (await complete())[0], "sub", "d"), "utf8")).toBe("good sub/d");
+    });
+
+    // rsync deletes nothing after a read error, so the second copy still had the file and the check failed again.
+    it.each(["snapshot", "mirror"])("verify: nor does a file that is deleted meanwhile, next to a folder that cannot be read (%s)", async (mode) => {
+        const run = mode === "mirror" ? mirror : backup;
+        await mkdir(join(src, "private"), { mode: 0o000 });
+        await writeFile(join(src, "tmp"), "x");
+        const report = await run(
+            async (_call, copy) => {
+                const result = await copy();
+                await rm(join(src, "tmp"), { force: true });
+                return result;
+            },
+            { verify: true },
+        );
+        expect(report).toMatchObject({ status: "warning", reason: null });
+        expect(await readFile(join(archive, mode === "mirror" ? "" : (await complete())[0], "sub", "d"), "utf8")).toBe("good sub/d");
+    });
+
     it.each(["snapshot", "mirror"])("verify: a log file that is always written to does not stop the backups (%s)", async (mode) => {
         const run = mode === "mirror" ? mirror : backup;
         let size = 0;
@@ -637,6 +673,40 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
         // One of them can be read: that is a backup, with something missing.
         await writeFile(join(src, "readable"), "good");
         expect((await backup()).status).toBe("warning");
+    });
+
+    // 24 dumps in 3 folders that nobody could read any more: every day three empty folders became the newest backup.
+    it("folders alone are no backup of files that nobody may read, for a snapshot and a mirror", async () => {
+        await rm(src, { recursive: true });
+        await mkdir(join(src, "db", "old"), { recursive: true });
+        await mkdir(join(src, "mail"));
+        const dumps = ["db/a", "db/old/b", "mail/c"].map((name) => join(src, name));
+        for (const dump of dumps) {
+            await writeFile(dump, "good", { mode: 0o000 });
+        }
+        const report = await backup();
+        expect(report).toMatchObject({ status: "failed", error: expect.stringMatching(/^nothing could be copied: .* - nothing was saved$/) });
+        expect(await complete()).toEqual([]);
+        expect(await mirror()).toMatchObject({ status: "failed", error: expect.stringMatching(/ - the copy was not updated$/) });
+        // A symlink is something that somebody can miss, and so is one file.
+        await symlink("nowhere", join(src, "mail", "link"));
+        expect((await backup()).status).toBe("warning");
+        await rm(join(src, "mail", "link"));
+        await chmod(dumps[1], 0o600);
+        expect(await backup()).toMatchObject({ status: "warning", stored: 5 });
+        // Only folders, and nothing missing: that is all there is.
+        await Promise.all(dumps.map((dump) => rm(dump)));
+        expect((await backup()).status).toBe("success");
+    });
+
+    it("a folder that nobody may look into is not all of it", async () => {
+        await rm(src, { recursive: true });
+        await mkdir(join(src, "locked"), { recursive: true });
+        await chmod(join(src, "locked"), 0);
+        expect(await backup()).toMatchObject({ status: "failed", error: expect.stringContaining("nothing could be copied: ") });
+        await writeFile(join(src, "a"), "good");
+        expect((await backup()).status).toBe("warning");
+        await chmod(join(src, "locked"), 0o700);
     });
 
     // As a warning it counted as the last backup, and the empty copy was then
