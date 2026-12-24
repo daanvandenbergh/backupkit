@@ -208,7 +208,9 @@ describe("report persistence", () => {
         const names = await readdir(reportDir(stateDir, "web"));
         expect(names).toContain("2026-08-11T000000Z_web.json"); // NOT renamed aside
         expect(names).not.toContain("2026-08-11T000000Z_web.json.corrupt");
-        expect(lines.some((line) => line.includes("could not read run report"))).toBe(true);
+        // Said once, with the reason: a run reads the reports several times.
+        await readTargetReports(stateDir, "web", warnLog);
+        expect(lines.filter((line) => line.includes("could not read run report"))).toEqual([expect.stringContaining("EISDIR")]);
         expect(lines.some((line) => line.includes("corrupt run report"))).toBe(false);
     });
 

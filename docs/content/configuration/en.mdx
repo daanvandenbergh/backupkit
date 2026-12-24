@@ -68,6 +68,7 @@ The rules around it:
 - A relative path resolves against the **directory of the file that wrote it**, not the current directory; a leading `~` expands against the running user's home, and `~user` is refused as everywhere else.
 - **An included file must exist.** A missing one is an error, never a silent skip - a half-applied config is how a machine ends up quietly backing up the wrong tree.
 - An included file may include further files, up to **8 levels**. A cycle is an error naming the whole chain.
+- An included file is checked like the main one: it and its folder may not be writable by other users, because it can say which program backupkit runs.
 - `include` is a **top-level** key only. Anywhere else it is an unknown key, and therefore an error.
 - Merging happens before validation, so every rule on this page - unknown keys, required fields, the cross-field matrix - applies to the merged whole. An error still names the file the offending line is actually in.
 - Targets run in document order, and merging preserves it: included targets first, in their own order, then any the including file adds.

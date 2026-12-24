@@ -135,6 +135,22 @@ describe("isOverdue", () => {
 describe("BackoffTracker transitions", () => {
     const finished = new Date("2026-08-10T12:00:00Z");
 
+    // "NO successful backup on record" about a history that nobody could read.
+    it("does not claim that there never was a backup when the history cannot be read", () => {
+        const { log, lines } = captureLogger();
+        const tracker = new BackoffTracker(log);
+        tracker.unreadable("web");
+        tracker.record("web", "failed", finished, finished, "disk away");
+        expect(lines[0]).toContain("when it was last backed up is not known, because its run history cannot be read");
+        expect(lines[0]).toContain("lastSuccessAt=unknown");
+        // What this process knows itself still counts, and so does a later look.
+        tracker.record("web", "success", finished);
+        expect(tracker.describeLast("web", finished)).toContain("last successful backup was just now");
+        tracker.unreadable("api");
+        tracker.rehydrate("api", deriveBackoff([]));
+        expect(tracker.describeLast("api", finished)).toBe("there is NO successful backup on record");
+    });
+
     it("keeps the reason of the last failure until a backup succeeds", () => {
         const tracker = new BackoffTracker(captureLogger().log);
         expect(tracker.lastErrorFor("web")).toBeNull();
@@ -998,6 +1014,48 @@ describe("Scheduler loop (fake timers)", () => {
             expect(runs).toContain("web");
             scheduler.stop();
             await loop;
+        });
+
+        // Yesterday's backup is in the loop's memory. The disk was plugged in, the
+        // backup made by hand, and the disk put away before the next tick: every
+        // retry of the day failed on the missing disk.
+        it("a backup made by hand, with the disk away again, is not tried once more", async () => {
+            const made = new Date("2026-08-11T00:00:20Z");
+            let byHand = false;
+            const { scheduler, runs } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: DAILY })],
+                newest: { web: "2026-08-10T000010Z" },
+                refresh: (tracker) => {
+                    if (byHand) {
+                        tracker.rehydrate("web", { ...deriveBackoff([]), lastSuccessAt: made });
+                    }
+                },
+            });
+            const loop = scheduler.start();
+            await vi.advanceTimersByTimeAsync(60_000);
+            byHand = true;
+            vi.setSystemTime(new Date("2026-08-11T00:01:00Z"));
+            await vi.advanceTimersByTimeAsync(3_600_000);
+            expect(runs).toEqual([]);
+            // The window after it runs as usual.
+            vi.setSystemTime(new Date("2026-08-12T00:00:00Z"));
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(runs).toEqual(["web"]);
+            scheduler.stop();
+            await loop;
+        });
+
+        it("a stop in the middle of a due check is not a failed run", async () => {
+            const { scheduler, recorded, lines } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: DAILY })],
+                lastFulfilledAt: async () => {
+                    scheduler.stop();
+                    throw new Error("aborted");
+                },
+            });
+            await scheduler.start();
+            expect(recorded).toEqual([]);
+            expect(errors(lines)).toEqual([]);
         });
 
         it("a held lock is not called a missing backup when this window's was made before it", async () => {

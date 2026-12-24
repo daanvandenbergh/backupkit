@@ -68,8 +68,8 @@ export function defaultPermissionDeps(): PermissionDeps {
 
 /** Everything the preflight inspects, resolved by the caller from config. */
 export interface PermissionPreflightInput {
-    /** The loaded config file path. */
-    configPath: string;
+    /** The config file, and every file it includes: each of them can say which program is run. */
+    configFiles: readonly string[];
     /** Run-report root directory (created 0700 if absent). */
     stateDir: string;
     /** Runtime directory holding the agent socket (created 0700 if absent). */
@@ -260,7 +260,7 @@ export async function checkDestinationRoot(root: string, deps: PermissionDeps): 
 
 /**
  * Run the full permission preflight matrix (spec section 4), failing hard on
- * the first violation. Always checked: the config file (not group/other-
+ * the first violation. Always checked: the config file and every file it includes (not group/other-
  * writable, owner euid or root), runtimeDir and stateDir (0700, owner euid,
  * created so when absent), and `logging.file`
  * when configured (0640-class, owner euid or root). Per EXPLICIT
@@ -283,12 +283,14 @@ export async function checkFilePermissions(
     input: PermissionPreflightInput,
     deps: PermissionDeps = defaultPermissionDeps(),
 ): Promise<void> {
-    const configInfo = await deps.stat(input.configPath);
-    if (configInfo === null) {
-        throw new SshError(`config file ${input.configPath} does not exist`);
+    for (const configFile of input.configFiles) {
+        const configInfo = await deps.stat(configFile);
+        if (configInfo === null) {
+            throw new SshError(`config file ${configFile} does not exist`);
+        }
+        checkNotGroupOtherWritable(configFile, "config file", configInfo, deps.euid);
+        await checkParentDir(configFile, "config file", deps);
     }
-    checkNotGroupOtherWritable(input.configPath, "config file", configInfo, deps.euid);
-    await checkParentDir(input.configPath, "config file", deps);
 
     // CREATE, then judge the parent - not the other way round. These two are
     // backupkit's OWN private directories, and the default runtime dir for a

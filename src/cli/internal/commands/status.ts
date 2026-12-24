@@ -43,7 +43,7 @@ function failureNotes(rows: TargetStatus[], now: Date): string[] {
         }
         lines.push(`${row.target}: FAILED - ${lastSuccess}${times}`);
         lines.push(`  ${when}${error.length > ERROR_MAX_CHARS ? `${error.slice(0, ERROR_MAX_CHARS)}...` : error}`);
-        if (row.consecutiveFailures > 0 && row.nextDueAt !== null) {
+        if ((row.consecutiveFailures > 0 || !row.due) && row.nextDueAt !== null) {
             const when = timeUntil(row.nextDueAt, now);
             const at = `${when} (${formatUtc(new Date(row.nextDueAt))})`;
             lines.push(

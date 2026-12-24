@@ -53,7 +53,7 @@ function write(name: string, body: unknown): string {
 
 /** Load + validate the document at `name`, home fixed so `~` is deterministic. */
 function load(name: string) {
-    return validateConfig(loadDocument(join(root, name), "/home/dan"), "/home/dan");
+    return validateConfig(loadDocument(join(root, name), "/home/dan").root, "/home/dan");
 }
 
 describe("include", () => {
@@ -204,9 +204,21 @@ describe("include", () => {
         write("home/base.jsonc", BASE);
         write("config.jsonc", { include: "~/base.jsonc" });
         expect(
-            validateConfig(loadDocument(join(root, "config.jsonc"), join(root, "home")), join(root, "home")).targets[0]
+            validateConfig(loadDocument(join(root, "config.jsonc"), join(root, "home")).root, join(root, "home")).targets[0]
                 .target.source,
         ).toBe("/var/www");
+    });
+
+    // Whoever can write one of them picks the program backupkit runs.
+    it("names every file it read, however deep, each once and without the main one", () => {
+        write("site/base.jsonc", { include: "../shared.jsonc" });
+        write("shared.jsonc", BASE);
+        write("host.jsonc", { include: "shared.jsonc" });
+        const path = write("config.jsonc", { include: ["site/base.jsonc", "host.jsonc"] });
+        const files = ["shared.jsonc", "site/base.jsonc", "host.jsonc"].map((name) => join(root, name));
+        expect(loadDocument(path, "/home/dan").included.sort()).toEqual([...files].sort());
+        expect(loadConfig(path, { homeDir: "/home/dan" }).includedFiles.sort()).toEqual([...files].sort());
+        expect(loadConfig(files[0], { homeDir: "/home/dan" }).includedFiles).toEqual([]);
     });
 
     it("surfaces a parse error in an included file against that file", () => {

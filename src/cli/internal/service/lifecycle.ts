@@ -56,6 +56,16 @@ async function systemdActive(deps: CliDeps): Promise<boolean> {
     return result.stdout.trim() === "active";
 }
 
+/**
+ * True when there is nothing for `systemctl stop` to do. Not the opposite of
+ * `systemdActive`: a daemon that ends with an error is "activating" for the 15 s
+ * until systemd starts it again. Taken for stopped, it went on doing so.
+ */
+async function systemdStopped(deps: CliDeps): Promise<boolean> {
+    const result = await deps.execFn("systemctl", ["is-active", "backupkit"]);
+    return ["", "inactive", "failed", "unknown"].includes(result.stdout.trim());
+}
+
 /** True when the launchd job is currently loaded (macOS). */
 async function launchdLoaded(deps: CliDeps): Promise<boolean> {
     const result = await deps.execFn("launchctl", ["print", `system/${LAUNCHD_LABEL}`]);
@@ -167,7 +177,7 @@ function assertConfigTrusted(deps: CliDeps, configPath: string): void {
 function writeUnits(deps: CliDeps, config: ResolvedConfig): boolean {
     // Every directory below is a CONFIG-CHOSEN path this process creates as
     // root, so the config file's trust is checked before any of them.
-    assertConfigTrusted(deps, config.configPath);
+    [config.configPath, ...config.includedFiles].forEach((path) => assertConfigTrusted(deps, path));
     // A configured logging.file needs its directory to exist before the daemon
     // writes its first line - on Linux it is also a ReadWritePaths member.
     const logDir = logDirOf(config);
@@ -235,7 +245,7 @@ async function install(deps: CliDeps, configArg?: string): Promise<number> {
                 "Run `sudo backupkit service install` again after every Node upgrade.",
         );
     }
-    const running = deps.platform === "darwin" ? await launchdLoaded(deps) : await systemdActive(deps);
+    const running = deps.platform === "darwin" ? await launchdLoaded(deps) : !(await systemdStopped(deps));
     // Without it the next verb looks for a config of its own, and may find another.
     const flag = configArg === undefined ? "" : ` --config ${config.configPath}`;
     deps.stdout(
@@ -246,21 +256,23 @@ async function install(deps: CliDeps, configArg?: string): Promise<number> {
     return 0;
 }
 
-/** Stop the unit if running, then remove everything install wrote. Idempotent. */
+/** Stop the unit if running, then remove everything install wrote. Idempotent. A unit that will not stop keeps its files. */
 async function uninstall(deps: CliDeps): Promise<number> {
     if (!isInstalled(deps)) {
         deps.stdout("Service was not installed - nothing to remove.");
         return 0;
     }
     if (deps.platform === "darwin") {
-        if (await launchdLoaded(deps)) {
-            await bootout(deps);
+        const code = (await launchdLoaded(deps)) ? await bootout(deps) : 0;
+        if (code !== 0) {
+            return code;
         }
         deps.files.remove(LAUNCHD_PLIST_PATH);
         deps.files.remove(NEWSYSLOG_CONF_PATH);
     } else {
-        if (await systemdActive(deps)) {
-            await deps.execFn("systemctl", ["stop", "backupkit"], { stdio: "inherit" });
+        const code = (await systemdStopped(deps)) ? 0 : await action(deps, "systemctl", ["stop", "backupkit"]);
+        if (code !== 0) {
+            return code;
         }
         await deps.execFn("systemctl", ["disable", "backupkit"]);
         deps.files.remove(SYSTEMD_UNIT_PATH);
@@ -319,7 +331,7 @@ async function stop(deps: CliDeps): Promise<number> {
         }
         return code;
     }
-    if (!(await systemdActive(deps))) {
+    if (await systemdStopped(deps)) {
         deps.stdout("Service is already stopped.");
         return 0;
     }

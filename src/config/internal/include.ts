@@ -111,9 +111,10 @@ function includePaths(node: JsoncNode, from: string, home: string): string[] {
 /**
  * Read, parse and include-resolve one config file, returning the merged node
  * tree. `stack` is the chain of files already being read, used to name a cycle
- * precisely rather than letting it recurse to the depth cap.
+ * precisely rather than letting it recurse to the depth cap; `read` collects
+ * every file that was read.
  */
-function readDocument(path: string, home: string, stack: string[]): JsoncNode {
+function readDocument(path: string, home: string, stack: string[], read: Set<string>): JsoncNode {
     if (stack.includes(path)) {
         throw new ConfigError(`include cycle: ${[...stack, path].join(" -> ")}`, { file: path, path: "include" });
     }
@@ -129,6 +130,7 @@ function readDocument(path: string, home: string, stack: string[]): JsoncNode {
     } catch (error) {
         throw new ConfigError(`cannot read config file ${path}: ${describeError(error)}`, { file: path });
     }
+    read.add(path);
     const root = parseJsonc(text, path);
     if (root.kind !== "object") {
         return root;
@@ -142,7 +144,7 @@ function readDocument(path: string, home: string, stack: string[]): JsoncNode {
     root.entries.delete("include");
     let merged: JsoncNode | undefined;
     for (const included of includePaths(includeNode, path, home)) {
-        const document = readDocument(included, home, [...stack, path]);
+        const document = readDocument(included, home, [...stack, path], read);
         merged = merged === undefined ? document : mergeNodes(merged, document);
     }
     return merged === undefined ? root : mergeNodes(merged, root);
@@ -153,7 +155,13 @@ function readDocument(path: string, home: string, stack: string[]): JsoncNode {
  * merged node tree. Throws ConfigError for an unreadable file, a parse error,
  * a missing or malformed include path, an include cycle, or a chain deeper
  * than eight levels.
+ *
+ * `included` names the files it pulled in. They decide what is run just as much
+ * as the main one, so whoever checks that one must check these too (rule 80).
  */
-export function loadDocument(path: string, home: string): JsoncNode {
-    return readDocument(path, home, []);
+export function loadDocument(path: string, home: string): { root: JsoncNode; included: string[] } {
+    const read = new Set<string>();
+    const root = readDocument(path, home, [], read);
+    read.delete(path);
+    return { root, included: [...read] };
 }

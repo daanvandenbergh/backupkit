@@ -133,6 +133,9 @@ export class BackoffTracker {
     /** Per-target state. */
     private readonly state = new Map<string, BackoffState>();
 
+    /** Targets whose run reports could not be read: that none is known does not mean that there was none. */
+    private readonly unread = new Set<string>();
+
     /** Logger for the failure lines. */
     private readonly log: Logger;
 
@@ -150,6 +153,7 @@ export class BackoffTracker {
      * happened). A last success only the archive knew of is kept.
      */
     rehydrate(target: string, derived: DerivedBackoff): void {
+        this.unread.delete(target);
         this.state.set(target, {
             failures: derived.consecutiveFailures,
             anchor: derived.lastFailedAt,
@@ -180,12 +184,12 @@ export class BackoffTracker {
                 alarm ? "error" : "warn",
                 `${alarm ? "NOT BACKED UP" : "not backed up this time"}` +
                     `${failures === 1 ? "" : `, failed ${failures} times in a row`}, next try in ${formatDuration(delayMs)}` +
-                    ` - ${describeLastSuccess(current.lastSuccessAt, finishedAt)}`,
+                    ` - ${this.describeLast(target, finishedAt)}`,
                 {
                     target,
                     failures,
                     nextAttemptAt: formatUtc(new Date(finishedAt.getTime() + delayMs)),
-                    lastSuccessAt: current.lastSuccessAt === null ? "never" : formatUtc(current.lastSuccessAt),
+                    lastSuccessAt: current.lastSuccessAt === null ? (this.unread.has(target) ? "unknown" : "never") : formatUtc(current.lastSuccessAt),
                 },
             );
             return;
@@ -220,6 +224,19 @@ export class BackoffTracker {
     alarming(target: string): boolean {
         const { failures, lastSuccessAt } = this.state.get(target) ?? NO_HISTORY;
         return failures >= ALARM_FAILURES || (failures > 0 && lastSuccessAt === null);
+    }
+
+    /** Note that the run reports of a target cannot be read. What is known of it stays. */
+    unreadable(target: string): void {
+        this.unread.add(target);
+    }
+
+    /** `describeLastSuccess` for a target, which claims nothing about a history that cannot be read. */
+    describeLast(target: string, now: Date): string {
+        const last = this.lastSuccessFor(target);
+        return last === null && this.unread.has(target)
+            ? "when it was last backed up is not known, because its run history cannot be read"
+            : describeLastSuccess(last, now);
     }
 
     /** When a target last completed a backup, or null when none is on record. */
@@ -277,9 +294,9 @@ export interface SchedulerDeps {
     /**
      * Read a target's run reports into `backoff` again. Another backupkit on
      * this host (the `run` a failure line advises) may have made the backup this
-     * process still thinks is missing. Asked when a line is about to say so, and
-     * on every tick that a due target waits after a failure. Omitted, what this
-     * process knows is taken as it is.
+     * process still thinks is missing. Asked when a line is about to say so, on
+     * every tick that a due target waits after a failure, and before a run.
+     * Omitted, what this process knows is taken as it is.
      */
     refresh?: (target: ResolvedTarget) => Promise<void>;
     /**
@@ -414,10 +431,23 @@ export class Scheduler {
         if (!(await this.reachableNow(target))) {
             return;
         }
-        if (newest === undefined) {
+        if (newest !== undefined) {
+            // Somebody may have made this window's backup by hand meanwhile, and
+            // put the disk away again: running it now would only fail.
+            await this.deps.refresh?.(target);
+            const made = backoff.lastSuccessFor(target.name);
+            if (made !== null && !isDue(target.schedule, made, now)) {
+                newest = made;
+                this.newestCache.set(target.name, made);
+            }
+        } else {
             try {
                 newest = await this.deps.lastFulfilledAt(target);
             } catch (error) {
+                // Ctrl-C ended the look itself.
+                if (this.stopping) {
+                    return;
+                }
                 // A failed due check is a FAILED RUN, not a quiet skip. For a
                 // push target this listing is an ssh round-trip, so every
                 // persistent condition (archive host down, key revoked, jail
@@ -565,7 +595,7 @@ export class Scheduler {
         const { backoff, log } = this.deps;
         const now = this.deps.now();
         this.alertedAt.set(target.name, now.getTime());
-        log.error(`NOT BACKED UP - ${describeLastSuccess(backoff.lastSuccessFor(target.name), now)}`, {
+        log.error(`NOT BACKED UP - ${backoff.describeLast(target.name, now)}`, {
             target: target.name,
             error: why ?? backoff.lastErrorFor(target.name) ?? "waiting after the last failure",
         });
@@ -641,7 +671,7 @@ export class Scheduler {
             const now = this.deps.now();
             this.said(target.name, false);
             log.warn(
-                `backup server not reachable, waiting for it - ${describeLastSuccess(backoff.lastSuccessFor(target.name), now)}`,
+                `backup server not reachable, waiting for it - ${backoff.describeLast(target.name, now)}`,
                 { target: target.name, kind: result.failure ?? "unknown", error: result.detail },
             );
         }
@@ -675,7 +705,7 @@ export class Scheduler {
             }
             this.alertedAt.set(target, now.getTime());
             this.deps.log.error(
-                `NOT BACKED UP, still blocked by a lock - ${describeLastSuccess(this.deps.backoff.lastSuccessFor(target), now)}`,
+                `NOT BACKED UP, still blocked by a lock - ${this.deps.backoff.describeLast(target, now)}`,
                 {
                     target,
                     error: detail,

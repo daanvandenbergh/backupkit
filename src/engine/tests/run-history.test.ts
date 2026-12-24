@@ -235,6 +235,7 @@ describe("run history", () => {
             const remote = { kind: "explicit", name: "srv", user: "b", host: "h", port: 22, identityFile: "/k", hostKeyPolicy: "strict" };
             const fixture = await kit({
                 target: { direction: "push", dst: { kind: "remote", remote: remote as never, path: "/srv/web" } },
+                ssh: "echo 'Permission denied (publickey).' >&2; exit 255",
                 deps: {
                     loadKeysFn: async () => {
                         loads += 1;
@@ -245,6 +246,22 @@ describe("run history", () => {
             expect((await fixture.kit.run()).targets).toMatchObject([{ status: "failed", reason: "due-check-failed" }]);
             // At startup, and once more before the archive was asked.
             expect(loads).toBe(2);
+        });
+
+        // The look went on for minutes after Ctrl-C, and was then recorded as a failure.
+        it("a stop while the archive of a push target is being listed ends it, and nothing failed", async () => {
+            const remote = { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" } as const;
+            const fixture = await kit({
+                target: { direction: "push", dst: { kind: "remote", remote, path: "/srv/web" } },
+                ssh: "touch asked; exec sleep 15",
+            });
+            const run = fixture.kit.run();
+            await vi.waitFor(() => expect(existsSync(join(fixture.root, "asked"))).toBe(true), 5_000);
+            const stopped = Date.now();
+            await fixture.kit.stop();
+            expect((await run).targets).toMatchObject([{ status: "aborted", reason: "aborted" }]);
+            expect(Date.now() - stopped).toBeLessThan(5_000);
+            await expect(reports(fixture)).rejects.toThrow(/ENOENT/);
         });
 
         it("the run is on record while old snapshots are being deleted", async () => {
@@ -528,6 +545,15 @@ describe("run history", () => {
             expect(report).toMatchObject({ status: "failed", error: expect.stringContaining("cannot read the run history of web") });
             expect(report.lastSuccessAt).toBeUndefined();
             expect(lines.filter((line) => line.includes("not save this run"))).toHaveLength(1);
+        });
+
+        it("does not hide why the archive cannot be reached", async () => {
+            const { fixture, other, lines } = await locked();
+            fixture.clock.now = new Date("2026-08-11T12:00:00Z");
+            await rename(fixture.destination, `${fixture.destination}.away`);
+            const [report] = (await other.run()).targets;
+            expect(report).toMatchObject({ status: "failed", error: expect.stringContaining("does not exist - plug in or mount its disk") });
+            expect(lines.join("\n")).not.toContain("NO successful backup");
         });
 
         it("does not stand between anyone and their snapshots", async () => {

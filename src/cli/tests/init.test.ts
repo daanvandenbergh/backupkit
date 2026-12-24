@@ -20,6 +20,9 @@ describe("path resolution", () => {
         const root = fakeDeps({ euid: 0, env: { BACKUPKIT_CONFIG: "/env/config.jsonc" } });
         expect(initPath("/cli/config.jsonc", root.deps)).toBe("/cli/config.jsonc");
         expect(initPath(undefined, root.deps)).toBe("/env/config.jsonc");
+        // It made a folder called "~", and every other command looked in the home directory.
+        const home = fakeDeps({ env: { BACKUPKIT_CONFIG: "~/bk/config.jsonc", HOME: "/home/dev" } });
+        expect(initPath(undefined, home.deps)).toBe("/home/dev/bk/config.jsonc");
 
         const plainRoot = fakeDeps({ euid: 0 });
         expect(initPath(undefined, plainRoot.deps)).toBe("/etc/backupkit/config.jsonc");

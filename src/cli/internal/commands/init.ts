@@ -9,13 +9,14 @@
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
+import { normalizeConfigPath } from "../../../config/config.js";
 import { STARTER_CONFIG } from "../../../config/internal/starter.js";
 import type { CliDeps } from "../context.js";
 import { parseFlags } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
 
 /**
- * Where init writes: --config / $BACKUPKIT_CONFIG verbatim, else the first
+ * Where init writes: --config / $BACKUPKIT_CONFIG as every other command reads it, else the first
  * probe directory for this identity (/etc/backupkit for root, else
  * ~/.backupkit) + config.jsonc. The HOME fallback matches config.ts's
  * `defaultProbeDirs` exactly (os.homedir(), never a literal "~") so init
@@ -24,7 +25,7 @@ import { COMMAND_HELP } from "../help.js";
 export function initPath(configArg: string | undefined, deps: CliDeps): string {
     const verbatim = configArg ?? deps.env.BACKUPKIT_CONFIG;
     if (verbatim !== undefined && verbatim !== "") {
-        return verbatim;
+        return normalizeConfigPath(verbatim, deps.env.HOME ?? homedir());
     }
     if (deps.euid === 0) {
         return "/etc/backupkit/config.jsonc";

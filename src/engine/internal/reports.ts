@@ -19,6 +19,9 @@ import { sanitize } from "../../shared/sanitize.js";
 import { formatSnapshotName } from "../../shared/snapshot-name.js";
 import type { RunStats, RunStatus, TargetRunReport } from "../types.js";
 
+/** Reports already named as unreadable by this process, which reads them again for every line it logs. */
+const reportedUnreadable = new Set<string>();
+
 /** Reports kept per target - an order of magnitude more than the backoff derivation consumes. */
 export const REPORTS_KEPT = 50;
 
@@ -131,7 +134,12 @@ export async function readTargetReports(
             text = await readFile(path, "utf8");
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-                log.warn(`could not read run report ${sanitize(path)} - left in place, not treated as corrupt`, { file: path });
+                if (!reportedUnreadable.has(path)) {
+                    reportedUnreadable.add(path);
+                    log.warn(`could not read run report ${sanitize(path)} - left in place, not treated as corrupt`, {
+                        error: describeError(error),
+                    });
+                }
             }
             continue;
         }

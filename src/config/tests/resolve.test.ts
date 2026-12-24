@@ -188,6 +188,12 @@ describe("stateDir default", () => {
         );
     });
 
+    it.each(["", "state"])("ignores an XDG_STATE_HOME that is no absolute path (%j)", (value) => {
+        expect(resolve(minimal(), { euid: 501, env: { XDG_STATE_HOME: value }, homeDir: "/home/u", platform: "linux" }).stateDir).toBe(
+            "/home/u/.local/state/backupkit",
+        );
+    });
+
     it("falls back to ~/.local/state for non-root without XDG_STATE_HOME", () => {
         expect(resolve(minimal(), USER_ENV).stateDir).toBe("/home/u/.local/state/backupkit");
     });

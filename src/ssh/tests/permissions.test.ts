@@ -78,7 +78,7 @@ const ALIAS: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "my
 /** A baseline input where every always-row passes for euid 501. */
 function baseInput(remotes: ResolvedRemote[], loggingFile: string | null = null): PermissionPreflightInput {
     return {
-        configPath: "/cfg/config.jsonc",
+        configFiles: ["/cfg/config.jsonc"],
         stateDir: "/state",
         runtimeDir: "/run/backupkit",
         remotes,
@@ -112,6 +112,21 @@ function goodEntries(euid: number): Record<string, FileStatInfo> {
 
 /** The configured log path used by the logging suite. */
 const LOG_PATH = "/var/log/backupkit/backupkit.log";
+
+// The main one was checked and an included one was not: whoever could write that
+// one chose `sshBin`, a program that backupkit runs, as root in the service.
+describe("checkFilePermissions - included config files", () => {
+    it.each([
+        ["the file is writable by others", { "/inc/base.jsonc": file(0o666, 501) }, /config file \/inc\/base\.jsonc is group\/other-writable/],
+        ["its folder is", { "/inc": dir(0o777, 501) }, /\/inc/],
+        ["another user owns it", { "/inc/base.jsonc": file(0o644, 502) }, /\/inc\/base\.jsonc is owned by uid 502/],
+    ])("refuses when %s", async (_label, wrong, message) => {
+        const input = { ...baseInput([]), configFiles: ["/cfg/config.jsonc", "/inc/base.jsonc"] };
+        const good = { ...goodEntries(501), "/inc": dir(0o755, 501), "/inc/base.jsonc": file(0o644, 501) };
+        await expect(checkFilePermissions(input, makeDeps(501, good).deps)).resolves.toBeUndefined();
+        await expect(checkFilePermissions(input, makeDeps(501, { ...good, ...wrong }).deps)).rejects.toThrow(message);
+    });
+});
 
 describe("checkFilePermissions - passing matrices", () => {
     it.each([

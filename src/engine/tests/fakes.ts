@@ -205,6 +205,7 @@ export function makeConfig(params: {
         rsyncBin: null,
         sshBin: null,
         configPath: params.configPath,
+        includedFiles: [],
         warnings: [],
     };
 }
@@ -287,6 +288,8 @@ export async function makeKit(params: {
     target?: Partial<ResolvedTarget>;
     /** Engine seam overrides. */
     deps?: Partial<BackupkitDeps>;
+    /** The body of a shell script that is run instead of `ssh`, in the kit's root directory: a snapshot store starts the real one. */
+    ssh?: string;
     /**
      * Extra targets appended after the default one, built from the fixture's
      * archive PARENT (`<root>/archive`'s parent, i.e. `<root>`). Each one needs
@@ -322,6 +325,10 @@ export async function makeKit(params: {
         if (configured.dst.kind === "local") {
             await mkdir(configured.dst.path, { recursive: true, mode: 0o700 });
         }
+    }
+    if (params.ssh !== undefined) {
+        config.sshBin = join(root, "ssh");
+        await writeFile(config.sshBin, `#!/bin/sh\ncd '${root}'\n${params.ssh}\n`, { mode: 0o700 });
     }
     const clock = { now: new Date("2026-08-10T12:00:00Z") };
     const execCalls: RecordedExec[] = [];

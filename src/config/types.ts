@@ -355,6 +355,8 @@ export interface ResolvedConfig {
     sshBin: string | null;
     /** The config file this was loaded from. */
     configPath: string;
+    /** Every other config file it pulled in with `include`, absolute paths. */
+    includedFiles: string[];
     /** Non-fatal validation findings (e.g. unreferenced remotes) for the caller to log. */
     warnings: string[];
 }

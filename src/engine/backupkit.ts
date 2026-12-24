@@ -16,7 +16,7 @@ import { loadConfig } from "../config/config.js";
 import type { ResolvedConfig, ResolvedTarget } from "../config/types.js";
 import { exec, minimalEnv, type ExecOptions, type ExecResult } from "../exec/exec.js";
 import { ConfigError, describeError, isBackupkitError, isTransientFailure, RestoreError, SshError, TransferError } from "../shared/errors.js";
-import { describeLastSuccess, formatDuration, formatEndpoint, formatUtc } from "../shared/format.js";
+import { formatDuration, formatEndpoint, formatUtc } from "../shared/format.js";
 import { Logger, type LoggerOptions } from "../shared/logger.js";
 import { transferRetryPolicy, withTransientRetry } from "../shared/retry.js";
 import { sanitize } from "../shared/sanitize.js";
@@ -520,7 +520,7 @@ export class Backupkit {
         const remotes = Object.values(this.config.remotes);
         await checkFilePermissions(
             {
-                configPath: this.config.configPath,
+                configFiles: [this.config.configPath, ...this.config.includedFiles],
                 stateDir: this.config.stateDir,
                 runtimeDir: this.runtimeDir,
                 loggingFile: this.config.logging.file,
@@ -784,7 +784,7 @@ export class Backupkit {
      *
      * `record: false` (a dry run) leaves the run reports alone.
      */
-    private async lastFulfilledAt(target: ResolvedTarget, record = true): Promise<Date | null> {
+    private async lastFulfilledAt(target: ResolvedTarget, signal: AbortSignal, record = true): Promise<Date | null> {
         if (target.mode === "mirror") {
             return (await this.historyOf(target)).lastSuccessAt;
         }
@@ -800,12 +800,12 @@ export class Backupkit {
                 if (target.dst.kind === "remote") {
                     await this.retryKey(target);
                 }
-                return this.storeFor(target, "unattended").listComplete();
+                return this.storeFor(target, "unattended", signal).listComplete();
             });
         } catch (error) {
             // Its disk or its server is away, but this window's backup was made:
             // nothing is due, so nothing has failed either.
-            const made = await onRecord();
+            const made = await onRecord().catch(() => null);
             if (made !== null) {
                 return made;
             }
@@ -983,6 +983,7 @@ export class Backupkit {
             this.rehydrated.add(target.name);
         } catch (error) {
             this.rehydrated.delete(target.name);
+            this.backoff.unreadable(target.name);
             this.log.debug("cannot read the run history", { target: target.name, error: describeError(error) });
         }
     }
@@ -1185,7 +1186,7 @@ export class Backupkit {
             // caller that mutes errors prints rows instead - when the pass ENDS.
             this.log[lasted >= 4 * REMIND_MS && !this.log.mutes("error") ? "error" : "warn"](
                 `${what} after ${formatDuration(lasted)}, and no other target runs until it ends` +
-                    ` - ${describeLastSuccess(this.backoff.lastSuccessFor(target.name), at)}`,
+                    ` - ${this.backoff.describeLast(target.name, at)}`,
                 { target: target.name },
             );
         }, REMIND_MS);
@@ -1238,7 +1239,7 @@ export class Backupkit {
                 execFn: this.deps.execFn,
                 previousStats: async () =>
                     newestStats(await this.reportsOf(target)),
-                lastRunAt: () => this.lastFulfilledAt(target),
+                lastRunAt: async () => (await this.historyOf(target)).lastSuccessAt,
             };
             // No lock to contend for, so nothing can throw LockHeldError here.
             report = await runMirror(target, mirrorDeps, options);
@@ -1443,8 +1444,12 @@ export class Backupkit {
                 // failure the `lock-held` catch below was already fixed for.
                 let newest: Date | null;
                 try {
-                    newest = await this.lastFulfilledAt(target, options.dryRun !== true);
+                    newest = await this.lastFulfilledAt(target, signal, options.dryRun !== true);
                 } catch (error) {
+                    if (signal.aborted) {
+                        reports.push(this.unrecorded(target, "aborted", "aborted", describeError(error)));
+                        continue;
+                    }
                     // A dry run on record as a failure made the next real run
                     // wait 15 minutes.
                     reports.push(
@@ -1529,7 +1534,7 @@ export class Backupkit {
             now: this.deps.now,
             tickMs: this.deps.tickMs,
             backoff: this.backoff,
-            lastFulfilledAt: (target) => this.lastFulfilledAt(target),
+            lastFulfilledAt: (target) => this.lastFulfilledAt(target, signal),
             runTarget: (target) => this.runOne(target, { signal }),
             reachable: (target) => this.reachTarget(target),
             // Not while the history cannot be written: the failures since then

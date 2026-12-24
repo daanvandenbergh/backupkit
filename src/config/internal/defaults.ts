@@ -6,7 +6,7 @@
  * branching). Pure - environment inputs (euid, env, home) are parameters.
  */
 
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import type { Endpoint, ResolvedRemote } from "../../shared/types.js";
 import { parseMinFree } from "../../shared/format.js";
 import type { ResolvedConfig, ResolvedTarget, ScheduleConfig, ScheduleInput } from "../types.js";
@@ -45,8 +45,9 @@ function defaultStateDir(environment: ResolveEnvironment): string {
     if (environment.euid === 0) {
         return environment.platform === "darwin" ? "/var/db/backupkit" : "/var/lib/backupkit";
     }
-    const stateHome = environment.env.XDG_STATE_HOME ?? join(environment.homeDir, ".local", "state");
-    return join(stateHome, "backupkit");
+    // Empty or relative, it is to be ignored (XDG Base Directory specification).
+    const stateHome = environment.env.XDG_STATE_HOME ?? "";
+    return join(isAbsolute(stateHome) ? stateHome : join(environment.homeDir, ".local", "state"), "backupkit");
 }
 
 /**
@@ -149,6 +150,7 @@ export function resolveConfig(
         rsyncBin: validated.rsyncBin ?? null,
         sshBin: validated.sshBin ?? null,
         configPath,
+        includedFiles: [],
         warnings: validated.warnings,
     };
 }

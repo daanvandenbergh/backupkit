@@ -625,9 +625,10 @@ describe("status", () => {
         expect(h.out).toContain("  Another try is due now; `backupkit run db` tries it now.");
     });
 
-    it("a failed extra run does not ask for another one: this window has its backup", async () => {
+    // A skip (a full disk) counts no failure, and got no explanation at all.
+    it.each([1, 0])("a failed extra run does not ask for another one: this window has its backup (%i failures)", async (consecutiveFailures) => {
         const h = fakeDeps();
-        h.engine.statusRows = [statusRow({ target: "web", lastResult: "failed", lastError: "key refused", consecutiveFailures: 1 })];
+        h.engine.statusRows = [statusRow({ target: "web", lastResult: "failed", lastError: "key refused", consecutiveFailures })];
         await main(["status"], h.deps);
         expect(h.out.at(-1)).toMatch(/^ {2}That was an extra run: this schedule window has its backup, the next one is due .* \(2026-08-23T03:00:00Z\)\.$/);
     });

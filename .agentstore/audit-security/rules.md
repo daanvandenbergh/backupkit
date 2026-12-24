@@ -1065,3 +1065,18 @@ the sink, not the file.
     *graduated: `src/engine/tests/mirror-runner.test.ts` ("--force alone does not make a shrink real",
     "refuses an empty source whatever it is compared with"), `src/engine/tests/target-runner.test.ts`
     ("--force alone does not") and `src/cli/tests/commands.test.ts` ("explains WHY a target is failing").*
+80. Whoever judges the config file judges the files it INCLUDES as well. Each of them can set `sshBin`
+    or `rsyncBin`, a program that backupkit runs, as root in the service. The preflight and `service
+    install` checked `configPath` only: a base file that others could write to was root for any local
+    user, while the same mode on the main file was refused. A new check, or a new way to load a file
+    into the config, uses both `configPath` and `includedFiles`.
+    ✗ `assertConfigTrusted(deps, config.configPath);`
+    ✓ `[config.configPath, ...config.includedFiles].forEach((path) => assertConfigTrusted(deps, path));`
+    ```hunt
+    rg -n "includedFiles|configFiles|assertConfigTrusted\(|readFileSync\(" src/config src/engine/backupkit.ts src/ssh/permissions.ts src/cli --glob '!**/tests/**'
+    expect: >= 9
+    witness: src/config/internal/include.ts
+    ```
+    *graduated: `src/ssh/tests/permissions.test.ts` ("included config files"),
+    `src/cli/tests/service.test.ts` ("refuses the same for a file that the config includes") and
+    `src/config/tests/include.test.ts` ("names every file it read").*

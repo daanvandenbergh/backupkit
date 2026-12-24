@@ -170,6 +170,33 @@ describe("Linux lifecycle", () => {
         expect(stopped.out).toEqual(["Service is already stopped."]);
     });
 
+    // A daemon that ends with an error is started again after 15 s. In between it
+    // is not "active", and `stop` left it to go on for ever.
+    it.each(["activating", "deactivating", "reloading"])("stop and uninstall stop a unit that is %s", async (state) => {
+        for (const verb of ["stop", "uninstall"]) {
+            const h = fakeDeps({
+                files: installedFiles("linux"),
+                execResults: [{ match: (_bin, args) => args[0] === "is-active", result: makeExecResult({ stdout: `${state}\n`, exitCode: 3 }) }],
+            });
+            expect(await main(["service", verb], h.deps)).toBe(0);
+            expect(h.execCalls.map((call) => call.args[0])).toContain("stop");
+        }
+    });
+
+    it.each(["linux", "darwin"] as const)("uninstall keeps the unit of a daemon that does not stop (%s)", async (platform) => {
+        const h = fakeDeps({
+            platform,
+            files: installedFiles(platform),
+            execResults: [
+                { match: (_bin, args) => args[0] === "is-active", result: makeExecResult({ stdout: "active\n" }) },
+                { match: (_bin, args) => args[0] === "stop" || args[0] === "bootout", result: makeExecResult({ exitCode: 1, stderr: "no" }) },
+            ],
+        });
+        expect(await main(["service", "uninstall"], h.deps)).toBe(1);
+        expect(h.fileMap.has(platform === "linux" ? SYSTEMD_UNIT_PATH : LAUNCHD_PLIST_PATH)).toBe(true);
+        expect(h.out).toEqual([]);
+    });
+
     // The unit mirrors config-derived facts (ReadWritePaths above all), and
     // only `install` used to refresh it. Adding a target after install and
     // running the documented `service restart` left the daemon sandboxed away
@@ -299,6 +326,17 @@ describe("install checks the config file's trust before acting on it", () => {
         expect(h.err[0]).toContain("group/other-writable");
         expect(h.err[0]).toContain("chmod go-w");
         expect(h.mkdirs).toEqual([]);
+        expect(h.fileMap.has(SYSTEMD_UNIT_PATH)).toBe(false);
+    });
+
+    it("refuses the same for a file that the config includes", async () => {
+        const config = hostileConfig(0o600);
+        const included = join(dirname(config.configPath), "base.jsonc");
+        writeFileSync(included, "{}");
+        chmodSync(included, 0o666);
+        const h = fakeDeps({ config: { ...config, includedFiles: [included] } });
+        expect(await main(["service", "install"], h.deps)).toBe(2);
+        expect(h.err[0]).toContain(`config file ${included} is group/other-writable`);
         expect(h.fileMap.has(SYSTEMD_UNIT_PATH)).toBe(false);
     });
 

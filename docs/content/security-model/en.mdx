@@ -135,7 +135,7 @@ A *changed* host key - the classic man-in-the-middle signal - is fatal everywher
 
 Backupkit runs a permission preflight and refuses to continue on a mode that is too open. It always checks the files it owns:
 
-- the config file - not group- or other-writable, owned by your effective uid or by root;
+- the config file, and every file it pulls in with [`include`](/configuration/#including-other-files) - not group- or other-writable, owned by your effective uid or by root;
 - the state and runtime directories - `0700`, owned by your euid or root, created that way when missing;
 - `logging.file` when you set one - a regular file, not group- or other-writable, owned by your euid or root, and no looser than `0640`.
 

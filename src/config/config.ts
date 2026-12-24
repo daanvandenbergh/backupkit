@@ -77,7 +77,7 @@ function defaultProbeDirs(env: Record<string, string | undefined>): string[] {
  * `/bin/sh -c`: root code execution from a path that never reached the gate
  * every explicitly-written path already passes through.
  */
-function normalizeConfigPath(value: string, home: string): string {
+export function normalizeConfigPath(value: string, home: string): string {
     const expanded = expandHome(value, home);
     if ("error" in expanded) {
         throw new ConfigError(`config file path: ${expanded.error}`);
@@ -150,11 +150,12 @@ export function resolveConfigPath(cliArg?: string, options?: ResolvePathOptions)
 export function loadConfig(cliArg?: string, options?: LoadConfigOptions): ResolvedConfig {
     const path = resolveConfigPath(cliArg, options);
     const home = options?.homeDir ?? options?.env?.HOME ?? homedir();
-    const validated = validateConfig(loadDocument(path, home), home);
-    return resolveConfig(validated, path, {
+    const { root, included } = loadDocument(path, home);
+    const config = resolveConfig(validateConfig(root, home), path, {
         euid: options?.euid !== undefined ? options.euid : (process.getuid?.() ?? null),
         env: options?.env ?? process.env,
         homeDir: options?.homeDir ?? homedir(),
         platform: options?.platform ?? process.platform,
     });
+    return { ...config, includedFiles: included };
 }
