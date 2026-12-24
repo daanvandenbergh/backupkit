@@ -294,10 +294,27 @@ describe("two push destinations on one server", () => {
             expect(await readdir(join(root, "server"))).toEqual(["link", "web"]);
         });
 
-        it("one that is not to be jailed is not asked about", async () => {
-            const { kit, target } = await pair({ mode: "snapshot", jail: false, src: { kind: "local", path: "/" } }, JAIL);
+        // `web` in the jail, and a mirror to the same server, which cannot be: with one key every run of the mirror
+        // was refused, and `check` had passed without a word.
+        it.each(["push", "pull"] as const)("a %s that is not to be jailed is turned away as well when it uses that key", async (direction) => {
+            const { kit, target, root } = await pair({ mode: "mirror", jail: false, src: { kind: "local", path: "/" } }, JAIL);
             target.jail = true;
-            expect((await kit.check()).errors.filter((error) => error.startsWith("target"))).toEqual([]);
+            const clone = (kit as unknown as { config: { targets: ResolvedTarget[] } }).config.targets[1];
+            if (direction === "pull") {
+                const path = join(root, "pulled");
+                await mkdir(path, { mode: 0o700 });
+                Object.assign(clone, { direction, src: clone.dst, dst: { kind: "local", path }, destination: path });
+            }
+            const { errors, jailLines } = await kit.check();
+            expect(errors.filter((error) => error.startsWith("target"))).toEqual([expect.stringMatching(/^target clone: .*jail REFUSED this command/)]);
+            expect(jailLines.map(({ target: name, sharesKeyWith }) => [name, sharesKeyWith])).toEqual([["web", ["clone"]]]);
+        });
+
+        it("without any jail there is nothing to say", async () => {
+            const { kit, target } = await pair({ mode: "mirror", jail: false, src: { kind: "local", path: "/" } }, "exit 1");
+            target.jail = false;
+            const { errors, jailLines } = await kit.check();
+            expect({ errors, jailLines }).toEqual({ errors: [], jailLines: [] });
         });
 
         it("a disabled one is not asked about", async () => {

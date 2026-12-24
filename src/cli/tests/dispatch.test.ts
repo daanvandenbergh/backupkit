@@ -7,7 +7,7 @@
  * stderr format.
  */
 
-import { mkdtempSync, symlinkSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -255,9 +255,10 @@ describe("bin entry detection", () => {
     });
 
     it("matches a symlink pointing at the module, as every install does", () => {
-        const link = join(mkdtempSync(join(tmpdir(), "backupkit-entry-")), "backupkit");
-        symlinkSync(fileURLToPath(import.meta.url), link);
-        expect(isEntryPoint(import.meta.url, link)).toBe(true);
+        const dir = mkdtempSync(join(tmpdir(), "backupkit-entry-"));
+        symlinkSync(fileURLToPath(import.meta.url), join(dir, "backupkit"));
+        expect(isEntryPoint(import.meta.url, join(dir, "backupkit"))).toBe(true);
+        rmSync(dir, { recursive: true });
     });
 
     it("does not match another script, an unresolvable path, or no argv[1]", () => {

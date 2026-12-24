@@ -47,6 +47,7 @@ describe.each(["snapshot", "mirror"] as const)("a disk that lists names in anoth
             execFn: async (_bin, args) => (spawned.push([...args]), makeExecResult({ stdout: "*deleting   cafe\\#314\\#201\n" })),
             previousStats: async () => null,
             lastRunAt: async () => null,
+            mirroredBefore: async () => true,
         };
         const target = makeTarget({ mode, destination: archive, dst: { kind: "local", path: archive }, minFree: { kind: "bytes", bytes: 0 }, rsync: { ...makeTarget().rsync, verify: true } });
         const report =

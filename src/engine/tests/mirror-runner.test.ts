@@ -10,15 +10,15 @@
  * archive.
  */
 
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TransferError } from "../../shared/errors.js";
 import type { dryRunStats, runTransfer, TransferResult } from "../../rsync/rsync.js";
-import { runMirror, type MirrorRunnerDeps } from "../internal/target-runner.js";
-import { captureLogger, makeExecResult, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
+import { runMirror, type MirrorRunnerDeps, type TargetRunOptions } from "../internal/target-runner.js";
+import { captureLogger, makeExecResult, makeRemote, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
 import type { RunStats } from "../types.js";
 
 /** What a test says about the disk of the copy, instead of asking it. */
@@ -89,6 +89,7 @@ function makeDeps(overrides: Partial<MirrorRunnerDeps> = {}): MirrorRunnerDeps {
         execFn: async () => makeExecResult(),
         previousStats: async () => null,
         lastRunAt: async () => null,
+        mirroredBefore: async () => false,
         ...overrides,
     };
 }
@@ -139,6 +140,7 @@ describe("runMirror pipeline", () => {
             bytesTransferred: 1000,
             totalFiles: 10,
             deltaBytes: 1000,
+            deletedFiles: 0,
         });
     });
 
@@ -245,6 +247,7 @@ describe("runMirror pipeline", () => {
                 makeDeps({
                     now: () => NOW,
                     lastRunAt: async () => LAST,
+                    mirroredBefore: async () => true,
                     previousStats: async () => previous(12),
                     estimate: async () => (looks.length > 1 ? looks.shift() : looks[0]) as (typeof looks)[number],
                     transfer: async (params) => {
@@ -316,6 +319,90 @@ describe("runMirror pipeline", () => {
             const { report, transfers } = await run([...looks], over, options);
             expect(report.status).toBe("success");
             expect(transfers).toBe(1);
+        });
+    });
+
+    // `mode` was changed from snapshot to mirror, and nothing else: 30 snapshots were deleted, and the run was a
+    // success. So were 200 files of a folder that was named by mistake.
+    describe("a destination that is not a copy of the source", () => {
+        let dir: string;
+
+        beforeEach(async () => {
+            dir = await mkdtemp(join(tmpdir(), "backupkit-foreign-"));
+        });
+
+        afterEach(() => rm(dir, { recursive: true, force: true }));
+
+        /** One run into `dir`, where `createdFiles` of the 10 entries of the source are not yet, and `deletedFiles` others are. */
+        async function run(createdFiles: number, deletedFiles: number, options: TargetRunOptions = {}, over: Partial<MirrorRunnerDeps> = {}) {
+            const seen: unknown[] = [];
+            const { log, lines } = captureLogger();
+            const report = await runMirror(
+                mirrorTarget({ destination: dir, dst: { kind: "local", path: dir } }),
+                makeDeps({
+                    log,
+                    estimate: async () => makeStats({ createdFiles, deletedFiles }),
+                    transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ deletedFiles }) }), seen),
+                    ...over,
+                }),
+                options,
+            );
+            return { report, lines, transfers: seen.length };
+        }
+
+        it.each([
+            { name: "a run", options: {} },
+            { name: "a dry run", options: { dryRun: true } },
+            { name: "--force alone", options: { force: true } },
+        ])("is left as it is: $name", async ({ options }) => {
+            await mkdir(join(dir, "2026-08-01T000000Z"));
+            const { report, transfers, lines } = await run(9, 200, options);
+            expect(transfers).toBe(0);
+            expect(report).toMatchObject({
+                status: "failed",
+                error:
+                    `${dir} is not a copy of the source: a mirror would delete 200 files and folders in it, with 1 snapshot. ` +
+                    'Nothing was changed. Is "destination" right? If they can go, run `backupkit run --force persistance`',
+            });
+            expect(lines.filter((line) => line.includes("is not a copy of the source"))).toHaveLength(1);
+        });
+
+        it("is taken when the operator says so by its name, and what was deleted is said", async () => {
+            const { report, transfers, lines } = await run(9, 200, { force: true, override: true });
+            expect({ transfers, status: report.status, deleted: report.stats?.deletedFiles }).toEqual({ transfers: 1, status: "success", deleted: 200 });
+            expect(lines.join("\n")).toContain("3 files copied (1000 B), 200 deleted - ");
+        });
+
+        it.each([
+            { name: "it was mirrored to before", created: 9, deleted: 200, over: { mirroredBefore: async () => true } },
+            // Copied by hand, or by a run that was killed before it could be recorded.
+            { name: "as much of it is in the source", created: 4, deleted: 5 },
+            { name: "there is nothing else in it", created: 9, deleted: 0 },
+            { name: "it is not there yet", created: 10, deleted: 0 },
+        ])("is a copy when $name", async ({ created, deleted, over }) => {
+            expect((await run(created, deleted, {}, over)).report.status).toBe("success");
+        });
+
+        it("one file more than that is too many", async () => {
+            expect((await run(4, 6)).report.status).toBe("failed");
+        });
+
+        it("the .DS_Store of a new disk that was looked at does not count, any other single file does", async () => {
+            expect((await run(9, 1)).report.error).toContain("would delete 1 file or folder in it. Nothing");
+            await writeFile(join(dir, ".DS_Store"), "x");
+            expect((await run(9, 1)).report.status).toBe("success");
+            expect((await run(9, 2)).report.status).toBe("failed");
+        });
+
+        it("on a server it is judged by the numbers alone", async () => {
+            const target = mirrorTarget({ direction: "push", jail: false, destination: "/srv/www", dst: { kind: "remote", remote: await makeRemote(dir), path: "/srv/www" } });
+            const report = await runMirror(target, makeDeps({ estimate: async () => makeStats({ createdFiles: 9, deletedFiles: 1 }) }));
+            expect(report.error).toMatch(/^\S+:\/srv\/www is not a copy of the source/);
+        });
+
+        it("a dry run of a copy says how many would go", async () => {
+            const { report, transfers } = await run(0, 3, { dryRun: true });
+            expect({ transfers, reason: report.reason, deleted: report.stats?.deletedFiles }).toEqual({ transfers: 0, reason: "dry-run", deleted: 3 });
         });
     });
 

@@ -230,6 +230,8 @@ What changes for a mirror:
 
 **A mirror will not run a transfer that has collapsed.** Before each run backupkit estimates the source, and if it holds under half the files the last successful run moved, the transfer is refused and the run is reported as `content-collapse` - the mirror is left exactly as it was. That is the case where an unmounted volume or a half-restored directory would otherwise delete the good copy. Check the source, then `backupkit run --force <target>` performs it anyway - the name is part of the override: `run --force` and `start --force` without one refuse it too. A source with **no files at all** is refused the same way, also on a first run. Before a **retry** within one run it looks again, also under `--force`: a disk that went away while the run was waiting to reconnect must not empty the copy.
 
+**Nor will it start in a folder that is something else.** The first run into a destination is refused when it would delete more there than the folder has in common with the source, and the message says how many files that is. So a mistyped `destination` does not cost you that folder, and changing the `mode` of a target from `snapshot` to `mirror` does not delete its snapshots. (`backupkit check` says so too when there are snapshots in a destination on this machine.) A folder that already has a copy of the source, made in any way, is taken over. If what is there can go, `backupkit run --force <target>` starts the mirror.
+
 **Nor will it fill a destination that is suddenly empty.** When this target was mirrored before and its destination now holds nothing, its disk is most likely not mounted, and the copy would end up on the system disk. The run is refused, and `backupkit run --force <target>` starts a new copy there. A local destination that does not exist is always refused: create the folder first.
 
 **The disk can also go away while rsync reads the source**, and rsync takes a folder that has just disappeared for an empty one. So a run may delete no more files than that first estimate said, plus 10 and 1% of the source. Past that it stops deleting, and the run fails and is tried again, starting with a new look at the source.
@@ -238,7 +240,7 @@ What changes for a mirror:
 
 ### Excludes
 
-`exclude` is a list of rsync patterns, each passed as one `--exclude=<pattern>` argument, verbatim - never through a shell, so spaces, quotes and `$(...)` in a pattern are literal characters and nothing else. A pattern with no `/` matches by name at any depth, so `".Trashes"` catches every `.Trashes` in the tree; end it with `/` to match directories only, and start it with `/` to anchor it at the source root.
+`exclude` is a list of rsync patterns, each passed as one `--exclude=<pattern>` argument, verbatim - never through a shell, so spaces, quotes and `$(...)` in a pattern are literal characters and nothing else. A pattern with no `/` matches by name at any depth, so `".Trashes"` catches every `.Trashes` in the tree; end it with `/` to match directories only, and start it with `/` to anchor it at the source root. That `/` is the source itself: to leave `/var/www/cache` out of the source `/var/www`, write `"/cache"` (a pattern with the whole path excludes nothing, and backupkit warns about it).
 
 ```jsonc
 "exclude": [".Trashes", "node_modules/", "*.tmp", "/var/cache"],

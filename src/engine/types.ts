@@ -24,6 +24,8 @@ export interface RunStats {
     totalFiles: number;
     /** The disk guard's projected delta in bytes, or the transferred bytes when no estimate ran. */
     deltaBytes: number;
+    /** Only of a mirror: how many files and folders it deleted from the copy because the source does not have them, or would delete on a dry run. */
+    deletedFiles?: number;
 }
 
 /**

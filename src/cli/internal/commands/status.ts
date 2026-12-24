@@ -11,7 +11,7 @@ import { alignRows, parseFlags, selectTargets, timeAgo, timeUntil } from "../con
 import { COMMAND_HELP } from "../help.js";
 
 /** How much of a failure explanation one status line carries before it is trimmed. */
-const ERROR_MAX_CHARS = 300;
+const ERROR_MAX_CHARS = 800;
 
 /**
  * The "why is this target failing" block printed under the table.

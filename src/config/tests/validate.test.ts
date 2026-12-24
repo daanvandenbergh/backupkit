@@ -496,6 +496,24 @@ describe("targets", () => {
         expect(validate(base({ targets: { t1: { ...TARGET, exclude } } })).targets[0].target.exclude).toEqual(exclude);
     });
 
+    // Written as the whole path, which is what one copies from a terminal. The folder was backed up, and nothing said so.
+    it.each([
+        ["/var/www/cache", "/cache"],
+        ["/var/www/cache/", "/cache/"],
+        ["./cache", "/cache"],
+    ])("warns that the exclude %s excludes nothing", (pattern, right) => {
+        const { warnings, targets } = validate(base({ targets: { t1: { ...TARGET, exclude: [pattern] } } }));
+        expect(warnings).toEqual([`targets.t1.exclude: "${pattern}" excludes nothing, because a pattern is compared with the path inside the source - write "${right}"`]);
+        expect(targets[0].target.exclude).toEqual([pattern]);
+    });
+
+    it.each([
+        { source: "/var/www", exclude: ["/cache", "cache/", "/var/wwwroot", ".cache", "./", "**/www/cache"] },
+        { source: "/", exclude: ["/var/cache", "/proc"] },
+    ])("does not warn about a pattern that can match, in $source", ({ source, exclude }) => {
+        expect(validate(base({ targets: { t1: { ...TARGET, source, exclude } } })).warnings).toEqual([]);
+    });
+
     it("rejects a non-boolean enabled", () => {
         expectFail(base({ targets: { t1: { ...TARGET, enabled: "yes" } } }), "expected a boolean");
     });

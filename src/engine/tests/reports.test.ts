@@ -15,6 +15,7 @@ import {
     deriveBackoff,
     disownEmpty,
     forgetReport,
+    lastWroteMirror,
     latestBackup,
     newestHistoryMark,
     newestStats,
@@ -710,6 +711,28 @@ describe("deriveBackoff - a long run of failures forgets nothing", () => {
         expect(derived.lastFailedAt?.toISOString()).toBe("2026-08-10T12:00:00.000Z");
         expect(derived.lastError).toBe("held");
         expect(derived.lastErrorAt?.toISOString()).toBe("2026-08-10T13:00:00.000Z");
+    });
+});
+
+describe("lastWroteMirror", () => {
+    const attempts = [{ exitCode: 12, class: "transient" as const, durationMs: 5, stderrTail: "" }];
+    const snapshot = "2026-08-01T000000Z";
+
+    it.each([
+        { name: "no run at all", reports: [], mirror: false },
+        { name: "a mirror that finished", reports: [{ snapshot: null }], mirror: true },
+        { name: "a mirror that was cut off", reports: [{ status: "failed" as const, snapshot: null, attempts }], mirror: true },
+        { name: "a mirror that was refused, after snapshots", reports: [{ status: "failed" as const, snapshot: null, attempts: [] }, { snapshot }], mirror: false },
+        { name: "a snapshot that was cut off", reports: [{ status: "failed" as const, snapshot, attempts }, { snapshot: null }], mirror: false },
+        { name: "a mirror after snapshots", reports: [{ snapshot: null }, { snapshot }], mirror: true },
+        { name: "a skip", reports: [{ status: "skipped" as const, reason: "window" as const, snapshot: null, attempts: [] }], mirror: false },
+    ])("$name: $mirror", ({ reports, mirror }) => {
+        expect(lastWroteMirror(reports.map((report) => makeReport(report)))).toBe(mirror);
+    });
+
+    it("a report without attempts, as somebody else may have written it, is no reason to stop", () => {
+        const { attempts: _none, ...report } = makeReport({ status: "failed" });
+        expect(lastWroteMirror([report as TargetRunReport])).toBe(false);
     });
 });
 

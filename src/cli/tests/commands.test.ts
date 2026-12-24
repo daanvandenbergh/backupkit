@@ -31,6 +31,19 @@ describe("run", () => {
         ]);
     });
 
+    it.each([
+        { deltaBytes: 1500, deletedFiles: 30, does: " (a real run would copy about 1.5 KiB and delete 30 files that the source does not have)" },
+        { deltaBytes: 0, deletedFiles: 1, does: " (a real run would delete 1 file that the source does not have)" },
+        { deltaBytes: 1500, deletedFiles: undefined, does: " (a real run would copy about 1.5 KiB)" },
+        { deltaBytes: 0, deletedFiles: 0, does: "" },
+    ])("a dry run says what a real one would copy and delete: $deltaBytes, $deletedFiles", async ({ does, ...sizes }) => {
+        const h = fakeDeps();
+        const stats = { filesTransferred: 0, bytesTransferred: 0, totalFiles: 9, ...sizes };
+        h.engine.runReport = { startedAt: "s", finishedAt: "f", targets: [makeRunReport({ status: "success", reason: "dry-run", snapshot: null, stats })] };
+        expect(await main(["run", "--dry-run"], h.deps)).toBe(0);
+        expect(h.out[0]).toBe(`web: dry run, nothing was written${does}`);
+    });
+
     // A cron wrapper got one exit 1 and then 0 for every pass that sat out the
     // wait after that failure, or a full disk, with nothing backed up.
     it.each([
@@ -269,6 +282,14 @@ describe("schedule preview", () => {
         );
         expect(await main(["start"], h.deps)).toBe(0);
         expect(h.out).toContain(`Next backup in 3h - ${who}.`);
+    });
+
+    // "due now - docs, the soonest of 3 targets", when all three were due and another one ran first.
+    it("names no soonest one when the times differ by less than the line can say", async () => {
+        const h = fakeDeps();
+        h.engine.statusRows = ["web", "db"].map((target, index) => statusRow({ target, nextDueAt: new Date(1_700_000_000_000 - index).toISOString() }));
+        expect(await main(["start"], h.deps)).toBe(0);
+        expect(h.out).toContain("Next backup due now - both targets.");
     });
 
     // One target needs no "the soonest of 1" and no name - the started line
@@ -718,13 +739,13 @@ describe("status", () => {
         h.engine.statusRows = [
             statusRow({ target: "web", lastResult: "warning", lastWarning: "NOT complete - missing /srv/private.db" }),
             statusRow({ target: "db", lastResult: "failed", lastWarning: "NOT complete - missing /a", lastError: "key refused" }),
-            statusRow({ target: "api", lastWarning: "x".repeat(400) }),
+            statusRow({ target: "api", lastWarning: "x".repeat(900) }),
         ];
         expect(await main(["status"], h.deps)).toBe(0);
         const at = h.out.indexOf("web: Warning: the last backup has a problem");
         expect(h.out.slice(at - 1, at + 2)).toEqual(["", "web: Warning: the last backup has a problem", "  NOT complete - missing /srv/private.db"]);
         expect(h.out.join("\n")).not.toContain("missing /a");
-        expect(h.out.at(-1)).toBe(`  ${"x".repeat(300)}...`);
+        expect(h.out.at(-1)).toBe(`  ${"x".repeat(800)}...`);
     });
 
     // A skip (a full disk) counts no failure, and got no explanation at all.

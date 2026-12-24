@@ -65,6 +65,7 @@ import {
     KIND_CAVEAT,
     latestBackup,
     mayBeEmpty,
+    lastWroteMirror,
     newestHistoryMark,
     newestStats,
     readTargetReports,
@@ -633,12 +634,16 @@ export class Backupkit {
      * server was gone no target was started any more, without a word (rule 87).
      */
     private async lookAtConfig(signal: AbortSignal): Promise<void> {
+        let changed = false;
         for (const [file, before] of this.configTimes ?? []) {
             const now = await modifiedAt(file, signal);
             if (now !== null && now !== before) {
                 this.configTimes?.set(file, now);
-                this.log.warn("the config was changed, but this scheduler goes on with the old one - stop it and start it again");
+                changed = true;
             }
+        }
+        if (changed) {
+            this.log.warn("the config was changed, but this scheduler goes on with the old one - stop it and start it again");
         }
     }
 
@@ -754,17 +759,20 @@ export class Backupkit {
      * Why the push jail turns this target away, or null. The jail answers
      * `rsync --version` for any key it holds, also one that it holds in the
      * folder of another target, so this asks something about the target's own.
-     * Any other answer than a refusal is fine: the folder may not be there yet.
+     * Of every target, also a pull: with the key of a jailed one it is turned
+     * away as well. Any other answer than a refusal is fine: the folder may not be
+     * there yet, and a restricted account need not have `df`.
      */
-    private async jailProblem({ dst }: ResolvedTarget): Promise<string | null> {
-        if (dst.kind !== "remote") {
+    private async jailProblem(target: ResolvedTarget): Promise<string | null> {
+        const place = target.direction === "push" ? target.dst : target.src;
+        if (place.kind !== "remote") {
             return null;
         }
         try {
-            const { stderr } = await runRemote(dst.remote, ["df", "-Pk", "--", dst.path], {
+            const { stderr } = await runRemote(place.remote, ["df", "-Pk", "--", place.path], {
                 sshBin: this.sshBin(),
                 context: "unattended",
-                authSock: this.authSockFor(dst.remote),
+                authSock: this.authSockFor(place.remote),
                 log: this.log,
                 timeoutMs: 20_000,
             });
@@ -1579,6 +1587,7 @@ export class Backupkit {
                 previousStats: async () =>
                     newestStats(await this.reportsOf(target), this.deps.now()),
                 lastRunAt: async () => (await this.historyOf(target)).lastSuccessAt,
+                mirroredBefore: async () => lastWroteMirror(await this.reportsOf(target)),
             };
             // No lock to contend for, so nothing can throw LockHeldError here.
             report = await runMirror(target, mirrorDeps, options);
@@ -2657,6 +2666,13 @@ export class Backupkit {
         const errors: string[] = [];
         for (const target of targets) {
             if (target.mode !== "snapshot") {
+                const snapshots = (await readdir(target.dst.path).catch(() => [] as string[])).filter((name) => parseSnapshotName(name) !== null);
+                if (snapshots.length > 0 && !lastWroteMirror(await this.reportsOf(target))) {
+                    errors.push(
+                        `target ${target.name}: there ${snapshots.length === 1 ? "is 1 snapshot" : `are ${snapshots.length} snapshots`} in ${target.dst.path}, and a mirror deletes what the source does not ` +
+                            `have. Give the mirror a "destination" of its own, or, if they can go, run \`backupkit run --force ${target.name}\``,
+                    );
+                }
                 continue;
             }
             const legacy = join(target.dst.path, target.name);
@@ -2827,7 +2843,7 @@ export class Backupkit {
                 errors.push(`target ${target.name}: ${why}`);
             }
         }
-        for (const target of pushes.filter(({ enabled, jail }) => enabled && jail)) {
+        for (const target of this.config.targets.filter((entry) => entry.enabled && answered.has(remoteOf(entry)?.name ?? ""))) {
             const why = await this.jailProblem(target);
             if (why !== null) {
                 errors.push(`target ${target.name}: ${why}`);
@@ -2837,26 +2853,24 @@ export class Backupkit {
         const jailLines: JailLine[] = [];
         /** The targets by the key and account they log in with. */
         const byKey = new Map<string, string[]>();
-        /** Add the line for `target`, that logs in to `remote` with `key`. */
-        const addLine = (target: ResolvedTarget, remote: ResolvedRemote, key: string, line: string): void => {
-            const account = `${remoteIdentity(remote)} ${key}`;
-            byKey.set(account, [...(byKey.get(account) ?? []), target.name]);
-            jailLines.push({ target: target.name, remote: remote.name, line, sharesKeyWith: byKey.get(account) as string[] });
-        };
         for (const target of this.config.targets) {
-            if (target.dst.kind !== "remote" || !target.jail) {
-                continue;
-            }
-            const remote = target.dst.remote;
-            if (this.keyFailures.has(remote.name)) {
+            const remote = remoteOf(target);
+            if (remote === null || this.keyFailures.has(remote.name)) {
                 // Reported above. Its .pub may be one that somebody else wrote.
                 continue;
             }
+            const jailed = target.direction === "push" && target.jail;
+            /** Note that `target` logs in with `key`, and the line for it when it is to be jailed. */
+            const addLine = (key: string, line: string): void => {
+                const account = `${remoteIdentity(remote)} ${key}`;
+                byKey.set(account, [...(byKey.get(account) ?? []), target.name]);
+                if (jailed) {
+                    jailLines.push({ target: target.name, remote: remote.name, line, sharesKeyWith: [] });
+                }
+            };
             const prefix = jailCommandPrefix(target.destination);
             if (remote.kind === "alias") {
                 addLine(
-                    target,
-                    remote,
                     "",
                     `${prefix} <append the public key your ssh_config uses for "${remote.alias}": ssh-add -L, or the .pub of its IdentityFile>`,
                 );
@@ -2865,11 +2879,13 @@ export class Backupkit {
             try {
                 const pub = sanitize((await readFile(`${remote.identityFile}.pub`, "utf8")).split("\n")[0].trim());
                 // The rest is a comment.
-                addLine(target, remote, pub.split(/\s+/).slice(0, 2).join(" "), `${prefix} ${pub}`);
+                addLine(pub.split(/\s+/).slice(0, 2).join(" "), `${prefix} ${pub}`);
             } catch {
                 const message = `cannot read ${remote.identityFile}.pub for the jail line - run "backupkit check" interactively to generate it`;
-                errors.push(message);
-                addLine(target, remote, remote.identityFile, `${prefix} <${message}>`);
+                if (jailed) {
+                    errors.push(message);
+                }
+                addLine(remote.identityFile, `${prefix} <${message}>`);
             }
         }
         for (const jail of jailLines) {

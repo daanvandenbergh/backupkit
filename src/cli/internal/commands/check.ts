@@ -99,7 +99,7 @@ export async function checkCommand(argv: string[], deps: CliDeps): Promise<numbe
                 names.forEach((name) => seen.add(name));
                 deps.stdout(
                     `Warning: targets ${names.join(", ")} log in with the same key. The server looks at the first line with that key only, ` +
-                        `so the jail refuses all of them but one. Give each its own entry in "remotes", with its own key.`,
+                        `so the jail of one refuses the others. Give each its own entry in "remotes", with its own key.`,
                 );
             }
         }

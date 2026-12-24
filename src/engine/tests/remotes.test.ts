@@ -46,6 +46,7 @@ describe.skipIf(process.getuid?.() === 0)("the files of one remote", () => {
         let nas: Explicit | undefined;
         const fixture = await makeKit({
             remote: "src",
+            ssh: "exit 0",
             extraTargets: async (root) => {
                 nas = await makeRemote(root, "nas");
                 const path = join(root, "db");

@@ -364,7 +364,8 @@ export async function schedulePreview(engine: CliContext["engine"], now: Date = 
     if (when === "-") {
         return [];
     }
-    const agree = scheduled.every((row) => row.nextDueAt === soonest.nextDueAt);
+    // As the line says it: three that were all due now differed by a millisecond.
+    const agree = scheduled.every((row) => timeUntil(row.nextDueAt, now) === when);
     const named = scheduled.length === 1 || !agree;
     const who = named
         ? scheduled.length === 1
@@ -437,8 +438,11 @@ function runLine(target: RunReport["targets"][number]): string {
     const name = target.target;
     const reason = target.reason === null ? null : (REASON_TEXT[target.reason] ?? target.reason);
     if (target.reason === "dry-run") {
-        const delta = target.stats === null || target.stats.deltaBytes <= 0 ? "" : ` (a real run would copy about ${formatBytes(target.stats.deltaBytes)})`;
-        return `${name}: dry run, nothing was written${delta}`;
+        const does = [
+            ...((target.stats?.deltaBytes ?? 0) > 0 ? [`copy about ${formatBytes(target.stats?.deltaBytes ?? 0)}`] : []),
+            ...((target.stats?.deletedFiles ?? 0) > 0 ? [`delete ${count(target.stats?.deletedFiles ?? 0, "file")} that the source does not have`] : []),
+        ];
+        return `${name}: dry run, nothing was written${does.length === 0 ? "" : ` (a real run would ${does.join(" and ")})`}`;
     }
     // Undefined = the run was never recorded, so nothing looked it up.
     const lastSuccess =

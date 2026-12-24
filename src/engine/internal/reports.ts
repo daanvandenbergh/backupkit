@@ -228,6 +228,11 @@ function completed(report: TargetRunReport): boolean {
     return report.status === "success" || report.status === "warning";
 }
 
+/** Whether the last run that wrote something to the destination wrote a mirror there, and no snapshot. */
+export function lastWroteMirror(reports: readonly TargetRunReport[]): boolean {
+    return reports.find((report) => completed(report) || report.attempts?.length > 0)?.snapshot === null;
+}
+
 /** Whether the snapshot of a run has far fewer files than an earlier one, and nobody has said since that this is right. */
 function shrunk(report: TargetRunReport): boolean {
     return (report.contentCollapse ?? null) !== null && report.collapseAccepted !== true;

@@ -175,13 +175,15 @@ describe("of a whole configuration", () => {
         // One at a time: the others wait for it.
         expect(asked).toEqual([files[0]]);
         // It has a question open for every look that began meanwhile, and that is one.
-        await utimes(files[0], new Date(), new Date(1_700_000_000_000));
+        for (const file of files) {
+            await utimes(file, new Date(), new Date(1_700_000_000_000));
+        }
         await new Promise((resolve) => setTimeout(resolve, 100));
         answer(makeExecResult());
-        await vi.waitFor(() => expect(asked).toContain(files[4]));
+        await vi.waitFor(() => expect(asked.filter((file) => file === files[0]).length).toBeGreaterThan(1));
+        // Once, however many of them were saved.
         expect(warn.mock.calls.filter(([message]) => message.includes("the config was changed"))).toHaveLength(1);
         // Gone again, for good.
-        await vi.waitFor(() => expect(asked.filter((file) => file === files[0]).length).toBeGreaterThan(1));
         await kit.stop();
         await started;
     });

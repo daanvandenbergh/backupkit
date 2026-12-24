@@ -624,6 +624,13 @@ class Validator {
         const excludeNode = obj.entries.get("exclude");
         if (excludeNode !== undefined) {
             target.exclude = this.validateExclude(excludeNode, `${path}.exclude`);
+            const source = target.source.replace(/\/+$/, "");
+            for (const pattern of target.exclude) {
+                const inside = source !== "" && pattern.startsWith(`${source}/`) ? pattern.slice(source.length) : /^\.\/./.test(pattern) ? pattern.slice(1) : null;
+                if (inside !== null) {
+                    this.warnings.push(`${path}.exclude: "${pattern}" excludes nothing, because a pattern is compared with the path inside the source - write "${inside}"`);
+                }
+            }
         }
         const scheduleNode = obj.entries.get("schedule");
         if (scheduleNode !== undefined) {

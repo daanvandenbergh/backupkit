@@ -32,8 +32,9 @@ describe.skipIf(rsyncProbe === null)("engine integration (real local rsync, full
     let clock = { now: new Date("2026-08-10T12:00:00Z") };
 
     /** Build a fresh engine over the fixture dirs with the real transfer stack. */
-    function makeEngine(retention: { keepLast: number } | null): Backupkit {
+    function makeEngine(retention: { keepLast: number } | null, mode: "snapshot" | "mirror" = "snapshot"): Backupkit {
         const target = makeTarget({
+            mode,
             source,
             destination,
             retention,
@@ -112,6 +113,31 @@ describe.skipIf(rsyncProbe === null)("engine integration (real local rsync, full
         expect(await readFile(join(out, "a.txt"), "utf8")).toBe("alpha v2 - changed\n");
         expect(await readFile(join(out, "sub", "b.txt"), "utf8")).toBe("beta\n");
         expect(await readFile(join(out, "we ird $file'name.txt"), "utf8")).toBe("hostile name\n");
+    }, 60_000);
+
+    it("a target that becomes a mirror keeps its snapshots until the operator lets them go", async () => {
+        await makeEngine(null).run();
+        const snapshot = join(destination, "2026-08-10T120000Z");
+        clock.now = new Date("2026-08-11T12:00:00Z");
+        const mirror = makeEngine(null, "mirror");
+        expect((await mirror.check()).errors).toEqual([expect.stringContaining(`target web: there is 1 snapshot in ${destination}, and a mirror deletes`)]);
+        for (const options of [{ dryRun: true }, {}, { force: true }]) {
+            const [target] = (await mirror.run(options)).targets;
+            expect(target).toMatchObject({ status: "failed", error: expect.stringContaining("with 1 snapshot. Nothing was changed.") });
+            expect(await readFile(join(snapshot, "a.txt"), "utf8")).toBe("alpha v1\n");
+        }
+        const [target] = (await mirror.run({ force: true, targets: ["web"] })).targets;
+        // The snapshot, the folder in it, and three files.
+        expect(target).toMatchObject({ status: "success", stats: { deletedFiles: 5 } });
+        expect((await readdir(destination)).sort()).toEqual(["a.txt", "sub", "we ird $file'name.txt"]);
+        expect((await mirror.check()).errors).toEqual([]);
+
+        // From then on it is a mirror like any other.
+        await rm(join(source, "sub"), { recursive: true });
+        await writeFile(join(source, "c.txt"), "c\n");
+        clock.now = new Date("2026-08-12T12:00:00Z");
+        const [next] = (await mirror.run()).targets;
+        expect(next).toMatchObject({ status: "success", stats: { deletedFiles: 2 } });
     }, 60_000);
 
     it("resumes an orphaned partial via claimPartial instead of restarting", async () => {

@@ -16,6 +16,7 @@
  * flag, so neither can be handed a seam the other needs and it does not.
  */
 
+import { readdir } from "node:fs/promises";
 import { join, posix } from "node:path";
 
 import type { ResolvedTarget } from "../../config/types.js";
@@ -478,6 +479,32 @@ export interface MirrorRunnerDeps {
      * the only record that a schedule window was fulfilled.
      */
     lastRunAt: () => Promise<Date | null>;
+    /** Whether what this target last wrote to its destination was a mirror (`lastWroteMirror`). */
+    mirroredBefore: () => Promise<boolean>;
+}
+
+/**
+ * Why the first run of a mirror must not go into a folder that is mostly
+ * something else, or null. A mirror deletes what the source does not have, and
+ * nothing but the config says that the folder is the right one: a target whose
+ * `mode` was changed from snapshot to mirror lost its whole archive, and the run
+ * was a success. A copy that was made in another way, or by a run that nobody
+ * recorded, has most of its files in common with the source and is taken over.
+ */
+async function foreignFolder(estimated: RsyncStats, target: ResolvedTarget): Promise<string | null> {
+    // Finder leaves a `.DS_Store` in a new disk that somebody has looked at.
+    const top = target.dst.kind === "local" ? await readdir(target.dst.path).catch((): string[] => []) : [];
+    const deleted = estimated.deletedFiles - (top.includes(".DS_Store") ? 1 : 0);
+    const shared = estimated.entries - 1 - estimated.createdFiles;
+    if (deleted <= Math.max(shared, 0)) {
+        return null;
+    }
+    const snapshots = top.filter((name) => parseSnapshotName(name) !== null).length;
+    return (
+        `${sanitize(formatEndpoint(target.dst))} is not a copy of the source: a mirror would delete ${deleted} ${deleted === 1 ? "file or folder" : "files and folders"} in it` +
+        `${snapshots === 0 ? "" : `, with ${snapshots} snapshot${snapshots === 1 ? "" : "s"}`}. Nothing was changed. Is "destination" right? ` +
+        `If they can go, run \`backupkit run --force ${target.name}\``
+    );
 }
 
 /**
@@ -552,6 +579,9 @@ export async function runMirror(
         const previous = await deps.previousStats();
         const hadFiles = previous !== null && previous.totalFiles > 1;
         let emptyCopy: string | null = null;
+        let deletes = 0;
+        let foreign: string | null = null;
+        const mayBeForeign = options.override !== true && !(await deps.mirroredBefore());
         const look = async (): Promise<RunStats> => {
             const estimated = await deps.estimate({
                 rsyncBin: deps.rsyncBin,
@@ -561,6 +591,8 @@ export async function runMirror(
                 execFn: execWithSignal,
             });
             spec.mirror = { maxDelete: deletionLimit(estimated) };
+            deletes = estimated.deletedFiles;
+            foreign = mayBeForeign ? await foreignFolder(estimated, target) : null;
             // Nothing to delete and everything to create, up to the destination
             // directory itself: there is nothing in it, or it is not there.
             const nothingThere =
@@ -623,7 +655,12 @@ export async function runMirror(
             logRunFailure(deps, new Error(emptyCopy), emptyCopy, start);
             return report("failed", null, emptyCopy);
         }
+        if (foreign !== null) {
+            logRunFailure(deps, new Error(foreign), foreign, start);
+            return report("failed", null, foreign);
+        }
         if (options.dryRun === true) {
+            stats = { ...before, deletedFiles: deletes };
             return report("success", "dry-run", null);
         }
 
@@ -655,6 +692,7 @@ export async function runMirror(
             missing = missingFiles(result);
             stats = transferStats(result, earlier);
             deleted += result.stats?.deletedFiles ?? 0;
+            stats = stats === null ? null : { ...stats, deletedFiles: deleted };
             return result;
         };
         let result = await copy(null);
@@ -698,7 +736,7 @@ export async function runMirror(
             deps.log,
             done,
             `${sanitize(target.destination)}${done.status === "warning" ? " updated" : " now mirrors the source"}`,
-            `${NOTHING_COPIED}${deleted === 0 ? "" : `, ${deleted} deleted`}`,
+            NOTHING_COPIED,
         );
         return done;
     } catch (error) {
@@ -732,17 +770,19 @@ const NOTHING_COPIED = "no new or changed files";
 /**
  * The line that says a backup EXISTS: green when it is whole, yellow - naming
  * what is wrong with it - when it is not. `idle` is what it says about a run
- * that copied no file at all.
+ * that copied no file at all. What a mirror deleted cannot be got back, so it says that too.
  */
 function logFinished(log: Logger, report: TargetRunReport, where: string, idle: string): void {
     const took = formatDuration(new Date(report.finishedAt).getTime() - new Date(report.startedAt).getTime());
     const stats = report.stats;
+    const deleted = stats?.deletedFiles ?? 0;
     const copied =
-        stats === null
+        (stats === null
             ? ""
             : stats.filesTransferred === 0
               ? `, ${idle}`
-              : `, ${stats.filesTransferred} file${stats.filesTransferred === 1 ? "" : "s"} copied (${formatBytes(stats.bytesTransferred)})`;
+              : `, ${stats.filesTransferred} file${stats.filesTransferred === 1 ? "" : "s"} copied (${formatBytes(stats.bytesTransferred)})`) +
+        (deleted === 0 ? "" : `, ${deleted} deleted`);
     const caveat = snapshotCaveat(report);
     if (caveat === null) {
         log.success(`backup finished in ${took}${copied} - ${where}`);
