@@ -104,7 +104,7 @@ function status(deps: CliDeps, dest: string): number {
     }
     if (deps.files.read(dest) !== shipped) {
         deps.stdout(
-            `Jail script: ${dest} differs from the version this package ships (${deps.version}) - an old copy rejects every push. Update it with: ${installCommandFor(dest)}`,
+            `Jail script: ${dest} differs from the version this package ships (${deps.version}) - an old copy can miss a security fix or reject backups. Update it with: ${installCommandFor(dest)}`,
         );
         return 1;
     }
@@ -128,7 +128,7 @@ export function jailDriftWarning(deps: CliDeps): string | null {
         if (!deps.files.exists(shipped) || deps.files.read(JAIL_INSTALL_PATH) === deps.files.read(shipped)) {
             return null;
         }
-        return `Warning: the jail script at ${JAIL_INSTALL_PATH} does not match the version this backupkit ships (${deps.version}) - an old copy rejects every push to this server. Update it with: sudo backupkit jail install`;
+        return `Warning: the jail script at ${JAIL_INSTALL_PATH} does not match the version this backupkit ships (${deps.version}) - an old copy can miss a security fix or reject backups to this server. Update it with: sudo backupkit jail install`;
     } catch {
         return null;
     }

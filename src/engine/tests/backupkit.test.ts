@@ -878,6 +878,36 @@ describe("Backupkit", () => {
         expect([api.target, api.lastResult]).toEqual(["api", "success"]);
     });
 
+    it("prune: a lock held on one target does not stop the later ones; alone, it is the error itself", async () => {
+        const fixture = track(
+            await makeKit({
+                target: { retention: { keepLast: 1 } },
+                extraTargets: (archiveParent) => {
+                    const path = join(archiveParent, "api-archive");
+                    return [makeTarget({ name: "api", destination: path, dst: { kind: "local", path }, retention: { keepLast: 1 } })];
+                },
+            }),
+        );
+        const api = join(fixture.root, "api-archive");
+        for (const root of [fixture.destination, api]) {
+            await mkdir(join(root, "2026-08-01T000000Z"), { recursive: true });
+            await mkdir(join(root, "2026-08-02T000000Z"));
+        }
+        const { pidStartTime } = await import("../../snapshots/internal/lock.js");
+        const meta = { pid: process.pid, pidStartTime: await pidStartTime(process.pid), hostname: hostname() };
+        await mkdir(join(fixture.destination, ".backupkit.lock"));
+        await writeFile(join(fixture.destination, ".backupkit.lock", "meta"), JSON.stringify(meta));
+
+        const [web, other] = (await fixture.kit.prune()).targets;
+        expect(web).toMatchObject({ target: "web", plan: { keep: [], prune: [] }, executed: false });
+        expect(web.errors).toEqual([expect.stringContaining("another backupkit holds")]);
+        expect(other).toMatchObject({ target: "api", executed: true, errors: [] });
+        expect((await readdir(api)).sort()).toEqual(["2026-08-02T000000Z"]);
+        expect(existsSync(join(fixture.destination, "2026-08-01T000000Z"))).toBe(true);
+        // Exit 3, "try again later", still works for the one target asked for.
+        await expect(fixture.kit.prune({ targets: ["web"] })).rejects.toMatchObject({ code: "lock-held" });
+    });
+
     it("prune: retention off (null) prunes nothing", async () => {
         const fixture = track(await makeKit({ target: { retention: null } }));
         await mkdir(join(fixture.destination, "2026-08-01T000000Z"), { recursive: true });

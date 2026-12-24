@@ -861,10 +861,20 @@ export async function runTarget(
             // unnecessary skip costs disk, a missed one costs the archive. An
             // operator restoring an old snapshot into the archive by hand trips
             // this too, and `backupkit prune` is their override.
-            const completeNow = await deps.store.listComplete();
-            completeCount = completeNow.length;
-            historyInsertion = detectHistoryInsertion(completeNow, await deps.previousHistory());
-            if (historyInsertion !== null) {
+            let completeNow: string[] | null = null;
+            try {
+                const listed = await deps.store.listComplete();
+                historyInsertion = detectHistoryInsertion(listed, await deps.previousHistory());
+                completeCount = listed.length;
+                completeNow = listed;
+            } catch (error) {
+                // The snapshot is saved, so whatever goes wrong from here on is a
+                // warning about it: a link that dropped right here made a good
+                // backup a FAILED one, with the date of the previous success.
+                problems.push(`could not list the snapshots after saving, retention skipped: ${describeError(error)}`);
+                deps.log.warn(`could not list the snapshots after saving, so old ones were not pruned - ${describeError(error)}`);
+            }
+            if (historyInsertion) {
                 const added = historyInsertion.count - historyInsertion.previousCount;
                 const problem = `${added} older snapshot${added === 1 ? "" : "s"} appeared that this backupkit did not make - retention skipped`;
                 const hint =
@@ -883,7 +893,7 @@ export async function runTarget(
             // guard (`newestUndeletable`) plus the tripwires above - planRetention
             // always claims a "newest", so a "keep is empty" check would be dead
             // code.
-            if (target.retention !== null && contentCollapse === null && historyInsertion === null) {
+            if (target.retention !== null && completeNow !== null && contentCollapse === null && historyInsertion === null) {
                 try {
                     // Future-dated names get exactly the treatment
                     // `Backupkit.planFor` (the `prune` path) gives them, for the

@@ -27,6 +27,12 @@
 #     complete snapshot and never the root itself, so no single permitted
 #     command can erase an archive's history.
 #
+# One key can open many sessions at once, so checking a path is not enough: a
+# second session could swap it for a symlink before the first one uses it. What
+# holds is that a symlink can only exist INSIDE a `<snapshot>.partial/`, that no
+# operand reaches in there, and that one archive has one writer at a time (see
+# run_locked).
+#
 # Everything else exits 1. There is no eval anywhere: validated operands are
 # exec'd directly, so no shell ever re-parses attacker-controlled text.
 
@@ -233,6 +239,13 @@ check_lifecycle_path() {
             check_component "$lcomp" || return 1
         fi
     done
+    # No deeper than the client goes: an entry of the root, or a time marker in
+    # the lock. rsync can write a snapshot-named symlink INSIDE a partial, and a
+    # deeper operand would let an rm or mv follow it, into another archive.
+    case ${lpath#"$ROOT"/} in
+        .backupkit.lock/*) is_snap "${lpath#"$ROOT"/.backupkit.lock/}" || return 1 ;;
+        */*) return 1 ;;
+    esac
     check_no_symlink_prefix "$lpath"
 }
 
@@ -312,6 +325,7 @@ validate_rsync() {
     [ "$2" = "--server" ] || return 1
     shift 2
     rsmode=recv
+    rsdry=
     while [ $# -gt 0 ]; do
         if [ "$1" = "." ]; then
             shift
@@ -465,6 +479,7 @@ validate_rsync() {
             # whatever an rsync upgrade invents next, while refusing
             # --anything=/etc/shadow and --anything=../escape.
             --*)
+                case $1 in --no-*) rsdry=no ;; esac
                 case $1 in
                     *=*)
                         oval=${1#*=}
@@ -501,6 +516,10 @@ validate_rsync() {
                 esac
                 case $pre in
                     "" | *[!A-Za-z]* | *L* | *K* | *k* | *s*) return 1 ;;
+                    # A dry run, which writes nothing. Only as the FIRST letter,
+                    # where rsync puts it: later on it can be the value of
+                    # another option (`-Tn`, `-en.`).
+                    n*) rsdry=${rsdry:-yes} ;;
                 esac
                 ;;
             *) return 1 ;;
@@ -508,6 +527,42 @@ validate_rsync() {
         shift
     done
     return 1
+}
+
+# Replace this shell with "$@", holding the archive's transfer lock meanwhile.
+# $1 is what to do while another session holds it: "wait", or "refuse".
+#
+# Two receiving rsyncs in one `.partial` are an escape: the first creates `d/`
+# and starts on `d/file`, the second replaces `d` by a symlink to /root/.ssh, and
+# the first finishes its file in there. Two stock rsyncs did exactly that. The
+# same swap under a --sender reads files outside the root, and a rename during a
+# transfer would let the receiver go on writing into a finished snapshot.
+#
+# The kernel drops the lock with the process, so nothing can be left behind.
+# Linux has flock(1), FreeBSD and macOS have lockf(1). A server without either,
+# or an archive on a filesystem that cannot lock, runs unlocked as before (see
+# accepted risk A7).
+run_locked() {
+    lkwhen=$1
+    shift
+    lkfile=$ROOT/.backupkit.transfer
+    lkstate=none
+    if command -v flock >/dev/null 2>&1; then
+        lktool="flock"
+        flock -n "$lkfile" true 2>/dev/null
+        case $? in 0) lkstate=free ;; 1) lkstate=busy ;; esac
+    elif command -v lockf >/dev/null 2>&1; then
+        lktool="lockf -k -s"
+        lockf -k -s -t 0 "$lkfile" true 2>/dev/null
+        case $? in 0) lkstate=free ;; 75) lkstate=busy ;; esac
+    fi
+    [ "$lkstate" = none ] && exec "$@"
+    if [ "$lkstate" = busy ] && [ "$lkwhen" = refuse ]; then
+        echo "backupkit-remote: another transfer into this archive is still running" >&2
+        exit 1
+    fi
+    # Unquoted on purpose: the tool and its flags.
+    exec $lktool "$lkfile" "$@"
 }
 
 case $CMD in
@@ -545,7 +600,7 @@ case $CMD in
         check_lifecycle_path "$A" || fail
         check_lifecycle_path "$B" || fail
         check_mv_pair "$A" "$B" || fail
-        exec mv -- "$A" "$B"
+        run_locked refuse mv -- "$A" "$B"
         ;;
     "'rm' '-rf' '--' '"*"'")
         P=${CMD#"'rm' '-rf' '--' '"}
@@ -567,6 +622,18 @@ case $CMD in
         # argv directly - no shell re-parse, no eval.
         set -- $CMD
         validate_rsync "$@" || fail
+        if [ "$rsmode" = recv ]; then
+            # The trailing slash makes rsync create a missing destination as a
+            # DIRECTORY. Without it, a transfer of one symlink creates the
+            # `<snap>.partial` itself as that symlink, for a session that was
+            # already checked to write through.
+            set -- ${CMD%/}/
+            validate_rsync "$@" || fail
+        fi
+        case $rsmode:$rsdry:$rleaf in
+            recv:yes:*) ;;
+            recv:* | send:*.partial) run_locked wait "$@" ;;
+        esac
         exec "$@"
         ;;
     *)

@@ -34,6 +34,9 @@ import {
 /** Name of the lock directory inside a store root. */
 const LOCK_DIR_NAME = ".backupkit.lock";
 
+/** The first marker name that is a claim on a stale lock and not a time (see `RemoteLockBackend.takeOver`). */
+const CLAIM_FLOOR = "9000-01-01T000000Z";
+
 /** Remote lock staleness TTL: 24 hours (spec section 6). */
 const LOCK_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -175,8 +178,8 @@ class RemoteLockBackend implements LockBackend {
      */
     ownerToken?: string;
 
-    /** The markers the last `inspect()` saw (see `markers`), for `removeIfUnchanged`. */
-    private inspected: string | undefined;
+    /** The markers the last `inspect()` saw (see `markers`), or undefined when it could not read them. */
+    private inspected: string[] | undefined;
 
     /** Why the last `tryAcquire()` did not win, in case it turns out there is no lock at all. */
     private refusal = "";
@@ -292,7 +295,7 @@ class RemoteLockBackend implements LockBackend {
             // reclaimable. See LockInspection.token and invariant 35.
             return { stale: false, pid: null, hostname: null, detail: "lock unreadable (assuming held)" };
         }
-        this.inspected = markers.join();
+        this.inspected = markers;
         if (markers.length > 0) {
             // Math.abs, not a bare age: a marker dated in the FUTURE yields a
             // negative age, which no `> TTL` test can ever satisfy - the lock
@@ -303,6 +306,16 @@ class RemoteLockBackend implements LockBackend {
             const fresh = markers.some(
                 (name) => Math.abs(this.now().getTime() - (parseSnapshotName(name) as Date).getTime()) <= LOCK_TTL_MS,
             );
+            const last = markers[markers.length - 1];
+            if (!fresh && last >= CLAIM_FLOOR) {
+                return {
+                    stale: false,
+                    pid: null,
+                    hostname: null,
+                    detail: "another backupkit is taking over a stale lock; cleared automatically if it stays that way for 15 minutes",
+                    claim: last,
+                };
+            }
             const created = `created ${formatUtc(parseSnapshotName(markers[0]) as Date)}`;
             return fresh
                 ? { stale: false, pid: null, hostname: null, detail: created, token: markers[0] }
@@ -318,22 +331,43 @@ class RemoteLockBackend implements LockBackend {
     }
 
     /**
-     * Compare-and-delete: remove the lock only if it still presents the markers
-     * the last `inspect()` judged - one more means its holder is alive. `inspect()` now reports that marker, so this
-     * costs one extra listing on the STEAL path only - and it retires the blind
-     * delete this backend was documented as still doing (see `acquire`), which
-     * let two contenders over one stale lock both end up inside.
+     * Claim the lock with a marker whose name follows from what `inspect()` saw,
+     * so every contender over the same stale lock tries the same `mkdir` and one
+     * of them wins it. The name has to look like a time, the only thing a jail
+     * lets into the lock: it is the newest marker moved to the year 9xxx, which
+     * is never fresh and never the oldest marker, i.e. never the token.
      *
-     * An unreadable listing abandons the steal: with the lock's state unknown,
-     * not deleting is the only safe answer (invariant 35).
+     * The winner still compares the listing: if the lock was taken over AND
+     * replaced since the look, the claim sits in somebody's live lock, where it
+     * does no harm. Then it deletes the lock and takes a new one. A lock without
+     * any marker is kept instead: a fresh lock looks exactly like it for one
+     * round trip, so a contender that is late could not tell them apart.
+     *
+     * An unreadable listing gives up: with the lock's state unknown, not
+     * deleting is the only safe answer (invariant 35).
      */
-    async removeIfUnchanged(): Promise<boolean> {
-        const markers = await this.markers();
-        if (markers === null || markers.join() !== this.inspected) {
+    async takeOver(): Promise<boolean> {
+        const seen = this.inspected;
+        if (seen === undefined) {
             return false;
         }
+        const last = seen.at(-1);
+        const claim =
+            last === undefined
+                ? CLAIM_FLOOR
+                : last < CLAIM_FLOOR
+                  ? `9${last.slice(1)}`
+                  : formatSnapshotName(new Date((parseSnapshotName(last) as Date).getTime() + 1000));
+        const won = await this.runner(["mkdir", "--", posix.join(this.lockPath, claim)], NO_RETRY);
+        if (won.exitCode !== 0 || (await this.markers())?.join() !== [...seen, claim].join()) {
+            return false;
+        }
+        if (last === undefined) {
+            this.ownerToken = formatSnapshotName(this.now());
+            return true;
+        }
         await this.remove();
-        return true;
+        return this.tryAcquire();
     }
 
     /**

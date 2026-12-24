@@ -48,7 +48,7 @@ export async function pruneCommand(argv: string[], deps: CliDeps): Promise<numbe
     // "did this do anything, and did all of it work?" is the question the exit
     // code answers but a screen of snapshot names does not.
     if (failed > 0) {
-        deps.stdout(`Done. ${count(failed, "snapshot")} could not be deleted - see the errors above.`);
+        deps.stdout(`Done, with ${count(failed, "error")} - see above.`);
         return 1;
     }
     if (dryRun) {

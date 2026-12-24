@@ -122,7 +122,7 @@ even when nothing visibly fails.
     symlink, so an attacker-planted symlink inside the jail (rsync transfers symlinks by
     default) can never be traversed to write outside `$ROOT`. The `authorized_keys` forced
     command shell-quotes the jail root so a destination with spaces or quotes cannot widen or
-    break out of it.
+    break out of it. The walk is a look at one moment; 62 is what makes it hold.
 16. Every remote-derived string is stripped of C0, DEL, C1 (0x80-0x9f), the line separators
     U+2028/U+2029, AND THE WHOLE BIDI FAMILY - U+061C, U+200E/U+200F, U+202A-U+202E, and the
     isolates U+2066-U+2069 - before it reaches a log or a run-report. Naming U+202E alone was
@@ -766,6 +766,52 @@ the sink, not the file.
     *graduated: `src/engine/tests/target-runner.test.ts` ("never include the snapshot this run just
     made"), `src/engine/tests/backupkit.test.ts` ("prune refuses on a clock that is behind this
     host's own snapshots, and --force overrules").*
+62. A check in the push jail holds only for what a SECOND session cannot change. One key opens many
+    sessions, and `check_no_symlink_prefix` looks once: two stock rsyncs in one `.partial` wrote a
+    key outside the root, because the second replaced `d/` by a symlink while the first was in it,
+    and a transfer of one symlink created the `.partial` itself as a link for a session that was
+    already checked. So: a symlink can only ever exist INSIDE a `.partial`; no lifecycle operand
+    reaches in there; whatever writes into a `.partial`, reads one, or renames goes through
+    `run_locked`; and a receiving operand ends in a slash. A new verb, a deeper operand or an
+    unlocked `exec` breaks this without a failing check. `n` skips the lock only as the FIRST
+    letter of the bundle: later on it can be the value of another option (`-Tn`, `-en.`).
+    ✗ `validate_rsync "$@" || fail; exec "$@"`
+    ✓ `recv:* | send:*.partial) run_locked wait "$@" ;;`
+    ```hunt
+    rg -n "run_locked|exec |rsdry|check_no_symlink_prefix" src/snapshots/internal/backupkit-remote.sh
+    expect: >= 20
+    witness: src/snapshots/internal/backupkit-remote.sh
+    ```
+    *graduated: `src/snapshots/tests/jail-sessions.test.ts` (both escapes with real rsyncs, and who
+    waits for whom), `src/snapshots/tests/jail.fake.test.ts` ("refuses %s, although every component
+    is a legal name").*
+63. A stale lock is WON, never found. "Look again, then delete" put two backupkits inside one archive
+    in 29 of 905 tries: both had looked, and the slower one deleted the lock the faster one had just
+    taken. Before anything is deleted or overwritten, `takeOver()` makes ONE fixed name inside the
+    judged lock with a plain `mkdir` (no `-p`, no retry), then compares the lock with what was
+    judged. Remotely the name must look like a time, because deployed jails accept nothing else, and
+    must be neither fresh nor the oldest marker, which is the owner's token: year 9xxx.
+    ✗ `if (sameAsInspected) await this.remove()`
+    ✓ `mkdir -- <lock>/9026-...` won, listing equals `[...seen, claim]`, and only then `remove()`
+    ```hunt
+    rg -n "takeOver|CLAIM_FLOOR|CLAIM_PREFIX" src/snapshots/internal
+    expect: >= 14
+    witness: src/snapshots/internal/lock.ts
+    ```
+    *graduated: `src/snapshots/tests/lock-takeover.test.ts` (every order in which the commands of two
+    contenders can arrive).*
+64. After `promote` returns, a run can only end in `success` or `warning`. The snapshot has its name,
+    so a listing or a prune that fails afterwards is a warning ABOUT a saved backup. One unguarded
+    `await` there turned a good snapshot into a FAILED run that showed the date of the one before it.
+    ✗ `const completeNow = await deps.store.listComplete();`   // after the promote, link just dropped
+    ✓ the same line in a `try` whose `catch` adds to `problems`
+    ```hunt
+    rg -n "store\.promote|problems\.push|store\.listComplete" src/engine/internal/target-runner.ts
+    expect: >= 7
+    witness: src/engine/internal/target-runner.ts
+    ```
+    *graduated: `src/engine/tests/target-runner.test.ts` ("a link that drops right after the snapshot
+    was saved", "a retention failure never demotes a promoted run").*
 70. A schedule window runs from its anchor to the NEXT anchor, and only `src/shared/time.ts` decides
     which window a moment is in. Windows used to begin at midnight while the run was due from `at`:
     a daily 22:00 backup that was missed - lid shut, server down - was forgotten at 00:00, when a

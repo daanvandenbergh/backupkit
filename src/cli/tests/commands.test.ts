@@ -725,6 +725,7 @@ describe("prune", () => {
         };
         expect(await main(["prune"], h.deps)).toBe(1);
         expect(h.err[0]).toContain("Error: could not prune web: 2026-08-01T031500Z: permission denied");
+        expect(h.out.at(-1)).toBe("Done, with 1 error - see above.");
     });
 });
 

@@ -72,6 +72,14 @@ export interface LockInspection {
      */
     token?: string | null;
     /**
+     * Set when the lock shows a takeover that has started and not finished: the
+     * entry that claims it. Its owner is a moment away from writing a marker, or
+     * died right there, so it is watched like a markerless lock (see
+     * `LockJournal.abandoned`). The `token` stays undefined: whose lock it was
+     * before says nothing any more.
+     */
+    claim?: string;
+    /**
      * Set when there is no lock at all although creating one failed: the words
      * for why it could not be created. A full disk, a read-only archive and a
      * missing permission make the lock `mkdir` fail exactly like a held lock
@@ -116,13 +124,19 @@ export interface LockBackend {
     /** Remove the lock directory and everything in it. */
     remove(): Promise<void>;
     /**
-     * Remove the lock ONLY if it is still the exact instance the backend's last
-     * `inspect()` judged; false when it changed or vanished (another contender
-     * settled it). This is the compare-and-delete the stale-lock steal needs -
-     * see `acquire` for the race a blind `remove()` loses. Optional: a backend
-     * that cannot compare instances omits it and keeps the blind steal.
+     * Take over the lock the last `inspect()` judged to be free for the taking.
+     * True means this backend now HOLDS a lock that has no meta yet, exactly as
+     * after a won `tryAcquire()`. False means somebody else was faster, and
+     * nothing of theirs was touched.
+     *
+     * Looking and then deleting is not enough, however close together: two
+     * contenders over one stale lock both looked, the first deleted it and took
+     * a fresh lock, and the second deleted THAT one (29 times in 905 tries with
+     * three processes on one machine). So the takeover starts with a `mkdir` of
+     * one fixed name INSIDE the judged lock, which only one contender can win,
+     * and nobody deletes anything before winning it.
      */
-    removeIfUnchanged?(): Promise<boolean>;
+    takeOver(): Promise<boolean>;
     /**
      * Say again that the holder is alive, so the 24 h TTL counts from now. Must
      * fail - never create anything - when the lock is gone.
@@ -183,7 +197,7 @@ interface LockRecord {
  * critical section start without it. So 15 minutes is far past any live
  * holder, and requiring MARKERLESS_SIGHTINGS consecutive sightings (any marker
  * in between starts over) rules out having caught several different holders
- * mid-acquire. The removal is still the compare-and-delete every steal uses.
+ * mid-acquire. The takeover is still the one every steal uses.
  */
 const MARKERLESS_ABANDONED_MS = 15 * 60_000;
 
@@ -196,6 +210,8 @@ interface MarkerlessRecord {
     since: string;
     /** Sightings so far, the first included. */
     sightings: number;
+    /** The unfinished takeover these sightings are of (`LockInspection.claim`), if any. */
+    claim?: string;
 }
 
 /** True when `value` has the shape of a {@link LockRecord} read back from disk. */
@@ -403,8 +419,10 @@ export class LockJournal {
      * markerless for so long that no live holder can explain it - see
      * {@link MARKERLESS_ABANDONED_MS}. An UNREADABLE lock (`undefined`) is no
      * evidence in either direction: it neither counts nor resets (invariant 35).
+     * A `claim` is a different holder than the one watched before it, so it
+     * starts its own count.
      */
-    async abandoned(key: string, observed: string | null | undefined, now: Date): Promise<boolean> {
+    async abandoned(key: string, observed: string | null | undefined, now: Date, claim?: string): Promise<boolean> {
         if (observed === undefined) {
             return false;
         }
@@ -417,10 +435,11 @@ export class LockJournal {
         const since = Date.parse(previous?.since ?? "");
         // A first sighting dated in the future (the clock moved back) proves
         // nothing about how long this has lasted: start over.
-        const continues = previous !== null && !Number.isNaN(since) && since <= now.getTime();
+        const continues =
+            previous !== null && !Number.isNaN(since) && since <= now.getTime() && previous.claim === claim;
         const record: MarkerlessRecord = continues
-            ? { since: previous.since, sightings: previous.sightings + 1 }
-            : { since: now.toISOString(), sightings: 1 };
+            ? { ...previous, sightings: previous.sightings + 1 }
+            : { since: now.toISOString(), sightings: 1, claim };
         this.markerless.set(key, record);
         if (file !== null) {
             await mkdir(this.dir as string, { recursive: true, mode: 0o700 }).catch(() => undefined);
@@ -499,89 +518,45 @@ async function inspectLock(backend: LockBackend, journal: LockJournal, where: st
 
 /**
  * Acquire the lock: mkdir, on EEXIST inspect; a stale lock (or one abandoned
- * without a marker - see `LockJournal.abandoned`) is removed with one
- * warn and the mkdir re-attempted exactly once; a live lock or a second EEXIST
- * throws `LockHeldError` with the recorded holder identity. A failure to write
- * the meta rolls the fresh lock back before rethrowing.
+ * without a marker - see `LockJournal.abandoned`) is taken over with one warn; a
+ * live lock, or losing the takeover, throws `LockHeldError` with the recorded
+ * holder identity. A failure to write the meta rolls the fresh lock back before
+ * rethrowing.
  *
- * The steal is a compare-and-delete, not a blind delete, and that is
- * load-bearing: `remove()` deletes whatever sits at the lock path NOW, which is
- * not necessarily the instance `inspect()` judged one round-trip ago. With a
- * blind delete, two contenders over ONE pre-existing stale lock both ended up
- * holding it - A removed the stale lock, acquired, wrote its meta and entered
- * the critical section; B, one round-trip behind and still holding its own
- * stale observation, removed A's LIVE lock and acquired too (measured over a
- * fake jail runner with realistic per-command latency: at a 200 ms stagger both
- * were inside at once, and a two-round-trip stagger is the ordinary case for two
- * processes contending over ssh). The damage was silent: B's `claimPartial`
- * renamed A's in-flight `<snapA>.partial` away, A kept writing into a recreated
- * one holding only the post-rename remainder, promoted that truncated tree and
- * reported success - and both releases then deleted an already-gone lock with
- * `force`, so nothing was logged.
- *
- * Residual, stated precisely: neither `node:fs` nor the jailed `rm -rf` surface
- * offers a true atomic compare-and-delete, so `removeIfUnchanged` compares the
- * lock's identity and then deletes. The local backend closes the window to two
- * adjacent syscalls in one tick (it compares the lock directory's inode); a
- * backend WITHOUT `removeIfUnchanged` - the remote store today - still does the
- * blind delete and keeps the full round-trip window. Closing that needs
- * `RemoteLockBackend` to implement `removeIfUnchanged` (a second `find` of the
- * lock, comparing the marker it last inspected).
+ * Two contenders inside at once is silent damage: B's `claimPartial` renamed A's
+ * in-flight `<snapA>.partial` away, A kept writing into a recreated one holding
+ * only the rest, saved that truncated tree and reported success. So a contender
+ * never deletes a lock on the strength of having LOOKED at it: see
+ * {@link LockBackend.takeOver}.
  */
 async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, now: () => Date): Promise<void> {
     const where = backend.displayPath ?? backend.lockPath;
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-        if (await backend.tryAcquire()) {
-            // Recorded BEFORE the meta write, because the meta write is the
-            // round-trip that can be lost: a lock we won and could not mark is
-            // still a lock we won, and this record is what lets us say so.
-            await journal.held(where, backend.ownerToken);
-            await journal.forgetMarkerless(where);
-            try {
-                await backend.writeMeta();
-            } catch (error) {
-                // The rollback used to swallow its own failure, which left a
-                // markerless lock that NEVER expires - the worse half of the
-                // 24 h trap. It is now recorded as ours instead, so the next
-                // attempt of this process retakes it.
-                await backend.remove().then(
-                    () => journal.released(where),
-                    () => journal.orphaned(where),
-                );
-                throw error;
-            }
-            return;
-        }
+    for (let attempt = 1; !(await backend.tryAcquire()); attempt += 1) {
         const inspection = await inspectLock(backend, journal, where);
         if (inspection.absent !== undefined) {
             // Released between the `mkdir` and the look, or never creatable:
-            // the second attempt tells the two apart.
-            if (attempt === 1) {
+            // trying again tells the two apart. Three times, because another
+            // contender takes a stale lock over in two steps and can be done
+            // with its run by the second look.
+            if (attempt < 3) {
                 continue;
             }
             throw new SnapshotStoreError(inspection.absent);
         }
-        // One extra bit into the EXISTING staleness decision - deliberately not
-        // a second steal path, so the compare-and-delete, the exactly-one
-        // re-attempt bound and the warn all stay exactly where they are.
+        const { claim } = inspection;
         const mine = await journal.owns(where, inspection.token);
-        const abandoned = await journal.abandoned(where, inspection.token, now());
-        if ((!inspection.stale && !mine && !abandoned) || attempt === 2) {
+        const abandoned = await journal.abandoned(where, claim === undefined ? inspection.token : null, now(), claim);
+        if (!inspection.stale && !mine && !abandoned) {
             const suffix = inspection.detail === "" ? "" : ` (${inspection.detail})`;
             throw new LockHeldError(`another backupkit holds ${where}${suffix}`, {
                 pid: inspection.pid,
                 hostname: inspection.hostname,
             });
         }
-        const stolen =
-            backend.removeIfUnchanged === undefined
-                ? await backend.remove().then(() => true)
-                : await backend.removeIfUnchanged();
-        if (!stolen) {
-            // The lock changed under us: another contender already took this
-            // stale lock over, so what sits there now is somebody else's LIVE
-            // lock. Losing the steal is a skip, never a delete - the scheduler
-            // treats `lock-held` as "try again next tick".
+        if (!(await backend.takeOver())) {
+            // Another contender was faster, so what sits there now is a LIVE
+            // lock. Losing is a skip - the scheduler treats `lock-held` as "try
+            // again next tick".
             throw new LockHeldError(
                 `another backupkit took over the stale lock ${where} while it was being inspected`,
                 { pid: null, hostname: null },
@@ -595,6 +570,25 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, 
                   : `removed the stale lock at ${where}`,
             abandoned ? {} : { detail: inspection.detail },
         );
+        break;
+    }
+    // Recorded BEFORE the meta write, because the meta write is the round-trip
+    // that can be lost: a lock we won and could not mark is still a lock we won,
+    // and this record is what lets us say so.
+    await journal.held(where, backend.ownerToken);
+    await journal.forgetMarkerless(where);
+    try {
+        await backend.writeMeta();
+    } catch (error) {
+        // The rollback used to swallow its own failure, which left a markerless
+        // lock that NEVER expires - the worse half of the 24 h trap. It is now
+        // recorded as ours instead, so the next attempt of this process retakes
+        // it.
+        await backend.remove().then(
+            () => journal.released(where),
+            () => journal.orphaned(where),
+        );
+        throw error;
     }
 }
 
@@ -637,24 +631,27 @@ export async function forceUnlock(
     journal: LockJournal = processLocks,
 ): Promise<UnlockOutcome> {
     const where = backend.displayPath ?? backend.lockPath;
-    if (await backend.tryAcquire()) {
+    // Remove a lock THIS call now holds. If that fails, `unlock` has made the
+    // situation worse than it found it - so say exactly that, rather than
+    // reporting a bare remote failure the operator would read as "nothing
+    // happened".
+    const removeOwn = async (before: string): Promise<void> => {
         await journal.held(where, backend.ownerToken);
         await journal.forgetMarkerless(where);
         await backend.writeMeta().catch(() => undefined);
-        // This probe CREATED a lock. If the removal now fails, `unlock` has
-        // made the situation worse than it found it - so say exactly that,
-        // rather than reporting a bare remote failure the operator would read
-        // as "nothing happened".
         try {
             await backend.remove();
         } catch (error) {
             await journal.orphaned(where);
             throw new SnapshotStoreError(
-                `nothing was holding ${where}, but probing it left a NEW lock that could not be removed: ` +
+                `${before} ${where}, but probing it left a NEW lock that could not be removed: ` +
                     `${describeError(error)}. Fix: run \`backupkit unlock --force\` once the destination is reachable`,
             );
         }
         await journal.released(where);
+    };
+    if (await backend.tryAcquire()) {
+        await removeOwn("nothing was holding");
         return { status: "none" };
     }
     const inspection = await inspectLock(backend, journal, where);
@@ -666,11 +663,14 @@ export async function forceUnlock(
     }
     // Without `force` this may only remove the lock it judged: a run that took
     // the stale one over a moment ago is alive.
-    if (force || backend.removeIfUnchanged === undefined) {
-        await backend.remove();
-    } else if (!(await backend.removeIfUnchanged())) {
-        return { status: "held", detail: "another backupkit took it over just now" };
+    if (!force) {
+        if (!(await backend.takeOver())) {
+            return { status: "held", detail: "another backupkit took it over just now" };
+        }
+        await removeOwn("a stale lock was cleared at");
+        return { status: "removed", detail: inspection.detail };
     }
+    await backend.remove();
     await journal.released(where);
     await journal.forgetMarkerless(where);
     return { status: "removed", detail: inspection.detail };

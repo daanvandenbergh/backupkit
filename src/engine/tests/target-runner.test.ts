@@ -739,6 +739,25 @@ describe("runTarget pipeline", () => {
         expect(store.names).toContain(SNAP);
     });
 
+    // The snapshot has its final name by then. Reported as FAILED it showed the
+    // date of the previous backup, and the next run made the same one again.
+    it("a link that drops right after the snapshot was saved leaves a saved backup with a warning", async () => {
+        const store = new FakeStore();
+        store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
+        const list = store.listComplete.bind(store);
+        store.listComplete = async () => {
+            if (store.names.includes(SNAP)) {
+                throw new Error("connection closed by remote host");
+            }
+            return list();
+        };
+        const report = await runTarget(makeTarget({ retention: { keepLast: 1 } }), makeDeps(store));
+        expect(report).toMatchObject({ status: "warning", reason: null, snapshot: SNAP, completeCount: null });
+        expect(report.error).toContain("retention skipped: connection closed by remote host");
+        // Without a listing there is nothing to plan over, so nothing is pruned.
+        expect(store.names).toEqual(["2026-08-01T000000Z", "2026-08-02T000000Z", SNAP]);
+    });
+
     it("graceful abort during the verify pass is aborted, never verify-failed (no false backoff)", async () => {
         const store = new FakeStore();
         const controller = new AbortController();

@@ -1691,80 +1691,97 @@ export class Backupkit {
         // anywhere. See listSnapshots for the sibling-path history.
         await this.preflight();
         const reports: TargetPruneReport[] = [];
-        for (const target of this.selectTargets(options.targets)) {
-            // A mirror has no snapshots to plan over and nothing to prune.
-            if (target.mode === "mirror") {
-                continue;
+        // A mirror has no snapshots to plan over and nothing to prune.
+        const targets = this.selectTargets(options.targets).filter((target) => target.mode !== "mirror");
+        for (const target of targets) {
+            try {
+                reports.push(await this.pruneTarget(target, options));
+            } catch (error) {
+                // A held lock or a server that is down is that target's problem:
+                // it used to end the command, and the targets after it were never
+                // pruned. With one target there is nobody else to go on to, and
+                // the caller gets the error itself (exit 3 for a held lock).
+                if (targets.length === 1) {
+                    throw error;
+                }
+                const plan = { keep: [], prune: [] };
+                reports.push({ target: target.name, plan, executed: false, errors: [describeError(error)] });
             }
-            const store = this.storeFor(target, "unattended");
-            const errors: string[] = [];
-            const targetReports = await this.reportsOf(target);
-
-            // --dry-run is READ-ONLY, so it takes no lock: it writes nothing
-            // either way, and a listing that goes stale under it can only make
-            // the PREVIEW stale, never the archive wrong. (Same trade the run
-            // pipeline's dry run makes, and for the same reason - locking an
-            // advisory estimate made it fail against a real run in flight.)
-            if (options.dryRun === true) {
-                const complete = await store.listComplete();
-                const refusal = options.force === true ? null : this.pruneRefusal(target, complete, targetReports);
-                if (refusal !== null) {
-                    // A refusal must still SHOW the plan: --dry-run is the review
-                    // step the refusal message sends the operator to, and a
-                    // refusal that also refuses to explain itself is a dead end.
-                    errors.push(refusal);
-                }
-                reports.push({ target: target.name, plan: this.planFor(complete, target), executed: false, errors });
-                continue;
-            }
-
-            // The DESTRUCTIVE path takes ONE listing, inside the lock, and both
-            // the insertion guard and the plan run over THAT array.
-            //
-            // Listing twice - once to count, once to plan - reopened the exact
-            // window the guard exists to close (invariant 41: the listing counted
-            // and the listing retention plans over must be the SAME listing).
-            // Between the two sat `ensureRoot` and the lock-acquire mkdir, two
-            // ssh round-trips on a push target, and names planted in that gap
-            // were never counted but were still planned over. Retention selects
-            // purely on names and the future-dated split cannot see a PAST-dated
-            // plant, so the plants take the keep slots and the genuine snapshots
-            // go into the prune list - which this path then deletes. The run
-            // pipeline has always pinned one listing; prune, the more dangerous
-            // verb, did not. Sibling paths drifting apart is this codebase's most
-            // repeated bug shape.
-            const plan = await store.withLock(async () => {
-                const complete = await store.listComplete();
-                const refusal = options.force === true ? null : this.pruneRefusal(target, complete, targetReports);
-                if (refusal !== null) {
-                    errors.push(refusal);
-                    return { keep: [], prune: [] };
-                }
-                const inner = this.planFor(complete, target);
-                // There is no "would remove all snapshots" check here: the floor
-                // is planRetention always claiming a "newest" plus the store's own
-                // newest-complete guard (`newestUndeletable`), which no plan can
-                // talk past. A `keep.length === 0` test was unreachable code.
-                for (const name of [...inner.prune].reverse()) {
-                    try {
-                        await store.remove(name);
-                        this.log.info(`pruned snapshot ${sanitize(name)}`, { target: target.name, snapshot: name });
-                    } catch (error) {
-                        errors.push(`${name}: ${describeError(error)}`);
-                    }
-                }
-                if (options.force === true) {
-                    const left = await store.listComplete();
-                    const newest = left.at(-1);
-                    if (newest !== undefined) {
-                        await acceptHistory(this.config.stateDir, targetReports, { newest, count: left.length });
-                    }
-                }
-                return inner;
-            });
-            reports.push({ target: target.name, plan, executed: plan.prune.length > 0, errors });
         }
         return { targets: reports };
+    }
+
+    /** `prune()` for one snapshot target; throws when its archive cannot be listed or locked. */
+    private async pruneTarget(
+        target: ResolvedTarget,
+        options: { dryRun?: boolean; force?: boolean },
+    ): Promise<TargetPruneReport> {
+        const store = this.storeFor(target, "unattended");
+        const errors: string[] = [];
+        const targetReports = await this.reportsOf(target);
+
+        // --dry-run is READ-ONLY, so it takes no lock: it writes nothing
+        // either way, and a listing that goes stale under it can only make
+        // the PREVIEW stale, never the archive wrong. (Same trade the run
+        // pipeline's dry run makes, and for the same reason - locking an
+        // advisory estimate made it fail against a real run in flight.)
+        if (options.dryRun === true) {
+            const complete = await store.listComplete();
+            const refusal = options.force === true ? null : this.pruneRefusal(target, complete, targetReports);
+            if (refusal !== null) {
+                // A refusal must still SHOW the plan: --dry-run is the review
+                // step the refusal message sends the operator to, and a
+                // refusal that also refuses to explain itself is a dead end.
+                errors.push(refusal);
+            }
+            return { target: target.name, plan: this.planFor(complete, target), executed: false, errors };
+        }
+
+        // The DESTRUCTIVE path takes ONE listing, inside the lock, and both
+        // the insertion guard and the plan run over THAT array.
+        //
+        // Listing twice - once to count, once to plan - reopened the exact
+        // window the guard exists to close (invariant 41: the listing counted
+        // and the listing retention plans over must be the SAME listing).
+        // Between the two sat `ensureRoot` and the lock-acquire mkdir, two
+        // ssh round-trips on a push target, and names planted in that gap
+        // were never counted but were still planned over. Retention selects
+        // purely on names and the future-dated split cannot see a PAST-dated
+        // plant, so the plants take the keep slots and the genuine snapshots
+        // go into the prune list - which this path then deletes. The run
+        // pipeline has always pinned one listing; prune, the more dangerous
+        // verb, did not. Sibling paths drifting apart is this codebase's most
+        // repeated bug shape.
+        const plan = await store.withLock(async () => {
+            const complete = await store.listComplete();
+            const refusal = options.force === true ? null : this.pruneRefusal(target, complete, targetReports);
+            if (refusal !== null) {
+                errors.push(refusal);
+                return { keep: [], prune: [] };
+            }
+            const inner = this.planFor(complete, target);
+            // There is no "would remove all snapshots" check here: the floor
+            // is planRetention always claiming a "newest" plus the store's own
+            // newest-complete guard (`newestUndeletable`), which no plan can
+            // talk past. A `keep.length === 0` test was unreachable code.
+            for (const name of [...inner.prune].reverse()) {
+                try {
+                    await store.remove(name);
+                    this.log.info(`pruned snapshot ${sanitize(name)}`, { target: target.name, snapshot: name });
+                } catch (error) {
+                    errors.push(`${name}: ${describeError(error)}`);
+                }
+            }
+            if (options.force === true) {
+                const left = await store.listComplete();
+                const newest = left.at(-1);
+                if (newest !== undefined) {
+                    await acceptHistory(this.config.stateDir, targetReports, { newest, count: left.length });
+                }
+            }
+            return inner;
+        });
+        return { target: target.name, plan, executed: plan.prune.length > 0, errors };
     }
 
     /**

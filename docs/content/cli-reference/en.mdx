@@ -291,7 +291,7 @@ Restoring a mirror target is an error naming its destination: a mirror keeps one
 
 ### prune
 
-Apply retention now. `--dry-run` prints the plan - what is kept and why, then what would be deleted - and stops without deleting anything. Mirror targets are skipped: they keep no history to prune.
+Apply retention now. `--dry-run` prints the plan - what is kept and why, then what would be deleted - and stops without deleting anything. Mirror targets are skipped: they keep no history to prune. A target that cannot be pruned now - another run holds its lock, or its server is down - is reported as an error, exit 1, and the others are still pruned.
 
 `prune` refuses if snapshots have appeared in the archive that no run created (see [the planted-snapshot guard](/retention/#the-planted-snapshot-guard)), because retention picks by name and a list with extra names in it would have it delete the real snapshots. Review with `--dry-run`, remove anything that is not yours, then `--force` to prune anyway and accept what is there. It also refuses when this machine's clock is behind snapshots it made itself, because it would then delete good ones as dated in the future.
 
@@ -351,7 +351,7 @@ The one command meant for the **archive server** rather than the push client. In
 
 `install` copies the `backupkit-remote` forced-command script this package ships to `/usr/local/bin/backupkit-remote` (or `--path`). It writes to a temp file and renames, re-asserts mode `0755`, is idempotent, and needs root.
 
-`status` needs no root. It compares the installed copy against the shipped one and exits 1 if it is missing or out of date - which matters, because an old copy rejects every push. Pair `npm update -g` with `sudo backupkit jail install`, and use `status` from monitoring to catch drift.
+`status` needs no root. It compares the installed copy against the shipped one and exits 1 if it is missing or out of date - which matters, because an old copy can miss a security fix or reject your backups. Pair `npm update -g` with `sudo backupkit jail install`, and use `status` from monitoring to catch drift.
 
 As a backstop, **every** `backupkit` command except `jail` itself - whose verbs report that state precisely - warns on stderr when the copy at the well-known path differs from the package. Machines with no script installed stay quiet.
 

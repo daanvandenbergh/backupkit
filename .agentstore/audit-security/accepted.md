@@ -140,3 +140,20 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
 - **wrong_if:** a transfer ever runs with `--inplace` or `--append` (then a resume WOULD write into
   older snapshots' content), or a file is found in a promoted snapshot that differs from its source
   at the time of the run.
+
+## A7. A push jail on a server that cannot lock has no protection against its own second session
+
+- **Rule in play:** invariant 62 (one writer per archive).
+- **What is accepted.** `run_locked` needs `flock` or `lockf`, and a filesystem that supports it.
+  Where one of them is missing the transfer runs without the lock, so a stolen push key can use two
+  sessions to follow a symlink out of the jail root, with the rights of the account it logs in as.
+- **Why it is not fixed.** The alternative is to refuse the backup. util-linux and busybox both ship
+  `flock`, FreeBSD and current macOS ship `lockf`, so this is about old macOS servers and some
+  network mounts, and a server that silently stops accepting backups after `jail install` is the
+  worse failure for its owner. The attacker cannot bring the situation about: the probe depends on
+  the server alone.
+- **Compensating controls.** The destination is a directory in every case (the trailing slash) and no
+  operand reaches into a partial, which leaves only the race inside one running transfer. A push
+  account that is not root bounds what that race can reach. The docs say it.
+- **wrong_if:** the probe can fail for a reason the client controls, or the docs claim the protection
+  without naming the condition.

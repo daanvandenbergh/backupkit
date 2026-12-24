@@ -7,8 +7,7 @@
  * rm), and the newest complete snapshot is never deletable (invariant 7).
  */
 
-import type { Stats } from "node:fs";
-import { lstat, mkdir, readFile, readdir, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, rename, rm, stat, statfs, unlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 
@@ -108,15 +107,8 @@ function errnoCode(error: unknown): string | null {
         : null;
 }
 
-/**
- * Identity of one lock-directory instance: inode plus creation time. Two locks
- * created in sequence at the same path (a steal, or a release followed by a
- * fresh acquire) practically never share both, which is what lets a stale-lock
- * steal tell "still the lock I inspected" from "somebody else's live lock".
- */
-function lockIdentity(stats: Stats): string {
-    return `${stats.ino}:${stats.ctimeMs}`;
-}
+/** Name prefix of the numbered entries that claim a stale local lock (see `LocalLockBackend.takeOver`). */
+const CLAIM_PREFIX = "takeover-";
 
 /**
  * Local lock primitives: atomic `fs.mkdir` (fails EEXIST on a pre-planted
@@ -130,8 +122,11 @@ class LocalLockBackend implements LockBackend {
     /** Clock used for the meta's createdAt. */
     private readonly now: () => Date;
 
-    /** Identity of the lock instance the last `inspect()` judged, or null when it saw none. */
-    private inspected: string | null = null;
+    /**
+     * The lock the last `inspect()` judged, or null when it saw none: its inode,
+     * whether it is a directory, and its meta text (null when unreadable).
+     */
+    private inspected: { ino: number; directory: boolean; meta: string | null } | null = null;
 
     /** Construct the backend for one store root. */
     constructor(root: string, now: () => Date) {
@@ -196,13 +191,14 @@ class LocalLockBackend implements LockBackend {
             this.inspected = null;
             return stale("lock disappeared");
         }
-        this.inspected = lockIdentity(stats);
+        const text = await this.metaText();
+        this.inspected = { ino: stats.ino, directory: stats.isDirectory(), meta: text };
         if (!stats.isDirectory()) {
             return stale("lock path is not a directory");
         }
         let meta: LockMeta;
         try {
-            meta = JSON.parse(await readFile(join(this.lockPath, "meta"), "utf8")) as LockMeta;
+            meta = JSON.parse(text ?? "") as LockMeta;
         } catch {
             return unparseable(stats.mtimeMs, "unreadable lock meta");
         }
@@ -253,26 +249,59 @@ class LocalLockBackend implements LockBackend {
         await rm(this.lockPath, { recursive: true, force: true });
     }
 
+    /** The meta file as it is on disk, or null when it cannot be read. */
+    private metaText(): Promise<string | null> {
+        return readFile(join(this.lockPath, "meta"), "utf8").catch(() => null);
+    }
+
     /**
-     * The compare-and-delete half of the stale-lock steal: remove the lock only
-     * while it is still the instance the last `inspect()` judged (same inode and
-     * same creation time - an unlink+mkdir by another contender always yields a
-     * different pair). False means the lock changed or vanished, and `acquire`
-     * then abandons the steal rather than deleting a stranger's LIVE lock.
+     * Claim the stale lock with a `mkdir` inside it and keep it: the winner's
+     * own meta then replaces the dead holder's. The claims are numbered because
+     * a winner can die before it writes that meta - once its claim is older than
+     * the grace window, the next number is up for grabs, again for one contender
+     * only. They go with the lock when it is released.
      *
-     * ponytail: `node:fs` has no atomic compare-and-delete (no `unlinkat` with
-     * an inode predicate), so this is lstat-then-rm - two adjacent syscalls in
-     * one tick instead of the full inspect->remove round-trip the blind delete
-     * left open. Closing the last sliver needs a different lock primitive
-     * (`flock` on a lock file), which is a spec-section-6 change for both stores.
+     * After winning, the lock must still be the one that was judged. If the
+     * whole takeover AND release of another contender fitted in between, this
+     * claim sits in somebody's live lock, where it does no harm.
      */
-    async removeIfUnchanged(): Promise<boolean> {
-        const stats = await lstat(this.lockPath).catch(() => null);
-        if (stats === null || this.inspected === null || lockIdentity(stats) !== this.inspected) {
-            return false;
+    async takeOver(): Promise<boolean> {
+        const seen = this.inspected;
+        if (seen === null) {
+            return this.tryAcquire();
         }
-        await this.remove();
-        return true;
+        if (!seen.directory) {
+            // A planted file or symlink. `unlink` refuses a directory, so a real
+            // lock that took its place in the meantime survives this.
+            return unlink(this.lockPath).then(
+                () => this.tryAcquire(),
+                () => false,
+            );
+        }
+        try {
+            const claims = (await readdir(this.lockPath))
+                .filter((name) => name.startsWith(CLAIM_PREFIX))
+                .map((name) => Number(name.slice(CLAIM_PREFIX.length)))
+                .filter(Number.isSafeInteger);
+            const last = Math.max(0, ...claims);
+            if (last > 0) {
+                const { mtimeMs } = await lstat(join(this.lockPath, `${CLAIM_PREFIX}${last}`));
+                if (Date.now() - mtimeMs < META_GRACE_MS) {
+                    return false;
+                }
+            }
+            await mkdir(join(this.lockPath, `${CLAIM_PREFIX}${last + 1}`));
+        } catch (error) {
+            if (["EEXIST", "ENOENT", "ENOTDIR"].includes(errnoCode(error) ?? "")) {
+                return false;
+            }
+            throw error;
+        }
+        const ino = await lstat(this.lockPath).then(
+            (stats) => stats.ino,
+            () => null,
+        );
+        return ino === seen.ino && (await this.metaText()) === seen.meta;
     }
 }
 

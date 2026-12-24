@@ -339,8 +339,8 @@ describe("stale-lock takeover is not a TOCTOU (two contenders, one stale lock)",
      * every creation is a NEW instance; a freshly created lock inspects as HELD
      * (the local backend's META_GRACE_MS window, the remote backend's
      * markerless-lock grace) while the pre-planted one inspects as stale; and
-     * `removeIfUnchanged` is the identity compare the real local backend does
-     * against the lock directory's inode.
+     * `takeOver` is won by one contender per instance, and only on the instance
+     * it judged.
      */
     function fakeWorld() {
         const world = { lock: { instance: 0, stale: true } as { instance: number; stale: boolean } | null, next: 1 };
@@ -367,11 +367,12 @@ describe("stale-lock takeover is not a TOCTOU (two contenders, one stale lock)",
                         ? { stale: true, pid: null, hostname: null, detail: "lock disappeared" }
                         : { stale: seen.stale, pid: null, hostname: null, detail: `instance ${seen.instance}` };
                 },
-                async removeIfUnchanged() {
+                async takeOver() {
                     if (world.lock === null || world.lock.instance !== observed) {
                         return false;
                     }
-                    world.lock = null;
+                    world.lock = { instance: world.next, stale: false };
+                    world.next += 1;
                     return true;
                 },
                 async remove() {
@@ -532,6 +533,10 @@ function makeTokenWorld(options: { unreadable?: boolean } = {}) {
                 return world.lock === null
                     ? { stale: true, pid: null, hostname: null, detail: "lock disappeared", token: null }
                     : { stale: false, pid: null, hostname: null, detail: "in TTL", token: world.lock.token };
+            },
+            async takeOver() {
+                await self.remove();
+                return self.tryAcquire();
             },
             async remove() {
                 world.removes += 1;

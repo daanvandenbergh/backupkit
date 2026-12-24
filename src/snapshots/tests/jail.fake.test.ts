@@ -360,10 +360,10 @@ describe("backupkit-remote jail script", () => {
                 const cmd = template.replaceAll("<ROOT>", jailRoot);
                 const result = await jail(cmd);
                 expect({ cmd, stderr: result.stderr, exit: result.exitCode }).toEqual({ cmd, stderr: "", exit: 0 });
-                // Every token reaches rsync unchanged: the jail execs the argv it
-                // validated, it does not rebuild it.
+                // Every token reaches rsync unchanged, but for the slash that
+                // makes the destination of a write a directory (invariant 62).
                 const calls = await fake.calls();
-                expect(calls.map((call) => call.argv)).toEqual([cmd.split(" ").slice(1)]);
+                expect(calls.map((call) => call.argv)).toEqual([`${cmd.replace(/\/$/, "")}/`.split(" ").slice(1)]);
             },
         );
 
@@ -419,7 +419,7 @@ describe("backupkit-remote jail script", () => {
                 "--timeout=600",
                 `--link-dest=../${BASE}`,
                 ".",
-                `${jailRoot}/${SNAP}.partial`,
+                `${jailRoot}/${SNAP}.partial/`,
             ]);
         });
 
@@ -741,6 +741,24 @@ describe("backupkit-remote jail script", () => {
             // so only the symlink check can refuse this one.
             await symlink("/nonexistent-target", `${jailRoot}/${SNAP}.deleting`); // -L true, -e false
             await expectRejected(quoted(["rm", "-rf", "--", `${jailRoot}/${SNAP}.deleting`]));
+        });
+
+        // The symlink check looks once; a second session can swap the entry
+        // right after it. What cannot be swapped is a path nobody can plant a
+        // symlink in, so no operand reaches into a snapshot, where rsync writes.
+        it.each([
+            ["a mkdir inside a partial", ["mkdir", "--", `${SNAP}.partial/${BASE}`]],
+            ["a mkdir -p inside a complete snapshot", ["mkdir", "-p", "--", `${SNAP}/${BASE}`]],
+            ["an rm of another archive's leftover through a partial", ["rm", "-rf", "--", `${SNAP}.partial/${BASE}/${BASE}.deleting`]],
+            ["an rm of another archive's lock through a partial", ["rm", "-rf", "--", `${SNAP}.partial/${BASE}/.backupkit.lock`]],
+            ["an rm inside the lock", ["rm", "-rf", "--", `.backupkit.lock/${BASE}.partial`]],
+            ["a rename inside a partial", ["mv", "--", `${SNAP}.partial/${BASE}`, `${SNAP}.partial/${BASE}.deleting`]],
+            ["a marker that is not a plain time", ["mkdir", "--", `.backupkit.lock/${BASE}.partial`]],
+            ["a level below a marker", ["mkdir", "-p", "--", `.backupkit.lock/${BASE}/${BASE}`]],
+        ])("refuses %s, although every component is a legal name", async (_label, argv) => {
+            await mkdir(`${jailRoot}/${SNAP}.partial/${BASE}`, { recursive: true });
+            const rooted = argv.map((arg) => (arg.startsWith(".b") || arg.startsWith("2") ? `${jailRoot}/${arg}` : arg));
+            await expectRejected(quoted(rooted));
         });
 
         it("still accepts legitimate operations on real (non-symlink) paths under the jail", async () => {

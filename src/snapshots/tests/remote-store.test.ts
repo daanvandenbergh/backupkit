@@ -14,6 +14,7 @@ import { LocalSnapshotStore } from "../internal/local-store.js";
 import { LockJournal } from "../internal/lock.js";
 import { RemoteSnapshotStore, type RemoteRunner } from "../internal/remote-store.js";
 import { openStore } from "../store.js";
+import { LockWorld } from "./lock-world.js";
 
 /** Silent logger for the suites. */
 const log = new Logger({ level: "error", stdout: { write() {} }, stderr: { write() {} } });
@@ -598,40 +599,17 @@ describe("RemoteSnapshotStore", () => {
             expect((error as Error).message).toContain("cleared automatically once it has stayed that way for 15 minutes");
         });
 
+        // Who wins a contested one: lock-takeover.test.ts.
         it("stale takeover: a marker past the 24h TTL is removed and the lock re-acquired", async () => {
-            const twentyFiveHoursAgo = "2026-08-09T021502Z";
-            let lockMkdirs = 0;
-            const { runner, calls } = fakeRunner((argv) => {
-                if (argv[0] === "mkdir" && argv[1] === "--") {
-                    lockMkdirs += 1;
-                    return { exitCode: lockMkdirs === 1 ? 1 : 0 };
-                }
-                if (argv[0] === "find" && argv[1] === LOCK) {
-                    return { stdout: findOutput(LOCK, [twentyFiveHoursAgo]) };
-                }
-                return {};
-            });
+            const world = new LockWorld(ROOT, ["2026-08-09T021502Z"]);
+            const { runner } = fakeRunner((argv) => world.run(argv));
             const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW);
-            await expect(store.withLock(async () => "took over")).resolves.toBe("took over");
-            // The SECOND `find` is the compare-and-delete: the steal re-reads
-            // the lock and removes it only if it still presents the marker the
-            // first `find` judged. Without it this was a blind delete, and the
-            // round-trip in between was long enough for two contenders over one
-            // stale lock to both end up inside.
-            expect(calls.map((argv) => argv.slice(0, 2))).toEqual([
-                ["mkdir", "-p"],
-                ["mkdir", "--"],
-                ["find", LOCK],
-                ["find", LOCK],
-                ["rm", "-rf"],
-                ["mkdir", "--"],
-                ["mkdir", "-p"],
-                ["rm", "-rf"],
-            ]);
+            await expect(store.withLock(async () => [...(world.markers ?? [])])).resolves.toEqual(["2026-08-10T031502Z"]);
+            expect(world.markers).toBeNull();
         });
 
         it("the steal is abandoned when the lock changed between inspect and delete", async () => {
-            // The race the compare-and-delete exists for: contender A settles
+            // The race the claim exists for: contender A settles
             // the stale lock while we still hold our one-round-trip-old
             // observation of it. What sits there now is A's LIVE lock, so
             // losing the steal must be a skip - never a delete.
@@ -666,17 +644,8 @@ describe("RemoteSnapshotStore", () => {
         // design), and an honest holder SIGKILLed while its clock was wrong
         // leaves the same thing behind. That is a permanent DoS on the target.
         it("stale takeover: a marker dated in the FUTURE is stale, not held forever", async () => {
-            let lockMkdirs = 0;
-            const { runner } = fakeRunner((argv) => {
-                if (argv[0] === "mkdir" && argv[1] === "--") {
-                    lockMkdirs += 1;
-                    return { exitCode: lockMkdirs === 1 ? 1 : 0 };
-                }
-                if (argv[0] === "find" && argv[1] === LOCK) {
-                    return { stdout: findOutput(LOCK, ["2099-01-01T000000Z"]) };
-                }
-                return {};
-            });
+            const world = new LockWorld(ROOT, ["2099-01-01T000000Z"]);
+            const { runner } = fakeRunner((argv) => world.run(argv));
             const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW);
             await expect(store.withLock(async () => "took over")).resolves.toBe("took over");
         });
@@ -792,10 +761,11 @@ describe("RemoteSnapshotStore", () => {
             });
 
             it("loses it once every sign of life is older than the TTL", async () => {
-                const { runner, calls } = heldWith([FIRST, "2026-08-08T021502Z"]);
+                const world = new LockWorld(ROOT, [FIRST, "2026-08-08T021502Z"]);
+                const { runner } = fakeRunner((argv) => world.run(argv));
                 const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, true, "", new LockJournal());
                 await expect(store.unlock(false)).resolves.toMatchObject({ status: "removed" });
-                expect(calls.filter((argv) => argv[0] === "rm")).toEqual([["rm", "-rf", "--", LOCK]]);
+                expect(world.markers).toBeNull();
             });
 
             it("is not robbed when its sign of life arrives between the look and the removal", async () => {
@@ -999,17 +969,12 @@ describe("RemoteSnapshotStore unjailed (jail: false)", () => {
 
     it("reads the lock marker with ls, so the 24h TTL still frees a stale lock", async () => {
         const stale = "2026-08-01T000000Z"; // > 24 h before NOW
-        const { runner, calls } = fakeRunner((argv, call) => {
-            if (argv[0] === "mkdir" && argv[1] === "--") {
-                // First acquire attempt loses; after the stale lock is removed the retry wins.
-                return { exitCode: call < 3 ? 1 : 0 };
-            }
-            return argv[0] === "ls" && argv[3] === `${ROOT}/.backupkit.lock` ? { stdout: `${stale}\n` } : {};
-        });
+        const world = new LockWorld(ROOT, [stale]);
+        const { runner, calls } = fakeRunner((argv) => world.run(argv));
         const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW, false);
         await expect(store.withLock(async () => "ran")).resolves.toBe("ran");
         expect(calls.some((argv) => argv[0] === "ls" && argv[3] === `${ROOT}/.backupkit.lock`)).toBe(true);
-        expect(calls.some((argv) => argv[0] === "rm" && argv[3] === `${ROOT}/.backupkit.lock`)).toBe(true);
+        expect(world.markers).toBeNull();
     });
 });
 
