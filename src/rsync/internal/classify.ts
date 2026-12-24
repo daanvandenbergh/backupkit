@@ -120,6 +120,15 @@ const STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
         needle: /mkdir "?([^"\s]*)"? failed|failed to create directory/,
         meaning: "a destination directory could not be created - check the path exists and this user may write it",
     },
+    {
+        needle: /opendir ".*\/\." failed/,
+        meaning: "the SOURCE directory could not be listed - this user may enter it but not read it",
+    },
+    {
+        needle: /failed verification/,
+        meaning:
+            "a file could not be copied intact, not even on a second try - the source disk may be failing; if only this file is affected, add it to the exclude list",
+    },
 ];
 
 /**
@@ -135,6 +144,169 @@ const STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
  */
 const JAIL_REJECTED = /backupkit-remote: rejected/;
 
+/**
+ * Lines of an exit 23 that touched metadata only: the file's content is in the
+ * backup. Every word is anchored to the start of rsync's own message, never
+ * searched for: a PATH may contain "xattr", and that made an unreadable
+ * `xattr-notes.txt` read as "every file was copied".
+ */
+const METADATA_ONLY =
+    /^rsync: (\[\w+\] )?(failed to (set|read xattr|re-read xattr|write xattr) |chown |chgrp |set_acl|get_acl|set_xattr_acl|copy_xattrs|rsync_xal_set|delete of stat xattr)/;
+
+/**
+ * Lines of an exit 23 about ONE source file that is therefore simply absent:
+ * unreadable (with `--xattrs`, the attribute read is what fails and the file is
+ * left out with it), or something the destination filesystem cannot store - a
+ * name, or a link on exFAT and most SMB shares.
+ */
+const ONE_FILE_MISSING = new RegExp(
+    [
+        "^rsync: (\\[sender\\] )?(send_files failed to open |opendir |readlink_stat\\(|readlink |read errors mapping |get_xattr_(names|data): )",
+        ": (File name too long|Illegal byte sequence|Invalid argument) \\(\\d+\\)$",
+        '^rsync: (\\[\\w+\\] )?(symlink|link) ".* failed: (Operation not permitted|Operation not supported|Function not implemented) \\(\\d+\\)$',
+    ].join("|"),
+);
+
+/** Something at the DESTINATION that the source no longer has and rsync could not delete. */
+const NOT_DELETED = /^rsync: (\[generator\] (opendir "|delete_file: )|delete_file: )/;
+
+/** Whether an rsync stderr line reports a metadata failure, i.e. the content did arrive. */
+export function isMetadataOnly(line: string): boolean {
+    return METADATA_ONLY.test(line);
+}
+
+/** Whether an rsync stderr line reports an extra entry left at the destination; nothing is missing from the copy. */
+export function isNotDeleted(line: string): boolean {
+    return NOT_DELETED.test(line);
+}
+
+/** The source directory itself could not be entered or listed, so nothing below it was seen. */
+const SOURCE_GONE = /^rsync: (\[sender\] )?(change_dir "|opendir ".*\/\." failed)/;
+
+/** The stderr line saying the source directory itself was not there or not readable, or null. */
+export function sourceGone(stderr: string): string | null {
+    return stderrLines(stderr).find((line) => SOURCE_GONE.test(line)) ?? null;
+}
+
+/** Whether source files disappeared while rsync ran - one temp file, or the whole disk. */
+export function sawVanished(stderr: string): boolean {
+    return stderrLines(stderr).some((line) => /^(file|directory) has vanished: /.test(line));
+}
+
+/**
+ * The stderr line that makes an exit 23 UNFIT to save as a backup, or null when
+ * the exit 23 is the harmless kind. `stderr` is the raw, multi-line capture.
+ *
+ * rsync uses one exit code for "a file in your home directory could not be
+ * read", for "the source was not there" and for "the server could not write".
+ * All three used to be saved as a snapshot with a warning: a source that may be
+ * entered but not listed gave an EMPTY one, a full server 76 files of 3001.
+ *
+ * An ALLOWLIST on purpose: a line nobody has classified means nothing is saved,
+ * the run is reported as failed, and the line is quoted. A wrong refusal is loud
+ * and costs one run; a wrong acceptance is found at restore.
+ *
+ * `extrasAreHarmless`: a file rsync could not DELETE is an extra one, which a
+ * mirror may carry (a volume root has directories nobody may remove). In a
+ * staging directory it can be the half-copied file the run is trying to get
+ * rid of, so only the caller knows.
+ */
+export function spoiledBy(stderr: string, extrasAreHarmless: boolean): string | null {
+    return (
+        stderrLines(stderr).find(
+            (line) =>
+                /^ERROR: .* failed verification/.test(line) ||
+                SOURCE_GONE.test(line) ||
+                (line.startsWith("rsync: ") &&
+                    !METADATA_ONLY.test(line) &&
+                    !ONE_FILE_MISSING.test(line) &&
+                    !(extrasAreHarmless && NOT_DELETED.test(line))),
+        ) ?? null
+    );
+}
+
+/**
+ * The files rsync itself reports it left DAMAGED at the destination, as paths
+ * relative to `sourceRoot` - or null when one of them cannot be placed under it.
+ *
+ * A file that changes or fails to read while it is copied is caught by rsync's
+ * own checksum and copied again. When the second try fails too, rsync says
+ * "update discarded" - and with `--partial` it still leaves the damaged copy
+ * under the file's real name, at full size (measured, rsync 3.4.4). The same
+ * happens, without that line, when the file is gone or cannot be opened any
+ * more by the second try.
+ */
+export function damagedFiles(stderr: string, sourceRoot: string): string[] | null {
+    const unread = new Set<string>();
+    const damaged = new Set<string>();
+    for (const line of stderrLines(stderr)) {
+        const failed = /^ERROR: (.*) failed verification -- update/.exec(line);
+        if (failed !== null) {
+            damaged.add(unescapeName(failed[1]));
+            continue;
+        }
+        const misread = /read errors mapping "(.*)": /.exec(line);
+        if (misread !== null) {
+            unread.add(misread[1]);
+            continue;
+        }
+        const lost = /^(?:file has vanished: |rsync: (?:\[sender\] )?send_files failed to open )"(.*)"/.exec(line);
+        if (lost !== null && unread.has(lost[1])) {
+            const path = below(sourceRoot, lost[1]);
+            if (path === null) {
+                return null;
+            }
+            damaged.add(path);
+        }
+    }
+    return [...damaged];
+}
+
+/**
+ * The source paths an exit 23 could not read, relative to `sourceRoot` - or
+ * null when its stderr reports anything else as well, or a path that cannot be
+ * placed under the source. Metadata lines do not count: they leave no file out.
+ */
+export function unreadablePaths(stderr: string, sourceRoot: string): string[] | null {
+    const paths: string[] = [];
+    for (const line of stderrLines(stderr)) {
+        if (!line.startsWith("rsync: ") || METADATA_ONLY.test(line)) {
+            continue;
+        }
+        const unreadable =
+            /^rsync: (?:\[sender\] )?(?:send_files failed to open |opendir |readlink_stat\(|readlink |get_xattr_names: llistxattr\()"([^"]*)"/.exec(line);
+        const path = unreadable === null ? null : below(sourceRoot, unreadable[1]);
+        if (path === null) {
+            return null;
+        }
+        paths.push(path);
+    }
+    return paths;
+}
+
+/** A path as rsync printed it, relative to `sourceRoot`; null when it is not below it. */
+function below(sourceRoot: string, printed: string): string | null {
+    const path = unescapeName(printed);
+    const root = sourceRoot.endsWith("/") ? sourceRoot : `${sourceRoot}/`;
+    return path.startsWith(root) && path.length > root.length ? path.slice(root.length) : null;
+}
+
+/** Undo rsync's `\#ooo` (octal byte) escaping of the characters it does not print. */
+function unescapeName(name: string): string {
+    const bytes: Buffer[] = [];
+    let last = 0;
+    for (const match of name.matchAll(/\\#([0-7]{3})/g)) {
+        bytes.push(Buffer.from(name.slice(last, match.index)), Buffer.from([parseInt(match[1], 8)]));
+        last = match.index + match[0].length;
+    }
+    return Buffer.concat([...bytes, Buffer.from(name.slice(last))]).toString("utf8");
+}
+
+/** The trimmed lines of a raw stderr capture. */
+function stderrLines(stderr: string): string[] {
+    return stderr.split("\n").map((line) => line.trim());
+}
+
 /** The last non-empty line of a sanitized tail that looks like rsync reporting an error, or null. */
 function rsyncErrorLine(stderrTail: string): string | null {
     const lines = stderrTail
@@ -146,7 +318,7 @@ function rsyncErrorLine(stderrTail: string): string | null {
     // for the useful line means walking back past the summary.
     for (let i = lines.length - 1; i >= 0; i -= 1) {
         const line = lines[i];
-        if (/^(rsync:|@ERROR|backupkit-remote:)/.test(line) && !/^rsync error: .* at [a-z_]+\.c\(/.test(line)) {
+        if (/^(rsync:|ERROR:|@ERROR|backupkit-remote:)/.test(line) && !/^rsync error: .* at [a-z_]+\.c\(/.test(line)) {
             return line;
         }
     }

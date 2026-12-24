@@ -321,12 +321,11 @@ export class LocalSnapshotStore implements SnapshotStore {
         assertSnapshotName(newName);
         await mkdir(this.root, { recursive: true });
         const entries = await this.entries();
-        for (const entry of entries.filter(isDeletingName)) {
-            await rm(join(this.root, entry), { recursive: true, force: true });
-        }
         const partials = entries.filter(isPartialName).sort();
-        for (const extra of partials.slice(0, -1)) {
-            await rm(join(this.root, extra), { recursive: true, force: true });
+        // Garbage that will not go away must not stop the backup (same rule as
+        // the remote store): it is reported on every run until it is removed.
+        for (const garbage of [...entries.filter(isDeletingName), ...partials.slice(0, -1)]) {
+            await this.sweep(garbage);
         }
         const keep = partials.at(-1);
         if (keep === undefined) {
@@ -359,7 +358,7 @@ export class LocalSnapshotStore implements SnapshotStore {
                 `discarding the unfinished snapshot ${sanitize(keep)} - it shares files with a completed one, and resuming it could corrupt that backup; starting fresh`,
                 { unfinished: keep },
             );
-            await rm(keepPath, { recursive: true, force: true });
+            await this.setAside(keep);
             return { resumed: false };
         }
         const claimed = `${newName}.partial`;
@@ -367,6 +366,34 @@ export class LocalSnapshotStore implements SnapshotStore {
             await rename(join(this.root, keep), join(this.root, claimed));
         }
         return { resumed: true };
+    }
+
+    /** Delete this run's `<name>.partial` (see `SnapshotStore.discardPartial`). */
+    async discardPartial(name: string): Promise<void> {
+        assertSnapshotName(name);
+        await this.setAside(`${name}.partial`);
+    }
+
+    /**
+     * Get a partial out of the way: rename it to `.deleting`, then delete it.
+     * The rename is what matters - a directory this user may not empty (mode
+     * 0555 at the source) would otherwise stay the partial every later run
+     * resumes, fails on, and cannot delete.
+     */
+    private async setAside(partial: string): Promise<void> {
+        const deleting = partial.replace(/partial$/, "deleting");
+        await rename(join(this.root, partial), join(this.root, deleting));
+        await this.sweep(deleting);
+    }
+
+    /** Delete one leftover; a failure is reported and never stops the backup. */
+    private async sweep(garbage: string): Promise<void> {
+        await rm(join(this.root, garbage), { recursive: true, force: true }).catch((error) =>
+            this.log.warn(`could not delete the leftover ${sanitize(garbage)}, it keeps using disk space`, {
+                error: describeError(error),
+                hint: `delete ${sanitize(join(this.root, garbage))} by hand`,
+            }),
+        );
     }
 
     /** Atomic rename `<name>.partial` -> `<name>`; the destination must not pre-exist. */

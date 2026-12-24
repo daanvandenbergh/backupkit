@@ -12,7 +12,7 @@ keywords:
     - prune
     - GFS
 image: "/assets/docs/retention/hero.en.jpg"
-updated: "2026-08-12"
+updated: "2026-12-24"
 ---
 
 Every run leaves behind a dated snapshot. Retention decides how many of those you keep as they pile up. This page covers both.
@@ -28,6 +28,29 @@ A run transfers into `<timestamp>.partial` and is renamed into place only once i
 Files that have not changed since the previous complete snapshot are hard-linked instead of copied - meaning the new snapshot points at the same data on disk rather than duplicating it. So an unchanged tree costs almost nothing, and only changed and new files take up space.
 
 What you get is a full, browsable copy at every timestamp, for roughly the storage cost of an incremental backup. Snapshot names sort as plain strings, so "newest" is always unambiguous and history reads in order.
+
+## What a failed run leaves behind
+
+Nothing you can restore from by accident. A run that fails, for any reason, leaves at most a `<timestamp>.partial` directory: it is not in `backupkit list`, `restore` refuses it, `latest` skips it, and no later snapshot hard-links against it. The next run of that target resumes it - or, when there are several, resumes the newest and deletes the others.
+
+Resuming does not trust what is already there. rsync compares every file with the source again and replaces the half-copied ones. If a file cannot be read at that point, what was left of it is deleted, and when backupkit cannot tell which file is affected it starts over from an empty directory - so a half-copied file is never saved as if it were whole.
+
+rsync also reports "some files were not transferred" for very different situations, and backupkit reads which one it was:
+
+| What happened | What backupkit does |
+| --- | --- |
+| Some files could not be read (permissions) | Saves the snapshot **without** them, as a warning that names them |
+| A file kept changing, or the disk failed to read it, on both of rsync's tries | Removes the damaged copy, saves the rest, and names the file in a warning |
+| Files were deleted from the source while the backup ran | Runs one more pass, then saves the snapshot as a success |
+| The source is missing, cannot be listed, or lost more than half its files mid-run (an unplugged disk) | Fails, saves nothing |
+| The source is **empty** while the backup before it was not | Fails, saves nothing, also with `--force` - that is what an unmounted disk looks like. With no earlier backup to compare with, it is saved as a warning |
+| The destination cannot store a name or a link (exFAT, some SMB shares) | Saves the snapshot without it, as a warning that names it |
+| The destination could not write something else - full disk, refused rename | Fails, saves nothing |
+| Any message backupkit does not recognise | Fails, saves nothing, and quotes the message |
+
+`backupkit list` marks a snapshot that was saved with something missing. Two things it cannot promise: a file that is being written to while it is copied is saved as it was at that moment, so back up a database from its own dump; and nothing re-reads old snapshots to detect a disk that has gone bad since. [`rsync.verify`](/configuration/#rsync-tuning) compares every file by checksum before a snapshot is saved.
+
+Version 2.5.0 and older could save a snapshot in the situations marked "saves nothing" above. Those snapshots are not re-checked; `backupkit restore <target> <snapshot> --output <path>` and a look at the result is the way to be sure of one you depend on.
 
 ## A snapshot survives if any rule claims it
 
@@ -91,11 +114,11 @@ Pruning runs under the snapshot store lock, and deletion happens in two phases, 
 
 ## The content-collapse tripwire
 
-Retention picks snapshots by name and count, never by content. So a source that suddenly hands over a near-empty tree would produce near-empty snapshots, and retention would dutifully age out the ones holding your real data. That is how an archive gets destroyed from the source side without anyone running a delete.
+Retention picks snapshots by name and count, never by content. A source that is completely empty is [refused outright](#what-a-failed-run-leaves-behind), but one that suddenly hands over a near-empty tree would produce near-empty snapshots, and retention would dutifully age out the ones holding your real data. That is how an archive gets destroyed from the source side without anyone running a delete.
 
 To catch it: when a promoted snapshot holds fewer than **half** the files of the previous trusted run, **the automatic prune after that run is skipped**. A run whose file count rsync did not report at all trips the wire too, as long as a baseline exists - an unmeasurable count counts as a collapse, deliberately, since a hostile source decides whether its rsync emits a parsable stats block. The first-ever run has no baseline and cannot trip it.
 
-The snapshot itself is still stored - the data has already crossed the wire, and throwing it away would be the more destructive choice. The archive just grows until a human looks. The run is logged at error level and the collapse is recorded on that run's report, so it shows up in `backupkit logs` (or the journal). It does **not** show up in `backupkit status`, which still reports the run as a success - status carries the six columns it prints and nothing about collapse.
+The snapshot itself is still stored - the data has already crossed the wire, and throwing it away would be the more destructive choice. The archive just grows until a human looks. The run is logged at error level and finishes as a **warning**, which is what `backupkit status` shows as its last result, and `backupkit list` marks the snapshot as possibly not complete, with both file counts.
 
 The baseline it compares against is the newest run that did **not** itself trip the wire. That distinction is the whole guarantee: comparing against the newest run with any stats at all would mean the collapsed run became the new normal, so the next run would compare empty against empty, see nothing wrong, and prune on schedule - the tripwire would buy exactly one interval instead of holding until a human looks.
 

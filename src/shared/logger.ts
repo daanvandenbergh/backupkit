@@ -32,7 +32,7 @@
  * renderings are of the same event, chosen by who is reading.
  */
 
-import { paintAlert, wantsColor } from "./format.js";
+import { formatUtc, paintDim, paintLine, wantsColor } from "./format.js";
 import { sanitize } from "./sanitize.js";
 
 /** Log verbosity level, most to least severe. */
@@ -48,7 +48,7 @@ const LEVEL_LABEL: Record<LogLevel, string> = { error: "ERROR", warn: "WARN", in
 export interface LogStream {
     /** Write one chunk of text (a full line including its trailing newline). */
     write(chunk: string): unknown;
-    /** True when a terminal is on the other end (as on process.stderr); human lines then get a red alert label. */
+    /** True when a terminal is on the other end (as on process.stderr); human lines are then coloured by outcome. */
     isTTY?: boolean;
 }
 
@@ -73,6 +73,14 @@ export interface LoggerOptions {
      * unaffected - it always receives the machine line. Default false.
      */
     human?: boolean;
+    /**
+     * Lead every human console line with its UTC time. For a console that is
+     * read LATER - `backupkit start` left running in a terminal for weeks,
+     * where "last night or last month?" is the first question a failure
+     * raises. A one-shot verb leaves it off: the reader is watching it happen.
+     * Default false.
+     */
+    timestamps?: boolean;
     /**
      * Levels whose CONSOLE line is suppressed; the file sink still receives
      * them. `backupkit run` mutes "error", because it prints its own
@@ -99,6 +107,8 @@ interface ResolvedLoggerOptions {
     now: () => Date;
     /** Render console lines for a person rather than for grep. */
     human: boolean;
+    /** Lead human console lines with a timestamp. */
+    timestamps: boolean;
     /** Levels whose console line is suppressed (the file sink still gets them); mutable via `mute()`. */
     consoleMute: readonly LogLevel[];
 }
@@ -145,10 +155,10 @@ const CAUSE_FIELDS = ["error", "detail", "cause"];
 const HINT_FIELD = "hint";
 
 /**
- * The console line for a person: `<target>: [Error: |Warning: ]<message>[ -
- * <cause>][. Fix: <hint>]`. A SENTENCE, and nothing else. With `color` the
- * `Error:`/`Warning:` label is painted bold red - the caller decides, from the
- * stream it writes to, whether a terminal is there to see it.
+ * The console line for a person: `<target>: [Error: |Warning: |Success:
+ * ]<message>[ - <cause>][. Fix: <hint>]`. A SENTENCE, and nothing else. The
+ * label is also what `paintLine` colours the line by when a terminal is there
+ * to see it, so the words and the colour can never disagree.
  *
  * The TARGET LEADS, because it is the one thing that makes a line findable when
  * several targets are running: the eye follows a flush-left column, and
@@ -173,7 +183,7 @@ function humanLine(
     message: string,
     fields: LogFields | undefined,
     context: Readonly<Record<string, string | number | boolean>>,
-    color: boolean,
+    success: boolean,
 ): string {
     const parts: string[] = [];
     // A field beats the sticky context: a logger scoped to one target can still
@@ -182,9 +192,9 @@ function humanLine(
     if (target !== undefined) {
         parts.push(`${sanitize(String(target))}:`);
     }
-    const label = level === "error" ? "Error:" : level === "warn" ? "Warning:" : null;
+    const label = level === "error" ? "Error:" : level === "warn" ? "Warning:" : success ? "Success:" : null;
     if (label !== null) {
-        parts.push(color ? paintAlert(label) : label);
+        parts.push(label);
     }
     parts.push(sanitize(message));
     for (const key of CAUSE_FIELDS) {
@@ -222,6 +232,7 @@ export class Logger {
             fileSink: options?.fileSink ?? null,
             now: options?.now ?? (() => new Date()),
             human: options?.human ?? false,
+            timestamps: options?.timestamps ?? false,
             consoleMute: options?.consoleMute ?? [],
         };
         this.context = context ?? {};
@@ -258,6 +269,11 @@ export class Logger {
         };
     }
 
+    /** Whether console lines of this level are suppressed right now; see `mute`. */
+    mutes(level: LogLevel): boolean {
+        return this.options.consoleMute.includes(level);
+    }
+
     /** Log at error level (stderr). */
     error(message: string, fields?: LogFields): void {
         this.log("error", message, fields);
@@ -273,6 +289,15 @@ export class Logger {
         this.log("info", message, fields);
     }
 
+    /**
+     * Log a finished backup: info level (same stream, same threshold, same
+     * machine line), but labelled `Success:` for a person - the green line
+     * whose ABSENCE has to be noticeable.
+     */
+    success(message: string, fields?: LogFields): void {
+        this.log("info", message, fields, true);
+    }
+
     /** Log at debug level (stdout). */
     debug(message: string, fields?: LogFields): void {
         this.log("debug", message, fields);
@@ -284,11 +309,12 @@ export class Logger {
      * the human rendering when `human` is set, and nothing at all when the
      * level is muted.
      */
-    private log(level: LogLevel, message: string, fields?: LogFields): void {
+    private log(level: LogLevel, message: string, fields?: LogFields, success = false): void {
         if (LEVEL_RANK[level] > LEVEL_RANK[this.options.level]) {
             return;
         }
-        const parts: string[] = [this.options.now().toISOString(), LEVEL_LABEL[level]];
+        const at = this.options.now();
+        const parts: string[] = [at.toISOString(), LEVEL_LABEL[level]];
         const contextKeys = Object.keys(this.context);
         if (contextKeys.length > 0) {
             parts.push(`[${contextKeys.map((key) => renderField(key, this.context[key])).join(" ")}]`);
@@ -305,6 +331,15 @@ export class Logger {
             return;
         }
         const stream = level === "error" || level === "warn" ? this.options.stderr : this.options.stdout;
-        stream.write((this.options.human ? humanLine(level, message, fields, this.context, wantsColor(stream)) : line) + "\n");
+        if (!this.options.human) {
+            stream.write(line + "\n");
+            return;
+        }
+        const color = wantsColor(stream);
+        const text = humanLine(level, message, fields, this.context, success);
+        const stamp = this.options.timestamps ? formatUtc(at) : null;
+        stream.write(
+            (stamp === null ? "" : `${color ? paintDim(stamp) : stamp} `) + (color ? paintLine(text) : text) + "\n",
+        );
     }
 }

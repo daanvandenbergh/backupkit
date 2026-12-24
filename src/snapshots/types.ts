@@ -16,6 +16,12 @@ export interface SnapshotInfo {
     name: string;
     /** UTC creation time parsed from the name (the run's start time). */
     createdAt: Date;
+    /**
+     * What is missing or suspicious about this snapshot, or null when nothing
+     * is on record. From this host's run reports, which only reach back 50
+     * runs - so null means "nothing known", not a guarantee.
+     */
+    caveat: string | null;
 }
 
 /**

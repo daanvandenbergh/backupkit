@@ -116,3 +116,27 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
   documented `nosuid`/`nodev` archive mount.
 - **wrong_if:** `restore` gains a path that executes, serves, or auto-imports restored content, or
   the docs stop telling operators that a restored tree is untrusted until scanned.
+
+## A6. A promoted snapshot is as good as one rsync pass, not as a verified one
+
+- **Rule in play:** invariants 7 and 46 (what may carry a complete snapshot name).
+- **What is accepted.** Four narrow gaps between "rsync finished cleanly" and "every byte is right":
+  1. rsync decides a file is unchanged on size + mtime. A half-copied leftover of an interrupted run
+     would pass for the finished file only if it had the full size AND its mtime fell in the same
+     second as the source's.
+  2. Resuming a `.partial` that already holds hard links into older snapshots can change the MODE or
+     OWNER of a file those snapshots share. Never its content: rsync replaces files, it does not
+     write into them.
+  3. A `kill -9` of backupkit can orphan its rsync, which keeps writing while the next run resumes.
+  4. Nothing is fsynced before the rename, so a power cut on the archive host can lose the newest
+     snapshot's data after it got its name.
+- **Why it is not fixed.** 1 and 2 disappear by never resuming, and on the flaky link this package is
+  used on, 73 of 93 completed full snapshots needed a resume or a retry: without it there would have
+  been no backup at all. 3 and 4 need a process supervisor and a server-side command the deployed
+  jails reject.
+- **Compensating controls.** `rsync.verify: true` compares every file by checksum before the
+  promote and catches 1 and 3; an exit 23 on a resumed directory removes what it cannot vouch for;
+  the orphan dies with its ssh connection or its `--timeout`; older snapshots stay intact in every one of these cases.
+- **wrong_if:** a transfer ever runs with `--inplace` or `--append` (then a resume WOULD write into
+  older snapshots' content), or a file is found in a promoted snapshot that differs from its source
+  at the time of the run.

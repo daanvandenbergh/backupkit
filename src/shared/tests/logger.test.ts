@@ -322,6 +322,22 @@ describe("Logger human console mode", () => {
     });
 });
 
+describe("Logger.success", () => {
+    it("is an INFO line to a machine and a labelled one to a person", () => {
+        const lines: string[] = [];
+        const { logger, stdout } = testLogger({ human: true, fileSink: (line) => lines.push(line) });
+        logger.success("backup finished", { took: "3s" });
+        expect(stdout.chunks).toEqual(["Success: backup finished\n"]);
+        expect(lines).toEqual(["2026-08-10T03:15:00.123Z INFO backup finished took=3s"]);
+    });
+
+    it("obeys the info threshold", () => {
+        const { logger, stdout } = testLogger({ human: true, level: "warn" });
+        logger.success("hidden");
+        expect(stdout.chunks).toEqual([]);
+    });
+});
+
 describe("Logger consoleMute", () => {
     it("suppresses the console line while the file sink still records it", () => {
         const lines: string[] = [];
@@ -384,17 +400,35 @@ describe("Logger human console colour", () => {
         return Object.assign(captureStream(), { isTTY: true });
     }
 
-    it("paints the Error:/Warning: label bold red on a TTY", () => {
+    it("colours the whole line by its outcome on a TTY: red, yellow, green, plain", () => {
         vi.stubEnv("NO_COLOR", "");
         const stderr = ttyStream();
-        const { logger } = testLogger({ human: true, stderr });
+        const stdout = ttyStream();
+        const { logger } = testLogger({ human: true, stderr, stdout });
         const target = logger.with({ target: "web1" });
         target.error("cannot use this backup server", { error: "key refused", hint: "ssh-add k" });
         target.warn("waiting 15m before trying this target again");
         expect(stderr.chunks).toEqual([
-            "web1: \x1b[1;31mError:\x1b[0m cannot use this backup server - key refused. Fix: ssh-add k\n",
-            "web1: \x1b[1;31mWarning:\x1b[0m waiting 15m before trying this target again\n",
+            "\x1b[1;31mweb1: Error:\x1b[22m cannot use this backup server - key refused. Fix: ssh-add k\x1b[0m\n",
+            "\x1b[1;33mweb1: Warning:\x1b[22m waiting 15m before trying this target again\x1b[0m\n",
         ]);
+        target.success("backup finished in 3s");
+        target.info("backing up /srv");
+        expect(stdout.chunks).toEqual([
+            "\x1b[1;32mweb1: Success:\x1b[22m backup finished in 3s\x1b[0m\n",
+            "web1: backing up /srv\n",
+        ]);
+    });
+
+    it("timestamps lead the line, dimmed on a TTY and plain off one", () => {
+        vi.stubEnv("NO_COLOR", "");
+        const tty = ttyStream();
+        testLogger({ human: true, timestamps: true, stdout: tty }).logger.success("done");
+        const { logger, stdout } = testLogger({ human: true, timestamps: true });
+        logger.with({ target: "web1" }).success("done");
+        expect(tty.chunks).toEqual(["\x1b[2m2026-08-10T03:15:00Z\x1b[0m \x1b[1;32mSuccess:\x1b[22m done\x1b[0m\n"]);
+        // Children inherit it, like human mode itself.
+        expect(stdout.chunks).toEqual(["2026-08-10T03:15:00Z web1: Success: done\n"]);
     });
 
     it("stays plain when NO_COLOR is set, off a TTY, and in machine mode", () => {

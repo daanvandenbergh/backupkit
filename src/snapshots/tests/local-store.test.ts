@@ -1,4 +1,4 @@
-import { link, mkdir, mkdtemp, readdir, rm, stat, statfs, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, rm, stat, statfs, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -96,6 +96,39 @@ describe("LocalSnapshotStore", () => {
             await makeDir(MID);
             await store.claimPartial(NEW);
             expect((await readdir(root)).sort()).toEqual([MID]);
+        });
+
+        it("a leftover that cannot be deleted does not stop the run", async () => {
+            await makeDir(`${OLD}.deleting`);
+            const locked = join(root, `${OLD}.deleting`);
+            await chmod(locked, 0o500);
+            try {
+                await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: false });
+            } finally {
+                await chmod(locked, 0o700);
+            }
+        });
+
+        it("discardPartial deletes exactly this run's partial, and only for a real snapshot name", async () => {
+            await makeDir(`${NEW}.partial`);
+            await makeDir(MID);
+            await store.discardPartial(NEW);
+            expect(await readdir(root)).toEqual([MID]);
+            await expect(store.discardPartial("../evil")).rejects.toBeInstanceOf(SnapshotStoreError);
+        });
+
+        it.skipIf(process.getuid?.() === 0)("discardPartial gets a partial it cannot delete out of the way", async () => {
+            const readOnly = join(root, `${NEW}.partial`, "ro");
+            await mkdir(readOnly, { recursive: true });
+            await writeFile(join(readOnly, "x"), "x");
+            await chmod(readOnly, 0o555);
+            try {
+                await store.discardPartial(NEW);
+                expect(await readdir(root)).toEqual([`${NEW}.deleting`]);
+                await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: false });
+            } finally {
+                await chmod(join(root, `${NEW}.deleting`, "ro"), 0o755);
+            }
         });
 
         it("never touches names failing the snapshot regex family", async () => {

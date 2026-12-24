@@ -4,15 +4,21 @@
  * order; catch-up is exactly one run per missed window by construction of the
  * window comparison; per-target consecutive-failure backoff is derived from
  * run reports (no state file) with `min(15min * 2^(n-1), 6h)` - backoff can
- * delay a target but can NEVER stop it, and every backoff state transition
- * logs at error level.
+ * delay a target but can NEVER stop it.
+ *
+ * A target that is due and not getting backed up is never allowed to go quiet:
+ * whatever blocks it (failures, an unreachable server, a held lock, a full
+ * disk), the loop says so when it starts and again every REMIND_MS, each time
+ * with the last successful backup. Edge-only logging of those states is how a
+ * target blocked behind one leaked lock went 25 days without a backup on ONE
+ * warning line.
  */
 
 import type { ResolvedTarget } from "../../config/types.js";
 import type { ReachResult } from "../../ssh/reach.js";
 import type { Logger } from "../../shared/logger.js";
 import { describeError, isBackupkitError, isTransientFailure } from "../../shared/errors.js";
-import { formatDuration, formatUtc } from "../../shared/format.js";
+import { describeLastSuccess, formatDuration, formatUtc } from "../../shared/format.js";
 import { isDue, windowAnchor, windowIndex, type ScheduleSpec } from "../../shared/time.js";
 import type { DerivedBackoff } from "./reports.js";
 import type { RunReason, RunStatus, TargetRunReport } from "../types.js";
@@ -27,6 +33,21 @@ export const TICK_MS = 30_000;
  * silently stopped backing up says so on the same day.
  */
 const LOCK_HELD_ESCALATE_TICKS = 20;
+
+/** How often a target that is due but still not backed up repeats itself, at error level. */
+export const REMIND_MS = 6 * 3_600_000;
+
+/**
+ * Consecutive unreachable ticks before an outage is worth a line - five
+ * minutes at TICK_MS. A laptop's DNS drops for a minute several times a day,
+ * and two lines per target per blip is what buried the failures that mattered.
+ * ponytail: ticks, not wall clock - a slow tick only makes it later, and
+ * REMIND_MS still bounds the silence.
+ */
+const BLIP_TICKS = 10;
+
+/** Consecutive failures from which "will retry" stops being reassuring and the line turns into an error. */
+const ALARM_FAILURES = 3;
 
 /** Backoff base delay: 15 minutes. */
 const BACKOFF_BASE_MS = 15 * 60_000;
@@ -70,68 +91,104 @@ interface BackoffState {
     failures: number;
     /** `finishedAt` of the newest failed run, or null. */
     anchor: Date | null;
+    /** When this target last completed a backup, as far as anything on record knows. */
+    lastSuccessAt: Date | null;
+    /** The explained error behind the newest failure on record at startup, or null. */
+    lastError: string | null;
 }
+
+/** The state of a target nothing is known about. */
+const NO_HISTORY: BackoffState = { failures: 0, anchor: null, lastSuccessAt: null, lastError: null };
 
 /**
  * In-memory backoff bookkeeping, rehydrated from run reports at startup and
- * updated as each report is recorded. Logs ONLY the transitions INTO backoff -
- * enter (first failure), extend (further failures), ceiling - each at error
- * level, right after the `backup failed` line that caused it, because they
- * carry the one fact that line does not: when the next attempt happens.
+ * updated as each report is recorded. Every recorded failure logs ONE line
+ * right after the line naming its cause, carrying the facts that line lacks:
+ * when the data was last safe, how often this has failed, when it is retried.
+ * It is the single chokepoint every failed run passes through, so no failure
+ * path can forget to say it.
  *
- * Clearing the backoff is deliberately SILENT. It happens after the `backup
- * finished` line has already said the run succeeded, so a second line adds
- * nothing a reader does not have - and it used to say it at error level, which
- * made a healthy target's LAST line read as a failure.
+ * Clearing the backoff is deliberately SILENT: it happens after the `backup
+ * finished` line has already said the run succeeded.
  */
 export class BackoffTracker {
     /** Per-target state. */
     private readonly state = new Map<string, BackoffState>();
 
-    /** Logger for the transition lines. */
+    /** Logger for the failure lines. */
     private readonly log: Logger;
 
-    /** Construct a tracker logging transitions through `log`. */
+    /** Construct a tracker logging through `log`. */
     constructor(log: Logger) {
         this.log = log;
     }
 
-    /** Seed one target's state from its derived report history (no transition logs - nothing changed). */
+    /** Seed one target's state from its derived report history (no log lines - nothing changed). */
     rehydrate(target: string, derived: DerivedBackoff): void {
-        this.state.set(target, { failures: derived.consecutiveFailures, anchor: derived.lastFailedAt });
+        this.state.set(target, {
+            failures: derived.consecutiveFailures,
+            anchor: derived.lastFailedAt,
+            lastSuccessAt: derived.lastSuccessAt,
+            lastError: derived.lastError,
+        });
     }
 
     /**
-     * Record one finished run, logging an error line when it moves the target
-     * further INTO backoff. Success and warning clear the state silently;
-     * `aborted` and `skipped` never change it.
+     * Record one finished run. Success and warning clear the failure state
+     * silently and move the last success to `startedAt` (what the reports
+     * record, so the time does not shift across a restart); `aborted` and
+     * `skipped` change nothing.
+     *
+     * The level says who has to act. One or two failures with a recent backup
+     * behind them are a WARNING: the retry is already scheduled. From
+     * ALARM_FAILURES on - or when there is no successful backup at all - it is
+     * an ERROR, because the retries are plainly not working.
      */
-    record(target: string, status: RunStatus, finishedAt: Date): void {
-        const current = this.state.get(target) ?? { failures: 0, anchor: null };
+    record(target: string, status: RunStatus, finishedAt: Date, startedAt: Date = finishedAt): void {
+        const current = this.state.get(target) ?? NO_HISTORY;
         if (status === "failed") {
             const failures = current.failures + 1;
-            this.state.set(target, { failures, anchor: finishedAt });
+            this.state.set(target, { ...current, failures, anchor: finishedAt });
             const delayMs = backoffDelayMs(failures);
-            const nextAttemptAt = formatUtc(new Date(finishedAt.getTime() + delayMs));
-            const atCeiling = delayMs >= BACKOFF_CAP_MS;
-            // A failure with a retry already scheduled is a WARNING, not an
-            // error: nobody has to do anything, and the run that caused it has
-            // said its piece one line above. Only the CEILING is an error -
-            // six consecutive failures means the retries are not working and
-            // this is no longer something that fixes itself.
-            //
-            // "entering/extending failure backoff" was accurate and meant
-            // nothing to a reader: the two facts they need are how long
-            // backupkit will now wait and how many times this has happened.
-            const message = atCeiling
-                ? `this target has failed ${failures} times in a row - backing off the maximum ${formatDuration(delayMs)} between attempts`
-                : `waiting ${formatDuration(delayMs)} before trying this target again`;
-            this.log[atCeiling ? "error" : "warn"](message, { target, failures, nextAttemptAt });
+            const alarm = failures >= ALARM_FAILURES || current.lastSuccessAt === null;
+            this.log[alarm ? "error" : "warn"](
+                `${alarm ? "NOT BACKED UP" : "not backed up this time"}` +
+                    `${failures === 1 ? "" : `, failed ${failures} times in a row`}, next try in ${formatDuration(delayMs)}` +
+                    ` - ${describeLastSuccess(current.lastSuccessAt, finishedAt)}`,
+                {
+                    target,
+                    failures,
+                    nextAttemptAt: formatUtc(new Date(finishedAt.getTime() + delayMs)),
+                    lastSuccessAt: current.lastSuccessAt === null ? "never" : formatUtc(current.lastSuccessAt),
+                },
+            );
             return;
         }
         if (status === "success" || status === "warning") {
-            this.state.set(target, { failures: 0, anchor: null });
+            this.state.set(target, { failures: 0, anchor: null, lastSuccessAt: startedAt, lastError: null });
         }
+    }
+
+    /**
+     * Note a backup found in the ARCHIVE itself. Reports are this host's own
+     * memory, so a snapshot another writer made - or one older than a wiped
+     * state dir - is only visible here. Never moves the time backwards.
+     */
+    sawBackup(target: string, at: Date): void {
+        const current = this.state.get(target) ?? NO_HISTORY;
+        if (current.lastSuccessAt === null || current.lastSuccessAt.getTime() < at.getTime()) {
+            this.state.set(target, { ...current, lastSuccessAt: at });
+        }
+    }
+
+    /** When a target last completed a backup, or null when none is on record. */
+    lastSuccessFor(target: string): Date | null {
+        return this.state.get(target)?.lastSuccessAt ?? null;
+    }
+
+    /** Why a target was failing when this process started, or null. */
+    lastErrorFor(target: string): string | null {
+        return this.state.get(target)?.lastError ?? null;
     }
 
     /** Consecutive failures currently recorded for a target. */
@@ -209,8 +266,14 @@ export class Scheduler {
     /** Wakes the sleeping loop early on stop(). */
     private wake: (() => void) | null = null;
 
-    /** Per-target unreachable detail currently logged, so an outage is reported on its EDGES and not every 30 s. */
-    private readonly unreachable = new Map<string, string>();
+    /** Targets whose backup server answered at least once in this process - an outage after that may be a blip. */
+    private readonly reached = new Set<string>();
+
+    /** Ongoing outage per target: how many ticks it has lasted, and whether it has been logged. */
+    private readonly unreachable = new Map<string, { ticks: number; logged: boolean }>();
+
+    /** When each target that is behind last said so (epoch ms); absent while it is backed up. */
+    private readonly alertedAt = new Map<string, number>();
 
     /**
      * Per-target lock-held detail currently logged, and how many ticks it has
@@ -256,124 +319,193 @@ export class Scheduler {
             if (this.stopping) {
                 return;
             }
-            if (!target.enabled) {
-                continue;
-            }
-            const now = this.deps.now();
-            // Respect the failure backoff BEFORE any remote work. A backed-off
-            // target must not be LISTED or run: the due-check listing is an ssh
-            // round-trip for push targets, so gating backoff only before
-            // runTarget (as this used to) let an unreachable remote fail that
-            // listing on every 30 s tick - spamming a failure and driving the
-            // count to the 6 h ceiling instead of actually spacing retries out.
-            const until = this.deps.backoff.untilFor(target.name);
-            if (until !== null && now.getTime() < until.getTime()) {
-                continue;
-            }
-            if (!(await this.reachableNow(target))) {
-                continue;
-            }
-            let newest = this.newestCache.get(target.name);
-            if (newest === undefined) {
-                try {
-                    newest = await this.deps.lastFulfilledAt(target);
-                } catch (error) {
-                    // A failed due check is a FAILED RUN, not a quiet skip. For a
-                    // push target this listing is an ssh round-trip, so every
-                    // persistent condition (archive host down, key revoked, jail
-                    // script renamed) lands here - and a warn-and-continue left no
-                    // report, so consecutiveFailures stayed 0, backoff never
-                    // engaged, and `status` reported the last success forever
-                    // while nothing ran for weeks.
-                    const message = describeError(error);
-                    // Level follows the CAUSE. A dropped link is a warning -
-                    // the next tick retries it and no human action exists; a
-                    // permanent failure (refused key, changed host key) is an
-                    // error, because it will still be there tomorrow.
-                    const transient = isTransientFailure(error);
-                    this.deps.log[transient ? "warn" : "error"](
-                        transient
-                            ? "could not reach the backup server - recorded as a failed run, will retry"
-                            : "could not list snapshots - recorded as a failed run",
-                        { target: target.name, error: message },
-                    );
-                    // A failing state dir must never end the daemon loop.
-                    await this.deps.recordOutcome(target, "failed", "due-check-failed", message).catch((writeError) => {
-                        this.deps.log.error(
-                            "could not record this failure - backupkit status will not show it",
-                            { target: target.name, error: describeError(writeError) },
-                        );
-                    });
-                    continue;
-                }
-                this.newestCache.set(target.name, newest);
-            }
-            if (!isDue(target.schedule, newest, now)) {
-                continue;
-            }
-            try {
-                const report = await this.deps.runTarget(target);
-                this.clearLockHeld(target.name);
-                if (report.status === "success" || report.status === "warning") {
-                    // The run's own start time, not its snapshot name: a snapshot
-                    // is named for exactly that instant, and a mirror run has no
-                    // name at all. An unparseable time is dropped rather than
-                    // cached - an Invalid Date compares false against every
-                    // window, so caching one would make this target due on every
-                    // 30 s tick for the rest of the process's life.
-                    const fulfilled = new Date(report.startedAt);
-                    if (Number.isNaN(fulfilled.getTime())) {
-                        this.newestCache.delete(target.name);
-                    } else {
-                        this.newestCache.set(target.name, fulfilled);
-                    }
-                } else if (report.status === "skipped" && report.reason === "window") {
-                    // Something this loop did not create already fulfils the
-                    // window (a manual run, --force, or another writer): drop the
-                    // stale cache so the next tick re-reads instead of re-entering
-                    // the pipeline every 30 s for the rest of the window.
-                    this.newestCache.delete(target.name);
-                }
-            } catch (error) {
-                if (isBackupkitError(error) && error.code === "lock-held") {
-                    this.noteLockHeld(target.name, error.message);
-                    continue;
-                }
-                // Same silent failure as the due-check catch above, on its
-                // sibling path: this logged and wrote NO report, so
-                // consecutiveFailures stayed 0, backoff never engaged, and
-                // `status` reported the last success forever while nothing ran.
-                // Reachable whenever the local rsync becomes unusable
-                // (uninstalled, downgraded below the 3.2.5 floor, sandboxed away
-                // by ProtectSystem=strict), when the report write inside the
-                // pipeline fails, or on any unexpected throw.
-                const message = describeError(error);
-                // Same cause-based level as every other failure line. Most of
-                // what lands here really is a backupkit bug, but not all: an
-                // SshError can reach it from a path that does not catch, and
-                // calling a dropped link "an unexpected error inside backupkit"
-                // sends the reader hunting a bug that is not there.
-                const transient = isTransientFailure(error);
-                this.deps.log[transient ? "warn" : "error"](
-                    transient
-                        ? "run ended on a temporary problem - recorded as failed, will retry"
-                        : "unexpected error inside backupkit - recorded as a failed run",
-                    { target: target.name, error: message },
-                );
-                // A failing state dir must never end the daemon loop.
-                await this.deps.recordOutcome(target, "failed", "run-threw", message).catch((writeError) => {
-                    this.deps.log.error(
-                        "could not record this failure - backupkit status will not show it",
-                        { target: target.name, error: describeError(writeError) },
-                    );
-                });
+            if (target.enabled) {
+                await this.tickTarget(target);
             }
         }
     }
 
+    /** One target's share of a tick: decide whether it is due, run it, and keep it audible while it is behind. */
+    private async tickTarget(target: ResolvedTarget): Promise<void> {
+        const { backoff } = this.deps;
+        const now = this.deps.now();
+        // Respect the failure backoff BEFORE any remote work. A backed-off
+        // target must not be LISTED or run: the due-check listing is an ssh
+        // round-trip for push targets, so gating backoff only before
+        // runTarget (as this used to) let an unreachable remote fail that
+        // listing on every 30 s tick - spamming a failure and driving the
+        // count to the 6 h ceiling instead of actually spacing retries out.
+        const until = backoff.untilFor(target.name);
+        if (until !== null && now.getTime() < until.getTime()) {
+            // Said at once by a freshly started process, which would otherwise
+            // sit out an inherited backoff of up to 6 h in silence.
+            this.behind(target.name, backoff.lastErrorFor(target.name) ?? "waiting after the last failure");
+            return;
+        }
+        let newest = this.newestCache.get(target.name);
+        // A target that is not due needs no network, so an outage is none of
+        // its business: no probe, no line.
+        if (newest !== undefined && !isDue(target.schedule, newest, now)) {
+            this.alertedAt.delete(target.name);
+            return;
+        }
+        if (!(await this.reachableNow(target))) {
+            return;
+        }
+        if (newest === undefined) {
+            try {
+                newest = await this.deps.lastFulfilledAt(target);
+            } catch (error) {
+                // A failed due check is a FAILED RUN, not a quiet skip. For a
+                // push target this listing is an ssh round-trip, so every
+                // persistent condition (archive host down, key revoked, jail
+                // script renamed) lands here - and a warn-and-continue left no
+                // report, so consecutiveFailures stayed 0, backoff never
+                // engaged, and `status` reported the last success forever
+                // while nothing ran for weeks.
+                //
+                // Level follows the CAUSE. A dropped link is a warning - the
+                // next tick retries it and no human action exists; a permanent
+                // failure (refused key, changed host key) is an error, because
+                // it will still be there tomorrow.
+                await this.recordFailure(
+                    target,
+                    "due-check-failed",
+                    error,
+                    "backup FAILED, could not reach the backup server - will retry",
+                    "backup FAILED, could not list the snapshots",
+                );
+                return;
+            }
+            this.newestCache.set(target.name, newest);
+            if (newest !== null) {
+                backoff.sawBackup(target.name, newest);
+            }
+        }
+        if (!isDue(target.schedule, newest, now)) {
+            this.alertedAt.delete(target.name);
+            return;
+        }
+        // One target runs at a time, so a transfer that hangs silences ALL of
+        // them (rsync can deadlock with its own --timeout never firing).
+        const startedAt = now.getTime();
+        const slow = setInterval(() => {
+            const at = this.deps.now();
+            this.deps.log.warn(
+                `this backup is still running after ${formatDuration(at.getTime() - startedAt)}, and no other target runs until it ends` +
+                    ` - ${describeLastSuccess(backoff.lastSuccessFor(target.name), at)}`,
+                { target: target.name },
+            );
+        }, REMIND_MS);
+        try {
+            const report = await this.deps.runTarget(target);
+            this.clearLockHeld(target.name);
+            if (report.status === "success" || report.status === "warning") {
+                this.alertedAt.delete(target.name);
+                // The run's own start time, not its snapshot name: a snapshot
+                // is named for exactly that instant, and a mirror run has no
+                // name at all. An unparseable time is dropped rather than
+                // cached - an Invalid Date compares false against every
+                // window, so caching one would make this target due on every
+                // 30 s tick for the rest of the process's life.
+                const fulfilled = new Date(report.startedAt);
+                if (Number.isNaN(fulfilled.getTime())) {
+                    this.newestCache.delete(target.name);
+                } else {
+                    this.newestCache.set(target.name, fulfilled);
+                }
+            } else if (report.status === "skipped" && report.reason === "window") {
+                // Something this loop did not create already fulfils the
+                // window (a manual run, --force, or another writer): drop the
+                // stale cache so the next tick re-reads instead of re-entering
+                // the pipeline every 30 s for the rest of the window.
+                this.newestCache.delete(target.name);
+            } else if (report.status === "failed") {
+                this.alertedAt.set(target.name, this.deps.now().getTime());
+            } else if (report.status === "skipped") {
+                // The disk guard: the pipeline logs the transition once and
+                // then skips silently on every re-check.
+                if (this.alertedAt.has(target.name)) {
+                    this.behind(target.name, report.error ?? "skipped");
+                } else {
+                    this.alertedAt.set(target.name, this.deps.now().getTime());
+                }
+            }
+        } catch (error) {
+            if (isBackupkitError(error) && error.code === "lock-held") {
+                this.noteLockHeld(target.name, error.message);
+                return;
+            }
+            // Same silent failure as the due-check catch above, on its
+            // sibling path: this logged and wrote NO report, so
+            // consecutiveFailures stayed 0, backoff never engaged, and
+            // `status` reported the last success forever while nothing ran.
+            // Reachable whenever the local rsync becomes unusable
+            // (uninstalled, downgraded below the 3.2.5 floor, sandboxed away
+            // by ProtectSystem=strict), when the report write inside the
+            // pipeline fails, or on any unexpected throw.
+            //
+            // Same cause-based level as every other failure line. Most of what
+            // lands here really is a backupkit bug, but not all: an SshError
+            // can reach it from a path that does not catch, and calling a
+            // dropped link "an unexpected error inside backupkit" sends the
+            // reader hunting a bug that is not there.
+            await this.recordFailure(
+                target,
+                "run-threw",
+                error,
+                "backup FAILED on a temporary problem - will retry",
+                "backup FAILED on an unexpected error inside backupkit",
+            );
+        } finally {
+            clearInterval(slow);
+        }
+    }
+
+    /** Log a failure this loop caught itself, at the level its cause deserves, and record it as a failed run. */
+    private async recordFailure(
+        target: ResolvedTarget,
+        reason: RunReason,
+        error: unknown,
+        transientMessage: string,
+        permanentMessage: string,
+    ): Promise<void> {
+        const { log } = this.deps;
+        const message = describeError(error);
+        const transient = isTransientFailure(error);
+        log[transient ? "warn" : "error"](transient ? transientMessage : permanentMessage, {
+            target: target.name,
+            error: message,
+        });
+        this.alertedAt.set(target.name, this.deps.now().getTime());
+        // A failing state dir must never end the daemon loop.
+        await this.deps.recordOutcome(target, "failed", reason, message).catch((writeError) => {
+            log.error("could not record this failure - backupkit status will not show it", {
+                target: target.name,
+                error: describeError(writeError),
+            });
+        });
+    }
+
+    /** Say that a target is due and not backed up, at most once per REMIND_MS. */
+    private behind(target: string, why: string): void {
+        const now = this.deps.now();
+        const last = this.alertedAt.get(target);
+        if (last !== undefined && now.getTime() - last < REMIND_MS) {
+            return;
+        }
+        this.alertedAt.set(target, now.getTime());
+        this.deps.log.error(`NOT BACKED UP - ${describeLastSuccess(this.deps.backoff.lastSuccessFor(target), now)}`, {
+            target,
+            error: why,
+        });
+    }
+
     /**
-     * Whether this target's backup server is reachable, logging the state on
-     * its EDGES only - one line when an outage starts, one when it ends.
+     * Whether this target's backup server is reachable. An outage is logged
+     * when it has lasted BLIP_TICKS - or at once in a process that has never
+     * reached the server, where silence would read as "all is well" - then
+     * repeated by `behind`, and closed with one line.
      *
      * An unreachable server is NOT recorded as a failed run. A run that never
      * happened because the network was down is not evidence about the target,
@@ -391,52 +523,66 @@ export class Scheduler {
         if (this.deps.reachable === undefined) {
             return true;
         }
+        const { log, backoff } = this.deps;
         const result = await this.deps.reachable(target);
-        if (!result.ok) {
-            if (this.unreachable.get(target.name) !== result.detail) {
-                this.unreachable.set(target.name, result.detail);
-                this.deps.log.warn("backup server not reachable, skipping until it is", {
-                    target: target.name,
-                    kind: result.failure ?? "unknown",
-                    error: result.detail,
-                });
+        const outage = this.unreachable.get(target.name) ?? { ticks: 0, logged: false };
+        if (result.ok) {
+            this.reached.add(target.name);
+            this.unreachable.delete(target.name);
+            if (outage.logged) {
+                log.info("backup server is reachable again - resuming", { target: target.name });
             }
-            return false;
+            return true;
         }
-        if (this.unreachable.delete(target.name)) {
-            this.deps.log.info("backup server is reachable again - resuming", {
-                target: target.name,
-            });
+        outage.ticks += 1;
+        this.unreachable.set(target.name, outage);
+        if (outage.logged) {
+            this.behind(target.name, `the backup server is not reachable: ${result.detail}`);
+        } else if (outage.ticks >= BLIP_TICKS || !this.reached.has(target.name)) {
+            outage.logged = true;
+            const now = this.deps.now();
+            this.alertedAt.set(target.name, now.getTime());
+            log.warn(
+                `backup server not reachable, waiting for it - ${describeLastSuccess(backoff.lastSuccessFor(target.name), now)}`,
+                { target: target.name, kind: result.failure ?? "unknown", error: result.detail },
+            );
         }
-        return true;
+        return false;
     }
 
     /**
-     * Report a target skipped behind somebody else's lock, on the EDGES of the
-     * episode rather than once per tick.
+     * Report a target skipped behind somebody else's lock: once when the
+     * episode starts, once as an error when no ordinary concurrent run could
+     * still explain it, and from then on every REMIND_MS.
      *
-     * The escalation matters as much as the damping. A lock held by a real
-     * concurrent run clears in minutes and is nobody's problem; one still there
-     * after LOCK_HELD_ESCALATE_TICKS is a target that has silently stopped
-     * backing up, and the operator has to be told which command clears it. That
-     * is exactly the field case this whole change came from: 24 h of identical
-     * warn lines with nothing in them to act on.
+     * A lock held by a real concurrent run clears in minutes and is nobody's
+     * problem; one still there after LOCK_HELD_ESCALATE_TICKS is a target that
+     * has stopped backing up, and the operator has to be told which command
+     * clears it.
      */
     private noteLockHeld(target: string, detail: string): void {
         const seen = this.lockHeld.get(target);
         const ticks = (seen?.ticks ?? 0) + 1;
         this.lockHeld.set(target, { detail, ticks });
+        const now = this.deps.now();
         if (seen === undefined || seen.detail !== detail) {
+            this.alertedAt.set(target, now.getTime());
             this.deps.log.warn("skipped, another backupkit run has this target", { target, error: detail });
             return;
         }
         if (ticks === LOCK_HELD_ESCALATE_TICKS) {
-            this.deps.log.error("still blocked by a destination lock nobody is releasing - NOT backing up", {
-                target,
-                error: detail,
-                fix: `if no other backupkit is running, clear it with \`backupkit unlock ${target}\``,
-            });
+            this.alertedAt.set(target, now.getTime());
+            this.deps.log.error(
+                `NOT BACKED UP, still blocked by a lock - ${describeLastSuccess(this.deps.backoff.lastSuccessFor(target), now)}`,
+                {
+                    target,
+                    error: detail,
+                    hint: `if no other backupkit is running, clear it with \`backupkit unlock ${target}\``,
+                },
+            );
+            return;
         }
+        this.behind(target, detail);
     }
 
     /** The target got through to a run: end any lock-held episode, logging its edge. */

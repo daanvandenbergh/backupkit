@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+    describeLastSuccess,
     formatBytes,
     formatDuration,
     formatEndpoint,
     formatUtc,
     isValidBwlimit,
-    paintAlert,
-    paintAlertLine,
+    paintDim,
+    paintLine,
     parseMinFree,
     parseSize,
     wantsColor,
@@ -199,26 +200,51 @@ describe("wantsColor", () => {
     });
 });
 
-describe("paintAlert / paintAlertLine", () => {
-    const red = (label: string) => `\x1b[1;31m${label}\x1b[0m`;
+describe("paintLine", () => {
+    /** The expected rendering: bold colour for the head, plain colour for the rest, one reset. */
+    const painted = (sgr: number, head: string, rest: string) => `\x1b[1;${sgr}m${head}\x1b[22m${rest}\x1b[0m`;
 
-    it("wraps a label in bold red and resets after it", () => {
-        expect(paintAlert("Error:")).toBe(red("Error:"));
+    it.each([
+        ["Success: 2 targets backed up.", 32, "Success:"],
+        ["web1@srv: Success: backup finished in 3s", 32, "web1@srv: Success:"],
+        ["Warning: jail drift", 33, "Warning:"],
+        ["web1: Warning: NOT backed up", 33, "web1: Warning:"],
+        ["Error: config not found", 31, "Error:"],
+        ["web1@srv: FAILED - key refused", 31, "web1@srv: FAILED"],
+        ["Check FAILED - 2 problems above", 31, "Check FAILED"],
+    ])("colours the whole line by its label: %s", (line, sgr, head) => {
+        expect(paintLine(line)).toBe(painted(sgr, head, line.slice(head.length)));
     });
 
-    it("paints a leading Error: or Warning: and only the label", () => {
-        expect(paintAlertLine("Error: config not found")).toBe(`${red("Error:")} config not found`);
-        expect(paintAlertLine("Warning: jail drift")).toBe(`${red("Warning:")} jail drift`);
+    // A label further into the sentence is quoted text - often a remote peer's -
+    // and must never be able to turn a failure green or a success red.
+    it.each(["", "web1: backing up /srv", "web1: ran - Error: x", "an Error: mid-sentence", "web1: FAILEDX", "a b: FAILED", "x: said Success: ok"])(
+        "leaves a line with no label where labels go untouched: %s",
+        (line) => {
+            expect(paintLine(line)).toBe(line);
+        },
+    );
+});
+
+describe("paintDim", () => {
+    it("dims and resets", () => {
+        expect(paintDim("t")).toBe("\x1b[2mt\x1b[0m");
+    });
+});
+
+describe("describeLastSuccess", () => {
+    const now = new Date("2026-12-24T09:00:00Z");
+
+    it.each([
+        ["2026-11-27T00:00:00Z", "last successful backup was 27d 9h ago (2026-11-27T00:00:00Z)"],
+        ["2026-12-24T08:59:59.500Z", "last successful backup was just now (2026-12-24T08:59:59Z)"],
+        // A clock that stepped back must not print a negative age.
+        ["2026-12-24T10:00:00Z", "last successful backup was just now (2026-12-24T10:00:00Z)"],
+    ])("states the age and the instant: %s", (at, expected) => {
+        expect(describeLastSuccess(new Date(at), now)).toBe(expected);
     });
 
-    it("paints the FAILED of a target row and of the check summary", () => {
-        expect(paintAlertLine("web1@srv: FAILED - key refused")).toBe(`web1@srv: ${red("FAILED")} - key refused`);
-        expect(paintAlertLine("Check FAILED - 2 problems above")).toBe(`Check ${red("FAILED")} - 2 problems above`);
-    });
-
-    it("leaves every other line untouched, including a label that is not where labels go", () => {
-        for (const line of ["", "web1: backup finished in 3s", "web1: ran - Error: x", "an Error: mid-sentence", "web1: FAILEDX", "a b: FAILED"]) {
-            expect(paintAlertLine(line)).toBe(line);
-        }
+    it("says so when there has never been one", () => {
+        expect(describeLastSuccess(null, now)).toBe("there is NO successful backup on record");
     });
 });

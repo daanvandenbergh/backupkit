@@ -29,7 +29,7 @@ export async function startCommand(argv: string[], deps: CliDeps): Promise<numbe
         deps.stdout(COMMAND_HELP.start);
         return 0;
     }
-    const { config, engine } = deps.loadContext(values.config as string | undefined);
+    const { config, engine } = deps.loadContext(values.config as string | undefined, { longRunning: true });
     deps.wireSignals(() => engine.stop());
     // No serviceMode: encrypted keys are prompted for here, not refused. And
     // every key must load (when a TTY is present - see `preflight`).
@@ -47,7 +47,7 @@ export async function startCommand(argv: string[], deps: CliDeps): Promise<numbe
             deps.stdout("Running every target once now (--force), then scheduling.");
             printRunReport(await engine.run({ force: true, quietFailures: true }), deps.stdout);
         } catch (error) {
-            deps.stderr(`Initial --force pass failed: ${describeError(error)}`);
+            deps.stderr(`Error: the first --force pass failed - ${describeError(error)}`);
         }
     }
     // Then say WHEN - after any --force pass, whose runs move the very times

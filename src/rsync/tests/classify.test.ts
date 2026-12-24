@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { isPermanentSshStderr } from "../../ssh/classify.js";
-import { classifyExit, type ExitClass, describeRsyncStderr } from "../internal/classify.js";
+import {
+    classifyExit,
+    damagedFiles,
+    isNotDeleted,
+    describeRsyncStderr,
+    type ExitClass,
+    sawVanished,
+    sourceGone,
+    spoiledBy,
+    unreadablePaths,
+} from "../internal/classify.js";
 
 /** One row of the exit-code matrix: input exit + stderr tail, expected classification. */
 interface MatrixRow {
@@ -204,5 +214,125 @@ describe("describeRsyncStderr", () => {
         const cls = classifyExit(255, 'send_files failed to open "/srv/x": Permission denied (13)');
         expect(cls.retriable).toBe(true);
         expect(cls.message).not.toContain("authentication failed");
+    });
+});
+
+/** The line rsync 3.4.4 ends every exit 23 with. */
+const SUMMARY = "rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1356) [sender=3.4.4]";
+
+// Every line below was captured from rsync 3.4.4, not written from memory.
+describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
+    it.each([
+        'rsync: [sender] send_files failed to open "/s/a": Permission denied (13)',
+        'rsync: [sender] opendir "/s/sub" failed: Permission denied (13)',
+        'rsync: [sender] readlink_stat("/s/sub/x") failed: Permission denied (13)',
+        'rsync: [generator] failed to set permissions on "/d/a": Operation not permitted (1)',
+        'rsync: [generator] failed to set times on "/d/a": Operation not permitted (1)',
+        'rsync: [generator] chown "/d/a" failed: Operation not permitted (1)',
+        'rsync: [receiver] mkstemp "/d/.x.AbCdEf" failed: File name too long (63)',
+        'rsync: [sender] get_xattr_names: llistxattr("/s/./a",1024) failed: Permission denied (13)',
+        'rsync: [sender] failed to read xattr rsync.%stat for "/s/a": Permission denied (13)',
+        // exFAT and most SMB shares hold no links at all.
+        'rsync: [generator] symlink "/d/l" -> "x" failed: Operation not permitted (1)',
+        'rsync: [generator] link "/d/b" => a failed: Operation not supported (45)',
+        // The second try was good, or an ERROR line would follow.
+        "WARNING: db failed verification -- update discarded (will try again).",
+        'file has vanished: "/s/tmp"',
+        "IO error encountered -- skipping file deletion",
+        // ssh and the remote login shell write to the same stream.
+        "Warning: Permanently added 'nas' (ED25519) to the list of known hosts.",
+        "",
+    ])("may: %s", (line) => {
+        expect(spoiledBy(`${line}\n${SUMMARY}\n`, false)).toBeNull();
+    });
+
+    it.each([
+        'rsync: [sender] change_dir "/s" failed: No such file or directory (2)',
+        'rsync: [sender] opendir "/s/." failed: Permission denied (13)',
+        'rsync: [receiver] mkstemp "/d/.t.NQ1mId" failed: No space left on device (28)',
+        'rsync: [receiver] mkstemp "/d/.t.NQ1mId" failed: Operation not permitted (1)',
+        'rsync: [generator] recv_generator: mkdir "/d/sub" failed: No space left on device (28)',
+        'rsync: [generator] symlink "/d/l" -> "x" failed: No space left on device (28)',
+        // A word in the PATH says nothing about the message.
+        'rsync: [generator] recv_generator: mkdir "/d/xattr-1.0" failed: Disk quota exceeded (69)',
+        'rsync: [receiver] mkstemp "/d/xattr/.x.AbCdEf" failed: No space left on device (28)',
+        'rsync: [generator] opendir "/d/old" failed: Permission denied (13)',
+        'rsync: [receiver] rename "/d/.top.24TVq8" -> "top": Operation not permitted (1)',
+        "rsync: [generator] delete_file: unlink(gone/x) failed: Permission denied (13)",
+        "ERROR: db failed verification -- update discarded.",
+        "rsync: [sender] some message nobody has classified yet",
+    ])("may not: %s", (line) => {
+        // Found wherever it stands, behind any number of harmless ones.
+        const harmless = 'rsync: [sender] send_files failed to open "/s/a": Permission denied (13)\n'.repeat(3);
+        expect(spoiledBy(`${harmless}${line}\r\n${SUMMARY}`, false)).toBe(line);
+    });
+});
+
+describe("isNotDeleted", () => {
+    it("tolerates an extra file at the destination only where the caller says so", () => {
+        for (const line of [
+            'rsync: [generator] opendir "/d/.Trashes" failed: Permission denied (13)',
+            "rsync: [generator] delete_file: unlink(x) failed: Operation not permitted (1)",
+            "rsync: delete_file: rmdir(x) failed: Permission denied (13)",
+        ]) {
+            expect(isNotDeleted(line)).toBe(true);
+            expect(spoiledBy(line, true)).toBeNull();
+            expect(spoiledBy(line, false)).toBe(line);
+        }
+        expect(isNotDeleted('rsync: [sender] opendir "/s/sub" failed: Permission denied (13)')).toBe(false);
+    });
+});
+
+describe("unreadablePaths", () => {
+    const open = 'rsync: [sender] send_files failed to open "/s/a b": Permission denied (13)';
+
+    it.each([
+        ["every kind of unreadable", `${open}\nrsync: [sender] opendir "/s/sub" failed: Permission denied (13)\nrsync: [sender] readlink_stat("/s/c") failed: Permission denied (13)`, ["a b", "sub", "c"]],
+        ["metadata lines leave nothing out", `${open}\nrsync: [sender] failed to read xattr rsync.%stat for "/s/a b": Permission denied (13)`, ["a b"]],
+        ["an escaped name", 'rsync: [sender] opendir "/s/caf\\#303\\#251" failed: Permission denied (13)', ["caf\u00e9"]],
+        ["nothing at all", "", []],
+        ["any other line", `${open}\nrsync: [receiver] mkstemp "/d/.x" failed: File name too long (63)`, null],
+        ["the destination's own directory", 'rsync: [generator] opendir "/s/sub" failed: Permission denied (13)', null],
+        ["a path that is not in the source", 'rsync: [sender] opendir "/elsewhere" failed: Permission denied (13)', null],
+        ["the source itself", 'rsync: [sender] opendir "/s/" failed: Permission denied (13)', null],
+    ])("%s", (_label, stderr, expected) => {
+        expect(unreadablePaths(stderr, "/s")).toEqual(expected);
+    });
+});
+
+describe("sourceGone", () => {
+    it("tells the source itself from something inside it, and from the destination", () => {
+        expect(sourceGone('x\nrsync: [sender] change_dir "/s" failed: Permission denied (13)')).toContain("change_dir");
+        expect(sourceGone('rsync: [sender] opendir "/s/." failed: Permission denied (13)')).toContain("opendir");
+        expect(sourceGone('rsync: [sender] opendir "/s/sub" failed: Permission denied (13)')).toBeNull();
+        expect(sourceGone('rsync: [Receiver] change_dir "/d" failed: No such file or directory (2)')).toBeNull();
+        expect(sourceGone("")).toBeNull();
+    });
+});
+
+describe("damagedFiles", () => {
+    const misread = 'rsync: [sender] read errors mapping "/s/sub/db": Input/output error (5)';
+
+    it.each([
+        ["nothing damaged", 'rsync: [sender] send_files failed to open "/s/a": Permission denied (13)', "/s", []],
+        ["failed both tries", `${misread}\n${misread}\nERROR: sub/db failed verification -- update discarded.`, "/s", ["sub/db"]],
+        ["failed once, then vanished", `${misread}\nfile has vanished: "/s/sub/db"`, "/s", ["sub/db"]],
+        ["the same, with a source written as /", `${misread}\nfile has vanished: "/s/sub/db"`, "/", ["s/sub/db"]],
+        ["failed once, then could not be opened", `${misread}\nrsync: [sender] send_files failed to open "/s/sub/db": Permission denied (13)`, "/s", ["sub/db"]],
+        ["failed once, then copied", misread, "/s", []],
+        ["another file vanished", `${misread}\nfile has vanished: "/s/tmp"`, "/s", []],
+        ["named outside the source", `${misread}\nfile has vanished: "/s/sub/db"`, "/other", null],
+        ["reported twice", "ERROR: a failed verification -- update discarded.\nERROR: a failed verification -- update discarded.", "/s", ["a"]],
+        ["a name rsync had to escape", "ERROR: caf\\#303\\#251 \\#134#1 failed verification -- update retained.", "/s", ["caf\u00e9 \\#1"]],
+    ])("%s", (_label, stderr, sourceRoot, expected) => {
+        expect(damagedFiles(stderr, sourceRoot)).toEqual(expected);
+    });
+});
+
+describe("sawVanished", () => {
+    it("reads rsync's own line, not the word", () => {
+        expect(sawVanished('a\nfile has vanished: "/s/x"\n')).toBe(true);
+        expect(sawVanished('directory has vanished: "/s/d"')).toBe(true);
+        expect(sawVanished("rsync warning: some files vanished before they could be transferred (code 24)")).toBe(false);
     });
 });

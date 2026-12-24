@@ -12,7 +12,7 @@
 import { posix } from "node:path";
 
 import type { ExecResult } from "../../exec/exec.js";
-import { SnapshotStoreError } from "../../shared/errors.js";
+import { describeError, SnapshotStoreError } from "../../shared/errors.js";
 import { describeRemoteStderr } from "../../ssh/classify.js";
 import { formatUtc } from "../../shared/format.js";
 import type { Logger } from "../../shared/logger.js";
@@ -222,10 +222,11 @@ class RemoteLockBackend implements LockBackend {
      * concurrently. This is the remote analogue of the local backend's
      * META_GRACE_MS window, but unbounded: the jail's `find` surface cannot
      * read the lock dir's mtime, so there is no time signal for a markerless
-     * lock. ponytail: the price is that a holder that crashed in the tiny
-     * mkdir->marker window - or one whose lock became unreadable - leaves a lock
-     * only an operator `rm -rf` can clear; every marker-present, readable lock
-     * still auto-recovers via the 24 h TTL. Holder
+     * lock. The missing time signal is supplied one level up, by watching:
+     * `LockJournal.abandoned` retires a lock seen markerless for longer than
+     * any live acquire can take. ponytail: a lock that stays UNREADABLE is
+     * still only cleared by an operator; every marker-present, readable lock
+     * auto-recovers via the 24 h TTL. Holder
      * pid/hostname are unknowable through this command surface and stay null.
      */
     async inspect(): Promise<LockInspection> {
@@ -268,10 +269,7 @@ class RemoteLockBackend implements LockBackend {
             stale: false,
             pid: null,
             hostname: null,
-            // Worded so an operator learns this one does not clear itself. It
-            // reads "freshly acquired, wait a moment" and it can equally be a
-            // lock that will sit there forever, which is the opposite advice.
-            detail: "no creation marker - either just acquired, or left behind mid-acquire and it will NOT expire",
+            detail: "no creation marker - either just acquired, or left behind by a dropped connection; cleared automatically once it has stayed that way for 15 minutes",
             token: null,
         };
     }
@@ -452,12 +450,13 @@ export class RemoteSnapshotStore implements SnapshotStore {
     async claimPartial(newName: string): Promise<{ resumed: boolean }> {
         assertSnapshotName(newName);
         const entries = await this.listEntries();
-        for (const entry of entries.filter(isDeletingName)) {
-            await this.run(["rm", "-rf", "--", posix.join(this.root, entry)], "deleting-entry sweep");
-        }
         const partials = entries.filter(isPartialName).sort();
-        for (const extra of partials.slice(0, -1)) {
-            await this.run(["rm", "-rf", "--", posix.join(this.root, extra)], "stray-partial cleanup");
+        // Garbage that will not go away must not stop the backup. One snapshot
+        // holding a directory the archive account may not write into (mode 0555
+        // at the source) made its `rm -rf` fail - and with it EVERY later run,
+        // before a byte was sent. It is reported on every run until it is gone.
+        for (const garbage of [...entries.filter(isDeletingName), ...partials.slice(0, -1)]) {
+            await this.sweep(garbage);
         }
         const keep = partials.at(-1);
         if (keep === undefined) {
@@ -472,6 +471,36 @@ export class RemoteSnapshotStore implements SnapshotStore {
             );
         }
         return { resumed: true };
+    }
+
+    /**
+     * Get this run's `<name>.partial` out of the way (see
+     * `SnapshotStore.discardPartial`): rename it to `.deleting`, then delete
+     * it. The rename is what matters - a directory the archive account may not
+     * empty (mode 0555 at the source), or one too big to delete within the
+     * command timeout, would otherwise stay the partial every later run
+     * resumes, fails on, and cannot delete.
+     */
+    async discardPartial(name: string): Promise<void> {
+        assertSnapshotName(name);
+        const deleting = `${name}.deleting`;
+        await this.run(
+            ["mv", "--", posix.join(this.root, `${name}.partial`), posix.join(this.root, deleting)],
+            "partial discard",
+            NO_RETRY,
+        );
+        await this.sweep(deleting);
+    }
+
+    /** Delete one leftover; a failure is reported and never stops the backup. */
+    private async sweep(garbage: string): Promise<void> {
+        const path = posix.join(this.root, garbage);
+        await this.run(["rm", "-rf", "--", path], "leftover cleanup").catch((error) =>
+            this.log.warn(`could not delete the leftover ${sanitize(garbage)}, it keeps using disk space`, {
+                error: describeError(error),
+                hint: `delete ${sanitize(path)} on the backup server by hand`,
+            }),
+        );
     }
 
     /**
@@ -618,6 +647,7 @@ export class RemoteSnapshotStore implements SnapshotStore {
             this.log,
             fn,
             this.journal,
+            this.now,
         );
     }
 

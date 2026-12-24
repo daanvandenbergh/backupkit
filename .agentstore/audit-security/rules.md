@@ -261,7 +261,10 @@ even when nothing visibly fails.
     marker is stale), `src/engine/tests/backupkit.test.ts` ("a future-dated snapshot fails the
     run, is pruned by prune, and the target then runs again", "...that is the ONLY snapshot is
     never pruned away").*
-27. A run whose content COLLAPSES against the previous snapshot promotes but prunes nothing.
+27. A run whose content COLLAPSES against the previous snapshot promotes but prunes nothing - and a
+    completely EMPTY source, once there is history, does not promote at all (`emptySource`, no
+    `--force` override: it is what an unmounted disk looks like, and an empty snapshot becomes both
+    `latest` and the next hard-link base).
     `--delete --force` plus count-based retention means a compromised source that presents an
     empty or selectively-emptied tree promotes empty snapshots until retention has aged out
     every snapshot holding real data - destroying the archive from the source side, which is
@@ -574,6 +577,12 @@ the sink, not the file.
     containers with separate pid namespaces), and identity written where a push client could forge
     it is an attacker-controlled input to a decision whose wrong answer is two pipelines over one
     archive root.
+    A lock with NO marker is the one case with nothing to verify, and "held forever" was its answer
+    until a `mkdir` that timed out after the server had run it blocked a real target for 25 days.
+    It is now retired, but only by ELAPSED OBSERVATION: `MARKERLESS_SIGHTINGS` looks at a lock that
+    never gained a marker, spanning `MARKERLESS_ABANDONED_MS` of this host's own clock. The marker
+    follows the `mkdir` within one command timeout, so a live acquirer cannot look like that. One
+    look, or one long gap between two looks, must never be enough.
     ✗ `signal: ssh.signal` on the release   /  ✗ reclaim on `record.pid` alone, or on hostname alone
     ✓ `signal: detach ? undefined : ssh.signal`  /  ✓ same host AND (!isPidAlive || start mismatch)
     ```hunt
@@ -584,5 +593,49 @@ the sink, not the file.
     *graduated: `src/snapshots/tests/remote-store.test.ts` ("runs the lock release detached from the
     shutdown signal, and nothing else"), `src/snapshots/tests/lock.test.ts` (the
     "persisted across a restart" suite: never retakes a live pid, another host, an unparseable
-    record, or a markerless lock across a restart), `src/cli/tests/units.test.ts`
+    record, or a markerless lock across a restart; "is retired after 15 minutes of nothing but
+    markerless sightings"), `src/cli/tests/units.test.ts`
     (`TimeoutStopSec=45`, `ExitTimeOut` 45).*
+46. An rsync exit code is never enough to PROMOTE a snapshot; its stderr decides, by ALLOWLIST.
+    Exit 23 is one code for "one file was unreadable", "the source was not there", "the disk was
+    full" and "this file is damaged at the destination"; exit 24 is one code for "a temp file went
+    away" and "the source disk was unplugged". Accepting both with a warning promoted, measured
+    against rsync 3.4.4: an EMPTY snapshot (source mode 0311), 76 files of 3001 (full server), 6 of
+    212 (disk detached mid-run), and - because `--partial` keeps a file rsync says it "discarded" -
+    a full-size, partly zero-filled file under its real name. Nothing goes red: the run reports a
+    backup, `list` shows it, and it is found at restore. So `spoiledBy` lets through only lines
+    known to mean "this one source file is absent" or "metadata only", an unknown line refuses, a
+    vanished file costs one more pass (refused when that pass finds under half the files),
+    `damagedFiles` are excluded (which deletes them), and so are the unreadable ones on a directory
+    an interrupted pass wrote to. A new line goes on the allowlist only after reading what rsync
+    left on disk, ANCHORED to the start of the message: an unanchored `xattr` matched a path.
+    The repeats are for a STAGING directory only. A mirror's destination is live, and repeating
+    `--delete` over a source that just lost files emptied it (measured, disk detached mid-file):
+    it fails instead, and looks at the source again (`recheck`) before every retry.
+    ✗ `if (exitCode === 23 || exitCode === 24) { return promote("warning"); }`
+    ✓ `const spoiled = exitCode === 23 ? spoiledBy(stderr) : null; if (spoiled !== null) refuse(spoiled);`
+    ```hunt
+    rg -n "spoiledBy|damagedFiles|sourceGone|sawVanished|staging|exitCode === 2[34]" src/rsync src/engine/internal
+    expect: >= 20
+    witness: src/rsync/internal/classify.ts
+    ```
+    *graduated: `src/engine/tests/snapshot-integrity.test.ts` (the REAL rsync over temp trees:
+    every route above, asserting the CONTENT of what was promoted, and of the mirror) and
+    `src/rsync/tests/classify.test.ts` ("which exit 23 may still be saved as a backup") - expect:
+    >= 11 refused lines beside >= 12 allowed ones.*
+47. A target that is due and NOT being backed up never goes quiet, and every line that says so
+    carries the date of the last successful backup. Five separate conditions block a due target -
+    failure backoff, unreachable server, held lock, low disk, a transfer that never ends - and each
+    used to log once, on its edge. A lock then blocked a target for 25 days behind ONE line while
+    the terminal kept scrolling with the other targets' successes; the user found out by accident.
+    This is availability, but it fails exactly like a security invariant: silently, and only on the
+    day the archive is needed.
+    ✗ `if (!this.lockNoted.has(name)) { log.warn("skipped, locked"); }`   // once, then silence
+    ✓ `remind every REMIND_MS: "NOT BACKED UP - ${describeLastSuccess(at, now)}"`
+    ```hunt
+    rg -n "REMIND_MS|describeLastSuccess|NOT BACKED UP" src/engine src/cli/internal src/shared
+    expect: >= 12
+    witness: src/engine/internal/scheduler.ts
+    ```
+    *graduated: `src/engine/tests/scheduler.test.ts` (one reminder row per blocking condition,
+    incl. "a run that never ends is reported while it hangs").*

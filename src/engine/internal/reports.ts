@@ -150,6 +150,13 @@ export function newestStats(reports: readonly TargetRunReport[]): RunStats | nul
         if (report.contentCollapse !== null && report.contentCollapse !== undefined) {
             continue;
         }
+        // Only a run that SAVED something is a baseline. A verify-failed run
+        // carries stats too, so a source that collapsed and then failed
+        // verification made its own tiny count the trusted one - and the next
+        // run saw no collapse and pruned the last good snapshot.
+        if (report.status !== "success" && report.status !== "warning") {
+            continue;
+        }
         if (report.stats !== null && report.stats !== undefined) {
             return report.stats;
         }
@@ -235,6 +242,33 @@ export function unattestedBelow(
     return complete.filter((name) => name <= mark.newest && !attested.has(name));
 }
 
+/**
+ * What is wrong with a snapshot that was saved anyway, in a few words, or null
+ * when its run was clean. The one place that judgement is worded, for the
+ * finish line, `list` and `restore` alike.
+ */
+export function snapshotCaveat(report: TargetRunReport): string | null {
+    const collapse = report.contentCollapse ?? null;
+    if (collapse !== null) {
+        return `possibly NOT complete - it has ${collapse.files ?? "an unknown number of"} files, an earlier one had ${collapse.previousFiles}`;
+    }
+    if (report.skippedFiles.length > 0) {
+        const more = report.skippedFiles.length - 1;
+        return `NOT complete - missing ${sanitize(report.skippedFiles[0])}${more === 0 ? "" : ` and ${more} more`}`;
+    }
+    // rsync counts the source directory itself.
+    if (typeof report.stats?.totalFiles === "number" && report.stats.totalFiles <= 1) {
+        return "EMPTY - there were no files in the source";
+    }
+    return null;
+}
+
+/** Parse an ISO time out of a report, or null when it is not one. */
+function validDate(iso: string): Date | null {
+    const date = new Date(iso);
+    return Number.isNaN(date.getTime()) ? null : date;
+}
+
 /** Backoff bookkeeping derived from one target's reports. */
 export interface DerivedBackoff {
     /** Consecutive `failed` runs from the newest report, ignoring `aborted` and `skipped`, stopping at the first success/warning. */
@@ -257,6 +291,10 @@ export interface DerivedBackoff {
      * create). `status` asks it for EVERY target, because "when did this last
      * actually work" is a question a snapshot name only half answers and a
      * mirror could not answer at all.
+     *
+     * When the success report itself has rotated away, the time a later failed
+     * report carried forward (`TargetRunReport.lastSuccessAt`) stands in: a
+     * target failing for weeks is exactly the one this must not forget.
      */
     lastSuccessAt: Date | null;
     /**
@@ -290,16 +328,23 @@ export function deriveBackoff(reports: readonly TargetRunReport[]): DerivedBacko
     let lastSnapshot: string | null = null;
     let lastSuccessAt: Date | null = null;
     for (const report of reports) {
+        if (lastSuccessAt === null && typeof report.lastSuccessAt === "string") {
+            lastSuccessAt = validDate(report.lastSuccessAt);
+        }
         if (report.status === "failed") {
             consecutiveFailures += 1;
+            // Anchored to the newest FAILURE, whether or not a newer blocking
+            // skip already claimed `lastError` - without the anchor the backoff
+            // those failures earned is forgotten.
+            if (consecutiveFailures === 1) {
+                lastFailedAt = validDate(report.finishedAt);
+            }
             if (lastError === null) {
-                const finished = new Date(report.finishedAt);
-                lastFailedAt = Number.isNaN(finished.getTime()) ? null : finished;
                 // A failed report with no message still marks the newest
                 // failure, so the reason code stands in - never leave the
                 // scan looking for an older, less relevant failure.
                 lastError = report.error ?? report.reason ?? "no reason recorded";
-                lastErrorAt = lastFailedAt;
+                lastErrorAt = validDate(report.finishedAt);
             }
             continue;
         }
@@ -316,9 +361,8 @@ export function deriveBackoff(reports: readonly TargetRunReport[]): DerivedBacko
             (report.reason === "lock-held" || report.reason === "disk-low") &&
             lastError === null
         ) {
-            const finished = new Date(report.finishedAt);
             lastError = report.error ?? report.reason;
-            lastErrorAt = Number.isNaN(finished.getTime()) ? null : finished;
+            lastErrorAt = validDate(report.finishedAt);
             continue;
         }
         // aborted and other skips never increment the count and never stop the scan.
@@ -332,8 +376,13 @@ export function deriveBackoff(reports: readonly TargetRunReport[]): DerivedBacko
         // with a snapshot older than the newest completed run, which is exactly
         // the wrong record of where the archive stands.
         lastSnapshot = typeof report.snapshot === "string" ? report.snapshot : null;
-        const started = new Date(report.startedAt);
-        lastSuccessAt = Number.isNaN(started.getTime()) ? null : started;
+        // The later of the two: a carried date comes from the memory of the
+        // process that wrote it, and a daemon does not know about a backup
+        // someone made by hand next to it.
+        const completedAt = validDate(report.startedAt);
+        if (completedAt !== null && (lastSuccessAt === null || lastSuccessAt < completedAt)) {
+            lastSuccessAt = completedAt;
+        }
         break;
     }
     return {

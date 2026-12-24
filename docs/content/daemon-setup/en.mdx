@@ -13,7 +13,7 @@ keywords:
     - logs
     - passphrase
 image: "/assets/docs/daemon-setup/hero.en.jpg"
-updated: "2026-08-11"
+updated: "2026-12-24"
 ---
 
 There are exactly two ways to run backupkit on a schedule, and this page is one of them: **the OS runs it, as root, unattended** - a systemd unit on Linux, a launchd daemon on macOS. The other is [running the scheduler yourself](/run-it-yourself/) in your own session. They use different commands, different config files, different state directories, and they differ on one hard constraint: **a service cannot hold a key that has a passphrase.**
@@ -172,7 +172,7 @@ On **launchd**: `KeepAlive` set to `SuccessfulExit: false` with `ThrottleInterva
 
 After a crash or a reboot the daemon rebuilds its picture of the world from the run reports on disk. Recovery does five things:
 
-- resumes any in-progress `.partial` snapshot instead of starting over;
+- resumes any in-progress `.partial` snapshot instead of starting over - checking every file in it against the source again;
 - re-derives each target's failure counters from the run reports;
 - retakes any destination lock it can prove the killed run was holding;
 - re-adds every key to its agent;
@@ -188,22 +188,22 @@ Keys need no attention across a reboot: the service only ever holds unencrypted 
 
 A target that keeps failing does not spin. Its backoff grows as `15 min * 2^(n-1)` from the consecutive-failure count, capped at 6 hours.
 
-Backoff only ever delays a target's next run - it never stops scheduling it. Each step is logged right after the failure that caused it, because it carries the one fact that line does not: when the next attempt happens.
+Backoff only ever delays a target's next run - it never stops scheduling it. Each failure is followed by one line with the two facts it does not carry: when the next attempt happens, and **when the last successful backup was**.
 
 ```
-WARN  waiting 30m before trying this target again target=web failures=2 nextAttemptAt=2026-08-22T03:45:00Z
-ERROR this target has failed 6 times in a row - backing off the maximum 6h between attempts target=web failures=6 ...
+WARN  not backed up this time, failed 2 times in a row, next try in 30m - last successful backup was 1d 1h ago (2026-08-21T02:15:00Z) target=web failures=2 ...
+ERROR NOT BACKED UP, failed 3 times in a row, next try in 1h - last successful backup was 1d 2h ago (2026-08-21T02:15:00Z) target=web failures=3 ...
 ```
 
-The first five are **warnings**: a failure with a retry already scheduled needs nobody's attention. Reaching the **ceiling** is an **error** - six consecutive failures means the retries are not working and this is no longer something that fixes itself. Clearing the backoff logs nothing: it happens after `backup finished` has already reported the success, so a line there would only make a healthy target's last log entry look like a problem. Service-level restarts stay paced at 15 seconds independently of this.
+The first two are **warnings**: a failure with a retry already scheduled needs nobody's attention. The **third** in a row is an **error**, and so is any failure of a target that has no successful backup on record at all. While the target stays overdue the error is repeated every 6 hours, so a log you only glance at still shows it. Clearing the backoff logs nothing: it happens after `backup finished` has already reported the success, so a line there would only make a healthy target's last log entry look like a problem. Service-level restarts stay paced at 15 seconds independently of this.
 
 ## Reachability: the network is checked first
 
 Before a due target is dialled, the scheduler checks that its backup server is actually reachable - the local interfaces are up, its hostname resolves, and a TCP connection to its SSH port is answered. Only your configured backup server is probed; backupkit never contacts a third-party "are you online?" service.
 
-If it is unreachable, the target is **skipped, not failed**: one warning naming the cause, no run report, and the failure backoff is left untouched. A run that never happened because the Wi-Fi was down is not evidence about the target - and recording it as a failure is what used to turn one bad night into a wall of errors climbing to the 6-hour ceiling, so that the backup which could finally run when the link came back was still hours from being attempted. Because nothing is backed off, the very first tick after the network returns runs the missed window.
+If it is unreachable, the target is **skipped, not failed**: no run report, and the failure backoff is left untouched. A run that never happened because the Wi-Fi was down is not evidence about the target - and recording it as a failure is what used to turn one bad night into a wall of errors climbing to the 6-hour ceiling, so that the backup which could finally run when the link came back was still hours from being attempted. Because nothing is backed off, the very first tick after the network returns runs the missed window.
 
-The state is logged on its **edges**: one line when the outage starts, one when it ends. Ticks in between stay silent.
+A blip is not logged at all. An outage that has kept a due target waiting for 5 minutes gets one warning, and then an error every 6 hours for as long as it lasts - each with the date of the last successful backup, because a server that has been gone for a week is a week without backups.
 
 The probe can only ever delay a backup, never stop one, and it never decides that a failure is permanent. A host that answers - even to refuse the port - passes it, as does any probe that cannot reach a verdict, so every real condition still reaches SSH and gets reported properly.
 
@@ -214,11 +214,11 @@ A failure that reaches the log picks its level from its **cause**, so that a nig
 - **Warning** - a transient failure: no route, DNS did not answer, the connection timed out or dropped. The next attempt may well fix it and there is nothing to do.
 - **Error** - a permanent failure: authentication refused, a host key that is not pinned, a host key that changed. It will still be there tomorrow, and it needs you.
 
-So `ERROR` in a backupkit log means something is genuinely wrong, and `grep ERROR` is a useful thing to run. The line that reports a run failing follows the same rule and says what happens next:
+A temporary problem that keeps coming back stops being temporary: that is what the `NOT BACKED UP` line above is for. So `ERROR` in a backupkit log means something is genuinely wrong, and `grep ERROR` is a useful thing to run. The line that reports a run failing follows the same rule and says what happens next:
 
 ```
-WARN  backup did not finish - a temporary problem; the next scheduled attempt will try again ranFor="4m 12s" error="..."
-ERROR backup FAILED and will not fix itself - every attempt hits the same problem until it is resolved ranFor=3s error="..."
+WARN  backup FAILED on a temporary problem, will retry ranFor="4m 12s" error="..."
+ERROR backup FAILED and will not fix itself ranFor=3s error="..."
 ```
 
 ## Errors say what actually happened
@@ -229,7 +229,7 @@ An exit code names a *class* of failure; the line that says *which* failure is i
 | --- | --- |
 | `rsync error: ... (code 12) at io.c(228)` after `backupkit-remote: rejected` | the backup server's jail refused the command - reinstall it with `backupkit jail` (and it is **not** retried, because a refusal cannot succeed on a second try) |
 | `rsync: [receiver] write failed on "...": No space left on device (28)` | the destination filesystem is FULL |
-| `rsync: change_dir "/srv/data" failed: No such file or directory (2)` | the source directory could not be entered - it does not exist, or this user may not read it |
+| `rsync: change_dir "/srv/data" failed: No such file or directory (2)` | the SOURCE directory could not be entered - it does not exist, or this user may not read it |
 | `rsync: --link-dest arg does not exist` | the previous snapshot this run was going to hard-link against is gone; the next run makes a full copy |
 | `EXDEV: cross-device link, rename ...` | source and destination are on different filesystems - an archive root must be one filesystem |
 | `ENOSPC: no space left on device` | the filesystem is full |

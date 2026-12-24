@@ -58,6 +58,14 @@ export interface TargetRunReport {
     /** Sanitized error message when the run did not succeed cleanly, or null. */
     error: string | null;
     /**
+     * On a run that backed nothing up: ISO time of this target's last completed
+     * backup, or null when none is on record. Carried on every such report so
+     * the answer survives the success report itself being rotated away by a
+     * long run of failures. Absent on a completed run (it IS the last success),
+     * on a dry run, and on older persisted reports.
+     */
+    lastSuccessAt?: string | null;
+    /**
      * Set when the content-collapse tripwire fired: this snapshot holds far
      * fewer files than the previous run's, so the snapshot was promoted but
      * RETENTION WAS SKIPPED (no snapshot was pruned this run). Absent or null
@@ -150,6 +158,8 @@ export type RunReason =
     | "content-collapse"
     /** Another backupkit run holds this target's destination lock. */
     | "lock-held"
+    /** Not attempted: still waiting out the delay after an earlier failure. */
+    | "backoff"
     /** The due check could not list the archive, so the run never started. */
     | "due-check-failed"
     /** An unexpected error inside backupkit ended the run. */

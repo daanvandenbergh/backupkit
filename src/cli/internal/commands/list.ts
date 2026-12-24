@@ -48,5 +48,10 @@ export async function listCommand(argv: string[], deps: CliDeps): Promise<number
     for (const line of lines) {
         deps.stdout(line);
     }
+    // Under the table, only when there is something to say: which of these
+    // must not be mistaken for a full backup when choosing one to restore.
+    for (const info of infos.filter((entry) => entry.caveat !== null)) {
+        deps.stdout(`${info.target}: Warning: snapshot ${info.name} is ${info.caveat}`);
+    }
     return 0;
 }

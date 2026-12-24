@@ -94,6 +94,56 @@ describe("runTarget pipeline", () => {
         );
     });
 
+    it("the finish line is green for a whole backup and yellow, naming the gap, for one that is not", async () => {
+        const run = async (overrides: Partial<TargetRunnerDeps>): Promise<string> => {
+            const { log, lines } = captureLogger();
+            await runTarget(makeTarget(), makeDeps(new FakeStore(), { log, ...overrides }));
+            return lines.find((line) => line.includes("backup finished")) ?? "";
+        };
+        const whole = await run({});
+        expect(whole).toContain("INFO");
+        expect(whole).not.toContain("NOT complete");
+
+        const missing = await run({
+            transfer: fakeTransfer(makeTransferResult({ status: "warning", skippedFiles: ["/s/a", "/s/b"] })),
+        });
+        expect(missing).toContain("WARN");
+        expect(missing).toContain("it is NOT complete");
+        expect(missing).toContain("missing /s/a and 1 more");
+
+        const collapsed = await run({
+            previousStats: async () => ({ filesTransferred: 5, bytesTransferred: 500, totalFiles: 1000, deltaBytes: 500 }),
+            transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 3 }) })),
+        });
+        expect(collapsed).toContain("WARN");
+        expect(collapsed).toContain("it is possibly NOT complete - it has 3 files, an earlier one had 1000");
+    });
+
+    it("hands the transfer the state of its staging directory and a way to empty it", async () => {
+        for (const resumed of [false, true]) {
+            const store = new FakeStore();
+            store.partials = resumed ? ["2026-08-09T120000Z.partial"] : [];
+            const seen: { staging?: { resumed: boolean; discard: () => Promise<void> } }[] = [];
+            const { log, lines } = captureLogger();
+            await runTarget(makeTarget(), makeDeps(store, { log, transfer: fakeTransfer(makeTransferResult(), seen) }));
+            expect(seen[0].staging?.resumed).toBe(resumed);
+            await seen[0].staging?.discard();
+            expect(store.calls).toContain(`discardPartial:${SNAP}`);
+            expect(lines.some((line) => line.includes("(resuming the unfinished run)"))).toBe(resumed);
+        }
+    });
+
+    it("says how many snapshots it pruned on ONE line, with the names only as a field", async () => {
+        const store = new FakeStore();
+        store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
+        const { log, lines } = captureLogger();
+        await runTarget(makeTarget({ retention: { keepLast: 1 } }), makeDeps(store, { log }));
+        const pruned = lines.filter((line) => line.includes("pruned"));
+        expect(pruned).toHaveLength(1);
+        expect(pruned[0]).toContain("pruned 2 old snapshots");
+        expect(pruned[0]).toContain("2026-08-01T000000Z, 2026-08-02T000000Z");
+    });
+
     it("does not announce a backup it is not making (window skip)", async () => {
         const store = new FakeStore();
         store.names = [SNAP];
@@ -377,7 +427,8 @@ describe("runTarget pipeline", () => {
                     transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 3 }) })),
                 }),
             );
-            expect(report.status).toBe("success");
+            // Saved, but never reported as a clean success.
+            expect(report.status).toBe("warning");
             expect(report.contentCollapse).toEqual({ previousFiles: 1000, files: 3 });
             // Promoted (the data is already transferred), but nothing pruned.
             expect(store.names).toContain(SNAP);
@@ -455,7 +506,7 @@ describe("runTarget pipeline", () => {
                 }),
             );
 
-            expect(report.status).toBe("success");
+            expect(report.status).toBe("warning");
             expect(report.historyInsertion).toEqual({
                 previousNewest: "2026-08-03T000000Z",
                 previousCount: 3,
@@ -510,11 +561,67 @@ describe("runTarget pipeline", () => {
                 makeTarget({ retention: { keepLast: 1 } }),
                 makeDeps(store, {
                     previousStats: async () => null,
-                    transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 0 }) })),
+                    transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 2 }) })),
                 }),
             );
             expect(report.contentCollapse).toBeNull();
             expect(store.calls.filter((call) => call.startsWith("remove:")).length).toBeGreaterThan(0);
+        });
+
+        // rsync exits 0 on the bare mount point of an unplugged disk. The empty
+        // snapshot that made was `latest`, and the next run's hard-link base.
+        describe("an EMPTY source", () => {
+            const empty = makeStats({ totalFiles: 1, filesTransferred: 0, totalTransferredSize: 0 });
+
+            it.each([false, true])("is refused once there is history, --force or not (force: %s)", async (force) => {
+                const store = new FakeStore();
+                store.names = ["2026-08-01T000000Z"];
+                const { log, lines } = captureLogger("error");
+                const report = await runTarget(
+                    makeTarget({ retention: { keepLast: 1 } }),
+                    makeDeps(store, { log, transfer: fakeTransfer(makeTransferResult({ stats: empty })) }),
+                    { force },
+                );
+                expect(report.status).toBe("failed");
+                expect(report.reason).toBe("content-collapse");
+                expect(store.names).toEqual(["2026-08-01T000000Z"]);
+                expect(lines.some((line) => line.includes("the source is EMPTY"))).toBe(true);
+            });
+
+            it("is refused before the transfer when the estimate already shows it, keeping what was sent", async () => {
+                const store = new FakeStore();
+                store.names = ["2026-08-01T000000Z"];
+                store.partials = ["2026-08-09T120000Z.partial"];
+                const seen: unknown[] = [];
+                const report = await runTarget(
+                    makeTarget({ minFree: { kind: "bytes", bytes: 1 } }),
+                    makeDeps(store, { estimate: async () => empty, transfer: fakeTransfer(makeTransferResult(), seen) }),
+                );
+                expect(report.reason).toBe("content-collapse");
+                expect(seen).toEqual([]);
+                expect(store.partials).toEqual([`${SNAP}.partial`]);
+            });
+
+            it("is allowed again and again for a source that never had a file in it", async () => {
+                const store = new FakeStore();
+                store.names = ["2026-08-01T000000Z"];
+                const report = await runTarget(
+                    makeTarget(),
+                    makeDeps(store, {
+                        previousStats: async () => ({ filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, deltaBytes: 0 }),
+                        transfer: fakeTransfer(makeTransferResult({ stats: empty })),
+                    }),
+                );
+                expect(report.status).toBe("warning");
+            });
+
+            it("is saved, but as a warning, when there is no history to contradict it", async () => {
+                const report = await runTarget(
+                    makeTarget(),
+                    makeDeps(new FakeStore(), { transfer: fakeTransfer(makeTransferResult({ stats: empty })) }),
+                );
+                expect(report.status).toBe("warning");
+            });
         });
     });
 
@@ -547,7 +654,7 @@ describe("runTarget pipeline", () => {
             await failingRemove(name);
         };
         const report = await runTarget(makeTarget({ retention: { keepLast: 1 } }), makeDeps(store));
-        expect(report.status).toBe("success");
+        expect(report.status).toBe("warning");
         expect(report.error).toContain("retention failed");
         expect(store.names).toContain(SNAP);
     });

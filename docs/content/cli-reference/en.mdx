@@ -13,7 +13,7 @@ keywords:
     - service
     - start
 image: "/assets/docs/cli-reference/hero.en.jpg"
-updated: "2026-11-28"
+updated: "2026-12-24"
 ---
 
 The `backupkit` binary is a thin layer over the engine. An unknown flag, subcommand, or target name is a hard error that lists the valid names, so a typo never turns into a surprise. This page covers every command, its flags, and the exit codes.
@@ -131,11 +131,11 @@ A target whose destination lock is held is skipped, its run still recorded, and 
 
 Run the scheduler in the foreground **in your own session**, for as long as the process lives. Ctrl-C stops it cleanly.
 
-This is the supported home for **passphrase-protected keys**. On startup it launches backupkit's ssh-agent and adds every explicit remote's key to it, prompting on your terminal for each encrypted one; the schedule then runs against that unlocked agent. On a terminal, a key that fails to load - a mistyped passphrase, an unreadable file - makes `start` exit 1 naming each affected remote instead of scheduling; without a terminal it starts anyway and only that key's targets fail. Everything else - windows, retention, locking, the disk guard - is identical to the service.
+This is the supported home for **passphrase-protected keys**. On startup it launches backupkit's ssh-agent and adds every explicit remote's key to it, prompting on your terminal for each encrypted one; the schedule then runs against that unlocked agent. On a terminal, a key that fails to load - a mistyped passphrase, an unreadable file - makes `start` exit 1 naming each affected remote instead of scheduling. It then connects once to every remote an enabled target uses, `ssh_config` aliases included, and a server that **refuses** this machine - an empty ssh-agent, a wrong key, a changed host key - stops it the same way, with the fix. A server that is merely offline does not: that passes by itself. Without a terminal it starts anyway and only the affected targets fail. Everything else - windows, retention, locking, the disk guard - is identical to the service.
 
 Use it when a key has a passphrase, when you want to watch a schedule run before installing it, or on a machine where you would rather not install a root service. Its schedule dies with the process: nothing runs while you are logged out, and nothing comes back after a reboot. See [Run It Yourself](/run-it-yourself/) for the whole mode - which config it reads, where its state lives, and how to survive a logout.
 
-`--force` backs every target up once immediately - the same pass `backupkit run --force` makes, printed the same way, down to the per-target `FAILED - <reason>` row standing in for the engine's own error line rather than repeating it - and only then enters the schedule, so you do not have to wait for the first window to see the config work end to end. A failure in that opening pass is reported and the scheduler starts anyway.
+`--force` backs every target up once immediately - the same pass `backupkit run --force` makes, printed the same way - and only then enters the schedule, so you do not have to wait for the first window to see the config work end to end. A failure in that opening pass is reported and the scheduler starts anyway.
 
 Before entering the loop, both `start` and `daemon` print **when the next backup happens** - one sentence, never a table:
 
@@ -178,7 +178,13 @@ It reads the **service's** logs and nothing else. A scheduler you run yourself l
 
 ### list (alias: ls)
 
-List complete snapshots per target, oldest first. A snapshot counts as complete only once it has been renamed out of `<name>.partial`, so an interrupted run is invisible here. `ls` is the only alias in the CLI. If the archive directory does not exist yet it says there are no snapshots, points at `backupkit run`, and exits 0.
+List complete snapshots per target, oldest first. A snapshot counts as complete only once it has been renamed out of `<name>.partial`, so an interrupted run is invisible here. A snapshot that was saved but does **not** hold everything - a file could not be read, or the source had shrunk to under half - is named under the table:
+
+```
+photos: Warning: snapshot 2026-08-23T083000Z is NOT complete - missing /srv/photos/private.db
+```
+
+That comes from the run reports, which go back 50 runs per target; an older snapshot is listed without it. `ls` is the only alias in the CLI. If the archive directory does not exist yet it says there are no snapshots, points at `backupkit run`, and exits 0.
 
 A [mirror target](/configuration/#snapshot-or-mirror) contributes nothing here: it holds one live copy at its destination and no snapshots at all. Directories inside a mirrored tree are the source's own files, never archive entries, so backupkit never reads one as a listing.
 
@@ -199,9 +205,9 @@ The `LOCK` column covers **local** destinations only. A push target's lock lives
 Under the table, every target with a failure on record gets a short block saying **why**, taken from the newest failed run - and how to retry it now:
 
 ```
-persistance last failed at 2026-08-22T16:09:15Z (9 times in a row):
-  the destination filesystem is FULL (rsync exit 11) [rsync said: ... No space left on device (28)]
-  Waiting until 2026-08-22T22:09:15Z before trying again; `backupkit run --force persistance` retries it now.
+persistance: FAILED - last successful backup was 3d 4h ago (2026-08-19T12:00:00Z), failed 9 times in a row
+  2026-08-22T16:09:15Z: the destination filesystem is FULL (rsync exit 11) [rsync said: ... No space left on device (28)]
+  Trying again in 5h 59m (2026-08-22T22:09:15Z); `backupkit run --force persistance` retries it now.
 ```
 
 It reads the newest **failed** report specifically, not the newest report of any kind, so a skip recorded afterwards cannot hide the failure that is still driving the backoff. A healthy target gets no block.
@@ -283,7 +289,7 @@ Two things defeat that, and backupkit recovers from both by itself:
 - **The release could not run.** Releasing a remote lock is itself an ssh command, so a link that dies mid-run takes the release with it. backupkit remembers the lock it took, so its next run on that target retakes it - no wait, no command from you. The memory outlives a restart too: it is kept under the state dir, and a daemon that was killed while holding a lock retakes it when it comes back, once it can see that the process that held it is really gone.
 - **The holder died.** A **local** lock records its holder's pid, so the next run sees the process is gone and takes it over.
 
-What is left for this verb is a lock backupkit cannot prove is its own: one left by a run on **another machine**, one whose state dir was wiped, or a remote lock interrupted inside the acquire window (between the lock and its timestamp marker) - which carries no timestamp and so never expires at all. A remote lock that does carry one is cleared by its 24-hour TTL regardless.
+What is left for this verb is a lock backupkit cannot prove is its own: one left by a run on **another machine**, or one whose state dir was wiped. A remote lock is cleared by its 24-hour TTL regardless. A remote lock interrupted between the lock and its timestamp marker carries no timestamp to expire by; backupkit clears that one itself once it has seen it unchanged for 15 minutes, over at least five looks.
 
 That is what this verb is for:
 
@@ -338,13 +344,13 @@ The `authorized_keys` lines that point at the script come from `backupkit check`
 
 `--json` exists on the read-only commands machines actually consume: `status`, `list`, `target`, and `remote`. Each prints one JSON document on stdout, with logs going to stderr only.
 
-`list --json` is an array of `{ target, name, createdAt }` - `createdAt` a full-precision ISO-8601 string. `status --json` is an array of `{ target, lastSnapshot, lastSuccessAt, nextDueAt, lastResult, consecutiveFailures, lockHeld, lastError, lastErrorAt }`, where `lastSnapshot`, `nextDueAt`, and `lastResult` are `null` for a target that has never run (and `nextDueAt` is `null` for a disabled one), `lastSuccessAt` is the full-precision ISO start time of the newest run that backed the source up (`null` when there has never been one), `consecutiveFailures` is a number, `lockHeld` is a boolean that is always `false` for a push target, and `lastError`/`lastErrorAt` carry the explained message and ISO time of the newest **failed** run (both `null` when the target has no failure on record).
+`list --json` is an array of `{ target, name, createdAt, caveat }` - `createdAt` a full-precision ISO-8601 string, `caveat` what the snapshot is missing or `null`. `status --json` is an array of `{ target, lastSnapshot, lastSuccessAt, nextDueAt, lastResult, consecutiveFailures, lockHeld, lastError, lastErrorAt }`, where `lastSnapshot`, `nextDueAt`, and `lastResult` are `null` for a target that has never run (and `nextDueAt` is `null` for a disabled one), `lastSuccessAt` is the full-precision ISO start time of the newest run that backed the source up (`null` when there has never been one), `consecutiveFailures` is a number, `lockHeld` is a boolean that is always `false` for a push target, and `lastError`/`lastErrorAt` carry the explained message and ISO time of the newest **failed** run (both `null` when the target has no failure on record).
 
 `target --json` and `remote --json` each print one resolved object - the same shape the engine runs on, every default already filled in, and for `target` the derived remote and endpoints the table omits.
 
 `run`, `prune`, `check`, `service`, and `logs` have no `--json`. The stored run reports, the printed prune plan, and journald's `-o json` already cover the machine-readable side.
 
-Everything else is plain text, aligned with padding - no table library, so it all stays greppable. The one exception is the alert label: on a terminal, `Error:`, `Warning:` and `FAILED` are printed in bold red so a problem cannot scroll past unnoticed. Only the label is colored, and only when the stream is a terminal - piped output, `logging.file` and the journal stay plain - and setting [`NO_COLOR`](https://no-color.org) turns it off. Errors go to stderr as `Error: message`; the machine-readable part is the exit code, not a prefix a person has to read past. Stack traces appear only when `logging.level` is `debug`.
+Everything else is plain text, aligned with padding - no table library, so it all stays greppable. The one exception is an outcome: on a terminal the whole line is **green** for a finished backup, **yellow** for a warning and **red** for a failure, with the target and its label in bold, so a glance at a full screen tells you which it was. Everything else stays plain. Only when the stream is a terminal - piped output, `logging.file` and the journal stay plain - and setting [`NO_COLOR`](https://no-color.org) turns it off. Errors go to stderr as `Error: message`; the machine-readable part is the exit code, not a prefix a person has to read past. Stack traces appear only when `logging.level` is `debug`.
 
 ## Log lines: two audiences
 
@@ -353,25 +359,29 @@ The same log event is written twice, in two shapes, for the two people who read 
 **On your terminal** every line has one shape:
 
 ```
-<target>: [Warning: |Error: ]<what happened>[ - <why>][. Fix: <what to do>]
+<target>: [Success: |Warning: |Error: ]<what happened>[ - <why>][. Fix: <what to do>]
 ```
 
-The **target leads**, so several targets running at once stay readable as a flush-left column. The level appears only when it is a warning or an error, so a healthy run is a plain list of sentences. The cause follows the problem, and any advice ends the line after `Fix:` - the one place to look when you want the command:
+The **target leads**, so several targets running at once stay readable as a flush-left column. Only an outcome carries a label: `Success:`, `Warning:` or `Error:`. The cause follows the problem, and any advice ends the line after `Fix:` - the one place to look when you want the command:
 
 ```
-photos: backing up /srv/data -> snapshot 2026-08-23T083000Z
-photos: backup finished in 3s - saved as snapshot 2026-08-23T083000Z
-photos: pruned snapshot 2026-08-01T000000Z
-docs: Warning: backup server not reachable, skipping until it is - no answer - the host is offline, or this machine cannot reach it
-docs: Error: this snapshot has 3 files where the previous run had 40000 - retention skipped. Fix: verify the source, then run `backupkit prune` once you are satisfied the shrink is real
+2026-08-23T08:30:00Z photos: backing up /srv/data -> snapshot 2026-08-23T083000Z
+2026-08-23T08:30:03Z photos: Success: backup finished in 3s, 12 files copied (4.1 MiB) - saved as snapshot 2026-08-23T083000Z
+2026-08-23T08:30:04Z mail: Error: backup FAILED and will not fix itself - the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /keys/archive
+2026-08-23T08:30:04Z mail: Error: NOT BACKED UP, failed 3 times in a row, next try in 1h - last successful backup was 27d ago (2026-07-27T08:30:00Z)
+2026-08-23T08:30:09Z docs: Error: this snapshot has 3 files where the previous run had 40000 - retention skipped. Fix: verify the source, then run `backupkit prune` once you are satisfied the shrink is real
 ```
 
-No timestamp - you are watching it happen. **And no `key=value` tail, ever.** A fact you need is a fact the sentence says, in words and in units you read: `pruned snapshot 2026-08-01T000000Z`, not `pruned snapshot` followed by `snapshot=`; `needs 12 GiB plus a 2 GiB floor, only 3.1 GiB free`, not five raw byte counts. `backupkit run` prints its own `FAILED` line per target, so the engine's matching error line is kept off the console entirely - one event, one line:
+**A backup that did not happen always says when the last one did.** That is the line to look for: a schedule can fail for weeks while the terminal keeps scrolling, and "failed" alone does not tell you whether you are an hour behind or a month. As long as a target is overdue and blocked - failing, server unreachable, destination locked, disk full - it is repeated every 6 hours in red.
+
+`start` puts the time in front, because you read it hours later; the one-shot commands do not. **And no `key=value` tail, ever.** A fact you need is a fact the sentence says, in words and in units you read: `saved as snapshot 2026-08-23T083000Z`, not `saved` followed by `snapshot=`; `needs 12 GiB plus a 2 GiB floor, only 3.1 GiB free`, not five raw byte counts. `backupkit run` prints its own `FAILED` line per target, so the engine's matching error line is kept off the console entirely - one event, one line:
 
 ```
-persistance@archive: FAILED - the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /keys/archive_ed25519
-Done. 1 of 1 target failed - see above, or run: backupkit logs
+persistance@archive: FAILED - the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /keys/archive_ed25519 - last successful backup was 3d ago (2026-08-20T08:30:00Z)
+FAILED - 1 of 1 target not backed up, see above or run: backupkit logs
 ```
+
+The last line is the verdict on the whole pass: `Success:`, `Warning:` when something is missing or was not backed up, `FAILED`, or `Done.` when there was nothing to do.
 
 `backupkit start --force` does the same for its opening pass, and only for that pass: the scheduler loop it enters afterwards is the only thing that will report a failure at 3am, so its error lines come straight back the moment the pass ends.
 

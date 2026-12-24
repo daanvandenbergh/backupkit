@@ -15,6 +15,7 @@ import {
     reportDir,
     REPORTS_KEPT,
     runIdFor,
+    snapshotCaveat,
     writeTargetReport,
 } from "../internal/reports.js";
 import type { RunStatus, TargetRunReport } from "../types.js";
@@ -231,7 +232,72 @@ describe("deriveBackoff", () => {
     });
 });
 
+describe("deriveBackoff - a long run of failures forgets nothing", () => {
+    // A daemon stamps its reports from memory, and does not know about a backup
+    // someone made by hand next to it. For a mirror this date decides due-ness.
+    it("a newer completed run beats an older date carried by a report written after it", () => {
+        const stale = makeReport({ status: "skipped", reason: "window", snapshot: null, lastSuccessAt: "2026-07-01T00:00:00.000Z" });
+        const manual = makeReport({ status: "success", startedAt: "2026-07-02T00:00:00.000Z" });
+        expect(deriveBackoff([stale, manual]).lastSuccessAt?.toISOString()).toBe("2026-07-02T00:00:00.000Z");
+    });
+
+    // 50 reports are kept. A target failing hourly rotates its last SUCCESS
+    // away in two days, after which "when was the last good backup?" - the
+    // one thing worth knowing about it - read "never".
+    it("takes the last success from the failed reports once the success report has rotated away", () => {
+        const carried = makeReport({ status: "failed", snapshot: null, lastSuccessAt: "2026-07-01T00:00:00.000Z" });
+        const derived = deriveBackoff([carried, carried, carried]);
+        expect(derived.lastSuccessAt?.toISOString()).toBe("2026-07-01T00:00:00.000Z");
+        expect(derived.consecutiveFailures).toBe(3);
+    });
+
+    it("older reports without the field, a null and garbage all fall back to the success report", () => {
+        const success = makeReport({ startedAt: "2026-08-01T00:00:00.000Z" });
+        for (const lastSuccessAt of [undefined, null, "not a date"]) {
+            const derived = deriveBackoff([makeReport({ status: "failed", lastSuccessAt }), success]);
+            expect(derived.lastSuccessAt?.toISOString()).toBe("2026-08-01T00:00:00.000Z");
+        }
+    });
+
+    it("a newer blocking skip does not cost the failures behind it their backoff anchor", () => {
+        const derived = deriveBackoff([
+            makeReport({ status: "skipped", reason: "lock-held", error: "held", finishedAt: "2026-08-10T13:00:00.000Z" }),
+            seq("failed", "2026-08-10T12:00:00.000Z"),
+            seq("failed", "2026-08-10T11:00:00.000Z"),
+        ]);
+        expect(derived.lastFailedAt?.toISOString()).toBe("2026-08-10T12:00:00.000Z");
+        expect(derived.lastError).toBe("held");
+        expect(derived.lastErrorAt?.toISOString()).toBe("2026-08-10T13:00:00.000Z");
+    });
+});
+
+describe("snapshotCaveat", () => {
+    it.each([
+        [{}, null],
+        [{ skippedFiles: ["/a"] }, "NOT complete - missing /a"],
+        [{ skippedFiles: ["/a", "/b", "/c"] }, "NOT complete - missing /a and 2 more"],
+        [{ contentCollapse: { previousFiles: 40_000, files: 3 } }, "possibly NOT complete - it has 3 files, an earlier one had 40000"],
+        [{ contentCollapse: { previousFiles: 40_000, files: null } }, "possibly NOT complete - it has an unknown number of files, an earlier one had 40000"],
+        [{ stats: { filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, deltaBytes: 0 } }, "EMPTY - there were no files in the source"],
+        [{ stats: { filesTransferred: 1, bytesTransferred: 1, totalFiles: 2, deltaBytes: 1 } }, null],
+        // The collapse is the bigger news of the two.
+        [{ contentCollapse: { previousFiles: 9, files: 1 }, skippedFiles: ["/a"] }, "possibly NOT complete - it has 1 files, an earlier one had 9"],
+        [{ skippedFiles: ["/a\x1b[31m"] }, "NOT complete - missing /a[31m"],
+    ])("%j -> %s", (over, expected) => {
+        expect(snapshotCaveat(makeReport(over as Partial<TargetRunReport>))).toBe(expected);
+    });
+});
+
 describe("newestStats - the content-collapse baseline", () => {
+    // A verify-failed run saved nothing but does carry stats. Trusting them
+    // made a collapsed source its own baseline, and the next run pruned the
+    // last good snapshot.
+    it.each(["failed", "aborted", "skipped"] as const)("never takes a %s run as the baseline", (status) => {
+        const collapsed = makeReport({ status, stats: { filesTransferred: 0, bytesTransferred: 0, totalFiles: 2, deltaBytes: 0 } });
+        expect(newestStats([collapsed])).toBeNull();
+        expect(newestStats([collapsed, makeReport()])?.totalFiles).toBe(120_433);
+    });
+
     /** A report that completed a transfer with `totalFiles` files. */
     function withFiles(totalFiles: number, overrides: Partial<TargetRunReport> = {}): TargetRunReport {
         return makeReport({

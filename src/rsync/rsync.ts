@@ -18,7 +18,18 @@ import { CONTROL_RETRY_POLICY, transferRetryPolicy, withTransientRetry } from ".
 import { sanitize } from "../shared/sanitize.js";
 import { describeTransientSshStderr, sshStderrTail } from "../ssh/classify.js";
 import { buildArgs, type TransferSpec } from "./internal/args.js";
-import { classifyExit, type ExitClass } from "./internal/classify.js";
+import {
+    classifyExit,
+    damagedFiles,
+    describeRsyncStderr,
+    type ExitClass,
+    isMetadataOnly,
+    isNotDeleted,
+    sawVanished,
+    sourceGone,
+    spoiledBy,
+    unreadablePaths,
+} from "./internal/classify.js";
 import { parseStats2, type RsyncStats } from "./internal/stats.js";
 
 export { buildArgs, type BuildMode, type TransferOptions, type TransferSpec } from "./internal/args.js";
@@ -197,7 +208,7 @@ export interface TransferAttempt {
 
 /** Outcome of a successful (promotable) transfer. */
 export interface TransferResult {
-    /** "success" on exit 0; "warning" on exit 23/24 (still promoted). */
+    /** "success" on exit 0/24; "warning" on exit 23, when source files could not be read (still promoted). */
     status: "success" | "warning";
     /** Every attempt this run made, first to last. */
     attempts: TransferAttempt[];
@@ -207,8 +218,34 @@ export interface TransferResult {
     skippedFiles: string[];
 }
 
+/** Extra passes one run spends on leaving out files that could not be read or not be copied intact. */
+const MAX_REPAIRS = 3;
+
+/**
+ * How much of a transfer's stderr is kept (exec's default is 1 MiB). The whole
+ * of it decides whether an exit 23 may be saved: a source with thousands of
+ * unreadable files pushed the one line that said "disk full" out of the window.
+ */
+const TRANSFER_CAPTURE_CHARS = 16 * 1024 * 1024;
+
+/**
+ * An rsync exclude pattern matching exactly one path under the transfer root.
+ * rsync reads a backslash as an escape only in a pattern that has a wildcard.
+ */
+function excludeExactly(path: string): string {
+    return `/${/[*?[]/.test(path) ? path.replace(/[\\*?[]/g, "\\$&") : path}`;
+}
+
 /** Cap on the offending paths extracted from an exit-23 stderr. */
 const SKIPPED_FILES_CAP = 100;
+
+/** One source path that is not in the backup. */
+interface SkippedPath {
+    /** The path as rsync printed it, sanitized. */
+    path: string;
+    /** rsync's own reason ("Permission denied"), or null when the line had none. */
+    reason: string | null;
+}
 
 /**
  * Extract up to 100 offending paths from an exit-23 stderr: the first
@@ -219,13 +256,13 @@ const SKIPPED_FILES_CAP = 100;
  * at all, and telling someone whose volume is unmounted to "fix the
  * permissions" sends them after the wrong thing.
  */
-function extractSkippedPaths(stderr: string): { path: string; reason: string | null }[] {
-    const found: { path: string; reason: string | null }[] = [];
+function extractSkippedPaths(stderr: string): SkippedPath[] {
+    const found: SkippedPath[] = [];
     for (const line of stderr.split("\n")) {
         if (found.length >= SKIPPED_FILES_CAP) {
             break;
         }
-        if (!line.startsWith("rsync")) {
+        if (!line.startsWith("rsync") || isMetadataOnly(line) || isNotDeleted(line)) {
             continue;
         }
         const match = /"([^"]+)"/.exec(line);
@@ -269,56 +306,228 @@ export async function runTransfer(params: {
     signal?: AbortSignal;
     /** Spawn function, injectable for tests. */
     execFn?: ExecFn;
+    /**
+     * Snapshot runs only: the staging directory this transfer fills. Its
+     * presence turns on the rule that keeps leftovers out of a snapshot.
+     *
+     * An interrupted pass leaves half-written files behind under their real
+     * names. A later pass replaces them, unless it cannot read that file any
+     * more - and then the half-written copy would be saved as if it were the
+     * backup. So an exit 23 after an interruption runs once more WITHOUT the
+     * files it could not read, which deletes what was left of them; when it
+     * says anything else, the backup starts over from an empty directory.
+     *
+     * Files that VANISHED during a pass always get a second one. If it was a
+     * temp file, the second pass deletes its leftover and ends clean; if it was
+     * the source disk being unplugged (6 files of 212 copied, same exit code),
+     * the second pass finds the source gone or empty and nothing is saved.
+     *
+     * A mirror has no staging directory and omits this: its destination is live,
+     * and a second `--delete` pass over a source that just lost files is the one
+     * thing its collapse guard exists to prevent.
+     */
+    staging?: {
+        /** True when the directory already held an earlier run's unfinished transfer. */
+        resumed: boolean;
+        /** Empty the directory. */
+        discard: () => Promise<void>;
+    };
+    /**
+     * Mirror runs only: called before every attempt but the first, and throws
+     * when the source must not be mirrored any more. A retry can start minutes
+     * after the check that allowed the run, and it deletes from the live copy
+     * whatever the source no longer has.
+     */
+    recheck?: () => Promise<void>;
     /** Caller-provided sink receiving every attempt record even when the transfer ultimately throws (for the run report). */
     attemptLog?: TransferAttempt[];
 }): Promise<TransferResult> {
     const execFn = params.execFn ?? exec;
     const attempts = params.attemptLog ?? [];
-    const argv = buildArgs(params.spec, "transfer");
+    /** Whether the staging directory may hold half-written files of an interrupted pass. */
+    let leftovers = params.staging?.resumed === true;
+    /** Whether a pass that lost files has been repeated since the last interruption. */
+    let settled = false;
+    /** Source paths this run leaves out from now on: `damaged`, and unreadable ones that may have a leftover. */
+    const leftOut = new Set<string>();
+    /** Files rsync could not copy intact; see `damagedFiles`. */
+    const damaged = new Set<string>();
+    /** Unreadable paths reported by a pass before this one, which no longer mentions them. */
+    const unread: SkippedPath[] = [];
+    /** What the completed passes before this one copied: the last pass alone would report "nothing changed". */
+    const copied = { files: 0, bytes: 0 };
+    /** The most files a pass has found in the source. */
+    let mostFiles = 0;
+    /** Passes repeated because of `leftOut` - bounded, or files failing one after another would never end. */
+    let repairs = 0;
+
+    /** One pass, repeated at once while its result may not be used as it is. */
+    const pass = async (): Promise<TransferResult> => {
+        if (params.signal?.aborted === true) {
+            throw new TransferError("transfer aborted", { exitCode: null, retriable: false, stderrTail: "" });
+        }
+        if (attempts.length > 0) {
+            await params.recheck?.();
+        }
+        // An exclude, because `--delete-excluded` then also REMOVES what an
+        // earlier pass left of it. First in the list: rsync stops at the first
+        // pattern that matches.
+        const exclude = [...[...leftOut].map(excludeExactly), ...params.spec.exclude];
+        const argv = buildArgs({ ...params.spec, exclude }, "transfer");
+        const result = await execFn(params.rsyncBin, argv, { env: params.env, maxCapturedChars: TRANSFER_CAPTURE_CHARS });
+        const tail = sshStderrTail(result.stderr);
+        const cls = classifyExit(result.exitCode, tail);
+        attempts.push({ exitCode: result.exitCode, class: cls.class, durationMs: result.durationMs, stderrTail: tail });
+
+        /** End the run without a backup. */
+        const refuse = (message: string): never => {
+            throw new TransferError(message, { exitCode: result.exitCode, retriable: false, stderrTail: tail });
+        };
+        /** The same, on the rsync line that decided it. */
+        const refuseLine = (line: string): never => refuse(describeRsyncStderr(sanitize(line)) ?? sanitize(line));
+        /** Empty the staging directory: nothing an earlier pass left there can be trusted. */
+        const startOver = async (): Promise<void> => {
+            await params.staging?.discard();
+            leftovers = false;
+            settled = false;
+            copied.files = 0;
+            copied.bytes = 0;
+        };
+
+        // Read on EVERY exit: a link that drops right after a file was damaged
+        // exits 12, and the retry must know about that file all the same.
+        const found = damagedFiles(result.stderr, params.spec.src.path);
+        const fresh = params.staging === undefined ? [] : (found ?? []).filter((path) => !damaged.has(path));
+        fresh.forEach((path) => {
+            damaged.add(path);
+            leftOut.add(path);
+        });
+
+        if (!cls.promote) {
+            leftovers = params.staging !== undefined;
+            settled = false;
+            throw new TransferError(cls.message, {
+                exitCode: result.exitCode,
+                retriable: cls.retriable,
+                stderrTail: tail,
+            });
+        }
+        if (result.exitCode === 23 && result.truncated) {
+            refuse("rsync reported more problems than backupkit can read, so it cannot tell what is missing - exclude the unreadable directories");
+        }
+        // Before anything that empties the staging directory: an unplugged disk
+        // must not cost the data an interrupted run already sent.
+        const gone = sourceGone(result.stderr);
+        if (gone !== null) {
+            refuseLine(gone);
+        }
+        const stats = parseStats2(result.stdout);
+        if (stats !== null) {
+            // The mount point of an unplugged disk is an ordinary empty
+            // directory: this pass would end clean and save next to nothing.
+            if (stats.totalFiles < (mostFiles - leftOut.size) / 2) {
+                refuse(
+                    `the source had ${mostFiles} files when this backup started and has ${stats.totalFiles} now - was its disk unplugged? Nothing was saved`,
+                );
+            }
+            mostFiles = Math.max(mostFiles, stats.totalFiles);
+            stats.filesTransferred += copied.files;
+            stats.totalTransferredSize += copied.bytes;
+            copied.files = stats.filesTransferred;
+            copied.bytes = stats.totalTransferredSize;
+        }
+        // A mirror cannot take the file out again without a second `--delete`
+        // pass, so it fails and the next run - after its own look at the source
+        // - copies the file once more.
+        if (found === null || (params.staging === undefined && found.length > 0)) {
+            await params.staging?.discard();
+            refuseLine(`ERROR: ${found?.[0] ?? "a file"} failed verification`);
+        }
+        if (fresh.length > 0) {
+            repairs += 1;
+            if (repairs > MAX_REPAIRS) {
+                await params.staging?.discard();
+                refuseLine(`ERROR: ${fresh[0]} failed verification`);
+            }
+            leftovers = true;
+            return pass();
+        }
+        if (result.exitCode === 23 && leftovers) {
+            const unreadable = unreadablePaths(result.stderr, params.spec.src.path);
+            const added = (unreadable ?? []).filter((path) => !leftOut.has(path));
+            if (unreadable === null || (unreadable.length > 0 && (added.length === 0 || repairs >= MAX_REPAIRS))) {
+                params.log.warn(
+                    "some files could not be copied after an interrupted transfer - starting this backup over, so no half-copied file ends up in it",
+                );
+                await startOver();
+                return pass();
+            }
+            if (added.length > 0) {
+                repairs += 1;
+                added.forEach((path) => leftOut.add(path));
+                unread.push(...extractSkippedPaths(result.stderr));
+                return pass();
+            }
+        }
+        if (params.staging !== undefined && !settled && (result.exitCode === 24 || sawVanished(result.stderr))) {
+            settled = true;
+            return pass();
+        }
+        const lines = result.exitCode === 23 ? result.stderr.split("\n").map((line) => line.trim()) : [];
+        const spoiled = result.exitCode === 23 ? spoiledBy(result.stderr, !leftovers && leftOut.size === 0) : null;
+        if (spoiled !== null) {
+            refuseLine(spoiled);
+        }
+
+        const skipped = [...unread, ...(result.exitCode === 23 ? extractSkippedPaths(result.stderr) : [])];
+        if (damaged.size > 0) {
+            const paths = [...damaged].map(sanitize);
+            params.log.warn(
+                `could not copy ${paths.slice(0, 5).join(", ")}${paths.length > 5 ? ` and ${paths.length - 5} more` : ""} intact, ` +
+                    "so it is not in this backup. A file that is rewritten all the time does this, and so does a failing disk.",
+            );
+        }
+        if (skipped.length > 0) {
+            // ponytail: names the first 5 paths inline - the full list (capped at 100) is on the result.
+            const shown = skipped
+                .slice(0, 5)
+                .map((entry) => (entry.reason === null ? entry.path : `${entry.path} (${entry.reason})`))
+                .join(", ");
+            const more = skipped.length > 5 ? ` and ${skipped.length - 5} more` : "";
+            const one = skipped.length === 1;
+            params.log.warn(
+                (one
+                    ? `could not read ${shown}, so it is not in this backup. `
+                    : `could not read ${skipped.length} paths, so they are not in this backup: ${shown}${more}. `) +
+                    `Check that ${one ? "it exists and is readable" : "they exist and are readable"}, or add ${one ? "it" : "them"} to this target's exclude list.`,
+            );
+        }
+        const undeleted = lines.find(isNotDeleted);
+        if (undeleted !== undefined) {
+            params.log.warn(`some files that the source no longer has could not be deleted from the copy: ${sanitize(undeleted)}`);
+        }
+        // Only when it is the whole story: rsync also prints one of these for
+        // every unreadable file, which is named above.
+        const metadata = lines.find(isMetadataOnly);
+        if (metadata !== undefined && skipped.length === 0 && damaged.size === 0 && undeleted === undefined) {
+            params.log.warn(`every file was copied, but some permissions, owners, times or attributes were not: ${sanitize(metadata)}`);
+        }
+        if (result.exitCode === 24) {
+            params.log.debug("some files were deleted from the source while the backup was running");
+        }
+        return {
+            // 24 is a success: the only files it leaves out are ones the
+            // source no longer has either. Counting it as a warning put a
+            // yellow line on every other backup of a live machine, which is
+            // how people learn to stop reading them.
+            status: result.exitCode === 23 || leftOut.size > 0 ? ("warning" as const) : ("success" as const),
+            attempts,
+            stats,
+            skippedFiles: [...[...damaged].map(sanitize), ...skipped.map((entry) => entry.path)].slice(0, SKIPPED_FILES_CAP),
+        };
+    };
     return withTransientRetry(
-        async () => {
-            if (params.signal?.aborted === true) {
-                throw new TransferError("transfer aborted", { exitCode: null, retriable: false, stderrTail: "" });
-            }
-            const result = await execFn(params.rsyncBin, argv, { env: params.env });
-            const tail = sshStderrTail(result.stderr);
-            const cls = classifyExit(result.exitCode, tail);
-            attempts.push({ exitCode: result.exitCode, class: cls.class, durationMs: result.durationMs, stderrTail: tail });
-            if (!cls.promote) {
-                throw new TransferError(cls.message, {
-                    exitCode: result.exitCode,
-                    retriable: cls.retriable,
-                    stderrTail: tail,
-                });
-            }
-            const skipped = result.exitCode === 23 ? extractSkippedPaths(result.stderr) : [];
-            const skippedFiles = skipped.map((entry) => entry.path);
-            if (result.exitCode === 23) {
-                // ponytail: names the first 5 paths inline - the full list (capped at 100) is on the result.
-                const shown = skipped
-                    .slice(0, 5)
-                    .map((entry) => (entry.reason === null ? entry.path : `${entry.path} (${entry.reason})`))
-                    .join(", ");
-                const more = skipped.length > 5 ? ` and ${skipped.length - 5} more` : "";
-                const one = skipped.length === 1;
-                params.log.warn(
-                    (one
-                        ? `could not read ${shown === "" ? "1 path" : shown}, so it is not in this backup. `
-                        : `could not read ${skipped.length} paths, so they are not in this backup${shown === "" ? "" : `: ${shown}${more}`}. `) +
-                        `Check that ${one ? "it exists and is readable" : "they exist and are readable"}, or add ${one ? "it" : "them"} to this target's exclude list.`,
-                );
-            } else if (result.exitCode === 24) {
-                params.log.warn(
-                    "some files were deleted while the backup was running, so they are not in this backup - normal on a live system.",
-                );
-            }
-            return {
-                status: result.exitCode === 0 ? ("success" as const) : ("warning" as const),
-                attempts,
-                stats: parseStats2(result.stdout),
-                skippedFiles,
-            };
-        },
+        pass,
         transferRetryPolicy(params.retryAttempts),
         params.log,
         "transfer",

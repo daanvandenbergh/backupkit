@@ -34,6 +34,8 @@ export interface SnapshotStore {
     listComplete(): Promise<string[]>;
     /** Rename the single existing `.partial` (if any) to `<newName>.partial`; delete stray partials/`.deleting` entries. */
     claimPartial(newName: string): Promise<{ resumed: boolean }>;
+    /** Take `<name>.partial` away, so the transfer that follows starts from nothing. Deleting its contents is best-effort. */
+    discardPartial(name: string): Promise<void>;
     /** Atomic rename `<name>.partial` -> `<name>`. */
     promote(name: string): Promise<void>;
     /** Two-phase delete: rename to `<name>.deleting`, then recursive delete. Never the newest complete snapshot. */

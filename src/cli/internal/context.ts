@@ -22,7 +22,7 @@ import type {
 } from "../../engine/types.js";
 import { describeError } from "../../shared/errors.js";
 import type { LoggerOptions } from "../../shared/logger.js";
-import { formatBytes, formatDuration } from "../../shared/format.js";
+import { describeLastSuccess, formatBytes, formatDuration } from "../../shared/format.js";
 import type { SnapshotInfo } from "../../snapshots/types.js";
 
 /** The exec/ spawn function shape used by the service/logs passthroughs. */
@@ -106,6 +106,12 @@ export interface LoadContextOptions {
      * ERROR line and once as `<target>: FAILED - <the same sentence>`.
      */
     printsFailures?: boolean;
+    /**
+     * This command keeps running and is read later (`backupkit start`): put the
+     * time on every log line. "FAILED" with no date is what a person coming
+     * back to the terminal after a week cannot place.
+     */
+    longRunning?: boolean;
 }
 
 /**
@@ -116,11 +122,15 @@ export interface LoadContextOptions {
  * format: that is what the service wants, because its console IS the journal.
  * Everything else is a person at a terminal.
  */
-export function logStyleFor(options?: LoadContextOptions): Pick<LoggerOptions, "human" | "consoleMute"> | undefined {
+export function logStyleFor(options?: LoadContextOptions): Pick<LoggerOptions, "human" | "timestamps" | "consoleMute"> | undefined {
     if (options?.service === true) {
         return undefined;
     }
-    return { human: true, consoleMute: options?.printsFailures === true ? ["error"] : undefined };
+    return {
+        human: true,
+        timestamps: options?.longRunning === true,
+        consoleMute: options?.printsFailures === true ? ["error"] : undefined,
+    };
 }
 
 /** Everything a CLI command needs from the outside world - injectable for tests. */
@@ -280,7 +290,8 @@ export function timeUntil(iso: string | null, now: Date, never = "-"): string {
         return "-";
     }
     const remaining = at.getTime() - now.getTime();
-    return remaining <= 0 ? "due now" : `in ${formatDuration(remaining)}`;
+    // Under a second is now: `start` printed "Next backup in 2ms".
+    return remaining < 1000 ? "due now" : `in ${formatDuration(remaining)}`;
 }
 
 /**
@@ -368,6 +379,7 @@ const REASON_TEXT: Record<RunReason, string> = {
     "remote-unavailable": "could not reach the backup server",
     "content-collapse": "the source holds far fewer files than last time",
     "lock-held": "another backupkit run is already working on this target",
+    backoff: "waiting after the last failure, retry now with --force",
     "due-check-failed": "could not read the archive to see whether a backup was due",
     "run-threw": "an unexpected error inside backupkit",
 };
@@ -398,27 +410,29 @@ function runLine(target: RunReport["targets"][number]): string {
         const delta = target.stats === null || target.stats.deltaBytes <= 0 ? "" : ` (a real run would copy about ${formatBytes(target.stats.deltaBytes)})`;
         return `${name}: dry run, nothing was written${delta}`;
     }
+    // Undefined = the run was never recorded, so nothing looked it up.
+    const lastSuccess =
+        target.lastSuccessAt === undefined
+            ? ""
+            : ` - ${describeLastSuccess(target.lastSuccessAt === null ? null : new Date(target.lastSuccessAt), new Date(target.finishedAt))}`;
     if (target.status === "failed") {
-        return `${name}: FAILED - ${target.error ?? reason ?? "no reason recorded"}`;
+        return `${name}: FAILED - ${target.error ?? reason ?? "no reason recorded"}${lastSuccess}`;
     }
     if (target.status === "aborted") {
-        return `${name}: stopped before it finished, nothing was lost`;
+        return `${name}: Warning: stopped before it finished, nothing was lost${lastSuccess}`;
     }
     if (target.status === "skipped") {
-        return `${name}: skipped, ${reason ?? "no reason recorded"}`;
+        return target.reason === "window"
+            ? `${name}: skipped, ${reason}`
+            : `${name}: Warning: NOT backed up, ${reason ?? "no reason recorded"}${lastSuccess}`;
     }
-    const copied =
-        target.stats === null
-            ? "backed up"
-            : target.stats.filesTransferred === 0
-              ? "already up to date, nothing to copy"
-              : `backed up ${count(target.stats.filesTransferred, "file")} (${formatBytes(target.stats.bytesTransferred)})`;
     const into = target.snapshot === null ? "" : ` into snapshot ${target.snapshot}`;
-    return `${name}: ${copied}${into}${skippedClause(target.skippedFiles)}`;
+    const label = target.status === "warning" ? "Warning:" : "Success:";
+    return `${name}: ${label} backed up${into}${skippedClause(target.skippedFiles)}`;
 }
 
 /**
- * Print one line per target of a run report and a closing summary; returns the
+ * Print one line per target that needs reading and a closing summary; returns the
  * number of failed targets. Shared by `run` (whose exit code is that count) and
  * by `start --force` (whose immediate pass reports the same way before the
  * scheduler takes over).
@@ -435,14 +449,20 @@ export function printRunReport(report: RunReport, stdout: (line: string) => void
     let skipped = 0;
     let dryRun = 0;
     let ok = 0;
+    let blocked = false;
     for (const target of report.targets) {
-        stdout(runLine(target));
+        // A success was already logged the moment it finished. Repeating it
+        // here only pads the rows that do need reading.
+        if (target.status !== "success" || target.reason === "dry-run") {
+            stdout(runLine(target));
+        }
         if (target.status === "failed") {
             failed += 1;
         } else if (target.status === "warning") {
             warned += 1;
         } else if (target.status === "skipped" || target.status === "aborted") {
             skipped += 1;
+            blocked ||= target.reason !== "window";
         } else if (target.reason === "dry-run") {
             dryRun += 1;
         } else {
@@ -454,16 +474,19 @@ export function printRunReport(report: RunReport, stdout: (line: string) => void
     // answers but a terminal full of rows does not.
     const total = report.targets.length;
     if (failed > 0) {
-        stdout(`Done. ${failed} of ${count(total, "target")} failed - see above, or run: backupkit logs`);
+        stdout(`FAILED - ${failed} of ${count(total, "target")} not backed up, see above or run: backupkit logs`);
         return failed;
     }
     const clauses = [
         ok === 0 ? null : `${count(ok, "target")} backed up`,
-        warned === 0 ? null : `${count(warned, "target")} backed up but missing files (see above)`,
+        warned === 0 ? null : `${count(warned, "target")} backed up with problems (see above)`,
         dryRun === 0 ? null : `${count(dryRun, "target")} checked, nothing written`,
         skipped === 0 ? null : `${skipped} skipped`,
     ].filter((clause) => clause !== null);
-    stdout(`Done. ${clauses.join(", ")}.`);
+    // "Done." when there is nothing to be happy or worried about: a dry run, or
+    // a pass in which every target was already covered.
+    const label = warned > 0 || blocked ? "Warning:" : ok > 0 ? "Success:" : "Done.";
+    stdout(`${label} ${clauses.join(", ")}.`);
     return failed;
 }
 

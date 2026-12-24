@@ -40,9 +40,9 @@ export interface ExecOptions {
      */
     signal?: AbortSignal;
     /**
-     * Override the per-stream capture cap (see MAX_CAPTURED_CHARS). Exists so a
-     * test can prove the cap without allocating hundreds of megabytes; no
-     * production caller sets it.
+     * Override the per-stream capture cap (see MAX_CAPTURED_CHARS). The
+     * transfer raises it, because it judges the WHOLE of rsync's stderr; tests
+     * lower it to prove the cap without allocating hundreds of megabytes.
      */
     maxCapturedChars?: number;
 }
@@ -71,9 +71,9 @@ export interface ExecResult {
  * `stdout += chunk` past V8's ~512 MB string limit throws RangeError INSIDE a
  * 'data' listener - outside the promise body, with no uncaughtException handler
  * anywhere - which kills the daemon into a restart loop. Long before that a
- * several-hundred-MB heap string invites the OOM killer. Only the last 2 KiB of
- * stderr and a small leading stats block of stdout are ever consumed, so this
- * window is orders of magnitude more than any caller reads.
+ * several-hundred-MB heap string invites the OOM killer. Every caller but the
+ * transfer reads only the last 2 KiB of stderr and a small leading stats block
+ * of stdout, so this window is orders of magnitude more than they need.
  */
 const MAX_CAPTURED_CHARS = 1024 * 1024;
 

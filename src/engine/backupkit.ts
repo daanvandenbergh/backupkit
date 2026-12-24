@@ -38,6 +38,7 @@ import {
     newestStats,
     readTargetReports,
     runIdFor,
+    snapshotCaveat,
     unattestedBelow,
     writeTargetReport,
 } from "./internal/reports.js";
@@ -100,7 +101,7 @@ export interface BackupkitDeps {
      * twice. The service passes nothing: its console IS the journal, which
      * wants the machine format. Ignored when `logger` is given.
      */
-    logStyle?: Pick<LoggerOptions, "human" | "consoleMute">;
+    logStyle?: Pick<LoggerOptions, "human" | "timestamps" | "consoleMute">;
 }
 
 /**
@@ -386,6 +387,7 @@ export class Backupkit {
                 now: this.deps.now,
                 fileSink: config.logging.file === null ? undefined : this.deferredFileSink(config.logging.file),
                 human: deps.logStyle?.human,
+                timestamps: deps.logStyle?.timestamps,
                 consoleMute: deps.logStyle?.consoleMute,
             });
         this.backoff = new BackoffTracker(this.log);
@@ -455,8 +457,9 @@ export class Backupkit {
      * process can ever unlock one.
      *
      * `requireKeys` (what `backupkit start` passes) makes any key that could
-     * not be loaded into the agent fatal - but only when a TTY is present, so
-     * a person is there to fix it. Without one (e.g. `start` under the user's
+     * not be loaded into the agent fatal, and any backup server that refuses
+     * this machine for good (see `requireRemotes`) - but only when a TTY is
+     * present, so a person is there to fix it. Without one (e.g. `start` under the user's
      * own launchd/systemd file) priming stays per-remote fault-isolated, or a
      * single bad key would become a crash loop. Memoized with the first call's
      * options.
@@ -508,6 +511,53 @@ export class Backupkit {
         }
         this.agentSock = keys.sock;
         this.keyFailures = keys.failures;
+        if (requireKeys && this.isInteractive()) {
+            await this.requireRemotes();
+        }
+    }
+
+    /**
+     * Refuse to start scheduling while a backup server an enabled target needs
+     * will refuse every run: a key nobody loaded, a changed host key, an rsync
+     * that is too old. Loading keys (above) says nothing about an ssh-ALIAS
+     * remote, whose key is ssh's own business - and that is the one that sat
+     * with an empty ssh-agent for eleven days, failing on schedule.
+     *
+     * Only a PERMANENT refusal counts. A server that is down or a laptop that
+     * is offline is what the scheduler exists to wait out. The probe is the
+     * memoized one every run makes anyway, so nothing is dialled twice.
+     */
+    private async requireRemotes(): Promise<void> {
+        const controller = new AbortController();
+        // So Ctrl-C (`stop()`) ends the probe instead of waiting out its timeouts.
+        this.abortController ??= controller;
+        try {
+            const refused = new Map<string, string>();
+            for (const target of this.config.targets.filter((t) => t.enabled)) {
+                const remote = remoteOf(target);
+                if (remote === null || refused.has(remote.name) || controller.signal.aborted) {
+                    continue;
+                }
+                if (!(await this.reachTarget(target)).ok) {
+                    continue;
+                }
+                await this.remoteRsyncFor(target, remote, controller.signal).catch((error) => {
+                    if (!isTransientFailure(error) && !controller.signal.aborted) {
+                        refused.set(remote.name, describeError(error));
+                    }
+                });
+            }
+            if (refused.size > 0) {
+                const list = [...refused].map(([remote, message]) => `remote "${remote}": ${message}`).join("; ");
+                throw new SshError(
+                    `a backup server refuses this machine, so no backup would succeed and the scheduler was not started - ${list}`,
+                );
+            }
+        } finally {
+            if (this.abortController === controller) {
+                this.abortController = null;
+            }
+        }
     }
 
     /** The probed local rsync binary + version (memoized; failures clear the memo). */
@@ -682,19 +732,42 @@ export class Backupkit {
         status: RunStatus,
         reason: RunReason,
         error: string,
-    ): Promise<void> {
+    ): Promise<TargetRunReport> {
         const report = this.syntheticReport(target, status, reason, sanitize(error));
         try {
-            await this.ensureBackoffState(target);
-            await writeTargetReport(this.config.stateDir, report);
+            await this.persistReport(target, report);
         } catch (writeError) {
             this.log.error(
                 "could not record this failure - backupkit status will not show it",
                 { target: target.name, error: describeError(writeError) },
             );
-            return;
         }
-        this.backoff.record(target.name, report.status, new Date(report.finishedAt));
+        return report;
+    }
+
+    /**
+     * Write one report and feed the backoff from it - the one place both
+     * happen, so a report can never be recorded in one and not the other.
+     * Rehydration runs BEFORE the write, so a first-touch run can never read
+     * its own report back from disk and count its failure twice.
+     */
+    private async persistReport(target: ResolvedTarget, report: TargetRunReport): Promise<void> {
+        await this.ensureBackoffState(target);
+        this.stampLastSuccess(report);
+        await writeTargetReport(this.config.stateDir, report);
+        // A caller that mutes errors prints its own FAILED row with the same
+        // last-success date. This line is a warning at first, so muting errors
+        // alone would leave it standing right above that row.
+        const unmute = this.log.mutes("error") ? this.log.mute(["error", "warn"]) : null;
+        this.backoff.record(target.name, report.status, new Date(report.finishedAt), new Date(report.startedAt));
+        unmute?.();
+    }
+
+    /** Put the target's last successful backup on a report that is not one itself. */
+    private stampLastSuccess(report: TargetRunReport): void {
+        if (report.status !== "success" && report.status !== "warning") {
+            report.lastSuccessAt = this.backoff.lastSuccessFor(report.target)?.toISOString() ?? null;
+        }
     }
 
     /**
@@ -707,7 +780,7 @@ export class Backupkit {
      * this package uses: a dropped link is a warning the next attempt may fix,
      * a permanent failure is an error that will still be there tomorrow.
      */
-    private async recordDueCheckFailure(target: ResolvedTarget, error: unknown): Promise<void> {
+    private async recordDueCheckFailure(target: ResolvedTarget, error: unknown): Promise<TargetRunReport> {
         const message = describeError(error);
         const transient = isTransientFailure(error);
         this.log[transient ? "warn" : "error"](
@@ -716,7 +789,7 @@ export class Backupkit {
                 : "could not list snapshots for the due check - target run recorded as failed",
             { target: target.name, error: message },
         );
-        await this.recordOutcome(target, "failed", "due-check-failed", message);
+        return this.recordOutcome(target, "failed", "due-check-failed", message);
     }
 
     /** Rehydrate one target's backoff state from its persisted reports (once per instance). */
@@ -959,8 +1032,7 @@ export class Backupkit {
                     this.lockHeldSince.set(target.name, this.deps.now().getTime());
                 }
                 if (options.dryRun !== true && !repeat) {
-                    await this.ensureBackoffState(target);
-                    await writeTargetReport(this.config.stateDir, held);
+                    await this.persistReport(target, held);
                 }
                 throw error;
             }
@@ -977,16 +1049,12 @@ export class Backupkit {
             this.diskLowCheckedAt.delete(target.name);
         }
 
-        // Persist + feed backoff. Rehydration runs BEFORE the write so a
-        // first-touch (forced) run can never read its own report back from disk
-        // and double-count a failure. A repeat disk-low skip is not persisted:
-        // one report per episode keeps the condition from erasing the
-        // 50-report history that backoff rehydration and status() derive from.
+        // A repeat disk-low skip is not persisted: one report per episode keeps
+        // the condition from erasing the 50-report history that backoff
+        // rehydration and status() derive from.
         const repeatDiskLow = wasDiskLow && report.status === "skipped" && report.reason === "disk-low";
         if (options.dryRun !== true && !repeatDiskLow) {
-            await this.ensureBackoffState(target);
-            await writeTargetReport(this.config.stateDir, report);
-            this.backoff.record(target.name, report.status, new Date(report.finishedAt));
+            await this.persistReport(target, report);
         }
         return report;
     }
@@ -1060,10 +1128,18 @@ export class Backupkit {
                 const until = this.backoff.untilFor(target.name);
                 const now = this.deps.now();
                 if (until !== null && now.getTime() < until.getTime()) {
-                    this.log.info(`skipped - waiting after the last failure, next try ${formatUtc(until)}`, {
-                        target: target.name,
-                        nextAttemptAt: formatUtc(until),
-                    });
+                    // In the report, not only in the log: left out of it, a pass
+                    // whose every target was waiting out a failure ended on
+                    // "every target is already backed up".
+                    const waiting = this.syntheticReport(
+                        target,
+                        "skipped",
+                        "backoff",
+                        `waiting after ${this.backoff.failuresFor(target.name)} failure${this.backoff.failuresFor(target.name) === 1 ? "" : "s"} ` +
+                            `in a row, next try ${formatUtc(until)}`,
+                    );
+                    this.stampLastSuccess(waiting);
+                    reports.push(waiting);
                     continue;
                 }
                 // A failed due check is a FAILED RUN, not a quiet skip, and it
@@ -1079,8 +1155,11 @@ export class Backupkit {
                 try {
                     newest = await this.lastFulfilledAt(target);
                 } catch (error) {
-                    await this.recordDueCheckFailure(target, error);
+                    reports.push(await this.recordDueCheckFailure(target, error));
                     continue;
+                }
+                if (newest !== null) {
+                    this.backoff.sawBackup(target.name, newest);
                 }
                 if (!isDue(target.schedule, newest, now)) {
                     continue;
@@ -1141,7 +1220,9 @@ export class Backupkit {
             lastFulfilledAt: (target) => this.lastFulfilledAt(target),
             runTarget: (target) => this.runOne(target, { signal }),
             reachable: (target) => this.reachTarget(target),
-            recordOutcome: (target, status, reason, error) => this.recordOutcome(target, status, reason, error),
+            recordOutcome: async (target, status, reason, error) => {
+                await this.recordOutcome(target, status, reason, error);
+            },
         });
         this.startPromise = this.scheduler.start().finally(() => {
             this.scheduler = null;
@@ -1235,14 +1316,28 @@ export class Backupkit {
             if (target.mode === "mirror") {
                 continue;
             }
+            const caveats = await this.caveatsFor(target);
             for (const name of await this.storeFor(target, "unattended").listComplete()) {
                 const createdAt = parseSnapshotName(name);
                 if (createdAt !== null) {
-                    infos.push({ target: target.name, name, createdAt });
+                    infos.push({ target: target.name, name, createdAt, caveat: caveats.get(name) ?? null });
                 }
             }
         }
         return infos;
+    }
+
+    /** What is wrong with each of a target's snapshots, by name, as far as its run reports still know. */
+    private async caveatsFor(target: ResolvedTarget): Promise<Map<string, string>> {
+        const caveats = new Map<string, string>();
+        for (const report of await readTargetReports(this.config.stateDir, target.name, this.log)) {
+            const caveat = snapshotCaveat(report);
+            const saved = report.status === "success" || report.status === "warning";
+            if (saved && report.snapshot !== null && caveat !== null) {
+                caveats.set(report.snapshot, caveat);
+            }
+        }
+        return caveats;
     }
 
     /**
@@ -1350,6 +1445,11 @@ export class Backupkit {
                 `no complete snapshot ${options.snapshot === "latest" ? "" : `"${sanitize(options.snapshot)}" `}for target ${target.name}` +
                     (newest === null ? " (no snapshots exist yet)" : ` - newest complete is ${newest}`),
             );
+        }
+
+        const caveat = (await this.caveatsFor(target)).get(snapshot);
+        if (caveat !== undefined) {
+            this.log.warn(`snapshot ${snapshot} is ${caveat}`, { target: target.name });
         }
 
         // Output safety: must not exist; its realpath'd parent must not resolve inside any archive root.

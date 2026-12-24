@@ -25,9 +25,8 @@ describe("run", () => {
         expect(await main(["run", "web", "--force", "--dry-run"], h.deps)).toBe(0);
         expect(h.engine.calls[0]).toEqual({ method: "run", options: { targets: ["web"], force: true, dryRun: true } });
         expect(h.out).toEqual([
-            "web: backed up into snapshot 2026-08-10T031500Z",
-            "db: skipped, not enough free disk space",
-            "Done. 1 target backed up, 1 skipped.",
+            "db: Warning: NOT backed up, not enough free disk space",
+            "Warning: 1 target backed up, 1 skipped.",
         ]);
     });
 
@@ -41,7 +40,46 @@ describe("run", () => {
         expect(await main(["run"], h.deps)).toBe(1);
         expect(h.out).toEqual([
             "web: FAILED - transfer exhausted",
-            "Done. 1 of 1 target failed - see above, or run: backupkit logs",
+            "FAILED - 1 of 1 target not backed up, see above or run: backupkit logs",
+        ]);
+    });
+
+    // The question a failure raises first. The engine's own error lines are
+    // muted for this verb, so if the row does not say it, nothing does.
+    it.each([
+        ["2026-07-14T03:15:00.000Z", "last successful backup was 27d ago (2026-07-14T03:15:00Z)"],
+        [null, "there is NO successful backup on record"],
+    ])("a target that was not backed up says when it last was (%s)", async (lastSuccessAt, sentence) => {
+        const h = fakeDeps();
+        const over = { snapshot: null, lastSuccessAt, finishedAt: "2026-08-10T03:15:00.000Z" };
+        h.engine.runReport = {
+            startedAt: "s",
+            finishedAt: "f",
+            targets: [
+                makeRunReport({ ...over, status: "failed", error: "key refused" }),
+                makeRunReport({ ...over, target: "db", status: "skipped", reason: "backoff" }),
+                makeRunReport({ ...over, target: "api", status: "aborted", reason: "aborted" }),
+            ],
+        };
+        expect(await main(["run"], h.deps)).toBe(1);
+        expect(h.out.slice(0, 3)).toEqual([
+            `web: FAILED - key refused - ${sentence}`,
+            `db: Warning: NOT backed up, waiting after the last failure, retry now with --force - ${sentence}`,
+            `api: Warning: stopped before it finished, nothing was lost - ${sentence}`,
+        ]);
+    });
+
+    it("a pass that only skipped already-covered targets is neither green nor yellow", async () => {
+        const h = fakeDeps();
+        h.engine.runReport = {
+            startedAt: "s",
+            finishedAt: "f",
+            targets: [makeRunReport({ status: "skipped", reason: "window", snapshot: null })],
+        };
+        expect(await main(["run"], h.deps)).toBe(0);
+        expect(h.out).toEqual([
+            "web: skipped, already backed up in this schedule window, run again now with --force",
+            "Done. 1 skipped.",
         ]);
     });
 
@@ -54,8 +92,8 @@ describe("run", () => {
         };
         expect(await main(["run"], h.deps)).toBe(0);
         expect(h.out).toEqual([
-            "web: backed up into snapshot 2026-08-10T031500Z - but 1 path could not be read, so it is not in the backup: /home/x/.gnupg/S.gpg-agent",
-            "Done. 1 target backed up but missing files (see above).",
+            "web: Warning: backed up into snapshot 2026-08-10T031500Z - but 1 path could not be read, so it is not in the backup: /home/x/.gnupg/S.gpg-agent",
+            "Warning: 1 target backed up with problems (see above).",
         ]);
     });
 
@@ -266,8 +304,7 @@ describe("start", () => {
         expect(h.out).toEqual([
             h.out[0],
             "Running every target once now (--force), then scheduling.",
-            "web: backed up into snapshot 2026-08-10T031500Z",
-            "Done. 1 target backed up.",
+            "Success: 1 target backed up.",
             "Scheduler stopped cleanly.",
         ]);
     });
@@ -279,7 +316,7 @@ describe("start", () => {
         h.engine.runFailure = new Error("destination lock held");
         expect(await main(["start", "--force"], h.deps)).toBe(0);
         expect(h.engine.calls.map((call) => call.method)).toEqual(["preflight", "run", "status", "start"]);
-        expect(h.err).toEqual(["Initial --force pass failed: destination lock held"]);
+        expect(h.err).toEqual(["Error: the first --force pass failed - destination lock held"]);
     });
 
     it("does not run a pass without --force", async () => {
@@ -293,8 +330,8 @@ describe("list", () => {
     it("prints aligned ANSI-free columns", async () => {
         const h = fakeDeps();
         h.engine.snapshots = [
-            { target: "web", name: "2026-08-10T031500Z", createdAt: new Date("2026-08-10T03:15:00Z") },
-            { target: "database-long-name", name: "2026-08-09T031500Z", createdAt: new Date("2026-08-09T03:15:00Z") },
+            { target: "web", name: "2026-08-10T031500Z", createdAt: new Date("2026-08-10T03:15:00Z"), caveat: null },
+            { target: "database-long-name", name: "2026-08-09T031500Z", createdAt: new Date("2026-08-09T03:15:00Z"), caveat: null },
         ];
         expect(await main(["list"], h.deps)).toBe(0);
         expect(h.out[0]).toMatch(/^TARGET\s+SNAPSHOT\s+AGE$/);
@@ -307,6 +344,16 @@ describe("list", () => {
         expect(h.out.join("\n")).not.toContain("[");
     });
 
+    // Choosing what to restore is the one moment this matters most.
+    it("names every snapshot that is not a complete backup, under the table", async () => {
+        const h = fakeDeps();
+        const at = (name: string, caveat: string | null) => ({ target: "web", name, createdAt: new Date("2026-08-10T03:15:00Z"), caveat });
+        h.engine.snapshots = [at("2026-08-09T031500Z", "NOT complete - missing /srv/a and 2 more"), at("2026-08-10T031500Z", null)];
+        expect(await main(["list"], h.deps)).toBe(0);
+        expect(h.out).toHaveLength(4);
+        expect(h.out[3]).toBe("web: Warning: snapshot 2026-08-09T031500Z is NOT complete - missing /srv/a and 2 more");
+    });
+
     it("prints the no-backups hint on an empty listing", async () => {
         const h = fakeDeps();
         expect(await main(["list"], h.deps)).toBe(0);
@@ -315,7 +362,7 @@ describe("list", () => {
 
     it("emits one JSON document with --json", async () => {
         const h = fakeDeps();
-        h.engine.snapshots = [{ target: "web", name: "2026-08-10T031500Z", createdAt: new Date("2026-08-10T03:15:00Z") }];
+        h.engine.snapshots = [{ target: "web", name: "2026-08-10T031500Z", createdAt: new Date("2026-08-10T03:15:00Z"), caveat: null }];
         expect(await main(["list", "--json"], h.deps)).toBe(0);
         const parsed = JSON.parse(h.out.join("\n")) as { target: string; name: string }[];
         expect(parsed).toHaveLength(1);
@@ -426,12 +473,13 @@ describe("status", () => {
         ];
         expect(await main(["status"], h.deps)).toBe(0);
         const out = h.out.join("\n");
-        expect(out).toContain("web last failed at 2026-08-22T16:09:15Z (9 times in a row):");
-        expect(out).toContain("the destination filesystem is FULL (rsync exit 11)");
+        // FAILED where the painter looks for it, and the last good backup first.
+        expect(h.out).toContain("web: FAILED - there is NO successful backup on record, failed 9 times in a row");
+        expect(h.out).toContain("  2026-08-22T16:09:15Z: the destination filesystem is FULL (rsync exit 11)");
         // The way out is in the message, not in the docs.
         expect(out).toContain("backupkit run --force web");
         // A healthy target gets no block - the section is for what needs doing.
-        expect(out).not.toContain("db last failed");
+        expect(out).not.toContain("db: FAILED");
     });
 
     it("says nothing extra when every target is healthy", async () => {
@@ -818,15 +866,19 @@ describe("check streams its report instead of printing it all at the end", () =>
 
 describe("logStyleFor - who is reading the log lines", () => {
     it("an interactive verb gets human console lines and hides nothing", () => {
-        expect(logStyleFor()).toEqual({ human: true, consoleMute: undefined });
-        expect(logStyleFor({})).toEqual({ human: true, consoleMute: undefined });
+        expect(logStyleFor()).toEqual({ human: true, timestamps: false, consoleMute: undefined });
+        expect(logStyleFor({})).toEqual({ human: true, timestamps: false, consoleMute: undefined });
+    });
+
+    it("a verb left running for weeks puts the time on every line", () => {
+        expect(logStyleFor({ longRunning: true })).toEqual({ human: true, timestamps: true, consoleMute: undefined });
     });
 
     it("a verb that prints its own failure report mutes error lines on the console", () => {
         // `backupkit run` prints `<target>: FAILED - <error>`. Without this the
         // same sentence appeared twice, once as an ERROR log line directly above
         // the report row - which is exactly what made the output unreadable.
-        expect(logStyleFor({ printsFailures: true })).toEqual({ human: true, consoleMute: ["error"] });
+        expect(logStyleFor({ printsFailures: true })).toEqual({ human: true, timestamps: false, consoleMute: ["error"] });
     });
 
     it("the service keeps the MACHINE format - its console is the journal", () => {

@@ -117,7 +117,7 @@ export async function ensureAgent(deps: AgentDeps): Promise<string> {
     if (spawned.exitCode !== 0) {
         throw new SshError(`ssh-agent -a ${sock} failed (exit ${spawned.exitCode}): ${toolTail(spawned.stderr)}`);
     }
-    deps.log.info(`started an ssh-agent at ${sanitize(sock)}`, { socket: sock });
+    deps.log.debug(`started an ssh-agent at ${sanitize(sock)}`, { socket: sock });
     return sock;
 }
 
@@ -338,7 +338,7 @@ async function primeKey(
     if (result.exitCode !== 0) {
         throw new SshError(`ssh-add ${key} failed (exit ${result.exitCode ?? "signal"})`);
     }
-    deps.log.info("loaded key into agent", { key });
+    deps.log.info(`loaded key ${sanitize(key)} into the agent`, { key });
 }
 
 /** One explicit remote whose private key is passphrase-protected. */

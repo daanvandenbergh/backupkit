@@ -80,6 +80,31 @@ function makeDeps(overrides: Partial<MirrorRunnerDeps> = {}): MirrorRunnerDeps {
 }
 
 describe("runMirror pipeline", () => {
+    // A retry can start minutes after the collapse guard looked, and it deletes
+    // from the live copy whatever the source no longer has.
+    it.each([
+        { now: 40, refused: true, force: false },
+        { now: 40, refused: true, force: true },
+        { now: 90, refused: false, force: false },
+    ])("before a retry, a source that went from 100 to $now files is refused: $refused (force: $force)", async ({ now, refused, force }) => {
+        const counts = [100, now];
+        const report = await runMirror(
+            mirrorTarget(),
+            makeDeps({
+                estimate: async () => makeStats({ totalFiles: counts.shift() ?? now, totalTransferredSize: 1000 }),
+                transfer: async (params) => {
+                    await params.recheck?.();
+                    return makeTransferResult();
+                },
+            }),
+            { force },
+        );
+        expect(report.status).toBe(refused ? "failed" : "success");
+        if (refused) {
+            expect(report.error).toContain("the source had 100 files when this run started and has 40 now");
+        }
+    });
+
     it("transfers into the destination itself: no target subdirectory, no .partial, no link-dest", async () => {
         const seen: { spec: { linkDestBase: string | null; dst: { kind: string; path: string } } }[] = [];
         const report = await runMirror(mirrorTarget(), makeDeps({ transfer: fakeTransfer(makeTransferResult(), seen) }));

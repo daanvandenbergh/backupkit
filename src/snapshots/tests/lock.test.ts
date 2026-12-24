@@ -602,6 +602,122 @@ describe("lock journal: reclaiming a lock this process could not release", () =>
         expect(theirs.world.removes).toBe(0);
     });
 
+    // The real outage behind this: the ssh call that ran `mkdir` timed out
+    // AFTER the server had created the directory. Nobody knew the lock had been
+    // won, nobody wrote its marker, and a lock with no marker never expires -
+    // one timeout, 25 days without a backup.
+    describe("a lock abandoned without its marker", () => {
+        const START = Date.parse("2026-11-28T14:00:00Z");
+        const MINUTE = 60_000;
+
+        /** One attempt at `minutes` past START; true when the critical section ran. */
+        async function attempt(backend: LockBackend, journal: LockJournal, minutes: number): Promise<boolean> {
+            return withLockScope(backend, log, async () => true, journal, () => new Date(START + minutes * MINUTE)).catch(
+                (error: unknown) => {
+                    expect(error).toBeInstanceOf(LockHeldError);
+                    return false;
+                },
+            );
+        }
+
+        /** A world whose lock was created by an acquire nobody finished. */
+        function leaked() {
+            const made = makeTokenWorld();
+            made.world.lock = { token: null };
+            return made;
+        }
+
+        it("is retired after 15 minutes of nothing but markerless sightings", async () => {
+            const { world, backend } = leaked();
+            const journal = new LockJournal();
+            for (const minutes of [0, 1, 2, 3, 4, 14]) {
+                expect(await attempt(backend(), journal, minutes)).toBe(false);
+            }
+            expect(world.removes).toBe(0);
+            expect(await attempt(backend(), journal, 15)).toBe(true);
+        });
+
+        it("needs several sightings, not only time: two hourly runs prove nothing", async () => {
+            const { backend } = leaked();
+            const journal = new LockJournal();
+            const ran = [];
+            for (const hour of [0, 1, 2, 3, 4]) {
+                ran.push(await attempt(backend(), journal, hour * 60));
+            }
+            expect(ran).toEqual([false, false, false, false, true]);
+        });
+
+        it("one sighting of a marker starts the count over - somebody live is using it", async () => {
+            const { world, backend } = leaked();
+            const journal = new LockJournal();
+            for (const minutes of [0, 5, 10, 14]) {
+                await attempt(backend(), journal, minutes);
+            }
+            world.lock = { token: "2026-11-28T141500Z" };
+            expect(await attempt(backend(), journal, 15)).toBe(false);
+            world.lock = { token: null };
+            for (const minutes of [16, 20, 25, 30]) {
+                expect(await attempt(backend(), journal, minutes)).toBe(false);
+            }
+            expect(await attempt(backend(), journal, 31)).toBe(true);
+        });
+
+        // Invariant 35 again: "could not read it" is not evidence of anything.
+        it("a lock that cannot be READ is never retired, however long that lasts", async () => {
+            const { world, backend } = makeTokenWorld({ unreadable: true });
+            world.lock = { token: null };
+            const journal = new LockJournal();
+            for (let minutes = 0; minutes <= 600; minutes += 30) {
+                expect(await attempt(backend(), journal, minutes)).toBe(false);
+            }
+            expect(world.removes).toBe(0);
+        });
+
+        it("a clock that jumps back restarts the wait instead of ending it", async () => {
+            const { backend } = leaked();
+            const journal = new LockJournal();
+            for (const minutes of [100, 101, 102, 103, 104]) {
+                await attempt(backend(), journal, minutes);
+            }
+            expect(await attempt(backend(), journal, 0)).toBe(false);
+            expect(await attempt(backend(), journal, 14)).toBe(false);
+        });
+
+        it("the count survives a restart, so hourly one-shot runs get there too - and ends with the lock", async () => {
+            const dir = await mkdtemp(join(tmpdir(), "backupkit-markerless-"));
+            try {
+                const { world, backend } = leaked();
+                for (const minutes of [0, 5, 10, 14]) {
+                    expect(await attempt(backend(), new LockJournal(dir), minutes)).toBe(false);
+                }
+                expect(await attempt(backend(), new LockJournal(dir), 15)).toBe(true);
+                expect(world.lock).toBeNull();
+                // A later leak starts from its own first sighting.
+                expect(await readdir(dir)).toEqual([]);
+                world.lock = { token: null };
+                expect(await attempt(backend(), new LockJournal(dir), 16)).toBe(false);
+            } finally {
+                await rm(dir, { recursive: true, force: true });
+            }
+        });
+
+        it.each(["", "not json", "null", '{"since":5,"sightings":9}', '{"since":"x","sightings":9}', '{"since":"2020-01-01T00:00:00Z"}'])(
+            "a damaged record (%j) counts as no record, never as proof",
+            async (content) => {
+                const dir = await mkdtemp(join(tmpdir(), "backupkit-markerless-"));
+                try {
+                    const { backend } = leaked();
+                    await attempt(backend(), new LockJournal(dir), 0);
+                    const [file] = await readdir(dir);
+                    await writeFile(join(dir, file), content);
+                    expect(await attempt(backend(), new LockJournal(dir), 60)).toBe(false);
+                } finally {
+                    await rm(dir, { recursive: true, force: true });
+                }
+            },
+        );
+    });
+
     it("forgets the lock once it is released cleanly", async () => {
         const { world, backend } = makeTokenWorld();
         const journal = new LockJournal();

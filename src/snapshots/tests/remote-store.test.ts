@@ -185,6 +185,46 @@ describe("RemoteSnapshotStore", () => {
             expect(calls.flat().some((token) => token.includes("legacy-keep"))).toBe(false);
         });
 
+        // One snapshot with a read-only directory in it: its `rm -rf` failed on
+        // every run, and with it every backup, before a byte was sent.
+        it("a leftover that cannot be deleted is reported, and the run goes on", async () => {
+            const lines: string[] = [];
+            const sink = { write: (chunk: string) => void lines.push(chunk) };
+            const { runner, calls } = fakeRunner((argv) =>
+                argv[0] === "rm" ? { exitCode: 1, stderr: "Permission denied" } : rootListing([`${OLD}.deleting`, `${OLD}.partial`, `${MID}.partial`])(argv),
+            );
+            const store = new RemoteSnapshotStore(ROOT, runner, new Logger({ human: true, stdout: sink, stderr: sink }));
+            await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: true });
+            expect(calls.at(-1)).toEqual(["mv", "--", `${ROOT}/${MID}.partial`, `${ROOT}/${NEW}.partial`]);
+            expect(lines).toHaveLength(2);
+            expect(lines[0]).toContain(`Warning: could not delete the leftover ${OLD}.deleting`);
+            expect(lines[0]).toContain(`Fix: delete ${ROOT}/${OLD}.deleting on the backup server by hand`);
+        });
+
+        it("discardPartial deletes exactly this run's partial, and only for a real snapshot name", async () => {
+            const { runner, calls } = fakeRunner();
+            const store = new RemoteSnapshotStore(ROOT, runner, log);
+            await store.discardPartial(NEW);
+            expect(calls).toEqual([
+                ["mv", "--", `${ROOT}/${NEW}.partial`, `${ROOT}/${NEW}.deleting`],
+                ["rm", "-rf", "--", `${ROOT}/${NEW}.deleting`],
+            ]);
+            await expect(store.discardPartial("../evil")).rejects.toBeInstanceOf(SnapshotStoreError);
+            expect(calls).toHaveLength(2);
+        });
+
+        // Deleting it in place failed on a read-only directory, so the same
+        // partial was resumed, refused and not deleted on every later run.
+        it("discardPartial succeeds once the partial is out of the way, and fails while it is not", async () => {
+            const undeletable = fakeRunner((argv) =>
+                argv[0] === "rm" ? { exitCode: 1, stdout: "", stderr: "rm: x: Permission denied" } : { exitCode: 0, stdout: "", stderr: "" },
+            );
+            await expect(new RemoteSnapshotStore(ROOT, undeletable.runner, log).discardPartial(NEW)).resolves.toBeUndefined();
+            const stuck = fakeRunner(() => ({ exitCode: 1, stdout: "", stderr: "mv: Permission denied" }));
+            await expect(new RemoteSnapshotStore(ROOT, stuck.runner, log).discardPartial(NEW)).rejects.toBeInstanceOf(SnapshotStoreError);
+            expect(stuck.calls).toHaveLength(1);
+        });
+
         it("returns resumed:false and issues no rm/mv when no partial exists", async () => {
             const { runner, calls } = fakeRunner(rootListing([MID]));
             const store = new RemoteSnapshotStore(ROOT, runner, log);
@@ -518,10 +558,8 @@ describe("RemoteSnapshotStore", () => {
             expect(error).toBeInstanceOf(LockHeldError);
             expect(ran).toBe(false);
             expect(calls.filter((argv) => argv[0] === "rm")).toEqual([]);
-            // ...and the message must not read as benign. A markerless lock has
-            // no TTL: it does NOT clear itself, and "assuming freshly acquired"
-            // told an operator to wait for something that was never coming.
-            expect((error as Error).message).toContain("NOT expire");
+            // ...and the message says what happens to it next.
+            expect((error as Error).message).toContain("cleared automatically once it has stayed that way for 15 minutes");
         });
 
         it("stale takeover: a marker past the 24h TTL is removed and the lock re-acquired", async () => {

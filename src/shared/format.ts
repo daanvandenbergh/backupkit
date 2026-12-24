@@ -180,23 +180,59 @@ export function wantsColor(stream: { isTTY?: boolean }, env: Readonly<Record<str
     return stream.isTTY === true && (env.NO_COLOR ?? "") === "";
 }
 
-/**
- * The CLI's alert labels, where its lines put them: a leading `Error:` /
- * `Warning:`, or the `FAILED` of `<target>: FAILED - ...` and `Check FAILED - ...`.
- */
-const ALERT_LABEL = /^((?:\S+: |Check )?)(Error:|Warning:|FAILED\b)/;
+/** What a printed line means at a glance: it worked, look at it, or it did not work. */
+export type Tone = "success" | "warning" | "error";
+
+/** The SGR colour per tone: green, yellow, red. */
+const TONE_COLOR: Record<Tone, string> = { success: "32", warning: "33", error: "31" };
 
 /**
- * Paint an alert label bold red so it cannot be scrolled past: `Error:` and
- * `Warning:` alike, because a warning here (a key the agent does not hold, a
- * backoff) is exactly the line a reader keeps missing. Only the label is
- * painted, so the sentence stays copy-pastable.
+ * The words that give a line its tone, exactly where backupkit's own lines put
+ * them: first, or right after `<target>: ` (or `Check `). Anchored there on
+ * purpose - the same word later in a sentence is quoted text, often a remote
+ * peer's, and must never colour the line.
  */
-export function paintAlert(label: string): string {
-    return `\x1b[1;31m${label}\x1b[0m`;
+const TONED_LINE = /^(?:\S+: |Check )?(Success:|Warning:|Error:|FAILED\b)/;
+
+/** Tone per label word of {@link TONED_LINE}. */
+const LABEL_TONE: Record<string, Tone> = {
+    "Success:": "success",
+    "Warning:": "warning",
+    "Error:": "error",
+    FAILED: "error",
+};
+
+/**
+ * Colour one line by its label: green for `Success:`, yellow for `Warning:`,
+ * red for `Error:` and `FAILED`. The WHOLE line takes the colour, and the
+ * target name plus the label are bold too, so a screen of scrollback reads as
+ * coloured bands before a word of it is read - a painted label alone was one
+ * coloured word per line, and a week of failures was missed next to it. A line
+ * with no label is returned unchanged.
+ */
+export function paintLine(line: string): string {
+    const match = TONED_LINE.exec(line);
+    if (match === null) {
+        return line;
+    }
+    const head = match[0];
+    return `\x1b[1;${TONE_COLOR[LABEL_TONE[match[1]]]}m${head}\x1b[22m${line.slice(head.length)}\x1b[0m`;
 }
 
-/** Paint the alert label of a CLI line (see `ALERT_LABEL`), if it has one; any other line is returned unchanged. */
-export function paintAlertLine(line: string): string {
-    return line.replace(ALERT_LABEL, (_match, lead: string, label: string) => lead + paintAlert(label));
+/** Dim a line's timestamp, so the sentence behind it stays the thing that is read. */
+export function paintDim(text: string): string {
+    return `\x1b[2m${text}\x1b[0m`;
+}
+
+/**
+ * The one sentence every "this did not back up" line ends on: when the data
+ * was last safe, as an age (the question) and an instant (the evidence).
+ * `null` means no completed backup is on record.
+ */
+export function describeLastSuccess(at: Date | null, now: Date): string {
+    if (at === null) {
+        return "there is NO successful backup on record";
+    }
+    const age = now.getTime() - at.getTime();
+    return `last successful backup was ${age < 1000 ? "just now" : `${formatDuration(age)} ago`} (${formatUtc(at)})`;
 }

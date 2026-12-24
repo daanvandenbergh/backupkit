@@ -80,6 +80,12 @@ export class FakeStore implements SnapshotStore {
         return { resumed: keep !== undefined };
     }
 
+    /** Drop this run's partial. */
+    async discardPartial(name: string): Promise<void> {
+        this.calls.push(`discardPartial:${name}`);
+        this.partials = [];
+    }
+
     /** Move <name>.partial into the complete set. */
     async promote(name: string): Promise<void> {
         this.calls.push(`promote:${name}`);

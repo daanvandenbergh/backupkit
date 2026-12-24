@@ -138,6 +138,37 @@ interface LockRecord {
     acquiredAt: string;
 }
 
+/**
+ * How long, and over how many sightings in a row, a lock must be seen WITHOUT
+ * its marker before it counts as abandoned.
+ *
+ * The one lock nothing else can clear is a remote one whose `mkdir` reached the
+ * server while the reply did not reach us (a dropped link, the 60 s ssh
+ * timeout): `tryAcquire` throws, nobody knows the lock was won, nobody writes
+ * its marker, and with no marker it has no TTL. One such timeout blocked a
+ * target for 25 days.
+ *
+ * A LIVE holder cannot look like this for long. It writes the marker right
+ * after winning, on the control retry policy - three 60 s attempts plus
+ * backoff, about 190 s at the very worst - and `acquire` never lets the
+ * critical section start without it. So 15 minutes is far past any live
+ * holder, and requiring MARKERLESS_SIGHTINGS consecutive sightings (any marker
+ * in between starts over) rules out having caught several different holders
+ * mid-acquire. The removal is still the compare-and-delete every steal uses.
+ */
+const MARKERLESS_ABANDONED_MS = 15 * 60_000;
+
+/** See {@link MARKERLESS_ABANDONED_MS}. */
+const MARKERLESS_SIGHTINGS = 5;
+
+/** An unbroken run of markerless sightings of one lock. Persisted, so hourly one-shot runs accumulate it too. */
+interface MarkerlessRecord {
+    /** ISO time of the first sighting in this run. */
+    since: string;
+    /** Sightings so far, the first included. */
+    sightings: number;
+}
+
 /** True when `value` has the shape of a {@link LockRecord} read back from disk. */
 function isLockRecord(value: unknown): value is LockRecord {
     const r = value as LockRecord;
@@ -187,6 +218,9 @@ function isLockRecord(value: unknown): value is LockRecord {
 export class LockJournal {
     /** Locks this process holds or has orphaned, keyed by the lock's display path. */
     private readonly entries = new Map<string, { marker: string; live: boolean }>();
+
+    /** Ongoing markerless sightings, keyed like `entries` (the memory half of `<hash>.markerless`). */
+    private readonly markerless = new Map<string, MarkerlessRecord>();
 
     /** Directory for the persisted records, or null for a memory-only journal. */
     private readonly dir: string | null;
@@ -301,6 +335,69 @@ export class LockJournal {
         return started !== null && record.pidStartTime !== null && started !== record.pidStartTime;
     }
 
+    /**
+     * Note what an inspection saw, and answer whether the lock has now been
+     * markerless for so long that no live holder can explain it - see
+     * {@link MARKERLESS_ABANDONED_MS}. An UNREADABLE lock (`undefined`) is no
+     * evidence in either direction: it neither counts nor resets (invariant 35).
+     */
+    async abandoned(key: string, observed: string | null | undefined, now: Date): Promise<boolean> {
+        if (observed === undefined) {
+            return false;
+        }
+        if (observed !== null) {
+            await this.forgetMarkerless(key);
+            return false;
+        }
+        const file = this.markerlessFileFor(key);
+        const previous = this.markerless.get(key) ?? (await this.readMarkerless(file));
+        const since = Date.parse(previous?.since ?? "");
+        // A first sighting dated in the future (the clock moved back) proves
+        // nothing about how long this has lasted: start over.
+        const continues = previous !== null && !Number.isNaN(since) && since <= now.getTime();
+        const record: MarkerlessRecord = continues
+            ? { since: previous.since, sightings: previous.sightings + 1 }
+            : { since: now.toISOString(), sightings: 1 };
+        this.markerless.set(key, record);
+        if (file !== null) {
+            await mkdir(this.dir as string, { recursive: true, mode: 0o700 }).catch(() => undefined);
+            await writeFile(`${file}.tmp`, JSON.stringify(record) + "\n", { mode: 0o600 })
+                .then(() => rename(`${file}.tmp`, file))
+                .catch(() => undefined);
+        }
+        return (
+            record.sightings >= MARKERLESS_SIGHTINGS &&
+            now.getTime() - Date.parse(record.since) >= MARKERLESS_ABANDONED_MS
+        );
+    }
+
+    /** Read one persisted markerless run; anything unreadable or malformed reads as "none". */
+    private async readMarkerless(file: string | null): Promise<MarkerlessRecord | null> {
+        if (file === null) {
+            return null;
+        }
+        try {
+            const parsed = JSON.parse(await readFile(file, "utf8")) as MarkerlessRecord;
+            return typeof parsed?.since === "string" && Number.isInteger(parsed.sightings) ? parsed : null;
+        } catch {
+            return null;
+        }
+    }
+
+    /** End a markerless run: that lock has a marker or is gone, so the next one starts from its own first sighting. */
+    async forgetMarkerless(key: string): Promise<void> {
+        this.markerless.delete(key);
+        const file = this.markerlessFileFor(key);
+        if (file !== null) {
+            await rm(file, { force: true }).catch(() => undefined);
+        }
+    }
+
+    /** Path of one lock's persisted markerless run, next to its record file. */
+    private markerlessFileFor(key: string): string | null {
+        return this.fileFor(key)?.replace(/json$/, "markerless") ?? null;
+    }
+
     /** Read one persisted record; anything unreadable or malformed reads as "no record". */
     private async read(key: string): Promise<LockRecord | null> {
         const file = this.fileFor(key);
@@ -328,7 +425,8 @@ export class LockJournal {
 export const processLocks: LockJournal = new LockJournal();
 
 /**
- * Acquire the lock: mkdir, on EEXIST inspect; a stale lock is removed with one
+ * Acquire the lock: mkdir, on EEXIST inspect; a stale lock (or one abandoned
+ * without a marker - see `LockJournal.abandoned`) is removed with one
  * warn and the mkdir re-attempted exactly once; a live lock or a second EEXIST
  * throws `LockHeldError` with the recorded holder identity. A failure to write
  * the meta rolls the fresh lock back before rethrowing.
@@ -357,7 +455,7 @@ export const processLocks: LockJournal = new LockJournal();
  * `RemoteLockBackend` to implement `removeIfUnchanged` (a second `find` of the
  * lock, comparing the marker it last inspected).
  */
-async function acquire(backend: LockBackend, log: Logger, journal: LockJournal): Promise<void> {
+async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, now: () => Date): Promise<void> {
     const where = backend.displayPath ?? backend.lockPath;
     for (let attempt = 1; attempt <= 2; attempt += 1) {
         if (await backend.tryAcquire()) {
@@ -365,6 +463,7 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal):
             // round-trip that can be lost: a lock we won and could not mark is
             // still a lock we won, and this record is what lets us say so.
             await journal.held(where, backend.ownerToken);
+            await journal.forgetMarkerless(where);
             try {
                 await backend.writeMeta();
             } catch (error) {
@@ -385,7 +484,8 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal):
         // a second steal path, so the compare-and-delete, the exactly-one
         // re-attempt bound and the warn all stay exactly where they are.
         const mine = await journal.owns(where, inspection.token);
-        if ((!inspection.stale && !mine) || attempt === 2) {
+        const abandoned = await journal.abandoned(where, inspection.token, now());
+        if ((!inspection.stale && !mine && !abandoned) || attempt === 2) {
             const suffix = inspection.detail === "" ? "" : ` (${inspection.detail})`;
             throw new LockHeldError(`another backupkit holds ${where}${suffix}`, {
                 pid: inspection.pid,
@@ -409,8 +509,10 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal):
         log.warn(
             mine
                 ? `reclaimed this backupkit's own lock at ${where} - the run that held it could not release it`
-                : `removed the stale lock at ${where}`,
-            { detail: inspection.detail },
+                : abandoned
+                  ? `removed an abandoned lock at ${where} - it never got its creation marker, so no backup is running behind it`
+                  : `removed the stale lock at ${where}`,
+            abandoned ? {} : { detail: inspection.detail },
         );
     }
 }
@@ -456,6 +558,7 @@ export async function forceUnlock(
     const where = backend.displayPath ?? backend.lockPath;
     if (await backend.tryAcquire()) {
         await journal.held(where, backend.ownerToken);
+        await journal.forgetMarkerless(where);
         await backend.writeMeta().catch(() => undefined);
         // This probe CREATED a lock. If the removal now fails, `unlock` has
         // made the situation worse than it found it - so say exactly that,
@@ -479,6 +582,7 @@ export async function forceUnlock(
     }
     await backend.remove();
     await journal.released(where);
+    await journal.forgetMarkerless(where);
     return { status: "removed", detail: inspection.detail };
 }
 
@@ -503,9 +607,10 @@ export async function withLockScope<T>(
     log: Logger,
     fn: () => Promise<T>,
     journal: LockJournal = processLocks,
+    now: () => Date = () => new Date(),
 ): Promise<T> {
     const where = backend.displayPath ?? backend.lockPath;
-    await acquire(backend, log, journal);
+    await acquire(backend, log, journal, now);
     try {
         return await fn();
     } finally {
@@ -519,9 +624,10 @@ export async function withLockScope<T>(
             await journal.released(where);
         } else {
             journal.orphaned(where);
-            log.error(`could not release the lock ${where} - this backupkit will retake it on its next run`, {
+            // A warning: nothing is lost and nobody has to act. The next run
+            // retakes it, and the record survives a restart.
+            log.warn(`could not release the lock ${where} - this backupkit will retake it on its next run`, {
                 error: describeError(releaseError),
-                fix: "nothing - the next run retakes it, and the record survives a restart. `backupkit unlock` is only for a lock left behind by another machine",
             });
         }
     }

@@ -13,7 +13,7 @@ keywords:
     - remotes
     - passphrase
 image: "/assets/docs/configuration/hero.en.jpg"
-updated: "2026-08-12"
+updated: "2026-12-24"
 ---
 
 Backupkit reads one `config.jsonc` describing your remotes, targets, schedules, and retention. This page lists every field and its default.
@@ -218,7 +218,7 @@ What changes for a mirror:
 - Its schedule window is fulfilled by its own run reports rather than by an archive listing, so the reports in `stateDir` are what keep it from re-running every tick.
 - It takes no destination lock, so `backupkit unlock` always reports nothing to clear.
 
-**A mirror will not run a transfer that has collapsed.** Before each run backupkit estimates the source, and if it holds under half the files the last successful run moved, the transfer is refused and the run is reported as `content-collapse` - the mirror is left exactly as it was. That is the case where an unmounted volume or a half-restored directory would otherwise delete the good copy. Check the source, then `backupkit run --force <target>` performs it anyway.
+**A mirror will not run a transfer that has collapsed.** Before each run backupkit estimates the source, and if it holds under half the files the last successful run moved, the transfer is refused and the run is reported as `content-collapse` - the mirror is left exactly as it was. That is the case where an unmounted volume or a half-restored directory would otherwise delete the good copy. Check the source, then `backupkit run --force <target>` performs it anyway. Before a **retry** within one run it looks again, also under `--force`: a disk that went away while the run was waiting to reconnect must not empty the copy.
 
 **A push mirror cannot be jailed** and must write `"jail": false`. The jail's forced command pins every transfer to `<destination>/<snapshot>.partial`, and that pin is exactly what keeps the deletes it also allows confined to the snapshot being built. A mirror writes the destination itself, so the jail rejects it - and could not safely be taught to accept it. Mirror with `"direction": "pull"` instead wherever you can: the machine holding the copy then does the fetching, and the source needs no access to it at all.
 
@@ -234,7 +234,7 @@ What changes for a mirror:
 
 In snapshot mode this can never reach your history: each run writes a fresh `<snapshot>.partial` directory, so the sweep only ever touches the snapshot being built. Snapshots already promoted keep whatever they held when they were made.
 
-**A broad exclude can trip the collapse guard on its first run.** The guard compares the file count against the last successful run, so excluding something that was more than half the tree looks exactly like a source that has gone missing: a mirror refuses the transfer and reports `content-collapse`, and a snapshot target promotes but prunes nothing. That is the guard doing its job - confirm the shrink is the exclude you just added, then `backupkit run --force <target>` once. From the following run the new count is the baseline.
+**A broad exclude can trip the collapse guard on its first run.** The guard compares the file count against the last successful run, so excluding something that was more than half the tree looks exactly like a source that has gone missing: a mirror refuses the transfer and reports `content-collapse`, and a snapshot target saves the snapshot with a warning but prunes nothing. That is the guard doing its job - confirm the shrink is the exclude you just added. For a mirror, run `backupkit run --force <target>` once; from the following run the new count is the baseline. For a snapshot target, `backupkit prune` applies retention by hand, and scheduled retention [resumes by itself](/retention/#the-content-collapse-tripwire) once the older run reports have rotated out.
 
 Only `NUL` and newline are refused in a pattern; everything else rsync's filter syntax accepts is passed through untouched.
 
@@ -307,7 +307,7 @@ The only knob is how many attempts a transfer gets. The delays are fixed.
 "retry": { "attempts": 5 }
 ```
 
-`attempts` is an integer from 1 to 10, default 5. Between attempts backupkit waits 15 seconds, doubling up to a 300-second cap with plus or minus 20% jitter, and always resumes into the same `.partial` snapshot rather than starting over.
+`attempts` is an integer from 1 to 10, default 5. Between attempts backupkit waits 15 seconds, doubling up to a 300-second cap with plus or minus 20% jitter, and resumes into the same `.partial` snapshot rather than starting over, [without trusting what is in it](/retention/#what-a-failed-run-leaves-behind).
 
 ### rsync tuning
 

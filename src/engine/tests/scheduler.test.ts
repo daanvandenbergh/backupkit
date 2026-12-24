@@ -11,7 +11,7 @@ import { LockHeldError, SshError } from "../../shared/errors.js";
 import { parseSnapshotName } from "../../shared/snapshot-name.js";
 import type { ScheduleSpec } from "../../shared/time.js";
 import { deriveBackoff } from "../internal/reports.js";
-import { BACKOFF_CAP_MS, backoffDelayMs, BackoffTracker, nextDueAt, Scheduler } from "../internal/scheduler.js";
+import { BACKOFF_CAP_MS, backoffDelayMs, BackoffTracker, nextDueAt, REMIND_MS, Scheduler } from "../internal/scheduler.js";
 import type { ReachResult } from "../../ssh/reach.js";
 import type { TargetRunReport } from "../types.js";
 import { captureLogger, makeTarget } from "./fakes.js";
@@ -88,52 +88,68 @@ describe("nextDueAt", () => {
 describe("BackoffTracker transitions", () => {
     const finished = new Date("2026-08-10T12:00:00Z");
 
-    it("logs only the transitions INTO backoff; clearing it is silent", () => {
+    /** The one line a recorded failure logs, or "" when it logged nothing. */
+    function failureLine(history: { lastSuccessAt: Date | null; failures: number }): string {
         const { log, lines } = captureLogger("debug");
         const tracker = new BackoffTracker(log);
-        // Matched on the FIELD, not the sentence: the wording of these lines is
-        // meant to be improved, the facts they carry are not.
-        const backoffLines = (): string[] => lines.filter((line) => line.includes("nextAttemptAt="));
-        const errorLines = (): string[] => lines.filter((line) => line.includes("ERROR"));
-
-        // A failure with a retry already scheduled is a WARNING: the run that
-        // caused it logged one line above, and nobody has to do anything. Only
-        // the ceiling - six consecutive failures, retries plainly not working -
-        // is an ERROR. A night of flaky Wi-Fi must not read like a broken key.
+        tracker.rehydrate("web", {
+            ...deriveBackoff([]),
+            consecutiveFailures: history.failures,
+            lastSuccessAt: history.lastSuccessAt,
+        });
         tracker.record("web", "failed", finished);
-        expect(backoffLines()).toHaveLength(1);
-        expect(backoffLines()[0]).toContain("WARN");
-        expect(backoffLines()[0]).toContain("waiting 15m before trying this target again");
-        expect(backoffLines()[0]).toContain("failures=1");
-        expect(errorLines()).toHaveLength(0);
+        expect(lines).toHaveLength(1);
+        return lines[0];
+    }
 
-        tracker.record("web", "failed", finished);
-        expect(backoffLines()).toHaveLength(2);
-        expect(backoffLines()[1]).toContain("WARN");
-        expect(backoffLines()[1]).toContain("waiting 30m before trying this target again");
-        expect(errorLines()).toHaveLength(0);
+    // The field report: weeks of failures in the log, none of which said that
+    // the last good backup was weeks old. EVERY failure has to answer that.
+    it.each([
+        // The retry is scheduled and yesterday's backup is there: nobody has to act.
+        { failures: 0, level: "WARN", says: "not backed up this time, next try in 15m" },
+        { failures: 1, level: "WARN", says: "not backed up this time, failed 2 times in a row, next try in 30m" },
+        // The retries are plainly not working.
+        { failures: 2, level: "ERROR", says: "NOT BACKED UP, failed 3 times in a row, next try in 1h" },
+        { failures: 8, level: "ERROR", says: "NOT BACKED UP, failed 9 times in a row, next try in 6h" },
+    ])("failure $failures+1 logs one $level line with the last success and the next try", ({ failures, level, says }) => {
+        const line = failureLine({ failures, lastSuccessAt: new Date("2026-08-09T12:00:00Z") });
+        expect(line).toContain(` ${level} `);
+        expect(line).toContain(says);
+        expect(line).toContain("last successful backup was 1d ago (2026-08-09T12:00:00Z)");
+    });
 
-        for (let i = 0; i < 4; i += 1) {
+    it("the very FIRST failure is an error when there is no backup to fall back on", () => {
+        const line = failureLine({ failures: 0, lastSuccessAt: null });
+        expect(line).toContain(" ERROR ");
+        expect(line).toContain("NOT BACKED UP, next try in 15m - there is NO successful backup on record");
+    });
+
+    it("a completed run clears the failures silently and becomes the last success", () => {
+        for (const status of ["success", "warning"] as const) {
+            const { log, lines } = captureLogger("debug");
+            const tracker = new BackoffTracker(log);
             tracker.record("web", "failed", finished);
+            const count = lines.length;
+            const started = new Date("2026-08-10T12:15:00Z");
+            tracker.record("web", status, new Date("2026-08-10T12:40:00Z"), started);
+            expect(tracker.failuresFor("web")).toBe(0);
+            expect(tracker.untilFor("web")).toBeNull();
+            // The start time, which is what the reports record too.
+            expect(tracker.lastSuccessFor("web")).toEqual(started);
+            tracker.record("web", "skipped", finished);
+            tracker.record("web", "aborted", finished);
+            expect(lines).toHaveLength(count);
+            expect(tracker.lastSuccessFor("web")).toEqual(started);
         }
-        expect(backoffLines().at(-1)).toContain("failed 6 times in a row");
-        expect(backoffLines().at(-1)).toContain("maximum 6h");
-        expect(backoffLines().at(-1)).toContain("ERROR");
-        expect(errorLines()).toHaveLength(1);
+    });
 
-        // Clearing the backoff logs NOTHING, at any level. It lands after the
-        // `backup finished` line has already reported the success, so a line
-        // here only makes a healthy target's LAST line look like a problem.
-        const count = lines.length;
-        tracker.record("web", "success", finished);
-        expect(tracker.failuresFor("web")).toBe(0);
-        expect(tracker.untilFor("web")).toBeNull();
-        expect(lines).toHaveLength(count);
-
-        tracker.record("web", "warning", finished);
-        tracker.record("web", "skipped", finished);
-        tracker.record("web", "aborted", finished);
-        expect(lines).toHaveLength(count);
+    it("a backup seen in the archive counts, but never moves the last success backwards", () => {
+        const tracker = new BackoffTracker(captureLogger("error").log);
+        expect(tracker.lastSuccessFor("web")).toBeNull();
+        const newer = new Date("2026-08-09T00:00:00Z");
+        tracker.sawBackup("web", newer);
+        tracker.sawBackup("web", new Date("2026-08-01T00:00:00Z"));
+        expect(tracker.lastSuccessFor("web")).toEqual(newer);
     });
 
     it("aborted and skipped never change the failure count", () => {
@@ -175,6 +191,10 @@ describe("Scheduler loop (fake timers)", () => {
         outcome?: (target: string) => TargetRunReport;
         lastFulfilledAt?: (target: ReturnType<typeof makeTarget>) => Promise<Date | null>;
         reachable?: (target: ReturnType<typeof makeTarget>) => Promise<ReachResult>;
+        /** Seeds every target's last success, as the engine does from the reports. */
+        lastSuccessAt?: Date;
+        /** Seeds every target's inherited failure streak. */
+        failures?: { count: number; at: Date; error: string };
     }): {
         scheduler: Scheduler;
         runs: string[];
@@ -184,6 +204,15 @@ describe("Scheduler loop (fake timers)", () => {
     } {
         const { log, lines } = captureLogger("debug");
         const tracker = new BackoffTracker(log);
+        for (const target of params.targets) {
+            tracker.rehydrate(target.name, {
+                ...deriveBackoff([]),
+                lastSuccessAt: params.lastSuccessAt ?? null,
+                consecutiveFailures: params.failures?.count ?? 0,
+                lastFailedAt: params.failures?.at ?? null,
+                lastError: params.failures?.error ?? null,
+            });
+        }
         const runs: string[] = [];
         const recorded: TargetRunReport[] = [];
         const scheduler = new Scheduler({
@@ -422,6 +451,7 @@ describe("Scheduler loop (fake timers)", () => {
         }
         expect(probes).toBeGreaterThan(1);
         expect(lines.filter((line) => line.includes("not reachable"))).toHaveLength(1);
+        expect(warned[0]).toContain("there is NO successful backup on record");
         expect(lines.filter((line) => line.includes("ERROR"))).toEqual([]);
 
         // And with no backoff to serve, the FIRST tick after the network
@@ -453,7 +483,7 @@ describe("Scheduler loop (fake timers)", () => {
         expect(recorded[0].status).toBe("failed");
         // A permanent cause keeps its ERROR level - this is the line that must
         // still stand out once the network noise is gone.
-        const failure = lines.filter((line) => line.includes("could not list snapshots"));
+        const failure = lines.filter((line) => line.includes("could not list the snapshots"));
         expect(failure).toHaveLength(1);
         expect(failure[0]).toContain("ERROR");
         scheduler.stop();
@@ -467,6 +497,7 @@ describe("Scheduler loop (fake timers)", () => {
         const target = makeTarget({ name: "web", schedule: HOURLY });
         const { scheduler, recorded, tracker, lines } = makeLoop({
             targets: [target],
+            lastSuccessAt: new Date("2026-08-10T11:00:00Z"),
             lastFulfilledAt: async () => {
                 throw new SshError("ssh web timed out after 60000ms", { retriable: true });
             },
@@ -570,9 +601,150 @@ describe("Scheduler loop (fake timers)", () => {
 
         const skips = lines.filter((line) => line.includes("another backupkit run has this target"));
         expect(skips).toHaveLength(1);
-        const escalations = lines.filter((line) => line.includes("NOT backing up"));
+        const escalations = lines.filter((line) => line.includes("NOT BACKED UP"));
         expect(escalations).toHaveLength(1);
+        expect(escalations[0]).toContain("ERROR");
         expect(escalations[0]).toContain("backupkit unlock web");
+        expect(escalations[0]).toContain("there is NO successful backup on record");
+    });
+
+    // What actually happened: one leaked lock, one warning, one error an hour
+    // later, and then 25 days of silence while nothing was backed up. A target
+    // that is due and blocked has to keep saying so, whatever blocks it.
+    describe("a target that stays behind keeps saying so", () => {
+        const LAST = new Date("2026-08-09T12:00:00Z");
+        const errors = (lines: string[]): string[] => lines.filter((line) => line.includes(" ERROR ") && line.includes("NOT BACKED UP"));
+
+        /** Run the loop for `ms`, then stop it. */
+        async function runFor(scheduler: Scheduler, ms: number): Promise<void> {
+            const loop = scheduler.start();
+            await vi.advanceTimersByTimeAsync(ms);
+            scheduler.stop();
+            await loop;
+        }
+
+        it.each([
+            {
+                blocked: "a held lock",
+                over: {
+                    outcome: () => {
+                        throw new LockHeldError("held by another");
+                    },
+                },
+                why: "held by another",
+            },
+            {
+                blocked: "an unreachable server",
+                over: { reachable: async () => ({ ok: false as const, failure: "unreachable" as const, detail: "no answer" }) },
+                why: "no answer",
+            },
+            {
+                blocked: "a full disk",
+                over: { outcome: (name: string) => ({ ...report(name, "skipped", null), reason: "disk-low" as const, error: "need 9 bytes" }) },
+                why: "need 9 bytes",
+            },
+        ])("$blocked: an error at least every REMIND_MS, with the last success and the reason", async ({ over, why }) => {
+            const { scheduler, lines } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: HOURLY })],
+                lastSuccessAt: LAST,
+                ...over,
+            });
+            await runFor(scheduler, 3 * REMIND_MS + 3_600_000);
+            const reminders = errors(lines).filter((line) => line.includes(why));
+            expect(reminders.length).toBeGreaterThanOrEqual(3);
+            expect(reminders.length).toBeLessThanOrEqual(5);
+            expect(reminders.at(-1)).toContain("last successful backup was 1d 18h ago (2026-08-09T12:00:00Z)");
+        });
+
+        // Targets run one at a time, so one hung transfer silences them all.
+        it("a run that never ends is reported while it hangs, and not after it is over", async () => {
+            let finish: () => void = () => undefined;
+            const { log, lines } = captureLogger("debug");
+            const scheduler = new Scheduler({
+                targets: [makeTarget({ name: "web", schedule: DAILY })],
+                log,
+                now: () => new Date(),
+                tickMs: 30_000,
+                backoff: new BackoffTracker(log),
+                lastFulfilledAt: async () => null,
+                runTarget: async () => {
+                    await new Promise<void>((resolve) => {
+                        finish = resolve;
+                    });
+                    return report("web", "success", null);
+                },
+                recordOutcome: async () => undefined,
+            });
+            const loop = scheduler.start();
+            await vi.advanceTimersByTimeAsync(2 * REMIND_MS + 60_000);
+            const slow = (): string[] => lines.filter((line) => line.includes("still running after"));
+            expect(slow()).toHaveLength(2);
+            expect(slow()[1]).toContain("still running after 12h");
+            expect(slow()[1]).toContain("there is NO successful backup on record");
+            finish();
+            await vi.advanceTimersByTimeAsync(REMIND_MS - 120_000);
+            expect(slow()).toHaveLength(2);
+            scheduler.stop();
+            await loop;
+        });
+
+        // `start` after a reboot inherits up to 6 h of backoff. Without this
+        // the terminal shows a started scheduler and nothing else.
+        it("a fresh process says at once that a target is behind and why, while it waits out the backoff", async () => {
+            const { scheduler, lines, runs } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: HOURLY })],
+                lastSuccessAt: LAST,
+                failures: { count: 9, at: new Date("2026-08-10T11:59:00Z"), error: "the ssh-agent is empty" },
+            });
+            await runFor(scheduler, 3_600_000);
+            expect(runs).toEqual([]);
+            expect(errors(lines)).toHaveLength(1);
+            expect(errors(lines)[0]).toContain("last successful backup was 1d ago");
+            expect(errors(lines)[0]).toContain("the ssh-agent is empty");
+        });
+
+        it("a target that is up to date is never reported, and needs no network to know it", async () => {
+            let probes = 0;
+            const { scheduler, lines } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: DAILY })],
+                newest: { web: "2026-08-10T000000Z" },
+                // Reachable for the first look only; offline ever after.
+                reachable: async () => {
+                    probes += 1;
+                    return probes === 1 ? { ok: true, failure: null, detail: "" } : { ok: false, failure: "no-link", detail: "offline" };
+                },
+            });
+            await runFor(scheduler, 11 * 3_600_000);
+            expect(probes).toBe(1);
+            expect(lines).toEqual([]);
+        });
+
+        it("a dropped link that returns within minutes is not worth a line; a lasting one is", async () => {
+            let offline = false;
+            const { scheduler, lines, runs } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: HOURLY })],
+                lastSuccessAt: LAST,
+                reachable: async () =>
+                    offline ? { ok: false, failure: "dns", detail: "no DNS" } : { ok: true, failure: null, detail: "" },
+            });
+            const loop = scheduler.start();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(runs).toHaveLength(1);
+            offline = true;
+            // Due again at 13:00, and offline for four minutes of it.
+            await vi.advanceTimersByTimeAsync(3_600_000 + 4 * 60_000);
+            expect(lines.filter((line) => line.includes("reachable"))).toEqual([]);
+            offline = false;
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(runs).toHaveLength(2);
+            expect(lines.filter((line) => line.includes("reachable"))).toEqual([]);
+            // The next one lasts.
+            offline = true;
+            await vi.advanceTimersByTimeAsync(3_600_000 + 10 * 60_000);
+            expect(lines.filter((line) => line.includes("not reachable"))).toHaveLength(1);
+            scheduler.stop();
+            await loop;
+        });
     });
 
     it("the lock clearing is reported, and a later episode logs again", async () => {

@@ -142,7 +142,7 @@ const PAGES: Record<string, HelpPage> = {
         usage: "backupkit run [options] [TARGET...]",
         summary: "Back up due targets now, once",
         description:
-            "Back up every target that is due (or only the ones named), then exit. This is one pass, not a scheduler - use `backupkit start` or the service for that.\nExits 1 if any target failed.",
+            "Back up every target that is due (or only the ones named), then exit. This is one pass, not a scheduler - use `backupkit start` or the service for that.\nExits 1 if any target failed, and says when its last successful backup was.",
         args: [targetsArg("Targets to back up (default: every due target)")],
         options: [
             { term: "--force", text: "Back up regardless of due-ness, failure backoff, and bucket dedup" },
@@ -154,7 +154,7 @@ const PAGES: Record<string, HelpPage> = {
         usage: "backupkit start [options]",
         summary: "Foreground scheduler in YOUR session (the home for encrypted keys)",
         description:
-            "Run the scheduler in this terminal for as long as the process lives; Ctrl-C stops it.\n\nThis is the supported home for passphrase-protected keys: it starts backupkit's own ssh-agent and adds every explicit remote's key, prompting here for each passphrase, then schedules exactly as the service does. At a terminal, a key that fails to load (a mistyped passphrase, an unreadable file) stops it before it schedules anything. A service has no terminal to prompt on, which is why `backupkit daemon` refuses such a key.",
+            "Run the scheduler in this terminal for as long as the process lives; Ctrl-C stops it.\n\nThis is the supported home for passphrase-protected keys: it starts backupkit's own ssh-agent and adds every explicit remote's key, prompting here for each passphrase, then schedules exactly as the service does. At a terminal, a key that fails to load (a mistyped passphrase, an unreadable file) stops it before it schedules anything, and so does a backup server that refuses this machine. A service has no terminal to prompt on, which is why `backupkit daemon` refuses such a key.",
         options: [
             { term: "--force", text: "Back up every target once immediately, then schedule" },
             CONFIG_OPTION,
@@ -197,7 +197,7 @@ const PAGES: Record<string, HelpPage> = {
         usage: "backupkit list|ls [options] [TARGET...]",
         summary: "List complete snapshots (alias: ls)",
         description:
-            'List the complete snapshots of every target (or only the ones named), oldest first. Mirror targets hold one live copy and no snapshots, so they are not listed.',
+            'List the complete snapshots of every target (or only the ones named), oldest first. Mirror targets hold one live copy and no snapshots, so they are not listed. A snapshot that had to leave something out is named under the table.',
         args: [targetsArg("Targets to list (default: all of them)")],
         options: [
             { term: "--json", text: "Print one JSON document on stdout instead of a table" },
@@ -208,7 +208,7 @@ const PAGES: Record<string, HelpPage> = {
         usage: "backupkit status [options] [TARGET...]",
         summary: "One row per target: last run, next due, lock state",
         description:
-            "One row per target: its last snapshot, when it is next due, its last result, consecutive failures, and whether a destination lock is held. A mirror target has no snapshot to name and takes no lock, so both columns stay empty.",
+            "One row per target: its last snapshot, when it is next due, its last result, consecutive failures, and whether a destination lock is held. A failing target also says why, and when its last successful backup was. A mirror target has no snapshot to name and takes no lock, so both columns stay empty.",
         args: [targetsArg("Targets to report on (default: all of them)")],
         options: [
             { term: "--json", text: "Print one JSON document on stdout instead of a table" },

@@ -11,7 +11,7 @@ keywords:
     - snapshot
     - verify
 image: "/assets/docs/restore/hero.en.jpg"
-updated: "2026-08-12"
+updated: "2026-12-24"
 ---
 
 Restoring copies one snapshot out of the archive to a fresh path you pick. It never writes into an existing directory and never deletes anything, so a restore cannot damage the archive or an existing tree.
@@ -63,6 +63,16 @@ Dry run - nothing was written. Drop --dry-run to restore.
 Nothing is created - not even the output directory - so you can repeat it as often as you like, and the same command without `--dry-run` restores for real. The numbers are what the copy would transfer at that moment; a snapshot never changes after it is promoted, so they do not drift.
 
 `--dry-run` and `--verify` cannot be combined: a dry run writes no copy, so there is nothing to checksum. Passing both is refused rather than one being silently ignored.
+
+## A snapshot with something missing
+
+Only finished snapshots can be restored: an interrupted or failed run is never offered, and `latest` never picks one. A finished snapshot can still lack a file that could not be read when it was made. `backupkit list` marks those, and `restore` says so before it copies:
+
+```
+photos: Warning: snapshot 2026-08-23T083000Z is NOT complete - missing /srv/photos/private.db
+```
+
+The restore goes ahead - everything else is there. For the missing file, look in an older snapshot. See [what a failed run leaves behind](/retention/#what-a-failed-run-leaves-behind) for exactly what is and is not saved.
 
 ## Where you can restore to
 

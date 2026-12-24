@@ -12,7 +12,7 @@ keywords:
     - ssh-agent
     - user config
 image: "/assets/docs/run-it-yourself/hero.en.jpg"
-updated: "2026-11-28"
+updated: "2026-12-24"
 ---
 
 There are exactly two ways to run backupkit on a schedule, and this page is one of them: **you run the scheduler, in your own session, under your own user**. The other is [an OS service](/daemon-setup/) supervised by systemd or launchd. They use different commands, different config files, different state directories, and they differ on the one thing that decides most setups - whether a key can have a passphrase.
@@ -81,7 +81,7 @@ Four details worth knowing:
 
 - **An undeclared encrypted key still works here.** If the key file turns out to be encrypted and the remote declares no `passphrase`, `start` prompts anyway, because a terminal is right there. Declaring it just tells you (and `check`) the truth up front.
 - **The agent outlives the process.** It is a persistent socket, and stopping the scheduler never kills it. Restart `backupkit start` and keys already loaded are not re-prompted.
-- **Alias remotes are none of this.** A `{ "alias": "..." }` remote is resolved by ssh against *your* `ssh_config` and *your* agent; backupkit never primes its key. If your login agent already holds it, it just works - and a config whose remotes are all aliases starts no backupkit agent at all.
+- **Alias remotes use your own agent.** A `{ "alias": "..." }` remote is resolved by ssh against *your* `ssh_config` and *your* agent; backupkit never primes its key. If your login agent already holds it, it just works - and a config whose remotes are all aliases starts no backupkit agent at all. If it does not - a reboot empties the agent - `start` finds out before it schedules anything: on a terminal it connects to every remote once, and exits 1 with the `ssh-add` to run when a server refuses the key.
 
 `backupkit check` does the same key-unlocking on a terminal, which is why it is the command to run after a reboot on a passphrase setup - though `start` does it too, and then keeps the schedule running.
 
@@ -107,7 +107,7 @@ backupkit start --force
 
 ## While it runs
 
-It prints one line on startup naming how many targets are scheduled, then logs each run. Logs go to this terminal - `backupkit logs` reads the *service's* logs (the journal on Linux, `/var/log/backupkit` on macOS) and has nothing to show for a session scheduler. To keep a file copy, set it in the config:
+It prints one line on startup naming how many targets are scheduled, then logs each run: green when a backup finished, yellow for a warning, red when a target is not being backed up - always with the date of its last successful backup, and repeated every 6 hours until it works again. Logs go to this terminal - `backupkit logs` reads the *service's* logs (the journal on Linux, `/var/log/backupkit` on macOS) and has nothing to show for a session scheduler. To keep a file copy, set it in the config:
 
 ```jsonc
 "logging": { "level": "info", "file": "/home/dan/.backupkit/backupkit.log" },

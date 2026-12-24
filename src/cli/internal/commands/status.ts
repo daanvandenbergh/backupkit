@@ -5,7 +5,7 @@
  */
 
 import type { TargetStatus } from "../../../engine/types.js";
-import { formatUtc } from "../../../shared/format.js";
+import { describeLastSuccess, formatUtc } from "../../../shared/format.js";
 import type { CliDeps } from "../context.js";
 import { alignRows, parseFlags, selectTargets, timeAgo, timeUntil } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
@@ -26,11 +26,12 @@ function failureNotes(rows: TargetStatus[], now: Date): string[] {
     const lines: string[] = [];
     for (const row of rows.filter((r) => r.lastError !== null)) {
         const error = row.lastError as string;
-        const when = row.lastErrorAt === null ? "" : ` at ${formatUtc(new Date(row.lastErrorAt))}`;
-        const times = row.consecutiveFailures > 1 ? ` (${row.consecutiveFailures} times in a row)` : "";
+        const when = row.lastErrorAt === null ? "" : `${formatUtc(new Date(row.lastErrorAt))}: `;
+        const times = row.consecutiveFailures > 1 ? `, failed ${row.consecutiveFailures} times in a row` : "";
+        const lastSuccess = describeLastSuccess(row.lastSuccessAt === null ? null : new Date(row.lastSuccessAt), now);
         lines.push("");
-        lines.push(`${row.target} last failed${when}${times}:`);
-        lines.push(`  ${error.length > ERROR_MAX_CHARS ? `${error.slice(0, ERROR_MAX_CHARS)}...` : error}`);
+        lines.push(`${row.target}: FAILED - ${lastSuccess}${times}`);
+        lines.push(`  ${when}${error.length > ERROR_MAX_CHARS ? `${error.slice(0, ERROR_MAX_CHARS)}...` : error}`);
         if (row.consecutiveFailures > 0 && row.nextDueAt !== null) {
             lines.push(
                 `  Trying again ${timeUntil(row.nextDueAt, now)} (${formatUtc(new Date(row.nextDueAt))}); ` +

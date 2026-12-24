@@ -119,6 +119,30 @@ describe("Backupkit", () => {
         expect((await kit.run({ targets: ["web"], force: true })).targets).toHaveLength(1);
     });
 
+    it("run: a caller that prints its own failure rows does not get the 'not backed up' line on top", async () => {
+        const { log, lines } = captureLogger("warn");
+        const fixture = track(
+            await makeKit({
+                deps: {
+                    logger: log,
+                    transfer: async () => {
+                        throw new TransferError("key refused", { exitCode: 255, retriable: false, stderrTail: "" });
+                    },
+                },
+            }),
+        );
+        await fixture.kit.run({ force: true });
+        expect(lines.filter((line) => /not backed up this time|NOT BACKED UP/.test(line))).toHaveLength(1);
+        lines.length = 0;
+        const { targets } = await fixture.kit.run({ force: true, quietFailures: true });
+        expect(lines).toEqual([]);
+        // The row the caller prints instead has the date to say.
+        expect(targets[0]).toMatchObject({ status: "failed", lastSuccessAt: null });
+        // Only for that pass: the scheduler loop that follows is not muted.
+        await fixture.kit.run({ force: true });
+        expect(lines.length).toBeGreaterThan(0);
+    });
+
     it("run: a due check that throws is a failed report, and the LATER targets still run", async () => {
         // The sibling-path rule, on the one-shot pass. The due check LISTS the
         // archive - an ssh round-trip for a push target, so a revoked key, a
@@ -151,8 +175,12 @@ describe("Backupkit", () => {
         const report = await fixture.kit.run();
 
         // `api` sits AFTER `web` in document order: it must still have run.
-        expect(report.targets.map((t) => t.target)).toEqual(["api"]);
-        expect(report.targets[0].status).toBe("success");
+        // And the failed one is IN the report. Left out of it, `backupkit run`
+        // printed "every target is already backed up" and exited 0.
+        expect(report.targets.map((t) => [t.target, t.status])).toEqual([
+            ["web", "failed"],
+            ["api", "success"],
+        ]);
         expect(existsSync(join(fixture.root, "api-archive", "2026-08-10T120000Z"))).toBe(true);
 
         // ...and the failing target left a report, so status and the backoff
@@ -181,7 +209,11 @@ describe("Backupkit", () => {
 
         // One minute later: due (no snapshot exists), but inside the 15-minute backoff.
         fixture.clock.now = new Date("2026-08-10T12:01:00Z");
-        expect((await fixture.kit.run()).targets).toHaveLength(0);
+        const waiting = (await fixture.kit.run()).targets;
+        expect(waiting.map((t) => [t.status, t.reason, t.lastSuccessAt])).toEqual([["skipped", "backoff", null]]);
+        expect(waiting[0].error).toContain("waiting after 1 failure in a row, next try 2026-08-10T12:15:00Z");
+        // Said, not recorded: nothing ran, so there is nothing to put on record.
+        expect(await readdir(join(fixture.stateDir, "runs", "web"))).toHaveLength(1);
         // Force bypasses backoff.
         expect((await fixture.kit.run({ force: true })).targets).toHaveLength(1);
 
@@ -201,7 +233,65 @@ describe("Backupkit", () => {
                 probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }),
             },
         );
-        expect((await cold.run()).targets).toHaveLength(0);
+        expect((await cold.run()).targets.map((t) => t.reason)).toEqual(["backoff"]);
+    });
+
+    it("every failed report carries the last success, so rotation can never lose it", async () => {
+        let fail = false;
+        const fixture = track(await makeKit());
+        const kit = new Backupkit(makeConfig({ configPath: join(fixture.root, "config.jsonc"), stateDir: fixture.stateDir, targets: [fixture.target] }), {
+            now: () => fixture.clock.now,
+            runtimeDir: join(fixture.root, "run"),
+            env: {},
+            hasTty: false,
+            logger: captureLogger("error").log,
+            probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }),
+            estimate: async () => makeStats(),
+            transfer: async (params) => {
+                if (fail) {
+                    throw new TransferError("key refused", { exitCode: 255, retriable: false, stderrTail: "" });
+                }
+                await mkdir(params.spec.dst.path, { recursive: true });
+                return makeTransferResult();
+            },
+        });
+        expect((await kit.run({ force: true })).targets[0].lastSuccessAt).toBeUndefined();
+        fail = true;
+        // More failures than reports are kept.
+        for (let i = 1; i <= 52; i += 1) {
+            fixture.clock.now = new Date(Date.parse("2026-08-10T12:00:00Z") + i * 3_600_000);
+            const [failed] = (await kit.run({ force: true })).targets;
+            expect(failed.lastSuccessAt).toBe("2026-08-10T12:00:00.000Z");
+        }
+        const [row] = await kit.status();
+        expect(row.consecutiveFailures).toBe(50);
+        expect(row.lastSuccessAt).toBe("2026-08-10T12:00:00.000Z");
+    });
+
+    it("listSnapshots and restore name what is missing from a snapshot", async () => {
+        const { log, lines } = captureLogger("warn");
+        const fixture = track(
+            await makeKit({
+                deps: {
+                    logger: log,
+                    transfer: async (params) => {
+                        await mkdir(params.spec.dst.path, { recursive: true });
+                        return makeTransferResult({ status: "warning", skippedFiles: ["/srv/a", "/srv/b"] });
+                    },
+                },
+            }),
+        );
+        await fixture.kit.run({ force: true });
+        await mkdir(join(fixture.destination, "2026-08-01T000000Z"));
+        expect((await fixture.kit.listSnapshots()).map((info) => [info.name, info.caveat])).toEqual([
+            ["2026-08-01T000000Z", null],
+            ["2026-08-10T120000Z", "NOT complete - missing /srv/a and 1 more"],
+        ]);
+        lines.length = 0;
+        await fixture.kit.restore({ target: "web", snapshot: "2026-08-01T000000Z", output: join(fixture.root, "out1"), dryRun: true }).catch(() => undefined);
+        expect(lines).toEqual([]);
+        await fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out2"), dryRun: true }).catch(() => undefined);
+        expect(lines.some((line) => line.includes("snapshot 2026-08-10T120000Z is NOT complete"))).toBe(true);
     });
 
     it("status: rows from reports - last result, failures, backoff-aware nextDueAt, lock state", async () => {
@@ -1355,6 +1445,80 @@ describe("Backupkit", () => {
         // A failed preflight is not memoized: the next call primes again.
         await expect(fixture.kit.preflight({ requireKeys: true })).rejects.toBeInstanceOf(SshError);
         expect(loads).toBe(2);
+    });
+
+    // The hole that gate left open: an ssh-ALIAS remote has no key backupkit
+    // loads, so an empty ssh-agent went unnoticed and `start` scheduled a
+    // target that then failed on every tick for eleven days.
+    describe("requireKeys: a backup server that will refuse every run", () => {
+        const alias: ResolvedRemote = { kind: "alias", restrictedShell: true, name: "nas", alias: "nas" };
+
+        /** An engine over one alias target, with the server's answer scripted. */
+        async function aliasKit(options: { answer: Error | null; hasTty?: boolean; up?: boolean; enabled?: boolean }) {
+            let probes = 0;
+            const { log, lines } = captureLogger("warn");
+            const fixture = track(
+                await makeKit({
+                    target: { dst: { kind: "remote", remote: alias, path: "/backups/web" }, enabled: options.enabled ?? true },
+                    deps: {
+                        logger: log,
+                        hasTty: options.hasTty ?? true,
+                        reach: async () =>
+                            options.up === false
+                                ? { ok: false, failure: "no-link", detail: "offline" }
+                                : { ok: true, failure: null, detail: "" },
+                        probeRemote: async () => {
+                            probes += 1;
+                            if (options.answer !== null) {
+                                throw options.answer;
+                            }
+                            return "3.2.7";
+                        },
+                    },
+                }),
+            );
+            return { kit: fixture.kit, lines, probes: () => probes };
+        }
+        const refused = new SshError("the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /k/id", { retriable: false });
+
+        it("stops the start at a terminal, naming the server and the fix", async () => {
+            const { kit } = await aliasKit({ answer: refused });
+            const attempt = kit.preflight({ requireKeys: true });
+            await expect(attempt).rejects.toBeInstanceOf(SshError);
+            await expect(attempt).rejects.toThrow('remote "nas": the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /k/id');
+        });
+
+        it.each([
+            { label: "the server accepts us", options: { answer: null }, probes: 1 },
+            // What the scheduler is there to wait out.
+            { label: "the failure is temporary", options: { answer: new SshError("timed out", { retriable: true }) }, probes: 1 },
+            { label: "the machine is offline", options: { answer: refused, up: false }, probes: 0 },
+            // Under a supervisor nobody is there to fix it: a throw is a crash loop.
+            { label: "there is no terminal", options: { answer: refused, hasTty: false }, probes: 0 },
+            { label: "the target is disabled", options: { answer: refused, enabled: false }, probes: 0 },
+        ])("does not stop it when $label", async ({ options, probes }) => {
+            const made = await aliasKit(options);
+            await expect(made.kit.preflight({ requireKeys: true })).resolves.toBeUndefined();
+            expect(made.probes()).toBe(probes);
+        });
+
+        it("a stop() during the check ends it without an error", async () => {
+            const made = await aliasKit({ answer: null });
+            const kit = track(
+                await makeKit({
+                    target: { dst: { kind: "remote", remote: alias, path: "/backups/web" } },
+                    deps: {
+                        hasTty: true,
+                        probeRemote: async () => {
+                            await kit.kit.stop();
+                            throw refused;
+                        },
+                    },
+                }),
+            );
+            await expect(kit.kit.preflight({ requireKeys: true })).resolves.toBeUndefined();
+            expect(made.probes()).toBe(0);
+        });
     });
 
     // The other side of the gate: without a TTY (`start` under the user's own
