@@ -110,9 +110,13 @@ export class TransferError extends BackupkitError {
 
 /** Snapshot store failure: listing, claim, promote, or delete went wrong. */
 export class SnapshotStoreError extends BackupkitError {
-    /** Construct a snapshot store error. */
-    constructor(message: string) {
+    /** True when the store is only busy, so that a later run gets through without anybody doing anything. */
+    readonly retriable: boolean;
+
+    /** Construct a snapshot store error; `retriable` defaults to false. */
+    constructor(message: string, options?: { retriable?: boolean }) {
         super("snapshot-store", message);
+        this.retriable = options?.retriable ?? false;
     }
 }
 
@@ -171,7 +175,7 @@ export function isBackupkitError(error: unknown): error is BackupkitError {
 
 /**
  * Whether a failure is TRANSIENT - the classifier-set `retriable` flag on an
- * `SshError`/`TransferError`, read structurally so it also holds for an error
+ * `SshError`/`TransferError`/`SnapshotStoreError`, read structurally so it also holds for an error
  * that crossed a package boundary.
  *
  * It answers one question two places need: "was this the network, or is

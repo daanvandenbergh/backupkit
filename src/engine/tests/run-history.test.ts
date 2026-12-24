@@ -6,15 +6,18 @@
  * said which.
  */
 
+import { existsSync } from "node:fs";
 import { chmod, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ResolvedTarget } from "../../config/types.js";
 import { SshError, TransferError } from "../../shared/errors.js";
 import type { ResolvedRemote } from "../../shared/types.js";
 import type { RemoteEndpoint } from "../../ssh/reach.js";
+import { defaultPermissionDeps } from "../../ssh/permissions.js";
 import { Backupkit, type BackupkitDeps } from "../backupkit.js";
+import { REMIND_MS } from "../internal/scheduler.js";
 import type { TargetRunReport } from "../types.js";
 import { captureLogger, makeConfig, makeKit, makeStats, makeTarget, makeTransferResult, type KitFixture } from "./fakes.js";
 
@@ -134,6 +137,258 @@ describe("run history", () => {
             expect(targets.map((t) => [t.status, t.reason])).toEqual([["aborted", "aborted"]]);
             expect((await fixture.kit.status())[0].consecutiveFailures).toBe(0);
         });
+
+        // The server down during `run --dry-run`: on record as a failure, and the
+        // real run after it said "waiting after 1 failure in a row", exit 1.
+        it("a dry run whose due check fails puts nothing on record, and the next run just runs", async () => {
+            const fixture = await kit();
+            await rm(fixture.destination, { recursive: true });
+            const { targets } = await fixture.kit.run({ dryRun: true });
+            expect(targets).toMatchObject([{ status: "failed", reason: "due-check-failed", lastSuccessAt: null }]);
+            await expect(reports(fixture)).rejects.toThrow(/ENOENT/);
+            await mkdir(fixture.destination, { mode: 0o700 });
+            expect((await fixture.kit.run()).targets.map((t) => t.status)).toEqual(["success"]);
+        });
+
+        it("a dry run that is stopped puts nothing on record either", async () => {
+            const fixture: KitFixture = await kit({
+                deps: {
+                    probeRsync: async () => {
+                        void fixture.kit.stop();
+                        throw new Error("aborted");
+                    },
+                },
+            });
+            expect((await fixture.kit.run({ dryRun: true })).targets.map((t) => t.status)).toEqual(["aborted"]);
+            await expect(reports(fixture)).rejects.toThrow(/ENOENT/);
+        });
+
+        // "Nothing to do - every target is already backed up", exit 0.
+        it("names every due target it did not get to when it is stopped, and no other", async () => {
+            const fixture: KitFixture = await kit({
+                extraTargets: withApi,
+                deps: {
+                    probeRsync: async () => {
+                        void fixture.kit.stop();
+                        throw new Error("aborted");
+                    },
+                },
+            });
+            const rows = async (options: object = {}): Promise<unknown[]> =>
+                (await fixture.kit.run(options)).targets.map((t) => [t.target, t.status, t.reason]);
+            expect(await rows()).toEqual([
+                ["web", "aborted", "aborted"],
+                ["api", "skipped", "aborted"],
+            ]);
+            // Nothing happened to `api`, so nothing is on record about it.
+            expect(existsSync(join(fixture.stateDir, "runs", "api"))).toBe(false);
+            const [api] = withApi(fixture.root);
+            await again(fixture, {}, api).run({ force: true });
+            fixture.clock.now = new Date("2026-08-10T12:01:00Z");
+            const fresh = new Backupkit((fixture.kit as unknown as { config: ReturnType<typeof makeConfig> }).config, {
+                now: () => fixture.clock.now,
+                runtimeDir: join(fixture.root, "run"),
+                env: {},
+                hasTty: false,
+                logger: captureLogger("error").log,
+                probeRsync: async () => {
+                    void fresh.stop();
+                    throw new Error("aborted");
+                },
+            });
+            expect((await fresh.run()).targets.map((t) => t.target)).toEqual(["web"]);
+            expect((await fresh.run({ force: true })).targets.map((t) => t.target)).toEqual(["web", "api"]);
+        });
+
+        // The signal handler is wired before the pass; the first Ctrl-C was lost
+        // while the keys were loaded, and everything was backed up regardless.
+        it("a stop while the keys are being loaded starts nothing", async () => {
+            const fixture: KitFixture = await kit({
+                deps: {
+                    loadKeysFn: async () => {
+                        void fixture.kit.stop();
+                        return { sock: null, failures: new Map() };
+                    },
+                },
+            });
+            expect((await fixture.kit.run()).targets).toMatchObject([{ status: "skipped", reason: "aborted" }]);
+            expect(await readdir(fixture.destination)).toEqual([]);
+        });
+    });
+
+    // One unplugged disk made the permission preflight throw: `run`, `start` and
+    // the service exited 1 and NO target was backed up, with nothing in `status`.
+    describe("a destination folder that is not there", () => {
+        /** `web` without its folder, next to a healthy `api`. */
+        async function unplugged(deps: Partial<BackupkitDeps> = {}): Promise<KitFixture> {
+            const fixture = await kit({ extraTargets: withApi, deps });
+            await rm(fixture.destination, { recursive: true });
+            return fixture;
+        }
+
+        it.each([
+            { options: {}, reason: "due-check-failed" },
+            { options: { force: true }, reason: "destination-unavailable" },
+        ])("is that target's own failed run, never created, and the others go on: $options", async ({ options, reason }) => {
+            const { log, lines } = captureLogger("info");
+            const fixture = await unplugged({ logger: log });
+            const { targets } = await fixture.kit.run(options);
+            expect(targets.map((t) => [t.target, t.status, t.reason])).toEqual([
+                ["web", "failed", reason],
+                ["api", "success", null],
+            ]);
+            expect(targets[0].error).toContain("does not exist - plug in or mount its disk");
+            expect(existsSync(fixture.destination)).toBe(false);
+            const [web] = await fixture.kit.status();
+            expect(web).toMatchObject({ lastResult: "failed", consecutiveFailures: 1, lastError: targets[0].error });
+            const said = lines.filter((line) => line.includes("target=web") && line.includes(" ERROR "));
+            expect(said[0]).toContain("does not exist - plug in or mount its disk");
+            expect(said[1]).toContain("NOT BACKED UP, next try in 15m - there is NO successful backup on record");
+            // Plugged in again: the same process picks it up.
+            await mkdir(fixture.destination, { mode: 0o700 });
+            fixture.clock.now = new Date("2026-08-10T12:15:00Z");
+            expect((await fixture.kit.run()).targets.map((t) => [t.target, t.status])).toEqual([["web", "success"]]);
+        });
+
+        it("fails a mirror the same way", async () => {
+            const fixture = await kit({ target: { mode: "mirror", retention: null, minFree: null } });
+            await rm(fixture.destination, { recursive: true });
+            expect((await fixture.kit.run()).targets).toMatchObject([{ status: "failed", reason: "destination-unavailable" }]);
+            expect(existsSync(fixture.destination)).toBe(false);
+        });
+
+        it("is no failure while this window's backup is on record: the disk was put away after it", async () => {
+            const fixture = await kit();
+            await fixture.kit.run();
+            await rm(fixture.destination, { recursive: true });
+            fixture.clock.now = new Date("2026-08-10T18:00:00Z");
+            const fresh = again(fixture);
+            expect((await fresh.run()).targets).toEqual([]);
+            expect((await fresh.status())[0]).toMatchObject({ lastResult: "success", lastError: null });
+            fixture.clock.now = new Date("2026-08-11T00:00:00Z");
+            expect((await again(fixture).run()).targets).toMatchObject([{ status: "failed", lastSuccessAt: "2026-08-10T12:00:00.000Z" }]);
+        });
+
+        // Safe or not is that target's business too, and still fails closed.
+        it.skipIf(process.getuid?.() === 0)("one that others can write to is never written to, by a run or anything else", async () => {
+            const fixture = await kit({ extraTargets: withApi });
+            await chmod(fixture.destination, 0o777);
+            const { targets } = await fixture.kit.run({ force: true });
+            expect(targets.map((t) => [t.target, t.status])).toEqual([
+                ["web", "failed"],
+                ["api", "success"],
+            ]);
+            expect(await readdir(fixture.destination)).toEqual([]);
+            const refused = /destination root .* is group\/other-writable/;
+            await expect(fixture.kit.listSnapshots()).rejects.toThrow(refused);
+            await expect(fixture.kit.prune()).rejects.toThrow(refused);
+            await expect(fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out") })).rejects.toThrow(refused);
+            expect(await fixture.kit.unlock()).toMatchObject([
+                { target: "web", status: "failed", detail: expect.stringMatching(refused) },
+                { target: "api", status: "none" },
+            ]);
+            // The other archive is as usable as before.
+            expect(await fixture.kit.listSnapshots({ targets: ["api"] })).toHaveLength(1);
+        });
+
+        it("fails `check`, by name", async () => {
+            const { ok, errors } = await (await unplugged()).kit.check();
+            expect(ok).toBe(false);
+            expect(errors.filter((line) => line.includes("destination root"))).toEqual([
+                expect.stringMatching(/^target web: destination root .* does not exist/),
+            ]);
+        });
+    });
+
+    // Three simulated days of `start --force` hung on its first target: one
+    // "backing up" line, and no other target ran. Only the scheduler's own runs
+    // were timed.
+    describe("work that hangs is reported while it hangs", () => {
+        afterEach(() => {
+            vi.useRealTimers();
+        });
+
+        /** Start `begin`, wait for it to hang, let a day go by, and return the lines about it; then let it finish. */
+        async function hangForADay(
+            fixture: KitFixture,
+            lines: string[],
+            hung: { reached: boolean; release: () => void },
+            begin: () => Promise<unknown>,
+        ): Promise<string[]> {
+            vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+            const work = begin();
+            await vi.waitFor(() => expect(hung.reached).toBe(true));
+            for (let hours = 6; hours <= 24; hours += 6) {
+                fixture.clock.now = new Date(Date.parse("2026-08-10T12:00:00Z") + hours * 3_600_000);
+                vi.advanceTimersByTime(REMIND_MS);
+            }
+            const said = lines.filter((line) => line.includes("no other target runs until it ends"));
+            hung.release();
+            await work;
+            vi.advanceTimersByTime(4 * REMIND_MS);
+            expect(lines.filter((line) => line.includes("no other target runs until it ends"))).toHaveLength(said.length);
+            return said;
+        }
+
+        /** Something that hangs until it is released. */
+        function hanging(): { reached: boolean; release: () => void; wait: () => Promise<void> } {
+            const hung = {
+                reached: false,
+                release: (): void => undefined,
+                wait: (): Promise<void> => {
+                    hung.reached = true;
+                    return new Promise((resolve) => {
+                        hung.release = resolve;
+                    });
+                },
+            };
+            return hung;
+        }
+
+        it.each([
+            { options: { force: true }, levels: ["WARN", "WARN", "WARN", "ERROR"] },
+            // Its caller mutes errors and prints rows - when the pass is over.
+            { options: { force: true, quietFailures: true }, levels: ["WARN", "WARN", "WARN", "WARN"] },
+        ])("a run, whoever started it: $options", async ({ options, levels }) => {
+            const { log, lines } = captureLogger("info");
+            const hung = hanging();
+            const fixture = await kit({
+                deps: {
+                    logger: log,
+                    transfer: async (params) => {
+                        await hung.wait();
+                        return goodTransfer(params);
+                    },
+                },
+            });
+            const said = await hangForADay(fixture, lines, hung, () => fixture.kit.run(options));
+            expect(said.map((line) => line.split(" ")[1])).toEqual(levels);
+            expect(said[1]).toContain("this backup is still running after 12h");
+            expect(said[1]).toContain("there is NO successful backup on record");
+        });
+
+        it("the due check, on an archive whose mount is dead", async () => {
+            const { log, lines } = captureLogger("info");
+            const hung = hanging();
+            const real = defaultPermissionDeps();
+            const fixture: KitFixture = await kit({
+                deps: {
+                    logger: log,
+                    permissionDeps: {
+                        ...real,
+                        stat: async (path) => {
+                            if (path.endsWith("/archive") && !hung.reached) {
+                                await hung.wait();
+                            }
+                            return real.stat(path);
+                        },
+                    },
+                },
+            });
+            const said = await hangForADay(fixture, lines, hung, () => fixture.kit.run());
+            expect(said).toHaveLength(4);
+            expect(said[0]).toContain("the archive has still not answered after 6h");
+        });
     });
 
     describe.skipIf(process.getuid?.() === 0)("a state directory that cannot be written", () => {
@@ -246,6 +501,92 @@ describe("run history", () => {
             fixture.clock.now = new Date("2026-08-10T12:21:00Z");
             await fixture.kit.run();
             expect(await reports(fixture)).toHaveLength(2);
+        });
+
+        // Moving from `start` to the service changes the state dir. `run` said
+        // "already backed up" and `status` NOT BACKED UP, advising that `run`,
+        // until the next window: a month, on a monthly schedule.
+        it("with no failure before it and no report about it: status and run agree, and the log names it", async () => {
+            const fixture = await kit();
+            await fixture.kit.run();
+            await rm(join(fixture.stateDir, "runs"), { recursive: true });
+            fixture.clock.now = new Date("2026-08-10T19:00:00Z");
+            const { log, lines } = captureLogger("info");
+            await again(fixture, { logger: log }).run({ dryRun: true });
+            await expect(reports(fixture)).rejects.toThrow(/ENOENT/);
+            const moved = again(fixture, { logger: log });
+            expect((await moved.run()).targets).toEqual([]);
+            expect((await moved.status())[0]).toMatchObject({
+                lastSnapshot: "2026-08-10T120000Z",
+                lastSuccessAt: "2026-08-10T12:00:00.000Z",
+                overdue: false,
+                nextDueAt: "2026-08-11T00:00:00.000Z",
+            });
+            expect(lines).toEqual([expect.stringContaining("already in the archive - snapshot 2026-08-10T120000Z")]);
+            // Once: the next process finds it on record.
+            await again(fixture, { logger: log }).run();
+            expect([lines.length, (await reports(fixture)).length]).toEqual([1, 1]);
+        });
+
+        // The daemon had failed, the owner ran the advised `run --force`, and the
+        // daemon repeated NOT BACKED UP with yesterday's date all the same.
+        it("made by hand next to a running scheduler: that stops saying NOT BACKED UP", async () => {
+            const { log, lines } = captureLogger("warn");
+            let up = true;
+            let probes = 0;
+            const fixture = await kit({
+                deps: {
+                    logger: log,
+                    tickMs: 5,
+                    transfer: badTransfer,
+                    probeRemote: async () => "3.2.7",
+                    reach: async () => {
+                        probes += 1;
+                        return up ? { ok: true, failure: null, detail: "" } : { ok: false, failure: "unreachable", detail: "no answer" };
+                    },
+                },
+                target: {
+                    src: { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "myserver" }, path: "/srv/data" },
+                },
+            });
+            const local = { src: fixture.target.dst };
+            const loop = fixture.kit.start();
+            await vi.waitFor(async () => expect(await reports(fixture)).toHaveLength(1));
+            up = false;
+            fixture.clock.now = new Date("2026-08-10T12:05:00Z");
+            expect((await again(fixture, {}, local).run({ force: true })).targets[0].status).toBe("success");
+            const before = lines.length;
+            // The outage is seen, and then has lasted longer than a blip.
+            fixture.clock.now = new Date("2026-08-10T19:00:00Z");
+            await vi.waitFor(() => expect(probes).toBeGreaterThan(1));
+            const seen = probes;
+            fixture.clock.now = new Date("2026-08-10T19:06:00Z");
+            await vi.waitFor(() => expect(probes).toBeGreaterThan(seen));
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            await fixture.kit.stop();
+            await loop;
+            expect(lines.slice(before)).toEqual([]);
+        });
+
+        // `start --force`: the FAILED row, then the same again as "Error: NOT
+        // BACKED UP", without the reason.
+        it.each([
+            { quietFailures: true, repeated: 0 },
+            { quietFailures: false, repeated: 1 },
+        ])("a failure its caller already printed is not repeated by the first tick (quiet: $quietFailures)", async ({ quietFailures, repeated }) => {
+            const { log, lines } = captureLogger("error");
+            const fixture = await kit({ deps: { logger: log, tickMs: 5, transfer: badTransfer } });
+            await fixture.kit.run({ force: true, quietFailures });
+            const before = lines.length;
+            const loop = fixture.kit.start();
+            await new Promise((resolve) => setTimeout(resolve, 60));
+            await fixture.kit.stop();
+            await loop;
+            expect(lines.slice(before)).toHaveLength(repeated);
+            // And when it does speak, it says why.
+            for (const line of lines.slice(before)) {
+                expect(line).toContain("key refused");
+            }
         });
 
         it("a dry run looks without putting anything on record", async () => {

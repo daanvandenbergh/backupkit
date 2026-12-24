@@ -20,6 +20,8 @@ npm install -g @daanvandenbergh/backupkit
 
 Requires **rsync >= 3.2.5** and **ssh** on both hosts (macOS ships openrsync - `brew install rsync`). Node >= 20.
 
+**Upgrading?** Restart what is still running the old version: `sudo backupkit service install && sudo backupkit service restart`, or stop and start `backupkit start`. Do not leave version 2.5.0 or older running next to a newer one: it can take the lock of a backup that the new version is making.
+
 ## Quick start
 
 Three steps get a machine backing up:
@@ -157,6 +159,8 @@ const snaps = await kit.listSnapshots(); // complete snapshots, oldest first
 await kit.prune({ dryRun: true });       // retention plan without deleting
 await kit.restore({ target: "web1-www", snapshot: "latest", output: "/tmp/restored" });
 ```
+
+`run()` resolves even when a target was not backed up. Look at each target's `status` in the report: `failed`, or `skipped` with a `reason` such as `lock-held` when another backupkit is busy with it.
 
 ## License
 

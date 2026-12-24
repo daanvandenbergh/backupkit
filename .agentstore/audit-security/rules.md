@@ -84,8 +84,9 @@ even when nothing visibly fails.
    "Before any network I/O" binds EVERY engine verb that reaches a remote, not just the obvious
    ones - `listSnapshots` and `prune` were the sibling paths that skipped the gate while being
    exactly the verbs an operator uses to confirm the archive is healthy.
+   A LOCAL destination root fails closed for its own target only, at every use (rule 75).
    *graduated: `src/ssh/tests/permissions.test.ts` ("checkFilePermissions - parent directories",
-   "checkFilePermissions - logging.file"), `src/engine/tests/backupkit.test.ts` ("%s fails closed
+   "checkFilePermissions - logging.file", "checkDestinationRoot"), `src/engine/tests/backupkit.test.ts` ("%s fails closed
    on a group-writable config, before any store access") - expect: one row per remote-I/O verb.*
 9. All remote-derived data is untrusted: shape-validated before use, control-char-sanitized
    before logging, never interpolated into a subsequent command.
@@ -137,10 +138,10 @@ even when nothing visibly fails.
     attempt reads EEXIST against this process's own fresh lock, and a lock with no creation
     marker has no TTL, so the target stops backing up permanently while `status()` still reads
     green (the scheduler swallows `lock-held` without a report, and remote stores report
-    `lockHeld: false`). Only reads (`find`, `df`) and idempotent commands (`mkdir -p`, `rm -rf`)
-    may retry. *graduated: `src/snapshots/tests/remote-store.test.ts` ("issues every mutating
+    `lockHeld: false`). Only reads (`find`, `df`) and commands that are idempotent on a path nobody else
+    can create (`mkdir -p`) may retry. The lock is not such a path: see 65. *graduated: `src/snapshots/tests/remote-store.test.ts` ("issues every mutating
     remote command with NO_RETRY_POLICY", "never re-sends the lock mkdir when the transport
-    blips") - expect: exactly 3 unretried commands per locked run.*
+    blips") - with a vacuity guard on the commands of one locked run.*
 18. Every path in a `ResolvedConfig` is in ONE normal form (duplicate slashes collapsed, trailing
     slash stripped, no `.`/`..` component), because a target's `destination` reaches the push jail
     by two routes - the literal string baked into the `authorized_keys` forced command as `$ROOT`,
@@ -163,10 +164,12 @@ even when nothing visibly fails.
     config-derived facts, so `start` and `restart` re-derive and refresh it - `install` alone is
     not enough, because a target added later would otherwise be sandboxed away from its archive.
     Independently, the `logging.file` sink is fail-safe: a log write must never throw out of the
-    call site that logged. *graduated: `src/cli/tests/units.test.ts` ("includes the logging.file
+    call site that logged, and one that failed must not be the last (a disk full for a minute ended
+    the file on "backup finished"). *graduated: `src/cli/tests/units.test.ts` ("includes the logging.file
     directory"), `src/cli/tests/service.test.ts` ("refreshes a unit that no longer matches"),
     `src/engine/tests/backupkit.test.ts` ("logging.file never
-    follows a symlink, and a failed open disables file logging instead of throwing").*
+    follows a symlink, and a failed open is reported instead of thrown", "logging.file is tried
+    again on every line").*
 20. The rsync >= 3.2.5 floor (invariant 11) is probed per host AND per binary. `rsync.remoteRsyncBin`
     is a per-TARGET setting, so two targets can share one host while pointing `--rsync-path` at
     different binaries; a host-only cache key lets the first target's result stand in for the
@@ -403,8 +406,8 @@ the sink, not the file.
     states the rule ("unknown is not the same as safe"); both sites violated it.
     The same rule now also governs `LockInspection.token`, which is a TRI-state precisely so this
     cannot be re-inverted: `string` = the lock was read and carries this token, `null` = the lock
-    was read and carries NO token, `undefined` = the lock could not be read. Only the first two are
-    ever reclaimable, and a refactor collapsing `null | undefined` into one falsy check re-opens the
+    was read and carries NO token, `undefined` = the lock could not be read. Only the first is ever
+    reclaimable at once, `null` only after it was watched (see 45), and a refactor collapsing `null | undefined` into one falsy check re-opens the
     original bug silently.
     ✗ `if (!inspection.token) { /* treat as ours */ }`     // "unreadable" reads as "no marker"
     ✓ `if (observed === undefined) { return false; }`      // unknown refuses before anything else
@@ -588,7 +591,10 @@ the sink, not the file.
     It is now retired, but only by ELAPSED OBSERVATION: `MARKERLESS_SIGHTINGS` looks at a lock that
     never gained a marker, spanning `MARKERLESS_ABANDONED_MS` of this host's own clock. The marker
     follows the `mkdir` within one command timeout, so a live acquirer cannot look like that. One
-    look, or one long gap between two looks, must never be enough.
+    look, or one long gap between two looks, must never be enough - and five looks on five days are
+    just that: the lock was cleared and used in between, and the fifth look caught a live holder a
+    moment before its marker. So the count only starts `staysUnmarked`, which looks every 10 seconds
+    for longer than a live acquire can take.
     The same holds for AGE. A TTL judges a holder nobody can ask, so the holder has to keep saying
     it is alive (`refresh`, hourly) and a holder on THIS host is asked instead (`livePid`): a first
     upload longer than 24 h used to lose its lock to the next `backupkit run`, which promoted the
@@ -848,9 +854,11 @@ the sink, not the file.
     ```
     *graduated: `src/snapshots/tests/lock-takeover.test.ts` (every order in which the commands of two
     contenders can arrive).*
-64. After `promote` returns, a run can only end in `success` or `warning`. The snapshot has its name,
+64. After the rename in `promote` has worked, a run can only end in `success` or `warning`. The snapshot has its name,
     so a listing or a prune that fails afterwards is a warning ABOUT a saved backup. One unguarded
     `await` there turned a good snapshot into a FAILED run that showed the date of the one before it.
+    That includes the look INSIDE `promote`: a source with 20,000 files in its top folder made that
+    listing too long, so every run failed on a saved snapshot and nothing was pruned any more.
     ✗ `const completeNow = await deps.store.listComplete();`   // after the promote, link just dropped
     ✓ the same line in a `try` whose `catch` adds to `problems`
     ```hunt
@@ -860,6 +868,37 @@ the sink, not the file.
     ```
     *graduated: `src/engine/tests/target-runner.test.ts` ("a link that drops right after the snapshot
     was saved", "a retention failure never demotes a promoted run").*
+65. A lock is deleted only right after a look that still shows OUR marker, and that delete is sent
+    once. The first `rm -rf` can have worked while its reply got lost, and a laptop that slept through
+    a day wakes up holding nothing: both deleted the lock of the backupkit that had come after, and
+    let a third one in next to it. A repeat starts with a new look (`release`, `removeOwn`); the
+    delete in `takeOver` is not repeated at all. `remove` is for `unlock --force`.
+    ✗ `runner(["rm", "-rf", "--", lockPath], { retryPolicy: { attempts: 2 } })`
+    ✓ `withTransientRetry(() => this.removeOwn(), ...)`, and `removeOwn` lists before it deletes
+    ```hunt
+    rg -n "backend\.(release|remove)\(|removeOwn|changedHands|this\.remove\(\)" src/snapshots/internal
+    expect: >= 15
+    witness: src/snapshots/internal/remote-store.ts
+    ```
+    *graduated: `src/snapshots/tests/lock-takeover.test.ts` (two contenders in every order, with a
+    reply lost at every place; "the release of a remote lock").*
+
+66. An older version can still be running, and its files are still there. Whatever it reads must keep
+    its form, and whatever it wrote is input to be judged. `pidStartTime` was changed to UTC, and a
+    2.5.0 daemon next to the new version took a live lock for a dead one and promoted a snapshot that
+    was still being written. A 2.5.0 report of "warning, 0 files" (a forced run without its source)
+    became the baseline of the collapse guard, and a mirror deleted 35 of 40 files. Add a field, never
+    change the meaning of one; and repair an old record where it is READ, not in every reader.
+    ✗ `pidStartTime: <the same moment, written differently>`
+    ✓ `{ pidStartTime, pidStartTimeUtc }`, and `savedNothing(report)` inside `readTargetReports`
+    ```hunt
+    rg -n "pidStartTime|savedNothing|startTime\(" src --glob '!**/tests/**'
+    expect: >= 20
+    witness: src/snapshots/internal/lock.ts
+    ```
+    *graduated: `src/snapshots/tests/lock.test.ts` ("keeps the form that 2.5.0 compares"),
+    `src/engine/tests/reports.test.ts` ("a %s that backed up nothing at all is read as a failure").*
+
 70. A schedule window runs from its anchor to the NEXT anchor, and only `src/shared/time.ts` decides
     which window a moment is in. Windows used to begin at midnight while the run was due from `at`:
     a daily 22:00 backup that was missed - lid shut, server down - was forgotten at 00:00, when a
@@ -936,3 +975,30 @@ the sink, not the file.
     *graduated: `src/ssh/tests/reach.test.ts` ("remoteEndpoint") and
     `src/engine/tests/run-history.test.ts` ("is looked up again after a probe failed, and only
     then").*
+75. A local destination root is checked by whoever opens it, each time, and never for all targets at
+    once. In the global preflight one unplugged disk ended `run`, `start` and the service with exit 1:
+    no target was backed up, and `status` had no failure to show. Outside it nothing checks the root
+    unless the caller does: a new verb that goes straight to `storeFor` would write into a root others
+    can write to, or list an unmounted one as empty.
+    ✗ `await this.preflight(); ... this.storeFor(target, "unattended").listComplete()`
+    ✓ `await this.checkRoot(target); ... this.storeFor(target, "unattended").listComplete()`
+    ```hunt
+    rg -n "storeFor\(|checkRoot\(|preflightArchives\(" src/engine/backupkit.ts
+    expect: >= 14
+    witness: src/engine/backupkit.ts
+    ```
+    *graduated: `src/engine/tests/run-history.test.ts` ("a destination folder that is not there") -
+    expect: a refusal from run, list, prune, restore and unlock each.*
+76. A line that says a target is NOT backed up asks the run reports first, not the memory of the
+    process that prints it. The `backupkit run --force` it advises is another process: after it had
+    succeeded the daemon went on saying NOT BACKED UP, with the date of the day before, every 6 hours.
+    Every such line of the `Scheduler` class goes through `stillBehind`.
+    ✗ `log.error(`NOT BACKED UP - ${describeLastSuccess(backoff.lastSuccessFor(name), now)}`)`
+    ✓ `if (!(await this.stillBehind(target))) { return; }`
+    ```hunt
+    rg -n "stillBehind|NOT BACKED UP|not reachable" src/engine/internal/scheduler.ts
+    expect: >= 6
+    witness: src/engine/internal/scheduler.ts
+    ```
+    *graduated: `src/engine/tests/scheduler.test.ts` ("a backup made by hand meanwhile is looked up")
+    and `src/engine/tests/run-history.test.ts` ("made by hand next to a running scheduler").*

@@ -13,7 +13,7 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { Backupkit, defaultRuntimeDir } from "../backupkit.js";
+import { Backupkit, defaultRuntimeDir, type BackupkitDeps } from "../backupkit.js";
 import { writeTargetReport } from "../internal/reports.js";
 import { ConfigError, SshError, TransferError } from "../../shared/errors.js";
 import type { ResolvedTarget } from "../../config/types.js";
@@ -163,11 +163,6 @@ describe("Backupkit", () => {
                 },
             }),
         );
-        // Preflight is memoized, so running it first pins the permission gate
-        // (which legitimately refuses a non-directory archive root) and lets the
-        // root break AFTERWARDS - which is the real timeline anyway: the gate
-        // passes at startup and the archive becomes unlistable later.
-        await fixture.kit.preflight();
         await rm(fixture.destination, { recursive: true, force: true });
         await writeFile(fixture.destination, "not a directory\n", { mode: 0o600 });
 
@@ -814,12 +809,12 @@ describe("Backupkit", () => {
         // Plant a live-looking lock: this process's pid and start time.
         const lockDir = join(fixture.destination, ".backupkit.lock");
         await mkdir(lockDir, { recursive: true });
-        const { pidStartTime } = await import("../../snapshots/internal/lock.js");
+        const { startTime } = await import("../../snapshots/internal/lock.js");
         await writeFile(
             join(lockDir, "meta"),
             JSON.stringify({
                 pid: process.pid,
-                pidStartTime: await pidStartTime(process.pid),
+                ...(await startTime(process.pid)),
                 hostname: hostname(),
                 createdAt: fixture.clock.now.toISOString(),
             }),
@@ -855,12 +850,12 @@ describe("Backupkit", () => {
 
         const lockDir = join(fixture.destination, ".backupkit.lock");
         await mkdir(lockDir, { recursive: true });
-        const { pidStartTime } = await import("../../snapshots/internal/lock.js");
+        const { startTime } = await import("../../snapshots/internal/lock.js");
         await writeFile(
             join(lockDir, "meta"),
             JSON.stringify({
                 pid: process.pid,
-                pidStartTime: await pidStartTime(process.pid),
+                ...(await startTime(process.pid)),
                 hostname: hostname(),
                 createdAt: fixture.clock.now.toISOString(),
             }),
@@ -894,12 +889,12 @@ describe("Backupkit", () => {
         // A live-looking lock on the FIRST target only: this process's pid and start time.
         const lockDir = join(fixture.destination, ".backupkit.lock");
         await mkdir(lockDir, { recursive: true });
-        const { pidStartTime } = await import("../../snapshots/internal/lock.js");
+        const { startTime } = await import("../../snapshots/internal/lock.js");
         await writeFile(
             join(lockDir, "meta"),
             JSON.stringify({
                 pid: process.pid,
-                pidStartTime: await pidStartTime(process.pid),
+                ...(await startTime(process.pid)),
                 hostname: hostname(),
                 createdAt: fixture.clock.now.toISOString(),
             }),
@@ -936,8 +931,8 @@ describe("Backupkit", () => {
             await mkdir(join(root, "2026-08-01T000000Z"), { recursive: true });
             await mkdir(join(root, "2026-08-02T000000Z"));
         }
-        const { pidStartTime } = await import("../../snapshots/internal/lock.js");
-        const meta = { pid: process.pid, pidStartTime: await pidStartTime(process.pid), hostname: hostname() };
+        const { startTime } = await import("../../snapshots/internal/lock.js");
+        const meta = { pid: process.pid, ...(await startTime(process.pid)), hostname: hostname() };
         await mkdir(join(fixture.destination, ".backupkit.lock"));
         await writeFile(join(fixture.destination, ".backupkit.lock", "meta"), JSON.stringify(meta));
 
@@ -1785,7 +1780,7 @@ describe("Backupkit", () => {
      * a temp tree whose config file, state dir and destination root all pass the
      * permission preflight - so a test can drive the trust gate on purpose.
      */
-    async function logSinkKit(params: { root: string; logFile: string }): Promise<Backupkit> {
+    async function logSinkKit(params: { root: string; logFile: string; deps?: Partial<BackupkitDeps> }): Promise<Backupkit> {
         const configPath = join(params.root, "config.jsonc");
         await writeFile(configPath, "{}\n", { mode: 0o600 });
         const destination = join(params.root, "archive");
@@ -1802,6 +1797,7 @@ describe("Backupkit", () => {
             runtimeDir: join(params.root, "run"),
             env: {},
             hasTty: false,
+            ...params.deps,
         });
     }
 
@@ -1845,9 +1841,9 @@ describe("Backupkit", () => {
     // and the default 0666 & ~umask would leave config- and remote-derived text
     // world-readable. O_NOFOLLOW makes the open fail (ELOOP) instead - and that
     // failure must never escape the call site that logged (a log line thrown out
-    // of the scheduler's own error handler would end the daemon), so it disables
-    // file logging with one stderr notice.
-    it("logging.file never follows a symlink, and a failed open disables file logging instead of throwing", async () => {
+    // of the scheduler's own error handler would end the daemon), so it is one
+    // stderr notice.
+    it("logging.file never follows a symlink, and a failed open is reported instead of thrown", async () => {
         const root = await mkdtemp(join(tmpdir(), "backupkit-logsymlink-"));
         try {
             const victim = join(root, "victim");
@@ -1873,8 +1869,49 @@ describe("Backupkit", () => {
             const notice = written.filter((line) => line.includes("logging.file"));
             expect(notice).toHaveLength(1);
             expect(notice[0]).toContain("is not writable");
-            expect(notice[0]).toContain("file logging disabled for this process");
+            expect(notice[0]).toContain("log lines are missing from it until it can be written again");
         } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    // One write that failed - a disk full for a minute - ended the file for the
+    // life of the process: its last line was "backup finished", through weeks of
+    // failures.
+    it("logging.file is tried again on every line: one notice per episode, and the file says what it lacks", async () => {
+        const root = await mkdtemp(join(tmpdir(), "backupkit-loggap-"));
+        const written: string[] = [];
+        const out = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+        const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+            written.push(String(chunk));
+            return true;
+        });
+        try {
+            const logFile = join(root, "backupkit.log");
+            const kit = await logSinkKit({ root, logFile, deps: { probeRsync: async () => Promise.reject(new Error("no rsync")) } });
+            /** One failing run: three log lines or so. */
+            const fail = async (): Promise<void> => void (await kit.run({ force: true }));
+            const text = (): Promise<string> => readFile(logFile, "utf8");
+            const notices = (): string[] => written.filter((line) => line.includes("logging.file"));
+            await fail();
+            const perRun = (await text()).trimEnd().split("\n").length - 1; // the config warning
+            expect(perRun).toBeGreaterThan(0);
+            for (let episode = 1; episode <= 2; episode += 1) {
+                // A directory in its place: refused for every user, root too.
+                await rm(logFile);
+                await mkdir(logFile);
+                await fail();
+                await fail();
+                expect(notices()).toHaveLength(episode);
+                await rm(logFile, { recursive: true });
+                await fail();
+                const lines = (await text()).trimEnd().split("\n");
+                expect(lines[0]).toBe(`2026-08-10T12:00:00.000Z WARN ${2 * perRun} log lines are missing here - this file could not be written`);
+                expect(lines).toHaveLength(1 + perRun);
+            }
+        } finally {
+            out.mockRestore();
+            spy.mockRestore();
             await rm(root, { recursive: true, force: true });
         }
     });

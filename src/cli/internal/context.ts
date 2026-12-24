@@ -376,9 +376,10 @@ const REASON_TEXT: Record<RunReason, string> = {
     "disk-low": "not enough free disk space",
     "clock-skew": "this host's clock is behind the newest snapshot",
     "verify-failed": "the copy does not match the source",
-    aborted: "stopped before it finished",
+    aborted: "the run was stopped before its turn",
     "dry-run": "dry run, nothing was written",
     "remote-unavailable": "could not reach the backup server",
+    "destination-unavailable": "the destination folder cannot be used",
     "content-collapse": "the source holds far fewer files than last time",
     "lock-held": "another backupkit run is already working on this target",
     backoff: "retry now with --force",
@@ -488,8 +489,9 @@ export function printRunReport(report: RunReport, stdout: (line: string) => void
     // answers but a terminal full of rows does not.
     const total = report.targets.length;
     if (failed > 0) {
-        stdout(`FAILED - ${failed} of ${count(total, "target")} not backed up, see above or run: backupkit status`);
-        return failed + blocked;
+        const missed = failed + blocked;
+        stdout(`FAILED - ${missed} of ${count(total, "target")} not backed up, see above or run: backupkit status`);
+        return missed;
     }
     const clauses = [
         ok === 0 ? null : `${count(ok, "target")} backed up`,

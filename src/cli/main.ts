@@ -229,6 +229,13 @@ export function isEntryPoint(moduleUrl: string, argv1: string | undefined): bool
 
 // Run only when executed as the bin entry, not when imported by tests.
 if (isEntryPoint(import.meta.url, process.argv[1])) {
+    // Nobody is reading (`| head`, a `tee` that died) or nothing can be written
+    // (`> file` on a full disk). Node turns an `error` event without a listener
+    // into a crash, and that ended a scheduler halfway through a backup, its lock
+    // left behind. The line is lost; the next one is tried again.
+    for (const stream of [process.stdout, process.stderr]) {
+        stream.on("error", () => undefined);
+    }
     main(process.argv.slice(2)).then(
         (code) => {
             process.exitCode = code;

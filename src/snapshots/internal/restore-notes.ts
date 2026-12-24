@@ -11,18 +11,16 @@ import { join } from "node:path";
 
 import { describeError } from "../../shared/errors.js";
 import type { Logger } from "../../shared/logger.js";
-import { isPidAlive, isPidRecycled, pidStartTime } from "./lock.js";
+import { isPidAlive, isPidRecycled, startTime, type StartTime } from "./lock.js";
 
 /** One running restore, as written to disk. */
-interface RestoreNote {
+interface RestoreNote extends StartTime {
     /** Name of the target it restores from. */
     target: string;
     /** The snapshot it reads. */
     snapshot: string;
     /** Pid of the restoring process. */
     pid: number;
-    /** OS-reported start time of that pid, for recycled-pid detection; null when undeterminable. */
-    pidStartTime: string | null;
 }
 
 /**
@@ -48,7 +46,7 @@ export class RestoreNotes {
      */
     async during<T>(target: string, snapshot: string, log: Logger, restore: () => Promise<T>): Promise<T> {
         const file = join(this.dir, `${randomUUID()}.json`);
-        const note: RestoreNote = { target, snapshot, pid: process.pid, pidStartTime: await pidStartTime(process.pid) };
+        const note: RestoreNote = { target, snapshot, pid: process.pid, ...(await startTime(process.pid)) };
         try {
             await mkdir(this.dir, { recursive: true, mode: 0o700 });
             // tmp + rename: half a note would read as none.
@@ -83,7 +81,7 @@ export class RestoreNotes {
             if (note === null || !Number.isInteger(note.pid)) {
                 continue;
             }
-            if (!isPidAlive(note.pid) || (await isPidRecycled(note.pid, note.pidStartTime))) {
+            if (!isPidAlive(note.pid) || (await isPidRecycled(note.pid, note))) {
                 await rm(file, { force: true }).catch(() => undefined);
             } else if (note.target === target && note.snapshot === snapshot) {
                 found = true;

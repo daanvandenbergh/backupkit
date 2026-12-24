@@ -292,7 +292,7 @@ export async function makeKit(params: {
      * a destination of its OWN - a destination is one target's archive root, so
      * two targets sharing one would share a lock and interleave their snapshots.
      * Every local destination is created, permission-clean, before the engine
-     * sees it: preflight refuses a destination root that does not exist.
+     * sees it: a target whose destination root does not exist only fails.
      */
     extraTargets?: (archiveParent: string) => ResolvedTarget[];
 } = {}): Promise<KitFixture> {

@@ -94,6 +94,16 @@ describe("planRetention: single-tier GFS tables", () => {
             [snap(2026, 8, 9), snap(2026, 8, 8, 12), snap(2026, 8, 8)],
         ],
         [
+            "keepWeekly counts the week around New Year once, although it lies in two years",
+            [snap(2025, 12, 22), snap(2025, 12, 29), snap(2026, 1, 1)],
+            { keepWeekly: 3 } as RetentionRules,
+            [
+                { name: snap(2026, 1, 1), reasons: ["newest", "weekly=2026-W01"] },
+                { name: snap(2025, 12, 22), reasons: ["weekly=2025-W52"] },
+            ],
+            [snap(2025, 12, 29)],
+        ],
+        [
             "keepWeekly keeps the newest snapshot per unseen ISO week, Monday start",
             [snap(2025, 12, 29), snap(2025, 12, 31), snap(2026, 1, 1), snap(2026, 1, 4), snap(2026, 1, 5)],
             { keepWeekly: 2 } as RetentionRules,

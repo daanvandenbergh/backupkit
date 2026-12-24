@@ -127,11 +127,11 @@ Back up every due target once, or only the targets you name.
 
 Nothing that goes wrong with one target stops the others, and every target that was due and is not backed up gets its own line saying why and when it last was:
 
-- **Failed** - exit 1. That includes a failure outside the transfer, such as no usable `rsync` on this machine.
-- **Not enough disk space**, **still waiting after an earlier failure**, or **stopped** with Ctrl-C - a warning, and exit 1 as well: the data is not in a backup. `--force` skips the waiting.
+- **Failed** - exit 1. That includes a failure outside the transfer, such as no usable `rsync` on this machine, or a destination folder that is not there because its disk is not mounted. Backupkit never creates that folder.
+- **Not enough disk space**, **still waiting after an earlier failure**, or **stopped** with Ctrl-C, before or during its turn - a warning, and exit 1 as well: the data is not in a backup. `--force` skips the waiting.
 - **Locked by another run** - a warning, and exit 3, whatever happened to the other targets.
 
-A target that is already backed up for its window gets no line and does not count.
+A target that is already backed up for its window gets no line and does not count. When no target needed a line, `run` says so in one sentence and exits 0 - also when every target is disabled, which it names as the reason.
 
 `--force` runs a target whether or not it is due, ignoring backoff and bucket dedup. `--dry-run` writes nothing and shows what a transfer would move; retention is planned but not applied. A source that a real run would refuse - missing, empty, or for a mirror less than half of what it was - fails the dry run as well, with the same message. Because it writes nothing it also takes no destination lock, so an estimate works while a real run is in flight - and can never leave a lock behind. The number it reports is a snapshot of that moment, not a reservation.
 
@@ -174,6 +174,8 @@ Manage the OS service unit: `install | uninstall | start | stop | restart | stat
 
 Every verb is idempotent. All of them except `status` need root, and so does the per-target table under `status`. Run `start`, `stop`, or `restart` with no unit installed and it tells you the service is not installed, names the command that registers it, and exits 1; `uninstall` with no unit is a success - it says there is nothing to remove and exits 0. See [Run It as a Service](/daemon-setup/) for the whole lifecycle.
 
+`install` also bakes in the path of `node`. When that path has a version in it, which an upgrade removes, it looks on your `PATH` for a lasting one to the same binary, and [warns when there is none](/daemon-setup/#after-a-node-upgrade).
+
 `install` bakes the resolved config's **absolute path** into the unit's `ExecStart`, so the daemon the OS launches keeps reading that same file. The lifecycle verbs do not inherit it: `start`, `restart`, and `status` re-resolve the config themselves, so repeat the same `--config` on each of them (or export `BACKUPKIT_CONFIG`), or they will rewrite the unit from whatever config they find instead.
 
 ### logs
@@ -192,7 +194,7 @@ List complete snapshots per target, oldest first. A snapshot counts as complete 
 photos: Warning: snapshot 2026-08-23T083000Z is NOT complete - missing /srv/photos/private.db
 ```
 
-That comes from the run reports, which go back 50 runs per target; an older snapshot is listed without it. `ls` is the only alias in the CLI. If the archive directory does not exist yet it says there are no snapshots, points at `backupkit run`, and exits 0.
+That comes from the run reports, which go back 50 runs per target; an older snapshot is listed without it. `ls` is the only alias in the CLI. If a push target's archive directory does not exist yet it says there are no snapshots, points at `backupkit run`, and exits 0. A pull target's missing destination folder is an error and exit 1, because its disk may simply not be mounted.
 
 A [mirror target](/configuration/#snapshot-or-mirror) contributes nothing here: it holds one live copy at its destination and no snapshots at all. Directories inside a mirrored tree are the source's own files, never archive entries, so backupkit never reads one as a listing.
 
@@ -206,7 +208,7 @@ Both time columns are **relative** - `20h ago`, `3d 4h ago`, `never`; `in 17h`, 
 
 `LAST SNAPSHOT` stays a snapshot **name**, not a time: it is the identifier you hand to `backupkit restore`.
 
-`LAST SNAPSHOT` and `LAST SUCCESS` follow the newest backup this host knows of, which includes one that another host or another `backupkit run` made. A date that lies in the future (`in the future`) was written while this host's clock was wrong; it never replaces a real one.
+`LAST SNAPSHOT` and `LAST SUCCESS` follow the newest backup this host knows of, which includes one that another host or another `backupkit run` made: this host knows of it from its next `run` or scheduled check on, also when its own run reports are gone or the `stateDir` is a new one. A date that lies in the future (`in the future`) was written while this host's clock was wrong; it never replaces a real one.
 
 The `LOCK` column covers **local** destinations only. A push target's lock lives on the archive server, and probing it would cost an ssh round-trip on a command that promises to be instant, so a push target always reports no lock here - `backupkit unlock` is what reads the real remote state.
 
@@ -291,7 +293,7 @@ Restoring a mirror target is an error naming its destination: a mirror keeps one
 
 ### prune
 
-Apply retention now. `--dry-run` prints the plan - what is kept and why, then what would be deleted - and stops without deleting anything. Mirror targets are skipped: they keep no history to prune. A target that cannot be pruned now - another run holds its lock, or its server is down - is reported as an error, exit 1, and the others are still pruned.
+Apply retention now. `--dry-run` prints the plan - what is kept and why, then what would be deleted - and stops without deleting anything. Mirror targets are skipped: they keep no history to prune. With several targets, one that cannot be pruned now - another run holds its lock, or its server is down - is reported as an error, exit 1, and the others are still pruned. When you name a single target, a lock held by another run is exit 3, as in `run`.
 
 `prune` refuses if snapshots have appeared in the archive that no run created (see [the planted-snapshot guard](/retention/#the-planted-snapshot-guard)), because retention picks by name and a list with extra names in it would have it delete the real snapshots. Review with `--dry-run`, remove anything that is not yours, then `--force` to prune anyway and accept what is there. It also refuses when this machine's clock is behind snapshots it made itself, because it would then delete good ones as dated in the future.
 
@@ -327,7 +329,7 @@ The readiness gate you run before trusting a config. It validates the config (st
 
 That last part is informational: the jail is recommended but optional and is never probed, and a `"jail": false` target gets a note instead.
 
-It exits 2 on a config error and 1 if any check fails - an unusable local `rsync` or `ssh`, a key that will not load, or an unreachable remote. On a terminal it also unlocks encrypted keys into backupkit's agent, prompting for each - so it is worth running after a reboot on a deployment whose keys have passphrases, though `backupkit start` does the same thing and then keeps the schedule running.
+It exits 2 on a config error and 1 if any check fails - an unusable local `rsync` or `ssh`, a key that will not load, an unreachable remote, or a target whose local destination folder is missing or writable by others. On a terminal it also unlocks encrypted keys into backupkit's agent, prompting for each - so it is worth running after a reboot on a deployment whose keys have passphrases, though `backupkit start` does the same thing and then keeps the schedule running.
 
 A passing check ends by naming both ways to schedule *this* config:
 

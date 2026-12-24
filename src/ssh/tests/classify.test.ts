@@ -164,6 +164,7 @@ describe("describeRemoteStderr", () => {
         ["rm: cannot remove '/archive/x': Directory not empty", "is not empty"],
         ["df: /archive: Input/output error", "disk may be failing"],
         ["ls: /archive: Stale file handle", "may need remounting"],
+        ["backupkit-remote: another transfer into this archive is still running", "usually within 10 minutes"],
     ])("reads %s", (tail, expected) => {
         expect(describeRemoteStderr(tail)).toContain(expected);
     });

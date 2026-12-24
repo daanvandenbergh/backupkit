@@ -105,7 +105,7 @@ The jail bounds the damage to one snapshot per command pair rather than a whole 
 
 Checking the text of a path only bounds the *literal* path. rsync transfers symlinks by default, so an attacker who can write inside the jail could plant one and try to make a later `mv` or `mkdir` follow it out.
 
-To stop that, for every path operand `backupkit-remote` walks each existing component from the jail root down and refuses if any of them is a symlink. That bounds the *resolved* path, so a planted symlink in the middle can never be followed out of the jail root. The generated `authorized_keys` line shell-quotes the jail root for you - `backupkit check` single-quotes it and escapes it again for the `command="..."` field - so a root path containing spaces or quotes cannot break out or widen the jail. The script's own half of that deal is to refuse outright to run with a root that is not absolute or that contains `'`, `,`, `\`, or `..`.
+To stop that, for every path operand `backupkit-remote` walks each existing component from the jail root down and refuses if any of them is a symlink. That bounds the *resolved* path, so a planted symlink in the middle can never be followed out of the jail root. The generated `authorized_keys` line shell-quotes the jail root for you - `backupkit check` single-quotes it and escapes it again for the `command="..."` field - so a root path containing spaces or quotes cannot break out or widen the jail. The script's own half of that deal is to refuse outright to run with a root that is not absolute or that contains `'`, `\`, or `..`.
 
 ### One key, many sessions
 
@@ -137,10 +137,11 @@ Backupkit runs a permission preflight and refuses to continue on a mode that is 
 
 - the config file - not group- or other-writable, owned by your effective uid or by root;
 - the state and runtime directories - `0700`, owned by your euid or root, created that way when missing;
-- every local destination root - has to exist, not group- or other-writable, owned by your euid or root;
 - `logging.file` when you set one - a regular file, not group- or other-writable, owned by your euid or root, and no looser than `0640`.
 
 Every one of those is judged through its **containing directory** as well: a writable or foreign-owned parent lets any local user swap the file out whatever its own mode says.
+
+A **local destination root** gets the same check - it has to exist, not be group- or other-writable, and be owned by your euid or root, its containing directory included - but per target, before every use. One that fails is never written to and fails only its own target, so an unplugged disk does not stop the other backups. `backupkit check` reports it.
 
 For each **explicit** remote it also checks the private key and any `file:` passphrase file (no group or other bits, owned by your euid or root), the `.pub` sidecar if there is one, and the dedicated known_hosts file.
 

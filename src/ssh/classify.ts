@@ -6,6 +6,8 @@
  * transient: retrying a permanent failure wastes minutes, misclassifying a
  * transient one loses a run, so the bias goes toward retry.
  *
+ * One more line decides, about our own server script: `isArchiveBusy`.
+ *
  * The other readings here and in `rsync/internal/classify.ts` are purely
  * EXPLANATORY - they shape what a person is told and never what the retry loop
  * does. That separation is the rule: a needle that misses costs the reader a
@@ -140,6 +142,9 @@ export function describeTransientSshStderr(stderrTail: string): string | null {
     return cause === null ? null : TRANSIENT_CAUSE_MESSAGE[cause];
 }
 
+/** What the push jail says when it will not wait for the transfer that holds the archive (`run_locked refuse`). */
+const ARCHIVE_BUSY = /backupkit-remote: another transfer into this archive is still running/;
+
 /**
  * What a REMOTE SHELL command's stderr says, in the reader's terms.
  *
@@ -162,6 +167,12 @@ const REMOTE_STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
             'disagree about the command shape; run "sudo backupkit jail install" on the server to reinstall it',
     },
     {
+        needle: ARCHIVE_BUSY,
+        meaning:
+            "the server is still finishing a transfer whose connection was lost, and lets nobody else change this archive " +
+            "until it gives up - usually within 10 minutes",
+    },
+    {
         needle: /(command not found|not found|No such file or directory).*\b(rsync|find|df)\b|\b(rsync|find|df)\b.*(command not found|not found)/,
         meaning: "the backup server does not have that program installed, or its login shell cannot find it",
     },
@@ -178,6 +189,11 @@ const REMOTE_STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
     { needle: /Invalid cross-device link/, meaning: "that move crosses filesystems on the backup server - an archive root must be ONE filesystem" },
     { needle: /Stale file handle/, meaning: "a network filesystem on the backup server went stale - it may need remounting" },
 ];
+
+/** Whether the archive server refused a command only because an earlier transfer is still running there. */
+export function isArchiveBusy(stderr: string): boolean {
+    return ARCHIVE_BUSY.test(stderr);
+}
 
 /**
  * The plain-language reading of a remote command's stderr tail, or null when

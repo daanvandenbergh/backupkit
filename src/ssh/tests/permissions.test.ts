@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ResolvedRemote } from "../../shared/types.js";
 import {
+    checkDestinationRoot,
     checkFilePermissions,
     type FileStatInfo,
     type PermissionDeps,
@@ -80,7 +81,6 @@ function baseInput(remotes: ResolvedRemote[], loggingFile: string | null = null)
         configPath: "/cfg/config.jsonc",
         stateDir: "/state",
         runtimeDir: "/run/backupkit",
-        localDestinationRoots: ["/srv/backups"],
         remotes,
         loggingFile,
     };
@@ -167,8 +167,6 @@ describe("checkFilePermissions - failing rows", () => {
         ["runtime dir group-readable", "/run/backupkit", dir(0o750, 501), /group\/other-accessible/],
         ["runtime dir foreign-owned", "/run/backupkit", dir(0o700, 777), /owned by uid 777/],
         ["state dir other-accessible", "/state", dir(0o701, 501), /group\/other-accessible/],
-        ["destination root other-writable", "/srv/backups", dir(0o757, 501), /group\/other-writable/],
-        ["destination root a file", "/srv/backups", file(0o644, 501), /not a directory/],
         ["private key group-readable", "/keys/id_ed25519", file(0o640, 501), /group\/other-accessible/],
         ["private key foreign-owned", "/keys/id_ed25519", file(0o600, 777), /owned by uid 777/],
         ["private key a directory", "/keys/id_ed25519", dir(0o700, 501), /not a regular file/],
@@ -221,7 +219,6 @@ describe("checkFilePermissions - failing rows", () => {
         ["config file", "/cfg/config.jsonc", /config file .* does not exist/],
         ["private key", "/keys/id_ed25519", /private key .* does not exist/],
         ["passphrase file", "/keys/id.pass", /passphrase file .* does not exist/],
-        ["destination root", "/srv/backups", /destination root .* does not exist/],
     ])("fails when the %s is missing", async (_label, path, message) => {
         const entries = goodEntries(501);
         delete entries[path];
@@ -231,7 +228,7 @@ describe("checkFilePermissions - failing rows", () => {
 });
 
 describe("checkFilePermissions - alias scoping", () => {
-    it("alias config skips every explicit-only row but still checks config, dirs, and destinations", async () => {
+    it("alias config skips every explicit-only row but still checks config and dirs", async () => {
         // Only backupkit-owned rows exist in the stat table: an alias config
         // must never stat keys, passphrase files, or known_hosts.
         const statted: string[] = [];
@@ -239,11 +236,9 @@ describe("checkFilePermissions - alias scoping", () => {
             "/": dir(0o755, 0),
             "/cfg": dir(0o755, 501),
             "/run": dir(0o755, 0),
-            "/srv": dir(0o755, 0),
             "/cfg/config.jsonc": file(0o644, 501),
             "/state": dir(0o700, 501),
             "/run/backupkit": dir(0o700, 501),
-            "/srv/backups": dir(0o755, 501),
         };
         const deps: PermissionDeps = {
             stat: async (path) => {
@@ -263,8 +258,6 @@ describe("checkFilePermissions - alias scoping", () => {
             "/cfg/config.jsonc",
             "/run",
             "/run/backupkit",
-            "/srv",
-            "/srv/backups",
             "/state",
         ]);
     });
@@ -274,11 +267,9 @@ describe("checkFilePermissions - alias scoping", () => {
             "/": dir(0o755, 0),
             "/cfg": dir(0o755, 501),
             "/run": dir(0o755, 0),
-            "/srv": dir(0o755, 0),
             "/cfg/config.jsonc": file(0o666, 501),
             "/state": dir(0o700, 501),
             "/run/backupkit": dir(0o700, 501),
-            "/srv/backups": dir(0o755, 501),
         });
         await expect(checkFilePermissions(baseInput([ALIAS]), deps)).rejects.toThrowError(/group\/other-writable/);
     });
@@ -312,10 +303,6 @@ describe("checkFilePermissions - parent directories", () => {
         ["private key", "/keys", /the directory holding the private key, \/keys is group\/other-writable/],
         ["runtime dir", "/run", /the directory holding the runtime dir, \/run is group\/other-writable/],
         ["state dir", "/", /the directory holding the state dir, \/ is group\/other-writable/],
-        // A destination root got NO parent check at all, so the invariant read
-        // as satisfied while checking nothing there - and the archive root's
-        // parent is what decides who may rename the whole archive away.
-        ["destination root", "/srv", /the directory holding the destination root, \/srv is group\/other-writable/],
     ])("fails when the %s's parent is group/other-writable", async (_label, parent, message) => {
         const entries = goodEntries(501);
         entries[parent] = dir(0o777, 0);
@@ -332,23 +319,11 @@ describe("checkFilePermissions - parent directories", () => {
         ["private key", "/keys", /the directory holding the private key, \/keys is owned by uid 1000/],
         ["runtime dir", "/run", /the directory holding the runtime dir, \/run is owned by uid 1000/],
         ["state dir", "/", /the directory holding the state dir, \/ is owned by uid 1000/],
-        ["destination root", "/srv", /the directory holding the destination root, \/srv is owned by uid 1000/],
     ])("fails when the %s's parent is owned by another uid", async (_label, parent, message) => {
         const entries = goodEntries(501);
         entries[parent] = dir(0o700, 1000);
         const { deps } = makeDeps(501, entries);
         await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).rejects.toThrowError(message);
-    });
-
-    it("a destination root owned by another uid fails even at mode 0755", async () => {
-        // Demonstrated gap: /srv/archive uid 1000 mode 0755 passed, and its owner
-        // can unlink or replace every snapshot directory under it.
-        const entries = goodEntries(501);
-        entries["/srv/backups"] = dir(0o755, 1000);
-        const { deps } = makeDeps(501, entries);
-        await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).rejects.toThrowError(
-            /destination root \/srv\/backups is owned by uid 1000/,
-        );
     });
 
     it("the passphrase file's own parent is checked when it differs from the key's", async () => {
@@ -437,6 +412,42 @@ describe("checkFilePermissions - parent directories", () => {
         entries["/keys"] = dir(0o755, 0);
         const { deps } = makeDeps(501, entries);
         await expect(checkFilePermissions(baseInput([EXPLICIT]), deps)).resolves.toBeUndefined();
+    });
+});
+
+describe("checkDestinationRoot", () => {
+    it("accepts a safe root, and for root (euid 0) one that a user owns", async () => {
+        await expect(checkDestinationRoot("/srv/backups", makeDeps(501, goodEntries(501)).deps)).resolves.toBeUndefined();
+        const entries = { ...goodEntries(0), "/srv/backups": dir(0o755, 501) };
+        await expect(checkDestinationRoot("/srv/backups", makeDeps(0, entries).deps)).resolves.toBeUndefined();
+    });
+
+    it.each([
+        ["other-writable", { "/srv/backups": dir(0o757, 501) }, /destination root .* is group\/other-writable/],
+        ["a file", { "/srv/backups": file(0o644, 501) }, /not a directory/],
+        // Demonstrated gap: /srv/archive uid 1000 mode 0755 passed, and its owner
+        // can unlink or replace every snapshot directory under it.
+        ["owned by another uid, even at mode 0755", { "/srv/backups": dir(0o755, 1000) }, /destination root \/srv\/backups is owned by uid 1000/],
+        // The archive root's parent decides who may rename the whole archive away.
+        ["in a writable parent", { "/srv": dir(0o777, 0) }, /the directory holding the destination root, \/srv is group\/other-writable/],
+        ["in another uid's parent", { "/srv": dir(0o700, 1000) }, /the directory holding the destination root, \/srv is owned by uid 1000/],
+    ])("refuses a root that is %s", async (_label, over, message) => {
+        const { deps } = makeDeps(501, { ...goodEntries(501), ...over });
+        await expect(checkDestinationRoot("/srv/backups", deps)).rejects.toThrowError(message);
+    });
+
+    // With the disk not mounted, a folder made here is a second archive on the
+    // system disk.
+    it("refuses a missing root, names the disk, and never creates it", async () => {
+        const entries = goodEntries(501);
+        delete entries["/srv/backups"];
+        const { deps } = makeDeps(501, entries);
+        const made: string[] = [];
+        const spied = { ...deps, mkdir: async (path: string) => void made.push(path) };
+        await expect(checkDestinationRoot("/srv/backups", spied)).rejects.toThrowError(
+            /destination root \/srv\/backups does not exist - plug in or mount its disk/,
+        );
+        expect(made).toEqual([]);
     });
 });
 

@@ -26,14 +26,13 @@ import { join } from "node:path";
 
 import { exec, minimalEnv } from "../../exec/exec.js";
 import { describeError, LockHeldError, SnapshotStoreError } from "../../shared/errors.js";
+import { formatDuration } from "../../shared/format.js";
 import type { Logger } from "../../shared/logger.js";
 
 /** Meta recorded inside the lock directory by the holder. */
-export interface LockMeta {
+export interface LockMeta extends StartTime {
     /** Pid of the holding process. */
     pid: number;
-    /** OS-reported start time of that pid (recycled-pid detection), or null when undeterminable. */
-    pidStartTime: string | null;
     /** Hostname of the holding machine. */
     hostname: string;
     /** ISO timestamp of lock acquisition. */
@@ -121,7 +120,15 @@ export interface LockBackend {
     writeMeta(): Promise<void>;
     /** Judge whether the existing lock is stale and describe its holder. */
     inspect(): Promise<LockInspection>;
-    /** Remove the lock directory and everything in it. */
+    /**
+     * Remove the lock this backend holds. One that somebody else holds by now is
+     * left alone: a laptop that slept through a day wakes up in the middle of a
+     * run whose lock was rightly taken over, and a release that is sent again
+     * because its reply got lost finds the next holder's lock. Deleting either
+     * let a third backupkit in next to the second.
+     */
+    release(): Promise<void>;
+    /** Remove the lock directory whoever holds it. Only for a human who asked for exactly that (`unlock --force`). */
     remove(): Promise<void>;
     /**
      * Take over the lock the last `inspect()` judged to be free for the taking.
@@ -160,15 +167,13 @@ const LOCK_REFRESH_MS = 60 * 60 * 1000;
  * recognise it after a restart - which is the one case in-process memory
  * cannot cover.
  */
-interface LockRecord {
+interface LockRecord extends StartTime {
     /** The lock as its own backend addresses it, for forensics. */
     lockPath: string;
     /** The acquisition token (`LockBackend.ownerToken`) we recorded winning. */
     marker: string;
     /** Pid that won it. */
     pid: number;
-    /** OS-reported start time of that pid, for recycled-pid detection; null when undeterminable. */
-    pidStartTime: string | null;
     /** Host that won it - a record from any OTHER host is never actionable here. */
     hostname: string;
     /** ISO timestamp of acquisition. */
@@ -193,16 +198,25 @@ interface LockRecord {
  *
  * A LIVE holder cannot look like this for long. It writes the marker right
  * after winning, on the control retry policy - three 60 s attempts plus
- * backoff, about 190 s at the very worst - and `acquire` never lets the
- * critical section start without it. So 15 minutes is far past any live
- * holder, and requiring MARKERLESS_SIGHTINGS consecutive sightings (any marker
- * in between starts over) rules out having caught several different holders
- * mid-acquire. The takeover is still the one every steal uses.
+ * backoff, about 250 s at the very worst with the `mkdir` itself - and `acquire`
+ * never lets the critical section start without it. So 15 minutes is far past
+ * any live holder.
+ *
+ * That count can only say "worth a closer look", because nobody watched in
+ * between: a lock seen yesterday was cleared and used since, and the one seen
+ * now is a second old (a daily target took over a live lock like that). So the
+ * verdict needs {@link staysUnmarked} as well.
  */
 const MARKERLESS_ABANDONED_MS = 15 * 60_000;
 
 /** See {@link MARKERLESS_ABANDONED_MS}. */
 const MARKERLESS_SIGHTINGS = 5;
+
+/** How long {@link staysUnmarked} watches: longer than a live holder can take to write its marker. */
+const UNMARKED_WATCH_MS = 5 * 60_000;
+
+/** Time between two looks of {@link staysUnmarked}; also how long it can hold up a stop. */
+const UNMARKED_LOOK_MS = 10_000;
 
 /** An unbroken run of markerless sightings of one lock. Persisted, so hourly one-shot runs accumulate it too. */
 interface MarkerlessRecord {
@@ -297,7 +311,7 @@ export class LockJournal {
             lockPath: key,
             marker,
             pid: process.pid,
-            pidStartTime: await pidStartTime(process.pid),
+            ...(await startTime(process.pid)),
             hostname: hostname(),
             acquiredAt: new Date().toISOString(),
         });
@@ -363,14 +377,11 @@ export class LockJournal {
             if (entry.live) {
                 return false;
             }
-            // A markerless lock (`observed === null`) is reclaimable only from
-            // MEMORY, and only because this process life provably won the
-            // `mkdir` that created it: the sole other way that directory could
-            // have gone and come back is `unlock --force` or a shell on the
-            // archive host, and neither happens without a human asserting
-            // nothing is running. Across a restart that window is unbounded,
-            // so a persisted record never reclaims a markerless lock.
-            return observed === null || observed === entry.marker;
+            // Never a markerless one (`observed === null`), although this
+            // process may well have made it: the release whose reply was lost
+            // can have worked, and then this is the next holder's lock, a moment
+            // before its marker. `abandoned` clears it soon enough.
+            return observed === entry.marker;
         }
         const record = await this.read(key);
         if (record === null || observed === null || record.marker !== observed) {
@@ -386,7 +397,7 @@ export class LockJournal {
         // The pid is alive but may have been RECYCLED onto a different process
         // since the record was written. A start time we cannot determine on
         // either side is not evidence of anything, so it refuses.
-        return record.orphaned === true || !isPidAlive(record.pid) || (await isPidRecycled(record.pid, record.pidStartTime));
+        return record.orphaned === true || !isPidAlive(record.pid) || (await isPidRecycled(record.pid, record));
     }
 
     /**
@@ -411,7 +422,7 @@ export class LockJournal {
         ) {
             return null;
         }
-        return (await isPidRecycled(record.pid, record.pidStartTime)) ? null : record.pid;
+        return (await isPidRecycled(record.pid, record)) ? null : record.pid;
     }
 
     /**
@@ -517,6 +528,23 @@ async function inspectLock(backend: LockBackend, journal: LockJournal, where: st
 }
 
 /**
+ * Whether the lock just inspected keeps having no marker for as long as a live
+ * holder could need to write one, looking all the time. `claim` is the
+ * unfinished takeover it showed (`LockInspection.claim`), if any.
+ */
+async function staysUnmarked(backend: LockBackend, claim: string | undefined): Promise<boolean> {
+    for (let waited = 0; waited < UNMARKED_WATCH_MS; waited += UNMARKED_LOOK_MS) {
+        await new Promise((resolve) => setTimeout(resolve, UNMARKED_LOOK_MS));
+        const seen = await backend.inspect();
+        const unmarked = claim === undefined ? seen.token === null : seen.claim === claim;
+        if (!unmarked || seen.stale) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
  * Acquire the lock: mkdir, on EEXIST inspect; a stale lock (or one abandoned
  * without a marker - see `LockJournal.abandoned`) is taken over with one warn; a
  * live lock, or losing the takeover, throws `LockHeldError` with the recorded
@@ -545,7 +573,14 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, 
         }
         const { claim } = inspection;
         const mine = await journal.owns(where, inspection.token);
-        const abandoned = await journal.abandoned(where, claim === undefined ? inspection.token : null, now(), claim);
+        let abandoned = await journal.abandoned(where, claim === undefined ? inspection.token : null, now(), claim);
+        if (abandoned && !mine) {
+            log.info(`nobody seems to hold the lock ${where} - watching it for ${formatDuration(UNMARKED_WATCH_MS)} before taking it over`);
+            abandoned = await staysUnmarked(backend, claim);
+            if (!abandoned) {
+                await journal.forgetMarkerless(where);
+            }
+        }
         if (!inspection.stale && !mine && !abandoned) {
             const suffix = inspection.detail === "" ? "" : ` (${inspection.detail})`;
             throw new LockHeldError(`another backupkit holds ${where}${suffix}`, {
@@ -584,7 +619,7 @@ async function acquire(backend: LockBackend, log: Logger, journal: LockJournal, 
         // lock that NEVER expires - the worse half of the 24 h trap. It is now
         // recorded as ours instead, so the next attempt of this process retakes
         // it.
-        await backend.remove().then(
+        await backend.release().then(
             () => journal.released(where),
             () => journal.orphaned(where),
         );
@@ -640,7 +675,7 @@ export async function forceUnlock(
         await journal.forgetMarkerless(where);
         await backend.writeMeta().catch(() => undefined);
         try {
-            await backend.remove();
+            await backend.release();
         } catch (error) {
             await journal.orphaned(where);
             throw new SnapshotStoreError(
@@ -717,7 +752,7 @@ export async function withLockScope<T>(
         await refreshing;
         let releaseError: unknown = null;
         try {
-            await backend.remove();
+            await backend.release();
         } catch (error) {
             releaseError = error;
         }
@@ -734,13 +769,26 @@ export async function withLockScope<T>(
     }
 }
 
+/** When a process started, as it is recorded next to its pid. */
+export interface StartTime {
+    /**
+     * The form versions up to 2.5.0 record and compare: on macOS `ps`'s time in
+     * the zone the machine is in at that moment. It has to stay like that. When
+     * it was UTC, a 2.5.0 still running beside the new version took the new one's
+     * live lock for a dead one, and damaged the snapshot it was writing.
+     */
+    pidStartTime: string | null;
+    /** The same moment in UTC, which a laptop that changes time zone does not move. Absent on Linux and in older records. */
+    pidStartTimeUtc?: string | null;
+}
+
 /**
  * The OS-reported start time of a local pid, used to detect a recycled pid:
  * Linux reads field 22 of `/proc/<pid>/stat` (parsed after the last ")" so a
  * hostile comm name cannot shift fields); everywhere else it is `ps -p <pid> -o
- * lstart=` in UTC. Returns null when undeterminable.
+ * lstart=`. Null when undeterminable.
  */
-export async function pidStartTime(pid: number): Promise<string | null> {
+export async function startTime(pid: number): Promise<StartTime> {
     if (process.platform === "linux") {
         try {
             const stat = await readFile(`/proc/${pid}/stat`, "utf8");
@@ -750,12 +798,16 @@ export async function pidStartTime(pid: number): Promise<string | null> {
                 .trim()
                 .split(/\s+/);
             // Field 1 is the pid and field 2 the comm; fields[0] is field 3, so field 22 is fields[19].
-            return fields[19] ?? null;
+            return { pidStartTime: fields[19] ?? null };
         } catch {
-            return null;
+            return { pidStartTime: null };
         }
     }
-    return await psStartTime(pid, { ...minimalEnv(), TZ: "UTC" });
+    const [pidStartTime, pidStartTimeUtc] = await Promise.all([
+        psStartTime(pid, minimalEnv()),
+        psStartTime(pid, { ...minimalEnv(), TZ: "UTC" }),
+    ]);
+    return { pidStartTime, pidStartTimeUtc };
 }
 
 /** `ps`'s start time of a pid, in the time zone `env` asks for, or null. */
@@ -771,22 +823,17 @@ async function psStartTime(pid: number, env: Record<string, string>): Promise<st
 
 /**
  * Whether a LIVE pid is provably another process than the one whose start time
- * was recorded. A start time unknown on either side proves nothing.
- *
- * Versions up to 2.5.0 recorded `ps`'s LOCAL time, so a laptop that changed
- * time zone during a backup made that backup look recycled and lost its lock.
- * Their form is still accepted, or the upgrade itself would do the same to a
- * run that is in progress.
+ * was recorded. A start time unknown on either side proves nothing. The UTC form
+ * decides when both sides have it: the other one makes a laptop that changed
+ * time zone during a backup look like another process.
  */
-export async function isPidRecycled(pid: number, recorded: string | null): Promise<boolean> {
-    if (recorded === null || recorded === "") {
-        return false;
-    }
-    const live = await pidStartTime(pid);
-    if (live === null || live === recorded) {
-        return false;
-    }
-    return process.platform === "linux" || (await psStartTime(pid, minimalEnv())) !== recorded;
+export async function isPidRecycled(pid: number, recorded: StartTime): Promise<boolean> {
+    const live = await startTime(pid);
+    const [then, now] =
+        recorded.pidStartTimeUtc && live.pidStartTimeUtc
+            ? [recorded.pidStartTimeUtc, live.pidStartTimeUtc]
+            : [recorded.pidStartTime, live.pidStartTime];
+    return Boolean(then) && now !== null && then !== now;
 }
 
 /**

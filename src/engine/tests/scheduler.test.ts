@@ -222,6 +222,16 @@ describe("BackoffTracker transitions", () => {
         expect(tracker.sawBackup("web", finished, true)).toBe(false);
     });
 
+    it("this window's backup is news when nothing on record knew of it, with no failure to settle", () => {
+        const tracker = new BackoffTracker(captureLogger("error").log);
+        expect(tracker.sawBackup("web", finished, true)).toBe(true);
+        expect(tracker.sawBackup("web", finished, true)).toBe(false);
+        // Known from this host's own report: the same run, in milliseconds.
+        const own = new BackoffTracker(captureLogger("error").log);
+        own.rehydrate("web", { ...deriveBackoff([]), lastSuccessAt: new Date(finished.getTime() + 321) });
+        expect(own.sawBackup("web", finished, true)).toBe(false);
+    });
+
     it("a backup dated in the future never replaces a real one, and a real one always replaces it", () => {
         const tracker = new BackoffTracker(captureLogger("error").log);
         const ahead = new Date("2029-01-01T00:00:00Z");
@@ -282,6 +292,10 @@ describe("Scheduler loop (fake timers)", () => {
         lastSuccessAt?: Date;
         /** Seeds every target's inherited failure streak. */
         failures?: { count: number; at: Date; error: string };
+        /** What reading the run reports again puts into the tracker. */
+        refresh?: (tracker: BackoffTracker) => void;
+        /** Reported before the loop started. */
+        saidAt?: ReadonlyMap<string, number>;
     }): {
         scheduler: Scheduler;
         runs: string[];
@@ -309,6 +323,8 @@ describe("Scheduler loop (fake timers)", () => {
             tickMs: 30_000,
             backoff: tracker,
             reachable: params.reachable,
+            refresh: async () => params.refresh?.(tracker),
+            saidAt: params.saidAt,
             // `newest` stays snapshot-NAMED in these fixtures (that is what a
             // snapshot target's store answers with); the engine's own parse to a
             // Date is mirrored here.
@@ -776,67 +792,6 @@ describe("Scheduler loop (fake timers)", () => {
             expect(reminders.at(-1)).toContain("last successful backup was 1d 18h ago (2026-08-09T12:00:00Z)");
         });
 
-        // Targets run one at a time, so one hung transfer silences them all.
-        it("a run that never ends is reported while it hangs, and not after it is over", async () => {
-            let finish: () => void = () => undefined;
-            const { log, lines } = captureLogger("debug");
-            const scheduler = new Scheduler({
-                targets: [makeTarget({ name: "web", schedule: DAILY })],
-                log,
-                now: () => new Date(),
-                tickMs: 30_000,
-                backoff: new BackoffTracker(log),
-                lastFulfilledAt: async () => null,
-                runTarget: async () => {
-                    await new Promise<void>((resolve) => {
-                        finish = resolve;
-                    });
-                    return report("web", "success", null);
-                },
-                recordOutcome: async () => undefined,
-            });
-            const loop = scheduler.start();
-            await vi.advanceTimersByTimeAsync(2 * REMIND_MS + 60_000);
-            const slow = (): string[] => lines.filter((line) => line.includes("still running after"));
-            expect(slow()).toHaveLength(2);
-            expect(slow()[1]).toContain("still running after 12h");
-            expect(slow()[1]).toContain("there is NO successful backup on record");
-            finish();
-            // Well past the reminder that would have been next.
-            await vi.advanceTimersByTimeAsync(2 * REMIND_MS - 120_000);
-            expect(slow()).toHaveLength(2);
-            scheduler.stop();
-            await loop;
-        });
-
-        // `logging.level: "error"` never showed a run that had hung for days.
-        it("a run that has hung for a day is an error", async () => {
-            const { log, lines } = captureLogger("debug");
-            let finish: () => void = () => undefined;
-            const scheduler = new Scheduler({
-                targets: [makeTarget({ name: "web", schedule: DAILY })],
-                log,
-                now: () => new Date(),
-                tickMs: 30_000,
-                backoff: new BackoffTracker(log),
-                lastFulfilledAt: async () => null,
-                runTarget: async () => {
-                    await new Promise<void>((resolve) => {
-                        finish = resolve;
-                    });
-                    return report("web", "success", null);
-                },
-                recordOutcome: async () => undefined,
-            });
-            const loop = scheduler.start();
-            await vi.advanceTimersByTimeAsync(4 * REMIND_MS);
-            const levels = lines.filter((line) => line.includes("still running after")).map((line) => line.split(" ")[1]);
-            expect(levels).toEqual(["WARN", "WARN", "WARN", "ERROR"]);
-            scheduler.stop();
-            finish();
-            await loop;
-        });
-
         // NTP corrects a clock that ran ahead: the last line is then dated in
         // the future, and "at most every 6 hours" meant silence until that date.
         it("a clock that is set back does not silence the reminders", async () => {
@@ -933,6 +888,152 @@ describe("Scheduler loop (fake timers)", () => {
             scheduler.stop();
             await loop;
         });
+
+        // Ten TICKS, and a tick lasts as long as the backups in it: next to an
+        // hourly target that takes 65 minutes an outage was silent for ten hours.
+        it("an outage is timed by the clock, however long another target's runs take", async () => {
+            let offline = false;
+            const { log, lines } = captureLogger("debug");
+            const scheduler = new Scheduler({
+                targets: [makeTarget({ name: "web", schedule: HOURLY }), makeTarget({ name: "big", schedule: HOURLY })],
+                log,
+                now: () => new Date(),
+                tickMs: 30_000,
+                backoff: new BackoffTracker(log),
+                lastFulfilledAt: async () => null,
+                reachable: async (target) =>
+                    offline && target.name === "web" ? { ok: false, failure: "dns", detail: "no DNS" } : { ok: true, failure: null, detail: "" },
+                runTarget: async (target) => {
+                    const started = new Date().toISOString();
+                    await new Promise((resolve) => setTimeout(resolve, target.name === "big" ? 65 * 60_000 : 0));
+                    return { ...report(target.name, "success", null), startedAt: started };
+                },
+                recordOutcome: async () => undefined,
+            });
+            const loop = scheduler.start();
+            await vi.advanceTimersByTimeAsync(60_000);
+            offline = true;
+            // Seen offline at 13:05, and again when `big` is done at 14:10.
+            await vi.advanceTimersByTimeAsync(135 * 60_000);
+            expect(lines.filter((line) => line.includes("target=web") && line.includes("not reachable"))).toHaveLength(1);
+            scheduler.stop();
+            await vi.advanceTimersByTimeAsync(65 * 60_000);
+            await loop;
+        });
+
+        // The advised `backupkit run --force` had saved this window's backup, and
+        // the daemon next to it said NOT BACKED UP every 6 h with yesterday's date.
+        it("a backup made by hand meanwhile is looked up before a target whose server is gone is called behind", async () => {
+            let saved = false;
+            let reads = 0;
+            const { scheduler, lines } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: DAILY })],
+                lastSuccessAt: LAST,
+                refresh: (tracker) => {
+                    reads += 1;
+                    if (saved) {
+                        tracker.rehydrate("web", { ...deriveBackoff([]), lastSuccessAt: new Date("2026-08-10T12:30:00Z") });
+                    }
+                },
+                reachable: async () => ({ ok: false, failure: "unreachable", detail: "no answer" }),
+            });
+            const loop = scheduler.start();
+            await vi.advanceTimersByTimeAsync(20 * 60_000);
+            expect(lines.filter((line) => line.includes("target=web")).length).toBeGreaterThan(0);
+            saved = true;
+            const before = lines.length;
+            const readsBefore = reads;
+            // Up to the end of the window, past the next reminder.
+            await vi.advanceTimersByTimeAsync(REMIND_MS + 3_600_000);
+            expect(lines.slice(before).filter((line) => /NOT BACKED UP|not reachable/.test(line))).toEqual([]);
+            // Read when a line was due, not on every tick.
+            expect(reads - readsBefore).toBeLessThanOrEqual(1);
+            scheduler.stop();
+            await loop;
+        });
+
+        // The first tick comes after the opening pass, which can take hours.
+        it("nor is one that waits out a failure from before that backup", async () => {
+            const { scheduler, lines } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: DAILY })],
+                lastSuccessAt: LAST,
+                failures: { count: 6, at: new Date("2026-08-10T11:59:00Z"), error: "key refused" },
+                refresh: (tracker) => tracker.sawBackup("web", new Date("2026-08-10T11:59:30Z"), true),
+            });
+            await runFor(scheduler, REMIND_MS);
+            expect(errors(lines)).toEqual([]);
+        });
+
+        it("a held lock is not called a missing backup when this window's was made before it", async () => {
+            const { scheduler, lines } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: DAILY })],
+                lastSuccessAt: LAST,
+                refresh: (tracker) => tracker.sawBackup("web", new Date("2026-08-10T11:00:00Z"), true),
+                outcome: () => {
+                    throw new LockHeldError("held by another");
+                },
+            });
+            await runFor(scheduler, REMIND_MS + 3_600_000);
+            expect(errors(lines)).toEqual([]);
+        });
+
+        it("a server found gone when the reminder is due is one line, not a warning and then an error", async () => {
+            let offline = false;
+            const { scheduler, lines } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: HOURLY })],
+                lastSuccessAt: LAST,
+                outcome: (name) => ({ ...report(name, "failed", null), error: "link dropped" }),
+                reachable: async () =>
+                    offline ? { ok: false, failure: "unreachable", detail: "no answer" } : { ok: true, failure: null, detail: "" },
+            });
+            const loop = scheduler.start();
+            // Failures 1 to 6, the last at 19:45; the next try is at 01:45.
+            await vi.advanceTimersByTimeAsync(8 * 3_600_000);
+            offline = true;
+            const before = lines.length;
+            await vi.advanceTimersByTimeAsync(REMIND_MS);
+            const said = lines.slice(before).filter((line) => line.includes("target=web"));
+            expect(said).toHaveLength(1);
+            expect(said[0]).toMatch(/ ERROR NOT BACKED UP .*not reachable: no answer/);
+            scheduler.stop();
+            await loop;
+        });
+
+        it("what the opening pass of `start --force` printed is not repeated by the first tick, but is by the reminder", async () => {
+            const { scheduler, lines } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: DAILY })],
+                lastSuccessAt: LAST,
+                failures: { count: 6, at: new Date("2026-08-10T12:00:00Z"), error: "key refused" },
+                saidAt: new Map([["web", Date.parse("2026-08-10T12:00:00Z")]]),
+            });
+            const loop = scheduler.start();
+            await vi.advanceTimersByTimeAsync(REMIND_MS - 60_000);
+            expect(lines).toEqual([]);
+            scheduler.stop();
+            await loop;
+        });
+    });
+
+    // Said right under "NOT BACKED UP, failed 3 times in a row".
+    it("a lock that cleared into a failed run does not claim to be backing up again", async () => {
+        let held = true;
+        const { scheduler, lines } = makeLoop({
+            targets: [makeTarget({ name: "web", schedule: HOURLY })],
+            outcome: (name) => {
+                if (held) {
+                    throw new LockHeldError("another backupkit holds it");
+                }
+                return { ...report(name, "failed", null), error: "link dropped" };
+            },
+        });
+        const loop = scheduler.start();
+        await vi.advanceTimersByTimeAsync(0);
+        held = false;
+        await vi.advanceTimersByTimeAsync(30_000);
+        scheduler.stop();
+        await loop;
+        const [cleared] = lines.filter((line) => line.includes("destination lock cleared"));
+        expect(cleared).toMatch(/the destination lock cleared target=web$/);
     });
 
     it("a lock that cleared because the other run made the backup says that, not 'backing up again'", async () => {

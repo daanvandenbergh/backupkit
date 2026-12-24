@@ -25,6 +25,7 @@ import {
     NEWSYSLOG_CONF,
     NEWSYSLOG_CONF_PATH,
     readWritePathsOf,
+    serviceNode,
     SYSTEMD_UNIT_PATH,
     systemdUnit,
 } from "./units.js";
@@ -153,12 +154,13 @@ function writeUnits(deps: CliDeps, config: ResolvedConfig): boolean {
     // that list before ExecStart: it has to exist by the time the unit starts,
     // or namespace setup fails fatally instead of the daemon creating it.
     deps.files.mkdir(config.stateDir, 0o700);
+    const nodeBin = serviceNode(deps.nodeBin, deps.env.PATH).bin;
     const desired: [string, string][] =
         deps.platform === "darwin"
             ? [
                   [
                       LAUNCHD_PLIST_PATH,
-                      launchdPlist({ nodeBin: deps.nodeBin, cliPath: deps.cliPath, configPath: config.configPath }),
+                      launchdPlist({ nodeBin, cliPath: deps.cliPath, configPath: config.configPath }),
                   ],
                   [NEWSYSLOG_CONF_PATH, NEWSYSLOG_CONF],
               ]
@@ -166,7 +168,7 @@ function writeUnits(deps: CliDeps, config: ResolvedConfig): boolean {
                   [
                       SYSTEMD_UNIT_PATH,
                       systemdUnit({
-                          nodeBin: deps.nodeBin,
+                          nodeBin,
                           cliPath: deps.cliPath,
                           configPath: config.configPath,
                           readWritePaths: readWritePathsOf(config),
@@ -216,7 +218,18 @@ async function install(deps: CliDeps, configArg?: string): Promise<number> {
             }
         }
     }
-    deps.stdout("Service installed. Start it with: sudo backupkit service start");
+    if (!serviceNode(deps.nodeBin, deps.env.PATH).lasting) {
+        deps.stderr(
+            `Warning: the service runs ${deps.nodeBin}, a path that goes away when Node is upgraded, and backups would then stop at the next reboot. ` +
+                "Run `sudo backupkit service install` again after every Node upgrade.",
+        );
+    }
+    const running = deps.platform === "darwin" ? await launchdLoaded(deps) : await systemdActive(deps);
+    deps.stdout(
+        running
+            ? "Service installed. It is still running as it was started before - apply this with: sudo backupkit service restart"
+            : "Service installed. Start it with: sudo backupkit service start",
+    );
     return 0;
 }
 

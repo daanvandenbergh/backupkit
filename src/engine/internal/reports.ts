@@ -146,7 +146,7 @@ export async function readTargetReports(
             await rename(path, `${path}.corrupt`).catch(() => undefined);
             continue;
         }
-        reports.push(parsed);
+        reports.push(savedNothing(parsed) ? { ...parsed, status: "failed", error: NOTHING_SAVED } : parsed);
     }
     // Stable, so runs that ended in the same instant keep their start order.
     return reports.sort(
@@ -155,6 +155,20 @@ export async function readTargetReports(
             Date.parse(b.finishedAt) - Date.parse(a.finishedAt) ||
             0,
     );
+}
+
+/** What a report that `savedNothing` says from now on. */
+const NOTHING_SAVED = "nothing was backed up - the source was missing or empty";
+
+/**
+ * Whether a report claims a backup of no files at all. rsync always counts the
+ * source folder itself, so that is a source that was not there - which version
+ * 2.5.0 recorded as a warning when it ran with --force. Taken for a backup, it
+ * showed up as the last successful one, and as the count to compare the next
+ * source with: nothing is a collapse from zero, so a mirror deleted its copy.
+ */
+function savedNothing(report: TargetRunReport): boolean {
+    return (report.status === "success" || report.status === "warning") && report.stats?.totalFiles === 0;
 }
 
 /** Whether a recorded time lies further ahead of `now` than an ordinary clock correction explains. */

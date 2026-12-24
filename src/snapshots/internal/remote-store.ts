@@ -13,11 +13,11 @@ import { posix } from "node:path";
 
 import type { ExecResult } from "../../exec/exec.js";
 import { describeError, SnapshotStoreError } from "../../shared/errors.js";
-import { describeRemoteStderr } from "../../ssh/classify.js";
+import { describeRemoteStderr, isArchiveBusy } from "../../ssh/classify.js";
 import { formatUtc } from "../../shared/format.js";
 import type { Logger } from "../../shared/logger.js";
 import { sanitize } from "../../shared/sanitize.js";
-import { NO_RETRY_POLICY, type RetryPolicy } from "../../shared/retry.js";
+import { NO_RETRY_POLICY, withTransientRetry, type RetryPolicy } from "../../shared/retry.js";
 import { formatSnapshotName, isDeletingName, isPartialName, parseSnapshotName } from "../../shared/snapshot-name.js";
 import type { SnapshotStore } from "../store.js";
 import { newestUndeletable } from "../types.js";
@@ -50,7 +50,7 @@ const LOCK_TTL_MS = 24 * 60 * 60 * 1000;
  * constant for why re-sending a mutation is unsafe.
  *
  * `options.detach` runs the command WITHOUT the store's shutdown signal, and
- * `options.timeoutMs` bounds it instead - see {@link DETACHED_RELEASE}.
+ * `options.timeoutMs` bounds it instead - see {@link DETACHED}.
  */
 export type RemoteRunner = (
     argv: readonly string[],
@@ -71,7 +71,7 @@ const NO_RETRY = { retryPolicy: NO_RETRY_POLICY } as const;
 const LONG_DELETE = { timeoutMs: 6 * 60 * 60 * 1000, retryPolicy: NO_RETRY_POLICY } as const;
 
 /**
- * Per-call options for the lock RELEASE: run it detached from the store's
+ * Per-call options for deleting a lock: run it detached from the store's
  * shutdown signal, on a hard time budget of its own.
  *
  * The release is the one command whose entire job is to run DURING a shutdown.
@@ -83,19 +83,22 @@ const LONG_DELETE = { timeoutMs: 6 * 60 * 60 * 1000, retryPolicy: NO_RETRY_POLIC
  *
  * Detaching does not weaken invariant 22 (a stop must stay bounded): the budget
  * below is what bounds it, and it is bounded HARDER than the signal path was.
- * 2 attempts x 7 s + one 1 s backoff = ~15 s worst case, against the unit's
+ * 2 attempts x 7 s + one 1 s backoff = ~15 s on a dead link, against the unit's
  * `TimeoutStopSec` (45 s) and the ~10 s the SIGTERMed rsync needs to reach
  * SIGKILL. The default control policy would have allowed 3 x 60 s = 186 s here,
  * which is its own way to be SIGKILLed while holding the lock.
  *
- * Retrying is legitimate for THIS command and not for the acquire: `rm -rf` is
- * idempotent, so a re-send cannot do what invariant 17 forbids.
+ * No command here is ever sent again by the runner. `rm -rf` is idempotent only
+ * for a path nobody else can create: the first one can have worked while its
+ * reply got lost, and then the second deletes the lock another backupkit took in
+ * between. So a repeated release starts with a new look (see `release`); that
+ * look is one more round trip, which only a link that answers one command and
+ * hangs on the next makes expensive (~30 s, still within the budget).
  */
-const DETACHED_RELEASE = {
-    detach: true,
-    timeoutMs: 7000,
-    retryPolicy: { attempts: 2, baseDelayMs: 1000, capMs: 1000 },
-} as const;
+const DETACHED = { detach: true, timeoutMs: 7000, retryPolicy: NO_RETRY_POLICY } as const;
+
+/** How often a release is tried in all; see {@link DETACHED}. */
+const RELEASE_RETRY: RetryPolicy = { attempts: 2, baseDelayMs: 1000, capMs: 1000 };
 
 /**
  * Argv that lists one directory level on the remote.
@@ -184,11 +187,21 @@ class RemoteLockBackend implements LockBackend {
     /** Why the last `tryAcquire()` did not win, in case it turns out there is no lock at all. */
     private refusal = "";
 
+    /**
+     * Whether the lock can be ours without showing our marker: from winning it
+     * until the marker is confirmed or a first attempt was made to delete it.
+     */
+    private unmarked = false;
+
+    /** Logger for a release that is repeated or finds somebody else's lock. */
+    private readonly log: Logger;
+
     /** Construct the backend for one remote store root. */
-    constructor(root: string, runner: RemoteRunner, now: () => Date, jailed: boolean, sshDestination: string) {
+    constructor(root: string, runner: RemoteRunner, log: Logger, now: () => Date, jailed: boolean, sshDestination: string) {
         this.lockPath = posix.join(root, LOCK_DIR_NAME);
         this.displayPath = sshDestination === "" ? this.lockPath : `${sshDestination}:${this.lockPath}`;
         this.runner = runner;
+        this.log = log;
         this.now = now;
         this.jailed = jailed;
     }
@@ -209,6 +222,7 @@ class RemoteLockBackend implements LockBackend {
             // marker that lands but whose reply is lost is still a marker this
             // process can name.
             this.ownerToken = formatSnapshotName(this.now());
+            this.unmarked = true;
         }
         this.refusal = remoteFailure("lock creation", result.exitCode, result.stderr);
         return result.exitCode === 0;
@@ -221,6 +235,7 @@ class RemoteLockBackend implements LockBackend {
         if (result.exitCode !== 0) {
             throw new SnapshotStoreError(remoteFailure("lock meta write", result.exitCode, result.stderr));
         }
+        this.unmarked = false;
     }
 
     /**
@@ -235,16 +250,16 @@ class RemoteLockBackend implements LockBackend {
     }
 
     /** The lock's time markers, oldest first, or null when the lock cannot be read. */
-    private async markers(): Promise<string[] | null> {
-        const result = await this.runner(listArgv(this.lockPath, this.jailed));
+    private async markers(options?: typeof DETACHED): Promise<string[] | null> {
+        const result = await this.runner(listArgv(this.lockPath, this.jailed), options);
         return result.exitCode === 0
             ? parseListing(result.stdout, this.jailed).filter((name) => parseSnapshotName(name) !== null).sort()
             : null;
     }
 
     /** Whether the archive root can be listed and holds no lock directory at all. */
-    private async noLockThere(): Promise<boolean> {
-        const root = await this.runner(listArgv(posix.dirname(this.lockPath), this.jailed));
+    private async noLockThere(options?: typeof DETACHED): Promise<boolean> {
+        const root = await this.runner(listArgv(posix.dirname(this.lockPath), this.jailed), options);
         return root.exitCode === 0 && !root.truncated && !parseListing(root.stdout, this.jailed).includes(LOCK_DIR_NAME);
     }
 
@@ -344,7 +359,9 @@ class RemoteLockBackend implements LockBackend {
      * round trip, so a contender that is late could not tell them apart.
      *
      * An unreadable listing gives up: with the lock's state unknown, not
-     * deleting is the only safe answer (invariant 35).
+     * deleting is the only safe answer (invariant 35). So does a lost reply to
+     * the delete, which is sent once: whatever is there by now, the claim no
+     * longer says it is ours.
      */
     async takeOver(): Promise<boolean> {
         const seen = this.inspected;
@@ -364,6 +381,7 @@ class RemoteLockBackend implements LockBackend {
         }
         if (last === undefined) {
             this.ownerToken = formatSnapshotName(this.now());
+            this.unmarked = true;
             return true;
         }
         await this.remove();
@@ -371,12 +389,38 @@ class RemoteLockBackend implements LockBackend {
     }
 
     /**
-     * Remove the lock directory, detached from the shutdown signal and on its
-     * own bounded budget - see {@link DETACHED_RELEASE} for why the release is
-     * the one command that must outlive the stop that triggered it.
+     * Delete the lock if it still carries our marker, looking again before every
+     * attempt. Detached from the shutdown signal and on its own bounded budget -
+     * see {@link DETACHED} for why the release has to outlive the stop that
+     * triggered it.
      */
+    release(): Promise<void> {
+        return withTransientRetry(() => this.removeOwn(), RELEASE_RETRY, this.log, "releasing the lock");
+    }
+
+    /** One attempt of `release`. */
+    private async removeOwn(): Promise<void> {
+        const markers = await this.markers(DETACHED);
+        if (markers === null) {
+            if (await this.noLockThere(DETACHED)) {
+                return;
+            }
+            throw new SnapshotStoreError("the lock cannot be read, so it was left alone");
+        }
+        // Any position: a clock that was set back during the run puts one of our
+        // own hourly markers before it.
+        const ours = markers.includes(this.ownerToken ?? "") || (this.unmarked && markers.every((name) => name >= CLAIM_FLOOR));
+        if (!ours) {
+            this.log.warn(`the lock ${this.displayPath} belongs to another backupkit by now, so it was left alone`);
+            return;
+        }
+        this.unmarked = false;
+        await this.remove();
+    }
+
+    /** Delete the lock directory, whoever holds it. One attempt: see {@link DETACHED}. */
     async remove(): Promise<void> {
-        const result = await this.runner(["rm", "-rf", "--", this.lockPath], DETACHED_RELEASE);
+        const result = await this.runner(["rm", "-rf", "--", this.lockPath], DETACHED);
         if (result.exitCode !== 0) {
             throw new SnapshotStoreError(remoteFailure("lock release", result.exitCode, result.stderr));
         }
@@ -471,7 +515,9 @@ export class RemoteSnapshotStore implements SnapshotStore {
     ): Promise<ExecResult> {
         const result = await this.runner(argv, options);
         if (result.exitCode !== 0) {
-            throw new SnapshotStoreError(remoteFailure(what, result.exitCode, result.stderr));
+            throw new SnapshotStoreError(remoteFailure(what, result.exitCode, result.stderr), {
+                retriable: isArchiveBusy(result.stderr),
+            });
         }
         if (result.truncated) {
             throw new SnapshotStoreError(
@@ -583,6 +629,12 @@ export class RemoteSnapshotStore implements SnapshotStore {
      * grammar is fixed - no `mv -T`, no `[ -e ]`), so detection is the client's
      * job: one extra `find` inside the promoted directory turns a silent
      * corruption into a loud failure with the partial still on disk.
+     *
+     * Only SEEING the nested partial is that failure. The `mv` has succeeded, so
+     * a listing that does not arrive (the link dropped) or is cut short (a
+     * source with 20,000 files in its top folder) says nothing against the
+     * snapshot: both used to make a saved backup a FAILED one, the second on
+     * every run, and retention never ran again.
      */
     async promote(name: string): Promise<void> {
         assertSnapshotName(name);
@@ -605,9 +657,11 @@ export class RemoteSnapshotStore implements SnapshotStore {
                 throw error;
             }
         }
-        const inside = await this.run(listArgv(final, this.jailed), "promote verification");
-        const nested = parseListing(inside.stdout, this.jailed).includes(`${name}.partial`);
-        if (nested) {
+        const inside = await this.runner(listArgv(final, this.jailed)).catch((error: unknown) => {
+            this.log.warn(`the snapshot ${name} is saved, but could not be looked at afterwards`, { error: describeError(error) });
+            return null;
+        });
+        if (inside !== null && parseListing(inside.stdout, this.jailed).includes(`${name}.partial`)) {
             throw new SnapshotStoreError(
                 `promote of ${name} nested instead of renaming: ${name} already existed on the remote, so the snapshot now sits at ${name}/${name}.partial - not promoted`,
             );
@@ -720,7 +774,7 @@ export class RemoteSnapshotStore implements SnapshotStore {
     async withLock<T>(fn: () => Promise<T>): Promise<T> {
         await this.ensureRoot();
         return withLockScope(
-            new RemoteLockBackend(this.root, this.runner, this.now, this.jailed, this.sshDestination),
+            new RemoteLockBackend(this.root, this.runner, this.log, this.now, this.jailed, this.sshDestination),
             this.log,
             fn,
             this.journal,
@@ -732,7 +786,7 @@ export class RemoteSnapshotStore implements SnapshotStore {
     async unlock(force: boolean): Promise<UnlockOutcome> {
         await this.ensureRoot();
         return forceUnlock(
-            new RemoteLockBackend(this.root, this.runner, this.now, this.jailed, this.sshDestination),
+            new RemoteLockBackend(this.root, this.runner, this.log, this.now, this.jailed, this.sshDestination),
             force,
             this.journal,
         );

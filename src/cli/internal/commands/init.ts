@@ -39,18 +39,17 @@ export async function initCommand(argv: string[], deps: CliDeps): Promise<number
         deps.stdout(COMMAND_HELP.init);
         return 0;
     }
-    const path = initPath(values.config as string | undefined, deps);
-    // Refuse overwriting the target path or its sibling spelling (config.json
-    // next to config.jsonc would trip the "keep one" resolution error).
-    const sibling = path.endsWith("config.jsonc") ? join(dirname(path), "config.json") : null;
-    if (values.force !== true) {
-        for (const existing of [path, sibling]) {
-            if (existing !== null && deps.files.exists(existing)) {
-                deps.stderr(`A config already exists at ${existing}. Pass --force to overwrite it.`);
-                return 1;
-            }
-        }
+    const wanted = initPath(values.config as string | undefined, deps);
+    // Refuse overwriting the target path or its sibling spelling. The sibling
+    // is also what --force overwrites: config.json next to a new config.jsonc
+    // would trip the "keep one" resolution error in every command.
+    const sibling = wanted.endsWith("config.jsonc") ? join(dirname(wanted), "config.json") : null;
+    const existing = [wanted, sibling].find((path) => path !== null && deps.files.exists(path)) ?? null;
+    if (existing !== null && values.force !== true) {
+        deps.stderr(`A config already exists at ${existing}. Pass --force to overwrite it.`);
+        return 1;
     }
+    const path = existing ?? wanted;
     deps.files.mkdir(dirname(path));
     deps.files.write(path, STARTER_CONFIG, 0o644);
     deps.stdout(`Wrote a starter config to ${path}`);

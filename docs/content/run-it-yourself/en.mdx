@@ -21,7 +21,7 @@ There are exactly two ways to run backupkit on a schedule, and this page is one 
 backupkit start
 ```
 
-That is the whole thing. It runs in the foreground until Ctrl-C.
+That is the whole thing. It runs in the foreground until Ctrl-C. After you install a new version of backupkit, stop it and start it again: until then it keeps running [as the old version](/daemon-setup/#after-an-upgrade).
 
 ## When this is the right mode
 
@@ -112,6 +112,8 @@ It prints one line on startup naming how many targets are scheduled, then logs e
 ```jsonc
 "logging": { "level": "info", "file": "/home/dan/.backupkit/backupkit.log" },
 ```
+
+A terminal that is gone or a file that cannot be written never stops a backup. When `logging.file` cannot be written - its disk is full, say - backupkit reports that once in the terminal, tries again on every line, and notes in the file how many lines are missing once it can.
 
 From a second terminal, the read-only commands work as usual - as the **same user**, so they resolve the same `stateDir`:
 

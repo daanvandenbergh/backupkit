@@ -70,4 +70,13 @@ describe("writing", () => {
         expect(await main(["init", "--config", "/tmp/bk/config.jsonc", "--force"], h.deps)).toBe(0);
         expect(h.fileMap.get("/tmp/bk/config.jsonc")).toBe(STARTER_CONFIG);
     });
+
+    // It wrote config.jsonc beside it, and then every command refused to choose between the two.
+    it("--force overwrites the config.json that is there instead of adding a second config", async () => {
+        const h = fakeDeps({ files: { "/tmp/bk/config.json": "old" } });
+        expect(await main(["init", "--config", "/tmp/bk/config.jsonc", "--force"], h.deps)).toBe(0);
+        expect(h.fileMap.get("/tmp/bk/config.json")).toBe(STARTER_CONFIG);
+        expect(h.fileMap.has("/tmp/bk/config.jsonc")).toBe(false);
+        expect(h.out[0]).toBe("Wrote a starter config to /tmp/bk/config.json");
+    });
 });

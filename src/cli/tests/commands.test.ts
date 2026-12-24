@@ -79,7 +79,8 @@ describe("run", () => {
         expect(h.out).toEqual([
             "web: FAILED - key refused",
             "db: Warning: NOT backed up, another backupkit run is already working on this target (another backupkit holds /srv/db)",
-            "FAILED - 1 of 2 targets not backed up, see above or run: backupkit status",
+            // Both: it said 1 of 2, and only the failed one was counted.
+            "FAILED - 2 of 2 targets not backed up, see above or run: backupkit status",
         ]);
     });
 
@@ -166,6 +167,32 @@ describe("run", () => {
         expect(h.stops).toHaveLength(1);
         await h.stops[0]();
         expect(h.engine.calls.map((call) => call.method)).toContain("stop");
+    });
+
+    // "every target is already backed up" was said about targets that never are.
+    it.each([
+        { enabled: [false, false], argv: ["run"], says: 'Nothing was backed up - every target is disabled ("enabled": false).' },
+        { enabled: [false, false], argv: ["run", "--force"], says: 'Nothing was backed up - every target is disabled ("enabled": false).' },
+        { enabled: [true, false], argv: ["run"], says: "Nothing to do - every enabled target is already backed up" },
+        { enabled: [true, true], argv: ["run", "db"], says: "Nothing to do - every target you named is already backed up" },
+        { enabled: [false, false], argv: ["run", "db"], says: "Nothing to do - every target you named is already backed up" },
+    ])("an empty pass is described as what it was: $argv, enabled $enabled", async ({ enabled, argv, says }) => {
+        const targets = ["web", "db"].map((name, i) => makeTarget({ name, enabled: enabled[i] }));
+        const h = fakeDeps({ config: makeConfig({ configPath: "/etc/backupkit/config.jsonc", stateDir: "/var/lib/backupkit", targets }) });
+        expect(await main(argv, h.deps)).toBe(0);
+        expect(h.out).toHaveLength(1);
+        expect(h.out[0]).toContain(says);
+    });
+
+    it("a target the run was stopped before is named, and is not a success", async () => {
+        const h = fakeDeps();
+        const over = { target: "db", status: "skipped", reason: "aborted", snapshot: null, lastSuccessAt: null } as const;
+        h.engine.runReport = { startedAt: "s", finishedAt: "f", targets: [makeRunReport(), makeRunReport(over)] };
+        expect(await main(["run"], h.deps)).toBe(1);
+        expect(h.out).toEqual([
+            "db: Warning: NOT backed up, the run was stopped before its turn - there is NO successful backup on record",
+            "Warning: 1 target backed up, 1 skipped.",
+        ]);
     });
 });
 
@@ -349,6 +376,15 @@ describe("start", () => {
         expect(h.engine.calls.map((call) => call.method)).toEqual(["preflight"]);
         expect(h.out).toEqual([]);
         expect(h.err.join("\n")).toContain('Error: not every SSH key could be loaded into the agent - remote "srv": bad');
+    });
+
+    it("start --force with every target disabled has no opening pass to report", async () => {
+        const targets = [makeTarget({ enabled: false })];
+        const h = fakeDeps({ config: makeConfig({ configPath: "/etc/backupkit/config.jsonc", stateDir: "/var/lib/backupkit", targets }) });
+        expect(await main(["start", "--force"], h.deps)).toBe(0);
+        // It printed "Done. ." here.
+        expect(h.out).toEqual([expect.stringContaining("0 of 1 configured target scheduled"), "Scheduler stopped cleanly."]);
+        expect(h.engine.calls.map((call) => call.method)).not.toContain("run");
     });
 
     it("says the schedule only lives as long as this process", async () => {

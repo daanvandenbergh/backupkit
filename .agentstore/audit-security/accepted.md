@@ -161,3 +161,17 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
   account that is not root bounds what that race can reach. The docs say it.
 - **wrong_if:** the probe can fail for a reason the client controls, or the docs claim the protection
   without naming the condition.
+
+## A8. A backupkit 2.5.0 or older that still runs can take a push lock from a newer one
+
+- **Rule in play:** invariants 63 and 66 (a lock is won, an older version can still be running).
+- **What is accepted.** 2.5.0 judges a remote lock by ONE marker, the first that the listing shows. So
+  it calls a live lock stale when that is the acquisition of a run longer than 24 hours (it does not
+  know the hourly refresh), or the year-9xxx claim a newer version leaves in a lock it took over
+  without a marker. It then deletes the lock.
+- **Why it is not fixed.** The judging is done by the old code. A jail accepts nothing but names that
+  look like a time, so there is no marker that 2.5.0 would read as "do not touch".
+- **Compensating controls.** Everything a 2.5.0 on the same host reads (`pidStartTime`) kept its form,
+  so it does refuse a live lock in every ordinary case. README and `daemon-setup` say to restart
+  whatever is still running right after an upgrade, and `service install` names the command.
+- **wrong_if:** the docs stop saying so, or a version newer than 2.5.0 judges a lock by one marker.

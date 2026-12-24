@@ -31,8 +31,17 @@ export async function runCommand(argv: string[], deps: CliDeps): Promise<number>
         dryRun: values["dry-run"] === true,
     });
     if (report.targets.length === 0) {
+        const enabled = config.targets.filter((target) => target.enabled).length;
+        if (targets === undefined && enabled === 0) {
+            deps.stdout(
+                'Nothing was backed up - every target is disabled ("enabled": false). Name one to run it anyway: backupkit run <target>',
+            );
+            return 0;
+        }
+        const which =
+            targets !== undefined ? "every target you named" : enabled < config.targets.length ? "every enabled target" : "every target";
         deps.stdout(
-            "Nothing to do - every target is already backed up for this schedule window. " +
+            `Nothing to do - ${which} is already backed up for this schedule window. ` +
                 "Run `backupkit status` to see when they are next due, or `backupkit run --force` to back them up again now.",
         );
         return 0;

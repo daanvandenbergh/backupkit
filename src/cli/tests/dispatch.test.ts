@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { ConfigError, LockHeldError, SshError } from "../../shared/errors.js";
 import { isEntryPoint, main } from "../main.js";
@@ -186,6 +186,32 @@ describe("exit-code mapping", () => {
  * the test that does.
  */
 describe("bin entry detection", () => {
+    // Node ends the process on an `error` event nobody listens to: `start | tee`
+    // with a dead tee, or `start > file` on a full disk, lost the scheduler
+    // halfway through a backup.
+    it("run as the bin entry, a console that cannot be written is not a crash", async () => {
+        const streams = [process.stdout, process.stderr];
+        const before = streams.map((stream) => stream.listeners("error"));
+        const { argv, exitCode } = process;
+        const out = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+        try {
+            vi.resetModules();
+            process.argv = [argv[0], fileURLToPath(new URL("../main.ts", import.meta.url)), "--version"];
+            await import("../main.js");
+            await vi.waitFor(() => expect(out).toHaveBeenCalled());
+            for (const [i, stream] of streams.entries()) {
+                const added = stream.listeners("error").filter((listener) => !before[i].includes(listener));
+                expect(added).toHaveLength(1);
+                expect(() => added[0](new Error("EPIPE"))).not.toThrow();
+                stream.off("error", added[0] as () => void);
+            }
+        } finally {
+            out.mockRestore();
+            process.argv = argv;
+            process.exitCode = exitCode;
+        }
+    });
+
     it("matches the module's own path", () => {
         expect(isEntryPoint(import.meta.url, fileURLToPath(import.meta.url))).toBe(true);
     });

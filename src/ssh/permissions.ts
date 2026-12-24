@@ -74,8 +74,6 @@ export interface PermissionPreflightInput {
     stateDir: string;
     /** Runtime directory holding the agent socket (created 0700 if absent). */
     runtimeDir: string;
-    /** Local archive destination roots (remote roots are the jail's business). */
-    localDestinationRoots: readonly string[];
     /** Every configured remote; explicit-only rows are skipped for alias remotes. */
     remotes: readonly ResolvedRemote[];
     /** Resolved `logging.file` path, or null when file logging is off. Checked with its directory. */
@@ -234,11 +232,37 @@ async function ensurePrivateDir(path: string, label: string, deps: PermissionDep
 }
 
 /**
+ * The local destination root row of the matrix: it exists, is a directory, is
+ * not group/other-writable, and it and its parent are owned by the euid or
+ * root. NOT part of `checkFilePermissions`, because it says something about one
+ * target only: one unplugged disk stopped every backup on the machine, with
+ * nothing in `status` to say why. Whoever opens a local archive calls this
+ * first (`Backupkit.checkRoot`), each time - the disk may be back.
+ *
+ * It never CREATES the root: with the disk not mounted that is a new, empty
+ * archive on the system disk.
+ */
+export async function checkDestinationRoot(root: string, deps: PermissionDeps): Promise<void> {
+    const info = await deps.stat(root);
+    if (info === null) {
+        throw new SshError(
+            `destination root ${root} does not exist - plug in or mount its disk, or create the folder if this is a new archive`,
+        );
+    }
+    if (info.kind !== "directory") {
+        throw new SshError(`destination root ${root} is not a directory`);
+    }
+    checkNotGroupOtherWritable(root, "destination root", info, deps.euid);
+    // The parent's owner can rename the whole archive aside and put their own
+    // tree in its place, which the next run then promotes snapshots into.
+    await checkParentDir(root, "destination root", deps);
+}
+
+/**
  * Run the full permission preflight matrix (spec section 4), failing hard on
  * the first violation. Always checked: the config file (not group/other-
  * writable, owner euid or root), runtimeDir and stateDir (0700, owner euid,
- * created so when absent), every local destination root (exists, is a
- * directory, not group/other-writable, owner euid or root), and `logging.file`
+ * created so when absent), and `logging.file`
  * when configured (0640-class, owner euid or root). Per EXPLICIT
  * remote only: the private key and any `file:` passphrase file (0600-class,
  * owner euid or root), the `.pub` sidecar when present (not group/other-
@@ -249,10 +273,11 @@ async function ensurePrivateDir(path: string, label: string, deps: PermissionDep
  * choosing and StrictHostKeyChecking=yes then accepts the MITM silently;
  * created 0600 when absent). Alias remotes contribute no rows of their own.
  *
- * Every one of those paths - destination roots included - is ALSO checked
- * through its containing directory (`checkParentDir`): a group/other-writable
- * or foreign-OWNED parent makes the path's own mode irrelevant, since whoever
- * holds the parent can unlink it and put their own there.
+ * Every one of those paths is ALSO checked through its containing directory
+ * (`checkParentDir`): a group/other-writable or foreign-OWNED parent makes the
+ * path's own mode irrelevant, since whoever holds the parent can unlink it and
+ * put their own there. Local destination roots have their own function,
+ * `checkDestinationRoot`: a bad one is that target's problem, not everybody's.
  */
 export async function checkFilePermissions(
     input: PermissionPreflightInput,
@@ -282,23 +307,6 @@ export async function checkFilePermissions(
 
     if (input.loggingFile !== null) {
         await checkLoggingFile(input.loggingFile, deps);
-    }
-
-    for (const root of input.localDestinationRoots) {
-        const info = await deps.stat(root);
-        if (info === null) {
-            throw new SshError(`destination root ${root} does not exist; create it first`);
-        }
-        if (info.kind !== "directory") {
-            throw new SshError(`destination root ${root} is not a directory`);
-        }
-        checkNotGroupOtherWritable(root, "destination root", info, deps.euid);
-        // Destination roots were the one always-row with no parent check, so
-        // invariant 8's "AND THE PARENT DIRECTORY OF EACH" read as satisfied
-        // while checking nothing here: the parent's owner can rename the whole
-        // archive aside and put their own tree in its place, which the next run
-        // then happily promotes snapshots into.
-        await checkParentDir(root, "destination root", deps);
     }
 
     const checkedPaths = new Set<string>();

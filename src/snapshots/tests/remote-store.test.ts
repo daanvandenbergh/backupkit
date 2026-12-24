@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ExecResult } from "../../exec/exec.js";
-import { LockHeldError, SnapshotStoreError, SshError } from "../../shared/errors.js";
+import { isTransientFailure, LockHeldError, SnapshotStoreError, SshError } from "../../shared/errors.js";
 import { Logger } from "../../shared/logger.js";
 import { NO_RETRY_POLICY, type RetryPolicy } from "../../shared/retry.js";
 import type { ResolvedRemote } from "../../shared/types.js";
@@ -58,6 +58,12 @@ function fakeRunner(handler: (argv: readonly string[], call: number) => Partial<
         return result(over);
     };
     return { runner, calls, policies, detached, timeouts };
+}
+
+/** A recording runner over a lock that really changes; `handler` answers every command that is not about the lock. */
+function lockRunner(handler: (argv: readonly string[]) => Partial<ExecResult> = () => ({})) {
+    const world = new LockWorld(ROOT, null);
+    return fakeRunner((argv) => (argv.some((arg) => arg.includes(".backupkit.lock")) ? world.run(argv) : handler(argv)));
 }
 
 /** Handler answering `find` on the store root with the given entry names, everything else success. */
@@ -136,6 +142,21 @@ describe("RemoteSnapshotStore", () => {
     // --link-dest points at an ancient base, and `newestUndeletable` protects the
     // wrong snapshot. A push client drives the root over the cap with jail-legal
     // `mkdir` commands, so the flag must be a loud failure, never a short list.
+    // The push host lost its link, and the server's rsync waits for its timeout.
+    // It clears by itself, but was reported as "will not fix itself".
+    it("a server that is still busy with an earlier transfer is a temporary problem", async () => {
+        const said = "backupkit-remote: another transfer into this archive is still running";
+        for (const [stderr, retriable] of [[said, true], ["mv: Permission denied", false]] as const) {
+            const { runner } = fakeRunner((argv) =>
+                argv[0] === "mv" ? { exitCode: 1, stderr } : rootListing([`${OLD}.partial`])(argv),
+            );
+            const error: unknown = await new RemoteSnapshotStore(ROOT, runner, log).claimPartial(NEW).catch((e: unknown) => e);
+            expect(error).toBeInstanceOf(SnapshotStoreError);
+            expect(isTransientFailure(error)).toBe(retriable);
+            expect(String(error)).toContain(retriable ? "usually within 10 minutes" : "may not touch that path");
+        }
+    });
+
     describe("truncated remote output", () => {
         it("refuses a truncated listing instead of treating the head as the whole archive", async () => {
             const { runner } = fakeRunner((argv) =>
@@ -278,6 +299,41 @@ describe("RemoteSnapshotStore", () => {
             });
             const store = new RemoteSnapshotStore(ROOT, runner, log);
             await expect(store.promote(NEW)).rejects.toThrow(/nested instead of renaming/);
+        });
+
+        // The `mv` has worked by then. A source with 20,000 entries in its top
+        // folder made this listing too long, so every run of it ended FAILED on
+        // a saved snapshot, and nothing was ever pruned again.
+        it.each<[string, () => Partial<ExecResult>]>([
+            ["is cut short", () => ({ stdout: findOutput(`${ROOT}/${NEW}`, ["a", "b"]), truncated: true })],
+            ["fails", () => ({ exitCode: 1, stderr: "find: Input/output error" })],
+            [
+                "never arrives",
+                () => {
+                    throw new SshError("the connection dropped", { retriable: true });
+                },
+            ],
+        ])("the snapshot counts as saved when the look at it afterwards %s", async (_label, look) => {
+            let looked = 0;
+            const { runner } = fakeRunner((argv) => {
+                if (argv[0] !== "find" || argv[1] !== `${ROOT}/${NEW}`) {
+                    return rootListing([`${NEW}.partial`, OLD])(argv);
+                }
+                looked += 1;
+                return look();
+            });
+            const store = new RemoteSnapshotStore(ROOT, runner, log);
+            await expect(store.promote(NEW)).resolves.toBeUndefined();
+            expect(looked).toBe(1);
+        });
+
+        it("a nested mv is seen in a listing that is cut short, too", async () => {
+            const { runner } = fakeRunner((argv) =>
+                argv[0] === "find" && argv[1] === `${ROOT}/${NEW}`
+                    ? { stdout: findOutput(`${ROOT}/${NEW}`, ["a", `${NEW}.partial`]), truncated: true }
+                    : rootListing([`${NEW}.partial`, OLD])(argv),
+            );
+            await expect(new RemoteSnapshotStore(ROOT, runner, log).promote(NEW)).rejects.toThrow(/nested instead of renaming/);
         });
 
         describe("when the reply to the rename is lost", () => {
@@ -468,7 +524,7 @@ describe("RemoteSnapshotStore", () => {
         const LOCK = `${ROOT}/.backupkit.lock`;
 
         it("acquires via plain mkdir --, records a timestamp marker, runs fn, releases via rm -rf --", async () => {
-            const { runner, calls } = fakeRunner();
+            const { runner, calls } = lockRunner();
             const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW);
             let ran = false;
             await store.withLock(async () => {
@@ -479,6 +535,8 @@ describe("RemoteSnapshotStore", () => {
                 ["mkdir", "-p", "--", ROOT],
                 ["mkdir", "--", LOCK],
                 ["mkdir", "-p", "--", `${LOCK}/${NEW}`],
+                // Deleted only after a look that still shows our own marker.
+                ["find", LOCK, "-maxdepth", "1", "-mindepth", "1", "-print0"],
                 ["rm", "-rf", "--", LOCK],
             ]);
         });
@@ -530,15 +588,17 @@ describe("RemoteSnapshotStore", () => {
         });
 
         it("unlock: nothing held - probes by acquiring, then leaves the root clean", async () => {
-            const { runner, calls } = fakeRunner();
+            const { runner, calls } = lockRunner();
             const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW);
             await expect(store.unlock(false)).resolves.toEqual({ status: "none" });
             // The probe wins the lock, writes the marker (so a crash here
             // leaves a TTL-expiring lock, never an eternal markerless one) and
             // removes it again.
-            expect(calls.slice(-3)).toEqual([
+            expect(calls.slice(-4)).toEqual([
                 ["mkdir", "--", LOCK],
                 ["mkdir", "-p", "--", `${LOCK}/${NEW}`],
+                // Deleted only after a look that still shows our own marker.
+                ["find", LOCK, "-maxdepth", "1", "-mindepth", "1", "-print0"],
                 ["rm", "-rf", "--", LOCK],
             ]);
         });
@@ -849,38 +909,29 @@ describe("RemoteSnapshotStore", () => {
         // markerless lock has no TTL. Every mutation must therefore be issued
         // with NO_RETRY_POLICY; only reads and idempotent commands may retry.
         it("issues every mutating remote command with NO_RETRY_POLICY, and reads with the default", async () => {
-            const { runner, calls, policies } = fakeRunner(rootListing([OLD, MID, "2026-08-07T000000Z.partial"]));
+            const { runner, calls, policies } = lockRunner(rootListing([OLD, MID, "2026-08-07T000000Z.partial"]));
             const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW);
             await store.withLock(async () => {
                 await store.claimPartial(NEW);
                 await store.remove(OLD);
             });
             // mkdir -p (root/marker), find and df are idempotent or read-only:
-            // they keep the control retry. mkdir -- and mv -- do not, and a
-            // snapshot delete gets one long attempt instead of three short ones.
+            // they keep the control retry. mkdir -- and mv -- do not, a snapshot
+            // delete gets one long attempt instead of three short ones, and a
+            // lock that is deleted twice can be somebody else's by then.
             const MUTATING = ["mkdir --", "mv --", "rm -rf"];
             const commands = calls.map((argv) => argv.slice(0, 2).join(" "));
-            const isRelease = (index: number) => calls[index].join(" ") === `rm -rf -- ${LOCK}`;
-            const unretried = commands.filter((_, index) => policies[index] === NO_RETRY_POLICY);
-            const retried = commands.filter((_, index) => policies[index] === undefined);
-
-            // Exactly ONE command carries a policy that is neither the control
-            // default nor NO_RETRY: the lock release, which runs on its own
-            // short budget because it must survive the shutdown it runs during.
-            // Retrying it is legitimate where retrying the acquire is not -
-            // `rm -rf` is idempotent, so a re-send cannot do what invariant 17
-            // forbids. Pinned by argv, so this can never quietly widen.
-            const special = policies.map((policy, index) => [index, policy] as const)
-                .filter(([, policy]) => policy !== undefined && policy !== NO_RETRY_POLICY);
-            expect(special.map(([index]) => calls[index])).toEqual([["rm", "-rf", "--", LOCK]]);
-            expect(special.map(([, policy]) => policy?.attempts)).toEqual([2]);
-
-            expect(unretried).toEqual(commands.filter((command, index) => MUTATING.includes(command) && !isRelease(index)));
-            expect(retried).toEqual(
-                commands.filter((command, index) => !MUTATING.includes(command) && !isRelease(index)),
+            const unretried = calls.filter((_, index) => policies[index] === NO_RETRY_POLICY);
+            const others = policies.filter((policy) => policy !== undefined && policy !== NO_RETRY_POLICY);
+            expect(others).toEqual([]);
+            // The release is the one step whose READ is not retried by itself
+            // either: a new attempt has to start with a new look at the lock.
+            const look = ["find", LOCK, "-maxdepth", "1", "-mindepth", "1", "-print0"];
+            expect(unretried).toEqual(
+                calls.filter((argv, index) => MUTATING.includes(commands[index]) || argv.join() === look.join()),
             );
             // Vacuity guard: the run really exercised all three mutations.
-            expect(unretried).toEqual(["mkdir --", "mv --", "mv --", "rm -rf"]);
+            expect(unretried.map((argv) => argv[0])).toEqual(["mkdir", "mv", "mv", "rm", "find", "rm"]);
         });
 
         // 60 s is a control command's budget. A big snapshot takes longer, so
@@ -904,14 +955,17 @@ describe("RemoteSnapshotStore", () => {
         // it on sight and the retry refused to re-send it, so every graceful
         // stop mid-run left the lock on the archive for the full 24 h TTL.
         it("runs the lock release detached from the shutdown signal, and nothing else", async () => {
-            const { runner, calls, detached } = fakeRunner();
+            const { runner, calls, detached, timeouts } = lockRunner();
             const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW);
             await store.withLock(async () => undefined);
-            expect(calls.filter((_, index) => detached[index])).toEqual([["rm", "-rf", "--", LOCK]]);
+            const release = calls.map((_, index) => index).filter((index) => detached[index]);
+            expect(release.map((index) => calls[index].slice(0, 2))).toEqual([["find", LOCK], ["rm", "-rf"]]);
+            // Bounded by its own clock instead, well inside the service's stop timeout.
+            expect(release.map((index) => timeouts[index])).toEqual([7000, 7000]);
         });
 
         it("releases the lock when fn throws, and rethrows fn's error", async () => {
-            const { runner, calls } = fakeRunner();
+            const { runner, calls } = lockRunner();
             const store = new RemoteSnapshotStore(ROOT, runner, log, () => NOW);
             await expect(
                 store.withLock(async () => {

@@ -149,8 +149,8 @@ export interface RunReport {
     /**
      * One report per target that was due (or forced), in run order - also for
      * one that never got as far as a transfer: waiting after a failure
-     * (`backoff`), blocked by another run (`lock-held`), or thrown out of
-     * (`run-threw`).
+     * (`backoff`), blocked by another run (`lock-held`), thrown out of
+     * (`run-threw`), or not reached before `stop()` (`skipped`, `aborted`).
      */
     targets: TargetRunReport[];
 }
@@ -184,6 +184,8 @@ export type RunReason =
     | "dry-run"
     /** The backup server's key could not be loaded, or its rsync could not be checked. */
     | "remote-unavailable"
+    /** The local destination folder is missing (its disk is not mounted) or not safe to use. */
+    | "destination-unavailable"
     /** The source holds far fewer files than at the last run. */
     | "content-collapse"
     /** Another backupkit run holds this target's destination lock. */
@@ -199,7 +201,10 @@ export type RunReason =
 export interface TargetPruneReport {
     /** Target name. */
     target: string;
-    /** The retention plan (keeps with reasons + prune list, newest first). */
+    /**
+     * The retention plan (keeps with reasons + prune list, newest first). Unless
+     * this was a dry run, the prune list holds only what really was deleted.
+     */
     plan: RetentionPlan;
     /** True when the prune list was actually deleted (false on dry-run or when nothing was pruned). */
     executed: boolean;

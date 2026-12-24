@@ -37,7 +37,21 @@ sudo backupkit service status
 
 `service install` writes the OS unit, enables it on systemd, writes a newsyslog rotation rule on macOS, and ends by naming the command that starts it.
 
-Run it again after upgrading backupkit. The unit is written once and never touched afterwards, so a machine that installed the service before 2.4.0 still carries the old stop timeout - too short for a stop to both end the transfer and give the destination lock back, which is one of the ways a lock gets left on an archive. Re-running `service install` rewrites it; nothing else about the service changes.
+### After an upgrade
+
+Installing a new version changes nothing about a backupkit that is already running: it goes on as the old version until it is restarted. So finish every upgrade with:
+
+```bash
+npm install -g @daanvandenbergh/backupkit
+sudo backupkit service install    # rewrites the unit
+sudo backupkit service restart    # stops the old version and starts the new one
+```
+
+If you run `backupkit start` in a terminal instead, stop it and start it again.
+
+Do this before you run anything else with the new version. Version 2.5.0 and older judge a lock less carefully: one that is still running can take the lock of a backup the new version is making, and then both write into the same archive.
+
+The unit has to be rewritten because it is not touched after it was installed. A machine that installed the service before 2.4.0 still carries the old stop timeout, too short for a stop to both end the transfer and give the destination lock back, which is one of the ways a lock gets left on an archive.
 
 Everything the daemon uses lives in root-owned locations:
 
@@ -51,6 +65,12 @@ Everything the daemon uses lives in root-owned locations:
 | Logs | journald, or `/var/log/backupkit/` on macOS - read either with `backupkit logs` |
 
 A config kept anywhere else has to be named at install time - see [Root service, per-user config](#root-service-per-user-config).
+
+### After a Node upgrade
+
+The unit names the `node` binary it runs, because the OS starts it without your shell's `PATH`. Homebrew and version managers such as nvm keep each version of Node in a folder of its own and delete the old one on an upgrade, so a unit naming that folder would not start at the next reboot - and could not log why.
+
+`service install` therefore writes a path that outlives an upgrade when your `PATH` has one to the same binary, such as Homebrew's `/opt/homebrew/bin/node`. When it finds none, which is usual with nvm and fnm, it prints a warning. Then run `sudo backupkit service install` again after every Node upgrade.
 
 ## A service cannot hold an encrypted key
 
@@ -208,6 +228,14 @@ If it is unreachable, the target is **skipped, not failed**: no run report, and 
 A blip is not logged at all. An outage that has kept a due target waiting for 5 minutes gets one warning - at once if the server has not answered since backupkit started, where silence would look like success - and then an error every 6 hours for as long as it lasts - each with the date of the last successful backup, because a server that has been gone for a week is a week without backups.
 
 The probe can only ever delay a backup, never stop one, and it never decides that a failure is permanent. A host that answers - even to refuse the port - passes it, as does any probe that cannot reach a verdict, so every real condition still reaches SSH and gets reported properly.
+
+## One bad destination does not stop the others
+
+A pull target's destination folder is checked before every run of that target. If it is not there - an external disk that is unplugged, a share that is not mounted - or others can write to it, **that target fails** with the reason and the date of its last successful backup, and is retried like after any other failure. Every other target is backed up as usual, and once the disk is back the next retry uses it, without a restart. Backupkit never creates the folder: with the disk away, that would start a second, empty archive on the system disk.
+
+While the backup of the current schedule window is on record nothing is due, so putting the disk away after its backup is not a failure.
+
+On Linux the unit may only write to folders that existed when the service started. After creating a new destination folder, run `sudo backupkit service restart`.
 
 ## Severity says who has to act
 

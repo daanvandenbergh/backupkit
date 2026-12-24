@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,9 +9,10 @@ import { LockHeldError } from "../../shared/errors.js";
 import { Logger } from "../../shared/logger.js";
 import {
     forceUnlock,
+    isPidAlive,
     isPidRecycled,
     LockJournal,
-    pidStartTime,
+    startTime,
     withLockScope,
     type LockBackend,
     type LockMeta,
@@ -112,7 +113,7 @@ describe("local store lock (mkdir + meta)", () => {
             expect(meta.hostname).toBe(hostname());
             expect(typeof meta.pidStartTime).toBe("string");
             expect(meta.pidStartTime).not.toBe("");
-            expect(meta.pidStartTime).toBe(await pidStartTime(process.pid));
+            expect(meta).toMatchObject(await startTime(process.pid));
             expect(new Date(meta.createdAt).getTime()).not.toBeNaN();
         });
     });
@@ -187,9 +188,12 @@ describe("local store lock (mkdir + meta)", () => {
             store = new LocalSnapshotStore(root, log, () => clock);
             await store.withLock(async () => {
                 expect(await createdAt()).toBe("2026-08-10T00:00:00.000Z");
+                const before = (await stat(join(lockPath, "meta"))).ino;
                 clock = new Date("2026-08-11T06:00:00.000Z");
                 vi.advanceTimersByTime(60 * 60 * 1000);
                 await vi.waitFor(async () => expect(await createdAt()).toBe("2026-08-11T06:00:00.000Z"));
+                // Replaced as a whole: a contender that reads half of it calls the lock stale.
+                expect((await stat(join(lockPath, "meta"))).ino).not.toBe(before);
                 await rm(lockPath, { recursive: true });
                 vi.advanceTimersByTime(60 * 60 * 1000);
             });
@@ -214,7 +218,7 @@ describe("local store lock (mkdir + meta)", () => {
     it("refuses to run fn while a live holder with matching identity exists", async () => {
         await plantLock({
             pid: process.pid,
-            pidStartTime: await pidStartTime(process.pid),
+            ...(await startTime(process.pid)),
             hostname: hostname(),
             createdAt: new Date().toISOString(),
         });
@@ -290,7 +294,7 @@ describe("unlock (the operator escape hatch behind `backupkit unlock`)", () => {
         // adjudicate from the message alone, so the default must not delete it.
         await plantLock({
             pid: process.pid,
-            pidStartTime: await pidStartTime(process.pid),
+            ...(await startTime(process.pid)),
             hostname: hostname(),
             createdAt: new Date().toISOString(),
         });
@@ -303,7 +307,7 @@ describe("unlock (the operator escape hatch behind `backupkit unlock`)", () => {
     it("clears that same live lock with --force", async () => {
         await plantLock({
             pid: process.pid,
-            pidStartTime: await pidStartTime(process.pid),
+            ...(await startTime(process.pid)),
             hostname: hostname(),
             createdAt: new Date().toISOString(),
         });
@@ -376,6 +380,9 @@ describe("stale-lock takeover is not a TOCTOU (two contenders, one stale lock)",
                     world.lock = { instance: world.next, stale: false };
                     world.next += 1;
                     return true;
+                },
+                async release() {
+                    world.lock = null;
                 },
                 async remove() {
                     world.lock = null;
@@ -454,48 +461,78 @@ describe("stale-lock takeover is not a TOCTOU (two contenders, one stale lock)",
     });
 });
 
-describe("pidStartTime", () => {
-    it("returns a stable non-empty string for the current process", async () => {
-        const first = await pidStartTime(process.pid);
-        const second = await pidStartTime(process.pid);
-        expect(typeof first).toBe("string");
-        expect(first).not.toBe("");
-        expect(second).toBe(first);
+describe("startTime", () => {
+    it("returns the same non-empty value for the current process every time", async () => {
+        const first = await startTime(process.pid);
+        expect(first.pidStartTime).toMatch(/./);
+        expect(await startTime(process.pid)).toEqual(first);
     });
 
-    // On macOS it was `ps`'s local time, so flying home during a long backup
-    // made that backup look like a dead process and gave its lock away.
-    it.skipIf(process.platform === "linux")("does not change when the machine moves to another time zone", async () => {
-        const here = await pidStartTime(process.pid);
-        const dir = await mkdtemp(join(tmpdir(), "backupkit-ps-"));
-        const path = process.env.PATH;
-        try {
-            // What the real `ps` prints there: the new zone, unless it is told one.
-            const ps = '#!/bin/sh\nTZ="${TZ:-Pacific/Kiritimati}" exec /bin/ps "$@"\n';
-            await writeFile(join(dir, "ps"), ps, { mode: 0o755 });
-            process.env.PATH = `${dir}:${path}`;
-            expect(await pidStartTime(process.pid)).toBe(here);
-        } finally {
-            process.env.PATH = path;
-            await rm(dir, { recursive: true, force: true });
-        }
+    it("is unknown for a pid that does not exist", async () => {
+        expect((await startTime(2 ** 30)).pidStartTime).toBeNull();
+    });
+
+    // A 2.5.0 daemon that still ran beside the new version compared its own
+    // local time with the UTC one it found in the lock, took the live lock for a
+    // dead one, and promoted the snapshot the new version was still writing.
+    it.skipIf(process.platform === "linux")("keeps the form that 2.5.0 compares, next to the UTC one", async () => {
+        const asOld = await exec("ps", ["-p", String(process.pid), "-o", "lstart="], { env: minimalEnv() });
+        const utc = await exec("ps", ["-p", String(process.pid), "-o", "lstart="], { env: { ...minimalEnv(), TZ: "UTC" } });
+        expect(await startTime(process.pid)).toEqual({ pidStartTime: asOld.stdout.trim(), pidStartTimeUtc: utc.stdout.trim() });
     });
 });
 
 describe("isPidRecycled", () => {
+    const OTHER = "Mon Jan  1 00:00:00 2001";
+
     it("is false for the recorded start time and true for another one", async () => {
-        expect(await isPidRecycled(process.pid, await pidStartTime(process.pid))).toBe(false);
-        expect(await isPidRecycled(process.pid, "Mon Jan  1 00:00:00 2001")).toBe(true);
+        expect(await isPidRecycled(process.pid, await startTime(process.pid))).toBe(false);
+        expect(await isPidRecycled(process.pid, { pidStartTime: OTHER })).toBe(true);
     });
 
     it.each([null, ""])("an unknown recorded start time (%j) proves nothing", async (recorded) => {
-        expect(await isPidRecycled(process.pid, recorded)).toBe(false);
+        expect(await isPidRecycled(process.pid, { pidStartTime: recorded, pidStartTimeUtc: recorded })).toBe(false);
     });
 
     // Otherwise the upgrade itself steals the lock of a run that is in progress.
-    it.skipIf(process.platform === "linux")("still knows the local-time form versions up to 2.5.0 recorded", async () => {
-        const local = await exec("ps", ["-p", String(process.pid), "-o", "lstart="], { env: minimalEnv() });
-        expect(await isPidRecycled(process.pid, local.stdout.trim())).toBe(false);
+    it("knows a record of version 2.5.0, which has no UTC form", async () => {
+        const { pidStartTime } = await startTime(process.pid);
+        expect(await isPidRecycled(process.pid, { pidStartTime })).toBe(false);
+    });
+
+    // A `ps` that is killed or missing says nothing about the process it was asked about.
+    it("a start time that cannot be looked up now proves nothing either", async () => {
+        expect(await isPidRecycled(2 ** 30, { pidStartTime: OTHER, pidStartTimeUtc: OTHER })).toBe(false);
+    });
+
+    describe.skipIf(process.platform === "linux")("on a machine that moved to another time zone", () => {
+        // Flying home during a long backup made that backup look like a dead
+        // process and gave its lock away.
+        it("goes by the UTC form, in both directions", async () => {
+            const { pidStartTimeUtc } = await startTime(process.pid);
+            expect(await isPidRecycled(process.pid, { pidStartTime: OTHER, pidStartTimeUtc })).toBe(false);
+            const { pidStartTime } = await startTime(process.pid);
+            expect(await isPidRecycled(process.pid, { pidStartTime, pidStartTimeUtc: OTHER })).toBe(true);
+        });
+    });
+});
+
+describe("isPidAlive", () => {
+    it("knows this process, and a pid nobody has", () => {
+        expect(isPidAlive(process.pid)).toBe(true);
+        expect(isPidAlive(2 ** 30)).toBe(false);
+    });
+
+    // Otherwise a normal user's run takes the live lock of root's daemon.
+    it("a process this user may not signal is alive", () => {
+        const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+            throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+        });
+        try {
+            expect(isPidAlive(1)).toBe(true);
+        } finally {
+            kill.mockRestore();
+        }
     });
 });
 
@@ -540,7 +577,8 @@ function makeTokenWorld(options: { unreadable?: boolean } = {}) {
                 await self.remove();
                 return self.tryAcquire();
             },
-            async remove() {
+            release: () => self.remove(),
+            async remove(): Promise<void> {
                 world.removes += 1;
                 if (world.failRemove) {
                     throw new Error("the hostname could not be resolved");
@@ -649,31 +687,24 @@ describe("lock journal: reclaiming a lock this process could not release", () =>
     });
 
     // The acquire is irreducibly two round-trips (win the lock, then mark it),
-    // and a holder killed in between leaves a lock with NO token - which has no
-    // TTL and so never expires at all. Ours is reclaimable because we recorded
-    // winning the mkdir; anybody else's is not.
-    it("reclaims a MARKERLESS lock only when this process recorded winning it", async () => {
-        const mine = makeTokenWorld();
+    // so a markerless lock can be anybody's. It used to be retaken when this
+    // process had once failed to release one - but that release can have worked
+    // with only its reply lost, and then the lock is the next holder's.
+    it("never reclaims a MARKERLESS lock at once, not even one it recorded winning", async () => {
+        const { world, backend } = makeTokenWorld();
         const journal = new LockJournal();
-        mine.world.failRemove = true;
+        world.failRemove = true;
         // Fail the meta write, so the lock exists with no token at all.
-        const first = mine.backend();
+        const first = backend();
         first.writeMeta = async () => {
             throw new Error("marker write failed");
         };
         await expect(withLockScope(first, log, async () => "never", journal)).rejects.toThrow("marker write failed");
-        expect(mine.world.lock).toEqual({ token: null });
+        expect(world.lock).toEqual({ token: null });
 
-        mine.world.failRemove = false;
-        await expect(withLockScope(mine.backend(), log, async () => "mine", journal)).resolves.toBe("mine");
-
-        // The same markerless lock, with nothing in the journal, is left alone.
-        const theirs = makeTokenWorld();
-        theirs.world.lock = { token: null };
-        await expect(
-            withLockScope(theirs.backend(), log, async () => "no", new LockJournal()),
-        ).rejects.toBeInstanceOf(LockHeldError);
-        expect(theirs.world.removes).toBe(0);
+        world.failRemove = false;
+        await expect(withLockScope(backend(), log, async () => "no", journal)).rejects.toBeInstanceOf(LockHeldError);
+        expect(world.lock).toEqual({ token: null });
     });
 
     // The real outage behind this: the ssh call that ran `mkdir` timed out
@@ -684,14 +715,39 @@ describe("lock journal: reclaiming a lock this process could not release", () =>
         const START = Date.parse("2026-11-28T14:00:00Z");
         const MINUTE = 60_000;
 
-        /** One attempt at `minutes` past START; true when the critical section ran. */
-        async function attempt(backend: LockBackend, journal: LockJournal, minutes: number): Promise<boolean> {
-            return withLockScope(backend, log, async () => true, journal, () => new Date(START + minutes * MINUTE)).catch(
+        beforeEach(() => void vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }));
+        afterEach(() => void vi.useRealTimers());
+
+        /**
+         * One attempt at `minutes` past START, with the 5 minutes it may watch
+         * the lock gone in no time; true when the critical section ran. `watching`
+         * is called before each of those looks, with the seconds watched so far.
+         */
+        async function attempt(
+            backend: LockBackend,
+            journal: LockJournal,
+            minutes: number,
+            watching: (seconds: number) => void = () => undefined,
+        ): Promise<boolean> {
+            let ran: boolean | null = null;
+            const done = withLockScope(backend, log, async () => true, journal, () => new Date(START + minutes * MINUTE)).then(
+                () => (ran = true),
                 (error: unknown) => {
+                    ran = false;
                     expect(error).toBeInstanceOf(LockHeldError);
-                    return false;
                 },
             );
+            for (let seconds = 0; ran === null; ) {
+                // The journal does real file I/O before the first wait.
+                await new Promise((resolve) => setImmediate(resolve));
+                if (vi.getTimerCount() > 0) {
+                    seconds += 10;
+                    watching(seconds);
+                    await vi.advanceTimersByTimeAsync(10_000);
+                }
+            }
+            await done;
+            return ran;
         }
 
         /** A world whose lock was created by an acquire nobody finished. */
@@ -709,6 +765,52 @@ describe("lock journal: reclaiming a lock this process could not release", () =>
             }
             expect(world.removes).toBe(0);
             expect(await attempt(backend(), journal, 15)).toBe(true);
+        });
+
+        // A target that runs once a day saw a markerless lock on four days. It
+        // was cleared and used by another host since, and on the fifth day the
+        // look fell between that host's `mkdir` and its marker: two backups in
+        // one archive. So the count alone decides nothing.
+        it("is watched for longer than a live holder needs for its marker, before anybody touches it", async () => {
+            const { world, backend } = leaked();
+            const journal = new LockJournal();
+            for (const day of [0, 1, 2, 3]) {
+                await attempt(backend(), journal, day * 24 * 60);
+            }
+            const marks = (seconds: number): void => {
+                world.lock = seconds < 250 ? { token: null } : { token: "2026-12-02T140000Z" };
+            };
+            expect(await attempt(backend(), journal, 4 * 24 * 60, marks)).toBe(false);
+            expect(world).toMatchObject({ removes: 0, lock: { token: "2026-12-02T140000Z" } });
+            // ...and the count that turned out wrong starts from nothing.
+            world.lock = { token: null };
+            expect(await attempt(backend(), journal, 5 * 24 * 60)).toBe(false);
+        });
+
+        it("watches for five minutes, and one look that differs ends it", async () => {
+            const looks: number[] = [];
+            const { backend } = leaked();
+            const journal = new LockJournal();
+            for (const minutes of [0, 1, 2, 3]) {
+                await attempt(backend(), journal, minutes, (seconds) => looks.push(seconds));
+            }
+            expect(looks).toEqual([]);
+            expect(await attempt(backend(), journal, 15, (seconds) => looks.push(seconds))).toBe(true);
+            expect(looks).toHaveLength(30);
+
+            const gone = leaked();
+            const again = new LockJournal();
+            for (const minutes of [0, 1, 2, 3]) {
+                await attempt(gone.backend(), again, minutes);
+            }
+            const seen: number[] = [];
+            expect(
+                await attempt(gone.backend(), again, 15, (seconds) => {
+                    seen.push(seconds);
+                    gone.world.lock = null;
+                }),
+            ).toBe(false);
+            expect(seen).toEqual([10]);
         });
 
         it("needs several sightings, not only time: two hourly runs prove nothing", async () => {
@@ -944,7 +1046,7 @@ describe("lock journal: persisted across a restart", () => {
 
     it("retakes a lock whose recorded pid was recycled onto another process", async () => {
         await leakWith((record) => {
-            record.pidStartTime = "a start time this pid never had";
+            Object.assign(record, { pidStartTime: "never", pidStartTimeUtc: "never" });
         });
         expect(await reacquire()).toBe("retaken");
     });
@@ -995,7 +1097,7 @@ describe("lock journal: persisted across a restart", () => {
         it.each([
             ["another host", { hostname: "elsewhere" }],
             ["a dead process", { pid: 2 ** 22 + 1 }],
-            ["a recycled pid", { pidStartTime: "a start time this pid never had" }],
+            ["a recycled pid", { pidStartTime: "never", pidStartTimeUtc: "never" }],
             ["another acquisition", { marker: "2026-01-01T000000Z" }],
         ])("is taken when the record is about %s", async (_, change) => {
             await leakWith((record) => {

@@ -3,6 +3,11 @@
 # Uses npm trusted publishing (OIDC): no token, no 2FA prompt. Requires a one-time setup on
 # npmjs.com -> package Settings -> Trusted Publisher -> GitHub Actions, with this repo and the
 # workflow filename `publish.yml`.
+#
+# Two jobs, because `npm ci` and the tests run third-party code: only the second one, which runs
+# none, can ask for the identity token that npm accepts as "this repository". It publishes the
+# very tarball that was tested. Actions are pinned to a commit SHA for the same reason as in
+# deploy.yml.
 
 name: Publish to npm
 
@@ -12,28 +17,54 @@ on:
 
 permissions:
     contents: read
-    id-token: write
 
 jobs:
-    publish:
+    build:
         runs-on: ubuntu-latest
         steps:
             - name: Checkout
-              uses: actions/checkout@v7
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
             - name: Set up Node
-              uses: actions/setup-node@v7
+              uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
               with:
-                  # Trusted publishing needs npm >= 11.5.1, which Node 24 ships.
                   node-version: 24
-                  registry-url: https://registry.npmjs.org
                   cache: npm
 
             - name: Install dependencies
               run: npm ci
 
             - name: Test
-              run: npm run test --if-present
+              run: npm run typecheck && npm test
 
-            - name: Publish (prepublishOnly builds, where the package has a build)
-              run: npm publish
+            - name: Build the package
+              run: npm run build && npm pack
+
+            - name: Hand it to the publish job
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: package
+                  path: '*.tgz'
+                  if-no-files-found: error
+
+    publish:
+        needs: build
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            id-token: write
+        steps:
+            - name: Set up Node
+              uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+              with:
+                  # Trusted publishing needs npm >= 11.5.1, which Node 24 ships.
+                  node-version: 24
+                  registry-url: https://registry.npmjs.org
+
+            - name: Get the package
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  name: package
+
+            - name: Publish
+              run: npm publish ./*.tgz

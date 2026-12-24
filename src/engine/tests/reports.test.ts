@@ -155,6 +155,30 @@ describe("report persistence", () => {
         expect(await readTargetReports(stateDir, "web", log)).toEqual([{ ...tripped, historyAccepted: mark }]);
     });
 
+    // Version 2.5.0 wrote this when it ran with --force while the source was
+    // missing. As a baseline of 0 files it switched the collapse guard off, and
+    // the next mirror run deleted 35 of 40 files; as a success it was the date
+    // `status` showed.
+    it.each(["warning", "success"] as const)("a %s that backed up nothing at all is read as a failure", async (status) => {
+        const stats = { filesTransferred: 0, bytesTransferred: 0, totalFiles: 0, deltaBytes: 0 };
+        await writeTargetReport(stateDir, makeReport({
+            runId: "2026-08-09T000000Z_web", snapshot: "2026-08-09T000000Z",
+            startedAt: "2026-08-09T00:00:00.000Z", finishedAt: "2026-08-09T00:00:41.000Z",
+        }));
+        await writeTargetReport(stateDir, makeReport({ status, stats, snapshot: null }));
+        const reports = await readTargetReports(stateDir, "web", log);
+        expect(reports.map((report) => report.status)).toEqual(["failed", "success"]);
+        expect(reports[0].error).toContain("the source was missing or empty");
+        expect(newestStats(reports)?.totalFiles).toBe(120_433);
+        expect(deriveBackoff(reports).lastSuccessAt).toEqual(new Date("2026-08-09T00:00:00.000Z"));
+    });
+
+    it("a backup of an empty folder that rsync did count is left as it is", async () => {
+        const stats = { filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, deltaBytes: 0 };
+        await writeTargetReport(stateDir, makeReport({ status: "warning", stats }));
+        expect((await readTargetReports(stateDir, "web", log))[0].status).toBe("warning");
+    });
+
     it("renames a corrupt report aside and skips it with a warn", async () => {
         const { log: warnLog, lines } = captureLogger("warn");
         await writeTargetReport(stateDir, makeReport());

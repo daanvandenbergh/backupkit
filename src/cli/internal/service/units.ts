@@ -6,7 +6,8 @@
  * so install and uninstall can never drift apart.
  */
 
-import { dirname } from "node:path";
+import { realpathSync } from "node:fs";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 
 import type { ResolvedConfig } from "../../../config/types.js";
 import { ConfigError } from "../../../shared/errors.js";
@@ -69,6 +70,43 @@ export function systemdQuote(token: string): string {
     return `"${token.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%")}"`;
 }
 
+/**
+ * A path a Node upgrade takes away: one with a version in it (Homebrew's
+ * `Cellar/node/26.1.0/`, nvm's `versions/node/v22.1.0/`), or the link fnm makes
+ * for one shell and removes with it.
+ */
+const SHORT_LIVED_NODE = /\/(?:[^/]*\d+\.\d+\.\d+[^/]*|fnm_multishells)\//;
+
+/**
+ * The node path to write into a service unit: `execPath`, unless an upgrade
+ * would take that away and a `node` on PATH that would not be is the same binary
+ * right now. The unit is read at boot, long after `install`: with Homebrew's own
+ * path in it the first reboot after `brew upgrade node` started nothing, and
+ * nothing could log that.
+ *
+ * `lasting: false` when there is no such `node`: the caller has to say so.
+ */
+export function serviceNode(execPath: string, pathEnv: string | undefined): { bin: string; lasting: boolean } {
+    if (!SHORT_LIVED_NODE.test(execPath)) {
+        return { bin: execPath, lasting: true };
+    }
+    /** Where a path really leads, or null when it leads nowhere. */
+    const real = (path: string): string | null => {
+        try {
+            return realpathSync(path);
+        } catch {
+            return null;
+        }
+    };
+    const running = real(execPath);
+    const stable = (pathEnv ?? "")
+        .split(delimiter)
+        .filter((dir) => isAbsolute(dir))
+        .map((dir) => join(dir, "node"))
+        .find((path) => running !== null && !SHORT_LIVED_NODE.test(path) && real(path) === running);
+    return stable === undefined ? { bin: execPath, lasting: false } : { bin: stable, lasting: true };
+}
+
 /** True when any configured remote is an ssh_config alias (needs ~/.ssh readable). */
 export function hasAliasRemote(config: ResolvedConfig): boolean {
     return Object.values(config.remotes).some((remote) => remote.kind === "alias");
@@ -95,8 +133,8 @@ export function hasAliasRemote(config: ResolvedConfig): boolean {
  *
  * Entries install does not create itself carry systemd's `-` prefix, so a path
  * that does not exist yet is IGNORED at namespace setup instead of being fatal:
- * the daemon's own preflight then reports it ("destination root ... does not
- * exist; create it first") instead of systemd crash-looping on 226/NAMESPACE.
+ * that target's own run then reports it ("destination root ... does not exist")
+ * instead of systemd crash-looping on 226/NAMESPACE.
  * stateDir, the config dir, and the log dir are unprefixed because install
  * guarantees they exist (`writeUnits`).
  */
@@ -142,7 +180,7 @@ export function logDirOf(config: ResolvedConfig): string | null {
 
 /** Inputs for the systemd unit builder. */
 export interface SystemdUnitOptions {
-    /** Absolute node binary path. */
+    /** Absolute node binary path (from `serviceNode`). */
     nodeBin: string;
     /** Absolute CLI entry path (dist/cli/main.js). */
     cliPath: string;
@@ -178,8 +216,8 @@ export function systemdUnit(options: SystemdUnitOptions): string {
         "RestartSec=15",
         "KillSignal=SIGTERM",
         // A stop has to fit the SIGTERMed rsync reaching SIGKILL (~10 s, see
-        // exec/) PLUS the destination lock's detached release (~15 s worst
-        // case, see DETACHED_RELEASE in snapshots/internal/remote-store.ts).
+        // exec/) PLUS the destination lock's detached release (~15 s on a
+        // dead link, see DETACHED in snapshots/internal/remote-store.ts).
         // 30 s did not, and being SIGKILLed here is exactly how a lock gets
         // left on the archive for the full 24 h TTL. Raising this is why an
         // existing install must re-run `backupkit service install`.
@@ -226,7 +264,7 @@ function xmlEscape(text: string): string {
 
 /** Inputs for the launchd plist builder. */
 export interface LaunchdPlistOptions {
-    /** Absolute node binary path. */
+    /** Absolute node binary path (from `serviceNode`). */
     nodeBin: string;
     /** Absolute CLI entry path (dist/cli/main.js). */
     cliPath: string;

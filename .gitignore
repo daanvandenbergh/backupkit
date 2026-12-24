@@ -5,3 +5,5 @@ dist/
 .DS_Store
 .env
 .env.*
+# One file per agent at work in this checkout; never part of a commit.
+.agentstore/active_sessions/

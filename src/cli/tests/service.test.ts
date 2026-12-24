@@ -7,10 +7,10 @@
  * the engine's rows.
  */
 
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { dirname, join, relative } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { ResolvedConfig } from "../../config/types.js";
 import { main } from "../main.js";
@@ -21,6 +21,7 @@ import {
     NEWSYSLOG_CONF,
     NEWSYSLOG_CONF_PATH,
     readWritePathsOf,
+    serviceNode,
     SYSTEMD_UNIT_PATH,
     systemdUnit,
 } from "../internal/service/units.js";
@@ -82,6 +83,15 @@ describe("verb parsing and root requirement", () => {
 });
 
 describe("Linux lifecycle", () => {
+    it("install over a running service says to restart it", async () => {
+        const h = fakeDeps({
+            files: installedFiles("linux"),
+            execResults: [{ match: (_bin, args) => args[0] === "is-active", result: makeExecResult({ stdout: "active\n" }) }],
+        });
+        expect(await main(["service", "install"], h.deps)).toBe(0);
+        expect(h.out.at(-1)).toContain("sudo backupkit service restart");
+    });
+
     it("install writes the unit, reloads, enables, and points at service start", async () => {
         const h = fakeDeps();
         expect(await main(["service", "install"], h.deps)).toBe(0);
@@ -91,6 +101,7 @@ describe("Linux lifecycle", () => {
         expect(h.execCalls.map((call) => [call.bin, ...call.args])).toEqual([
             ["systemctl", "daemon-reload"],
             ["systemctl", "enable", "backupkit"],
+            ["systemctl", "is-active", "backupkit"],
         ]);
         expect(h.execCalls[0].options?.stdio).toBe("inherit");
         expect(h.out).toEqual(["Service installed. Start it with: sudo backupkit service start"]);
@@ -314,6 +325,86 @@ describe("install checks the config file's trust before acting on it", () => {
     });
 });
 
+// Homebrew's `process.execPath` is /opt/homebrew/Cellar/node/<version>/bin/node.
+// In the unit that is a daemon which does not start at the first reboot after
+// `brew upgrade node` - and cannot log that.
+describe("the node a service unit runs", () => {
+    let root = "";
+
+    /** A directory with a `node` in it: a file, or a link to `target`. */
+    function nodeIn(dir: string, target?: string): string {
+        const path = join(root, dir, "node");
+        mkdirSync(join(root, dir), { recursive: true });
+        if (target === undefined) {
+            writeFileSync(path, dir);
+        } else {
+            symlinkSync(target, path);
+        }
+        return path;
+    }
+
+    beforeEach(() => {
+        root = realpathSync(mkdtempSync(join(tmpdir(), "backupkit-node-")));
+    });
+
+    afterEach(() => {
+        rmSync(root, { recursive: true, force: true });
+    });
+
+    it("is the first lasting `node` on PATH that is the same binary, when its own path has a version in it", () => {
+        const versioned = nodeIn("Cellar/node/26.1.0_1/bin");
+        const other = nodeIn("usr/bin");
+        const linked = nodeIn("homebrew/bin", versioned);
+        nodeIn("later/bin", versioned);
+        // Relative to wherever `install` ran, not there, another node, the versioned one itself.
+        const path = [relative(process.cwd(), dirname(linked)), join(root, "nowhere"), dirname(other), dirname(versioned), dirname(linked), join(root, "later/bin")].join(":");
+        expect(serviceNode(versioned, path)).toEqual({ bin: linked, lasting: true });
+    });
+
+    it("stays what it is when nothing lasting leads to it, and says so", () => {
+        const versioned = nodeIn(".nvm/versions/node/v22.3.0/bin");
+        // fnm's link is removed with the shell that made it.
+        const shell = nodeIn("run/fnm_multishells/123_456/bin", versioned);
+        for (const path of [undefined, "", dirname(versioned), dirname(shell)]) {
+            expect(serviceNode(versioned, path)).toEqual({ bin: versioned, lasting: false });
+        }
+        // A binary that is gone already is the same as nothing on PATH.
+        expect(serviceNode(join(root, "v1.2.3/bin/node"), join(root, "nowhere"))).toMatchObject({ lasting: false });
+    });
+
+    it("is left alone when its path has no version in it, whatever PATH says", () => {
+        expect(serviceNode("/usr/bin/node", "/opt/homebrew/bin")).toEqual({ bin: "/usr/bin/node", lasting: true });
+    });
+
+    it.each(["darwin", "linux"])("%s: install writes the lasting path without a warning, and start does not change it back", async (platform) => {
+        const versioned = nodeIn("Cellar/node/26.1.0/bin");
+        const linked = nodeIn("homebrew/bin", versioned);
+        const h = fakeDeps({ platform, env: { PATH: dirname(linked) } });
+        h.deps.nodeBin = versioned;
+        expect(await main(["service", "install"], h.deps)).toBe(0);
+        const unit = platform === "darwin" ? LAUNCHD_PLIST_PATH : SYSTEMD_UNIT_PATH;
+        expect(h.fileMap.get(unit)).toContain(linked);
+        expect(h.fileMap.get(unit)).not.toContain(versioned);
+        expect(h.err).toEqual([]);
+        await main(["service", "start"], h.deps);
+        expect(h.fileMap.get(unit)).toContain(linked);
+        expect(h.out.join("\n")).not.toContain("refreshed the service unit");
+    });
+
+    it("install warns once when the unit has to run a versioned path", async () => {
+        const versioned = nodeIn(".nvm/versions/node/v22.3.0/bin");
+        const h = fakeDeps({ env: { PATH: dirname(versioned) } });
+        h.deps.nodeBin = versioned;
+        expect(await main(["service", "install"], h.deps)).toBe(0);
+        expect(h.fileMap.get(SYSTEMD_UNIT_PATH)).toContain(versioned);
+        expect(h.err).toHaveLength(1);
+        expect(h.err[0]).toContain(`Warning: the service runs ${versioned}`);
+        expect(h.err[0]).toContain("`sudo backupkit service install` again after every Node upgrade");
+        await main(["service", "start"], h.deps);
+        expect(h.err).toHaveLength(1);
+    });
+});
+
 describe("macOS lifecycle", () => {
     /** launchctl print succeeds (job loaded) with the given stdout. */
     const loaded = (stdout = "state = running\n\tpid = 4321\n") => ({
@@ -327,13 +418,22 @@ describe("macOS lifecycle", () => {
         result: makeExecResult({ exitCode: 113, stderr: "Could not find service" }),
     });
 
-    it("install writes the plist and newsyslog conf and does not touch launchctl", async () => {
-        const h = fakeDeps({ platform: "darwin" });
+    it("install writes the plist and newsyslog conf, and only asks launchctl whether it runs", async () => {
+        const h = fakeDeps({ platform: "darwin", execResults: [notLoaded()] });
         expect(await main(["service", "install"], h.deps)).toBe(0);
         expect(h.fileMap.get(LAUNCHD_PLIST_PATH)).toContain("<key>KeepAlive</key>");
         expect(h.fileMap.get(NEWSYSLOG_CONF_PATH)).toBe("/var/log/backupkit/*.log  root:wheel  640  5  10240  *  J\n");
-        expect(h.execCalls).toEqual([]);
+        expect(h.execCalls.map((call) => [call.bin, call.args[0]])).toEqual([["launchctl", "print"]]);
         expect(h.out).toEqual(["Service installed. Start it with: sudo backupkit service start"]);
+    });
+
+    // After an upgrade "start" answered "already running", and the old version went on.
+    it("install over a running service says to restart it", async () => {
+        const h = fakeDeps({ platform: "darwin", files: installedFiles("darwin") });
+        expect(await main(["service", "install"], h.deps)).toBe(0);
+        expect(h.out).toEqual([
+            "Service installed. It is still running as it was started before - apply this with: sudo backupkit service restart",
+        ]);
     });
 
     it("start bootstraps when not loaded and is idempotent when loaded", async () => {

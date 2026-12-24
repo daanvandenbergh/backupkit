@@ -39,7 +39,7 @@ export async function startCommand(argv: string[], deps: CliDeps): Promise<numbe
         `Scheduler started - ${enabled} of ${count(config.targets.length, "configured target")} scheduled. ` +
             "Backups run while this process stays alive; Ctrl-C stops it.",
     );
-    if (values.force === true) {
+    if (values.force === true && enabled > 0) {
         // The immediate pass must not take the scheduler down with it: a held
         // destination lock (or any other run failure) is reported here and the
         // loop starts anyway, exactly as it would have without --force.

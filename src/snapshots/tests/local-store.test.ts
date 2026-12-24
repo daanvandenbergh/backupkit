@@ -274,6 +274,24 @@ describe("LocalSnapshotStore", () => {
             expect((await readdir(root)).sort()).toEqual([MID, NEW]);
         });
 
+        // Half a snapshot under its finished name would be restored as a whole one.
+        it("a delete that cannot finish leaves nothing under the snapshot's name", async () => {
+            await makeDir(OLD);
+            await makeDir(NEW);
+            const closed = join(root, OLD, "closed");
+            await mkdir(closed);
+            await writeFile(join(closed, "file"), "x");
+            await chmod(closed, 0o555);
+            try {
+                // Root can delete it all the same, and then there is nothing left to see.
+                await store.remove(OLD).catch(() => undefined);
+                expect(await store.listComplete()).toEqual([NEW]);
+                expect(await readdir(root)).not.toContain(OLD);
+            } finally {
+                await chmod(join(root, `${OLD}.deleting`, "closed"), 0o755).catch(() => undefined);
+            }
+        });
+
         it("refuses to delete the newest complete snapshot", async () => {
             await makeDir(OLD);
             await makeDir(NEW);
