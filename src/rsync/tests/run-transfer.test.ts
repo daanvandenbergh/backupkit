@@ -1924,6 +1924,27 @@ describe("runTransfer: retry wiring", () => {
         expect(outcome.err).toMatchObject({ code: "transfer", exitCode: null, retriable: false });
     });
 
+    // The server went down for a restart, ended its rsync, and `retry` was not used.
+    it("the far side being told to stop is tried again, but not once this run is stopped itself", async () => {
+        const stopped = res({ exitCode: 20, stdout: "", stderr: "rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(716)" });
+        const { fn, calls } = queuedExec([stopped, res()]);
+        const { log } = captureLogger();
+        const outcome = await settle(runTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), retryAttempts: 5, log, execFn: fn }));
+        expect(outcome.err).toBeUndefined();
+        expect(calls.length).toBeGreaterThan(1);
+
+        const controller = new AbortController();
+        let runs = 0;
+        const ctrlC: ExecFn = async () => {
+            runs += 1;
+            controller.abort();
+            return stopped;
+        };
+        const ended = await settle(runTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), retryAttempts: 5, log, execFn: ctrlC, signal: controller.signal }));
+        expect(runs).toBe(1);
+        expect(String((ended.err as Error).message)).toContain("rsync was told to stop (rsync exit 20) - the server may be shutting down");
+    });
+
     it("an already-aborted signal starts no attempt at all", async () => {
         const { fn, calls } = queuedExec([res()]);
         const { log } = captureLogger();

@@ -1898,7 +1898,8 @@ describe("Backupkit", () => {
         diskLowTargets.clear();
         diskLowCheckedAt.clear();
         fixture.clock.now = new Date("2026-08-10T12:20:00Z");
-        expect((await fixture.kit.run()).targets[0].reason).toBe("disk-low");
+        // Only the first of them said that there is no backup at all.
+        expect((await fixture.kit.run()).targets[0]).toMatchObject({ reason: "disk-low", lastSuccessAt: null });
         expect(estimateCalls).toBe(4);
         expect(await readdir(join(fixture.stateDir, "runs", "web"))).toHaveLength(1);
 

@@ -83,16 +83,13 @@ export function configFlag(configPath: string): string {
  * user, where root does not look. Without it the printed command looks for a
  * config of its own, and may install another one.
  */
-export function givenConfigFlag(configArg: string | undefined, deps: Pick<CliDeps, "env" | "loadContext">): string {
+export function givenConfigFlag(configArg: string | undefined, deps: Pick<CliDeps, "env" | "configPath">): string {
     const given = configArg ?? (deps.env.BACKUPKIT_CONFIG || undefined);
-    if (given !== undefined) {
-        return configFlag(given);
-    }
     try {
-        return configFlag(deps.loadContext().config.configPath);
+        return configFlag(deps.configPath(configArg));
     } catch {
-        // None at all, or one with a mistake in it: the printed command says so itself.
-        return "";
+        // None at all: the printed command says so itself.
+        return given === undefined ? "" : configFlag(given);
     }
 }
 
@@ -189,6 +186,8 @@ export interface CliDeps {
     version: string;
     /** True after loadContext saw `logging.level: "debug"` - enables stack traces on stderr. */
     debugEnabled: boolean;
+    /** The absolute path of the config that `loadContext` would load. Throws when there is none. */
+    configPath(configArg?: string): string;
     /** Load config (honoring --config / $BACKUPKIT_CONFIG) and build the engine. */
     loadContext(configArg?: string, options?: LoadContextOptions): CliContext;
     /** Register SIGINT/SIGTERM to call `stop` once; a second signal exits 1 immediately. */

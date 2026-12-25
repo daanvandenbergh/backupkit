@@ -6,6 +6,8 @@
  * jail lines + install instruction, failure exit).
  */
 
+import { userInfo } from "node:os";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ResolvedTarget } from "../../config/types.js";
@@ -781,7 +783,7 @@ describe("status", () => {
         expect(await main(["status"], h.deps)).toBe(0);
         expect(h.out).toContain("web: NOT BACKED UP - last successful backup was 19d ago (2026-08-22T03:00:00Z)");
         expect(h.out.find((line) => line.includes("No failed run"))).toBe(
-            "  No failed run is on record, and one can be going on right now. If not: is `backupkit start` or the service running, was it started again after the last change of the config, " +
+            "  No failed run is on record, and one can be going on right now. If not: is `backupkit start`, the service or your cron job running, was it started again after the last change of the config, " +
                 "and can it reach the server? `backupkit run web` backs it up now, or says what is wrong.",
         );
         // A known failure explains itself; one block per target.
@@ -1199,6 +1201,33 @@ describe("check", () => {
             // Still a PASS: an encrypted key is a valid config, not an error.
             expect(text).toContain("Check passed");
             expect(h.err).toEqual([]);
+        });
+
+        // The service saved the home of root every day, and `status` called that a success.
+        describe("a config with `~` in it", () => {
+            const homePaths = ["targets.web.source", "stateDir"];
+            /** What `check` says of a service, for one user with one HOME. */
+            const lineFor = async (euid: number, home: string | undefined, paths = homePaths): Promise<string | undefined> => {
+                const base = makeConfig({ configPath: "/etc/backupkit/config.jsonc", stateDir: "/var/lib/backupkit", targets: [makeTarget()] });
+                const h = fakeDeps({ euid, env: home === undefined ? {} : { HOME: home }, config: { ...base, homePaths: paths } });
+                expect(await main(["check"], h.deps)).toBe(0);
+                expect(h.out).toContain("    in this session:   backupkit start");
+                return h.out.find((line) => line.startsWith("    as a root service:"));
+            };
+            const command = "    as a root service: sudo backupkit service install";
+            const notYet = `    as a root service: NOT YET - "~" in targets.web.source, stateDir is root's own home for a service. Write the whole path first.`;
+
+            it("is no config for a service yet, when it was checked in another home than root's", async () => {
+                expect(await lineFor(501, "/home/dan")).toBe(notYet);
+                expect(await lineFor(501, userInfo().homedir)).toBe(notYet);
+                // `sudo` on a Mac keeps HOME.
+                expect(await lineFor(0, "/Users/dan")).toBe(notYet);
+            });
+
+            it("is one when root checked it in its own home, or without any `~`", async () => {
+                expect(await lineFor(0, userInfo().homedir)).toBe(command);
+                expect(await lineFor(501, "/home/dan", [])).toBe(command);
+            });
         });
 
         it("warns that a root service resolves ssh_config aliases against ROOT's ssh_config", async () => {

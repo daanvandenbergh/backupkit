@@ -51,7 +51,7 @@ You do not have to commit yet, but it decides one thing right away - **whether y
 
 If your key has a passphrase, only the left column is open to you. If this is an always-on server, you want the right one. You can start on the left, watch a few runs, and move right later - it is the same scheduler either way.
 
-The commands below are written for the **service** track (`sudo`, `/etc/backupkit`). For the session track, drop every `sudo` and the config lands in `~/.backupkit/` instead.
+The commands below are written for the **service** track (`sudo`, `/etc/backupkit`). For the session track, drop every `sudo` and the config lands in `~/.backupkit/` instead. Take folders of your own there for the key and the backups too, `~/.backupkit/keys` for `/etc/backupkit/keys` and `~/backups` for `/srv/backups`: without `sudo` you cannot make those.
 
 ## Step 1: write a starter config
 
@@ -171,7 +171,7 @@ sudo backupkit service install
 sudo backupkit service start
 ```
 
-Add `--config <path>` to both if your config is not in `/etc/backupkit`; `check` prints the exact command with the path already filled in.
+Add `--config <path>` to both if your config is not `/etc/backupkit/config.jsonc`; `check` prints the exact command with the path already filled in.
 
 Either way, watch it from any terminal:
 

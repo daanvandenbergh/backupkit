@@ -144,6 +144,29 @@ describe("probeRemoteRsync", () => {
         expect(runner.calls).toEqual([["rsync", "--version"]]);
     });
 
+    // `check` said that all was well, and every backup failed with "upgrade the older side".
+    it.each([
+        ["Welcome to srv\n", "Welcome to srv"],
+        ["\n", "an empty line"],
+        [`${"=".repeat(200)}\n\u001b[1mrsync srv\u001b[0m\n`, "=".repeat(100)],
+    ])("refuses a server that prints %j before the answer", async (greeting, said) => {
+        const runner = fakeRunner([res({ stdout: `${greeting}${GOOD_BANNER}` }), res({ stdout: GOOD_BANNER })]);
+        const params = { identity: "me@srv:22", runRemote: runner.run, remoteRsyncBin: null };
+        const { err } = await settle(probeRemoteRsync(params));
+        expect(err).toMatchObject({ code: "transfer", retriable: false });
+        expect((err as Error).message).toMatch(/^cannot copy to or from me@srv:22: the server prints text of its own when backupkit logs in/);
+        expect((err as Error).message.endsWith(` [the server said: ${said}]`)).toBe(true);
+        // Once it is silent, the next run goes on.
+        expect((await settle(probeRemoteRsync(params))).ok).toBe("3.2.7");
+    });
+
+    it("says that rsync is too old first, and what follows the version is no greeting", async () => {
+        const old = await settle(probeRemoteRsync({ identity: "a", runRemote: fakeRunner([res({ stdout: `hello\n${OLD_BANNER}` })]).run, remoteRsyncBin: null }));
+        expect((old.err as Error).message).toContain("below the required floor");
+        const after = await settle(probeRemoteRsync({ identity: "b", runRemote: fakeRunner([res({ stdout: `${GOOD_BANNER}\nbye\n` })]).run, remoteRsyncBin: null }));
+        expect(after.ok).toBe("3.2.7");
+    });
+
     it("knows a Mac by what its rsync can do, for each server and binary", async () => {
         const capabilities = (last: string): string => `${GOOD_BANNER}\nCapabilities:\n    xattrs, optional secluded-args, iconv, no prealloc, stop-at, ${last}\nOptimizations:\n`;
         const runner = fakeRunner([res({ stdout: capabilities("crtimes") }), res({ stdout: capabilities("no crtimes") }), res({ stdout: GOOD_BANNER })]);

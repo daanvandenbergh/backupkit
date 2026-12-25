@@ -103,11 +103,11 @@ export async function writeTargetReport(stateDir: string, report: TargetRunRepor
     // Both families rotate to the same depth. `.corrupt` files are kept for
     // forensics, but they are set aside by `readTargetReports` and nothing ever
     // removes them, so without their own pass a directory that keeps producing
-    // unparseable reports grows without bound.
+    // unparseable reports grows without bound. A `.tmp` is what a run that was killed right there has left.
     const names = await readdir(dir);
     const own = [fileSuffix(undefined), fileSuffix(report.archive)].map((suffix) => `_${report.target}${suffix}`);
     const ended = formatSnapshotName(new Date(report.finishedAt));
-    for (const suffixes of [own, [".json.corrupt"]]) {
+    for (const suffixes of [own, [".json.corrupt"], [".json.tmp"]]) {
         for (const ahead of [false, true]) {
             const kept = names.filter((name) => suffixes.some((suffix) => name.endsWith(suffix)) && name.slice(0, ended.length) > ended === ahead).sort();
             for (const stale of kept.slice(0, -REPORTS_KEPT)) {
@@ -973,9 +973,6 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
     let lastErrorAt: Date | null = null;
     let lastWarning: string | null = null;
     let lastSuccessAt: Date | null = null;
-    // When the last backup was ready. The run that waited for its lock began later, and `status` said FAILED about a target
-    // that somebody had just backed up by hand. Not a time that is still to come: that hid every failure until then.
-    const ready = Math.max(0, ...reports.filter((report) => completed(report) && !isAhead(new Date(report.finishedAt), now)).map(({ finishedAt }) => validDate(finishedAt)?.getTime() ?? 0));
     for (const report of reports) {
         if (typeof report.lastSuccessAt === "string") {
             lastSuccessAt = latestBackup(lastSuccessAt, validDate(report.lastSuccessAt), now);
@@ -985,7 +982,7 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
         // the failed run itself can be the one that saved it.
         const startedAt = Math.floor(Date.parse(report.startedAt) / 1000) * 1000;
         const settled =
-            backedUp || Date.parse(report.finishedAt) < ready || (lastSuccessAt !== null && !isAhead(lastSuccessAt, now) && startedAt <= lastSuccessAt.getTime());
+            backedUp || (lastSuccessAt !== null && !isAhead(lastSuccessAt, now) && startedAt <= lastSuccessAt.getTime());
         if (settled && report.status !== "success" && report.status !== "warning") {
             continue;
         }

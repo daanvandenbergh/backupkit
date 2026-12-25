@@ -12,10 +12,12 @@
  * The closing lines offer BOTH ways to schedule - `backupkit start` in this
  * session and a root service - because a config with a passphrase-protected key
  * can only ever have the first, and every command it prints carries
- * `--config <path>` unless the checked config sits in the one directory a root
- * service finds on its own. A suggestion that loads a DIFFERENT config than the
+ * `--config <path>` unless the checked config is the one that a root service
+ * finds on its own. A suggestion that loads a DIFFERENT config than the
  * one just validated is worse than no suggestion.
  */
+
+import { homedir, userInfo } from "node:os";
 
 import { remoteCheckError } from "../../../engine/backupkit.js";
 import type { CheckReport, RemoteCheck } from "../../../engine/types.js";
@@ -143,15 +145,21 @@ export async function checkCommand(argv: string[], deps: CliDeps): Promise<numbe
     }
 
     // The config THIS check validated has to be the config the suggested
-    // command will load. Only /etc/backupkit is found without --config (and by
-    // root at that), so any other path is named explicitly - otherwise
+    // command will load. Only the config.jsonc or config.json of /etc/backupkit is
+    // found without --config, so any other path is named explicitly - otherwise
     // `check` blessed ~/.backupkit/config.jsonc and then told the operator to
     // install a service that resolves root's /etc copy, or nothing at all.
     const flag = configFlag(config.configPath);
     deps.stdout("Check passed - backupkit is ready. Schedule it either way:");
     deps.stdout(`    in this session:   backupkit start${flag}`);
     if (report.encryptedKeys.length === 0) {
-        deps.stdout(`    as a root service: sudo backupkit service install${flag}`);
+        // This check looked in the home of whoever runs it. The service saved root's, day after day, and called it a success.
+        const rootsHome = deps.euid === 0 && (deps.env.HOME ?? homedir()) === userInfo().homedir;
+        deps.stdout(
+            config.homePaths.length === 0 || rootsHome
+                ? `    as a root service: sudo backupkit service install${flag}`
+                : `    as a root service: NOT YET - "~" in ${config.homePaths.join(", ")} is root's own home for a service. Write the whole path first.`,
+        );
         const aliases = Object.values(config.remotes).filter((remote) => remote.kind === "alias");
         if (aliases.length > 0) {
             deps.stdout(

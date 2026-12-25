@@ -46,6 +46,7 @@ import {
     sawVanished,
     type SkippedPath,
     skippedPaths,
+    SERVER_TALKS,
     sourceGone,
     spoiledBy,
     uncheckedBy,
@@ -260,7 +261,13 @@ export function probeRemoteRsync(params: {
         if (/, crtimes\b/.test(result.stdout)) {
             macs.add(key);
         }
-        return judgeVersionBanner(`${bin} on ${params.identity}`, result.stdout, fix);
+        const version = judgeVersionBanner(`${bin} on ${params.identity}`, result.stdout, fix);
+        // A greeting: `check` said that all was well, and rsync took it for a version that it does not know.
+        const before = result.stdout.slice(0, VERSION_BANNER.exec(result.stdout)?.index);
+        if (before !== "") {
+            refuse(`cannot copy to or from ${params.identity}: ${SERVER_TALKS} [the server said: ${sanitize(before).trim().slice(0, 100) || "an empty line"}]`);
+        }
+        return version;
     })();
     remoteVersionCache.set(key, probe);
     probe.catch(() => remoteVersionCache.delete(key));

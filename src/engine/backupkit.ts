@@ -1949,6 +1949,9 @@ export class Backupkit {
         const repeatDiskLow = report.status === "skipped" && report.reason === "disk-low" && (await this.lastReport(target))?.reason === "disk-low";
         if (options.dryRun !== true && !repeatDiskLow) {
             await this.persistReport(target, report);
+        } else {
+            // Whoever prints it says when the last backup was, on the second run too.
+            this.stampLastSuccess(report);
         }
         return report;
     }

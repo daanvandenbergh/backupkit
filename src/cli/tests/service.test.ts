@@ -339,6 +339,26 @@ describe("install checks the config file's trust before acting on it", () => {
         expect(h.fileMap.has(SYSTEMD_UNIT_PATH)).toBe(false);
     });
 
+    // The path in the command broke at the space, and `chmod` said that there is no such file.
+    it("quotes a path in the command to run when it needs that", async () => {
+        const config = hostileConfig(0o600);
+        const file = join(dirname(config.configPath), "R&D.jsonc");
+        writeFileSync(file, "{}");
+        chmodSync(file, 0o666);
+        const h = fakeDeps({ config: { ...config, configPath: file } });
+        expect(await main(["service", "install"], h.deps)).toBe(2);
+        expect(h.err[0]).toContain(`run: chmod go-w '${file}'`);
+    });
+
+    it("says whose home a `~` in the config is", async () => {
+        const h = fakeDeps({ config: { ...hostileConfig(0o600), homePaths: ["targets.web.source"] } });
+        expect(await main(["service", "install"], h.deps)).toBe(0);
+        expect(h.out[0]).toBe('Note: "~" in targets.web.source is root\'s own home for the service. Write the whole path if you mean another one.');
+        const without = fakeDeps({ config: hostileConfig(0o600) });
+        await main(["service", "install"], without.deps);
+        expect(without.out).toHaveLength(1);
+    });
+
     // It said "Service installed", and the daemon then refused that config.
     it("refuses a config in a folder where others can put another one in its place", async () => {
         const config = hostileConfig(0o600);

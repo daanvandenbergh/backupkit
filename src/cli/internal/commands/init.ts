@@ -9,10 +9,10 @@
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { normalizeConfigPath } from "../../../config/config.js";
+import { normalizeConfigPath, SYSTEM_CONFIG_DIR } from "../../../config/config.js";
 import { STARTER_CONFIG } from "../../../config/internal/starter.js";
 import type { CliDeps } from "../context.js";
-import { configFlag, parseFlags } from "../context.js";
+import { configFlag, parseFlags, UsageError } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
 
 /**
@@ -25,6 +25,10 @@ import { COMMAND_HELP } from "../help.js";
 export function initPath(configArg: string | undefined, deps: CliDeps): string {
     const verbatim = configArg ?? (deps.env.BACKUPKIT_CONFIG || undefined);
     if (verbatim !== undefined) {
+        if (verbatim.endsWith("/")) {
+            // It became a FILE of that name, where the folder of the config belongs.
+            throw new UsageError(`${verbatim} is a folder - name the file too: ${verbatim}config.jsonc`);
+        }
         return normalizeConfigPath(verbatim, deps.env.HOME ?? homedir());
     }
     if (deps.euid === 0) {
@@ -56,9 +60,11 @@ export async function initCommand(argv: string[], deps: CliDeps): Promise<number
     deps.files.mkdir(dirname(path), 0o755);
     deps.files.write(path, STARTER_CONFIG, 0o644);
     deps.stdout(`Wrote a starter config to ${path}`);
-    // Every other command finds this path by itself, unless --config named it.
-    // The service runs as root and looks in /etc/backupkit only.
-    const named = values.config === undefined ? "" : ` --config ${path}`;
+    // Every other command finds this path by itself, unless --config named it or
+    // there is one for the whole machine: that comes first, and `check` said it
+    // was ready. The service runs as root and looks in /etc/backupkit only.
+    const shadowed = !deps.env.BACKUPKIT_CONFIG && ["config.jsonc", "config.json"].some((name) => deps.files.exists(join(SYSTEM_CONFIG_DIR, name)));
+    const named = values.config === undefined && !shadowed ? "" : configFlag(path);
     deps.stdout(`Next, edit it to describe your backups, then check it with: backupkit check${named}`);
     deps.stdout(`Then register the daemon with: sudo backupkit service install${configFlag(path)}`);
     return 0;

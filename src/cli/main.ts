@@ -15,11 +15,12 @@
 import { chmodSync, existsSync, fstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { loadConfig } from "../config/config.js";
+import { loadConfig, resolveConfigPath } from "../config/config.js";
 import { Backupkit } from "../engine/backupkit.js";
 import { exec } from "../exec/exec.js";
 import { describeError, isBackupkitError } from "../shared/errors.js";
 import { paintLine, wantsColor } from "../shared/format.js";
+import { neverStopFor } from "../shared/terminal.js";
 import { checkCommand } from "./internal/commands/check.js";
 import { daemonCommand } from "./internal/commands/daemon.js";
 import { initCommand } from "./internal/commands/init.js";
@@ -109,6 +110,7 @@ export function defaultDeps(): CliDeps {
             deps.debugEnabled = config.logging.level === "debug";
             return { config, engine: new Backupkit(config, { logStyle: logStyleFor(options) }) };
         },
+        configPath: (configArg) => resolveConfigPath(configArg),
         wireSignals: (stop) => {
             let stopping = false;
             const handler = (): void => {
@@ -237,27 +239,6 @@ export function isEntryPoint(moduleUrl: string, argv1: string | undefined): bool
         resolved = argv1;
     }
     return moduleUrl === pathToFileURL(resolved).href;
-}
-
-/**
- * Make sure that output which cannot be written stops nothing.
- *
- * Nobody is reading (`| head`, a `tee` that died) or nothing can be written
- * (`> file` on a full disk). Node turns an `error` event without a listener
- * into a crash, and that ended a scheduler halfway through a backup, its lock
- * left behind. The line is lost; the next one is tried again.
- *
- * And Node waits for a terminal with every line. Ctrl-S holds one until Ctrl-Q:
- * one such key, weeks ago, and no target had a backup since, below a green line.
- * Now the lines wait, and the backups go on.
- */
-export function neverStopFor(stream: NodeJS.WriteStream): void {
-    stream.on("error", () => undefined);
-    // ponytail: Node has no public way to say this; without the handle it is as it was.
-    const { _handle: handle } = stream as { _handle?: { setBlocking?: (blocking: boolean) => unknown } };
-    if (stream.isTTY) {
-        handle?.setBlocking?.(false);
-    }
 }
 
 /**

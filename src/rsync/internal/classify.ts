@@ -53,6 +53,11 @@ const TRANSIENT_EXIT_CODES = new Set([10, 12, 13, 14, 21, 30, 35]);
 const HARD_FAIL_EXIT_CODES = new Set([1, 2, 4, 5, 6]);
 
 
+/** What is wrong when a server writes something of its own before what it was asked for. */
+export const SERVER_TALKS =
+    "the server prints text of its own when backupkit logs in, and rsync cannot read past that - " +
+    "take what prints it out of `~/.bashrc` (or the like) of that account, or let it print in a terminal only";
+
 /**
  * What rsync's OWN stderr says, in the reader's terms.
  *
@@ -105,7 +110,8 @@ const STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
     { needle: /@ERROR: (chdir|Unknown module)/, meaning: "the rsync daemon has no such module, or cannot enter it" },
     {
         needle: /protocol version mismatch/,
-        meaning: "the two rsync versions cannot talk to each other - upgrade the older side",
+        // The version of the other side was looked at before, so what rsync read there is no number of another version.
+        meaning: SERVER_TALKS,
     },
     {
         needle: /connection unexpectedly closed/,
@@ -774,7 +780,7 @@ function rsyncErrorLine(stderr: string): string | null {
         .filter((line) => /^(rsync:|ERROR:|@ERROR|backupkit-remote:|overflow:|\[\w+\] io timeout)/.test(line))
         .reverse();
     const cause = AFTERMATH.test(lines[0] ?? "")
-        ? lines.find((line) => !AFTERMATH.test(line) && !MISREAD.test(line) && !contentArrived(line) && unreadablePath(line) === null && unstorablePath(line) === null)
+        ? lines.find((line) => !AFTERMATH.test(line) && !NOT_DELETED.test(line) && !MISREAD.test(line) && !contentArrived(line) && unreadablePath(line) === null && unstorablePath(line) === null)
         : undefined;
     const line = cause ?? lines[0];
     return line === undefined ? null : sanitize(line);
@@ -868,7 +874,7 @@ function row(cls: ExitClass, retriable: boolean, promote: boolean, message: stri
  * sanitized tail by contract.
  */
 export function classifyExit(exitCode: number | null, stderrTail: string, stderr = stderrTail): ExitClassification {
-    if (exitCode === null || exitCode === 20) {
+    if (exitCode === null) {
         return row("signal", false, false, "rsync terminated by signal - not retried (shutdown path)");
     }
     if (exitCode === 0) {
@@ -887,6 +893,10 @@ export function classifyExit(exitCode: number | null, stderrTail: string, stderr
             false,
             transferMessage(`the backup server refused the command (rsync exit ${exitCode})`, exitCode, stderrTail, stderr),
         );
+    }
+    if (exitCode === 20) {
+        // Whoever stops backupkit itself also ends the retries.
+        return row("transient", true, false, transferMessage("rsync was told to stop (rsync exit 20) - the server may be shutting down", exitCode, stderrTail, stderr));
     }
     if (TRANSIENT_EXIT_CODES.has(exitCode)) {
         return row(

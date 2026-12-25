@@ -221,6 +221,16 @@ describe("include", () => {
         expect(loadConfig(files[0], { homeDir: "/home/dan" }).includedFiles).toEqual([]);
     });
 
+    // A service has another home than whoever wrote them.
+    it("names the fields that were written with `~`, also in an included file", () => {
+        write("base.jsonc", { ...BASE, stateDir: "~/state", remotes: { ...BASE.remotes, own: { host: "h", user: "u", identityFile: "~/.ssh/id" } } });
+        const path = write("config.jsonc", { include: "base.jsonc", logging: { file: "/var/log/~/x.log" } });
+        const { homePaths, stateDir } = loadConfig(path, { homeDir: "/home/dan" });
+        expect(homePaths.sort()).toEqual(["remotes.own.identityFile", "stateDir"]);
+        expect(stateDir).toBe("/home/dan/state");
+        expect(loadConfig(write("plain.jsonc", BASE), { homeDir: "/home/dan" }).homePaths).toEqual([]);
+    });
+
     it("surfaces a parse error in an included file against that file", () => {
         write("base.jsonc", "{ oops }");
         write("config.jsonc", { include: "base.jsonc" });

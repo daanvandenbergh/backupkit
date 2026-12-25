@@ -63,6 +63,13 @@ describe("Linux (journalctl)", () => {
         }
     });
 
+    // Only to know its path the whole config was loaded, and its warnings stood above the log each time.
+    it("does not load the config", async () => {
+        const h = linuxDeps();
+        expect(await main(["logs"], h.deps)).toBe(0);
+        expect(h.loadedWith).toEqual([]);
+    });
+
     it("reports the not-installed message with exit 1 when the unit was never installed", async () => {
         const h = fakeDeps();
         expect(await main(["logs"], h.deps)).toBe(1);

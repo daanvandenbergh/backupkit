@@ -31,6 +31,15 @@ describe("path resolution", () => {
         expect(initPath(undefined, user.deps)).toBe("/home/dev/.backupkit/config.jsonc");
     });
 
+    // It wrote a FILE called /etc/backupkit, where the folder belongs.
+    it.each([["--config"], ["$BACKUPKIT_CONFIG"]])("refuses a folder in %s", async (by) => {
+        const folder = "/etc/backupkit/";
+        const h = fakeDeps({ env: by === "--config" ? {} : { BACKUPKIT_CONFIG: folder } });
+        expect(await main(["init", ...(by === "--config" ? ["--config", folder] : [])], h.deps)).toBe(64);
+        expect(h.err.join("\n")).toContain("/etc/backupkit/ is a folder - name the file too: /etc/backupkit/config.jsonc");
+        expect([...h.fileMap]).toEqual([]);
+    });
+
     it("ignores XDG_CONFIG_HOME - the user config lives in ~/.backupkit", () => {
         const xdg = fakeDeps({ euid: 501, env: { HOME: "/home/dev", XDG_CONFIG_HOME: "/xdg" } });
         expect(initPath(undefined, xdg.deps)).toBe("/home/dev/.backupkit/config.jsonc");
@@ -43,6 +52,18 @@ describe("path resolution", () => {
 });
 
 describe("writing", () => {
+    // It said "check it with: backupkit check", and that found the one of the machine, and called it ready.
+    it.each([
+        ["config.jsonc", {}, " --config /home/dev/.backupkit/config.jsonc"],
+        ["config.json", {}, " --config /home/dev/.backupkit/config.jsonc"],
+        ["config.json", { BACKUPKIT_CONFIG: "/home/dev/.backupkit/config.jsonc" }, ""],
+        ["other.jsonc", {}, ""],
+    ])("next to /etc/backupkit/%s with %j", async (name, env, flag) => {
+        const h = fakeDeps({ euid: 501, env: { HOME: "/home/dev", ...env }, files: { [`/etc/backupkit/${name}`]: "{}" } });
+        expect(await main(["init"], h.deps)).toBe(0);
+        expect(h.out[1]).toBe(`Next, edit it to describe your backups, then check it with: backupkit check${flag}`);
+    });
+
     it("writes the starter verbatim and prints three lines", async () => {
         const h = fakeDeps();
         expect(await main(["init", "--config", "/tmp/bk/config.jsonc"], h.deps)).toBe(0);

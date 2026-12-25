@@ -357,6 +357,8 @@ export interface ResolvedConfig {
     configPath: string;
     /** Every other config file it pulled in with `include`, absolute paths. */
     includedFiles: string[];
+    /** The fields whose path begins with `~`: another folder for each user, and so for a service, which is root. */
+    homePaths: string[];
     /** Non-fatal validation findings (e.g. unreferenced remotes) for the caller to log. */
     warnings: string[];
 }

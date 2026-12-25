@@ -177,6 +177,23 @@ describe("checkFilePermissions - included config files", () => {
     });
 });
 
+// `/Volumes/My Backups` is a good place, and the command said "chmod: /Volumes/My: No such file or directory".
+describe("the command that puts it right", () => {
+    it.each([
+        ["a state directory", { stateDir: "/srv/My State" }, dir(0o755, 501), "chmod 700 '/srv/My State'"],
+        ["a log file", { loggingFile: "/srv/My State" }, file(0o644, 501), "chmod 640 '/srv/My State'"],
+        ["a log file others can write", { loggingFile: "/srv/My State" }, file(0o666, 501), "chmod go-w '/srv/My State'"],
+    ])("can be pasted: %s", async (_label, input, info, command) => {
+        const { deps } = makeDeps(501, { ...goodEntries(501), "/srv/My State": info });
+        await expect(checkAll({ ...baseInput([]), ...input }, deps)).rejects.toThrow(`run: ${command}`);
+    });
+
+    it("can be pasted: a key", async () => {
+        const { deps } = makeDeps(501, { ...goodEntries(501), "/keys/R&D": file(0o644, 501) });
+        await expect(checkAll(baseInput([{ ...EXPLICIT, identityFile: "/keys/R&D" } as ResolvedRemote]), deps)).rejects.toThrow("run: chmod 600 '/keys/R&D'");
+    });
+});
+
 describe("checkFilePermissions - passing matrices", () => {
     it.each([
         ["non-root", 501],

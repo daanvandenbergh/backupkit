@@ -507,17 +507,33 @@ describe("targets", () => {
         expect(targets[0].target.exclude).toEqual([pattern]);
     });
 
+    // The file that was to be kept was in no backup, and nothing said so.
+    it.each([
+        ["+ /var/www/keep.log", 'keeps nothing, because a pattern is compared with the path inside the source - write "+ /keep.log"'],
+        ["+ ./keep.log", 'keeps nothing, because a pattern is compared with the path inside the source - write "+ /keep.log"'],
+        ["- /var/www/cache", 'excludes nothing, because a pattern is compared with the path inside the source - write "- /cache"'],
+    ])("the same behind a sign: %s", (pattern, says) => {
+        const { warnings } = validate(base({ targets: { t1: { ...TARGET, source: "/var/www", exclude: [pattern, "*.log"] } } }));
+        expect(warnings).toEqual([`targets.t1.exclude: "${pattern}" ${says}`]);
+    });
+
     // As in a .gitignore. The file was in no backup, and `check` passed.
     it("warns that an exception with ! is none, and that a lone ! cancels the list", () => {
         const { warnings, targets } = validate(base({ targets: { t1: { ...TARGET, exclude: ["*.log", "!keep.log", "!"] } } }));
         expect(warnings).toEqual([
-            'targets.t1.exclude: "!keep.log" takes nothing back from the patterns before it, and only excludes what is called that - to keep "keep.log" in the backup, write "+ keep.log" before the pattern that excludes it',
+            'targets.t1.exclude: "!keep.log" takes nothing back from the other patterns, and only excludes what is called that - to keep "keep.log" in the backup, write "+ keep.log" before the pattern that excludes it (if that is the name, write "- !keep.log")',
             'targets.t1.exclude: "!" cancels every pattern before it',
         ]);
         expect(targets[0].target.exclude).toEqual(["*.log", "!keep.log", "!"]);
     });
 
-    it.each([[["!Archive", "*.log"]], [["+ keep.log", "*.log"]], [["*.log", "a!b"]]])("does not warn about %j", (exclude) => {
+    // The docs say that an exception goes first.
+    it("warns about ! in front of the others too", () => {
+        const { warnings } = validate(base({ targets: { t1: { ...TARGET, exclude: ["!keep.log", "*.log"] } } }));
+        expect(warnings).toEqual([expect.stringContaining('"!keep.log" takes nothing back from the other patterns')]);
+    });
+
+    it.each([[["!Archive"]], [["- !Archive", "*.log"]], [["!", "*.log"]], [["+ keep.log", "*.log"]], [["*.log", "a!b"]]])("does not warn about %j", (exclude) => {
         expect(validate(base({ targets: { t1: { ...TARGET, exclude } } })).warnings).toEqual([]);
     });
 

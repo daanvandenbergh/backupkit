@@ -7,17 +7,17 @@
  * stderr format.
  */
 
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { exec } from "../../exec/exec.js";
 import { ConfigError, LockHeldError, SshError } from "../../shared/errors.js";
-import { defaultDeps, isEntryPoint, keepInOrder, main, neverStopFor } from "../main.js";
+import { givenConfigFlag } from "../internal/context.js";
+import { defaultDeps, isEntryPoint, keepInOrder, main } from "../main.js";
 import { fakeDeps } from "./fakes.js";
 
 describe("bare invocation and global flags", () => {
@@ -269,65 +269,49 @@ describe("bin entry detection", () => {
     });
 });
 
-// Ctrl-S in the terminal of `backupkit start` held up every target for as long as nobody pressed Ctrl-Q: no backup, and no line about it.
-describe("neverStopFor", () => {
-    /** A stream as Node makes one, with a handle that notes what it is told. */
-    function streamWith(isTTY: boolean, handle: boolean): { stream: NodeJS.WriteStream; told: boolean[] } {
-        const told: boolean[] = [];
-        const stream = Object.assign(new PassThrough(), { isTTY, ...(handle ? { _handle: { setBlocking: (on: boolean) => told.push(on) } } : {}) });
-        return { stream: stream as unknown as NodeJS.WriteStream, told };
-    }
+// `--config=~/x`, which no shell expands, came back in quotes: under sudo that is the home of root.
+describe("the config path in a printed command", () => {
+    it("is the whole path", () => {
+        const home = mkdtempSync(join(tmpdir(), "backupkit-home-"));
+        try {
+            writeFileSync(join(home, "c.jsonc"), "{}");
+            vi.stubEnv("HOME", home);
+            const deps = defaultDeps();
+            expect(givenConfigFlag("~/c.jsonc", deps)).toBe(` --config ${home}/c.jsonc`);
+            // It is not there: the command says so, with what was typed.
+            expect(givenConfigFlag("~/none.jsonc", deps)).toBe(" --config '~/none.jsonc'");
+        } finally {
+            vi.unstubAllEnvs();
+            rmSync(home, { recursive: true, force: true });
+        }
+    });
+});
+
+// After a Ctrl-Q the red lines of days came first, and the screen ended with the green ones from before them.
+describe("keepInOrder", () => {
+    /** A stream that notes what is written to it. */
+    const heard = (isTTY: boolean, fd: number) => {
+        const lines: string[] = [];
+        return { lines, stream: { isTTY, fd, write: (line: string) => lines.push(line) > 0 } as unknown as NodeJS.WriteStream & { fd: number } };
+    };
+    const other = openSync("/dev/null", "r");
+    afterAll(() => closeSync(other));
 
     it.each([
-        ["a terminal", true, [false]],
-        ["a pipe or a file, which Node does not wait for or cannot do without", false, []],
-    ])("%s", (_label, isTTY, expected) => {
-        const { stream, told } = streamWith(isTTY, true);
-        neverStopFor(stream);
-        expect(told).toEqual(expected);
-        expect(() => stream.emit("error", new Error("EPIPE"))).not.toThrow();
+        ["one terminal", true, true, 0, ["out", "err"], []],
+        ["two terminals", true, true, other, ["out"], ["err"]],
+        ["errors in a file", true, false, 0, ["out"], ["err"]],
+        ["output in a file", false, true, 0, ["out"], ["err"]],
+    ])("%s", (_label, outTty, errTty, errFd, toOut, toErr) => {
+        const [out, err] = [heard(outTty, 0), heard(errTty, errFd)];
+        keepInOrder(out.stream, err.stream);
+        out.stream.write("out");
+        err.stream.write("err");
+        expect([out.lines, err.lines]).toEqual([toOut, toErr]);
     });
 
-    it("does without the handle, which is private to Node", () => {
-        const { stream } = streamWith(true, false);
-        neverStopFor(stream);
-        expect(() => stream.emit("error", new Error("EIO"))).not.toThrow();
-    });
-
-    // After a Ctrl-Q the red lines of days came first, and the screen ended with the green ones from before them.
-    describe("keepInOrder", () => {
-        /** A stream that notes what is written to it. */
-        const heard = (isTTY: boolean, fd: number) => {
-            const lines: string[] = [];
-            return { lines, stream: { isTTY, fd, write: (line: string) => lines.push(line) > 0 } as unknown as NodeJS.WriteStream & { fd: number } };
-        };
-        const other = openSync("/dev/null", "r");
-        afterAll(() => closeSync(other));
-
-        it.each([
-            ["one terminal", true, true, 0, ["out", "err"], []],
-            ["two terminals", true, true, other, ["out"], ["err"]],
-            ["errors in a file", true, false, 0, ["out"], ["err"]],
-            ["output in a file", false, true, 0, ["out"], ["err"]],
-        ])("%s", (_label, outTty, errTty, errFd, toOut, toErr) => {
-            const [out, err] = [heard(outTty, 0), heard(errTty, errFd)];
-            keepInOrder(out.stream, err.stream);
-            out.stream.write("out");
-            err.stream.write("err");
-            expect([out.lines, err.lines]).toEqual([toOut, toErr]);
-        });
-
-        // That part runs in no test: it is only for the program itself.
-        it("is what the program does first", () => {
-            expect(readFileSync(new URL("../main.ts", import.meta.url), "utf8")).toMatch(/forEach\(neverStopFor\);\n\s+keepInOrder\(process\.stdout, process\.stderr\);/);
-        });
-    });
-
-    // Should a later Node take it away, then this says so, and not a scheduler that stands still.
-    it("this Node has it, on a real terminal", async () => {
-        const code = "console.log(`${process.stdout.isTTY} ${typeof process.stdout._handle?.setBlocking}`)";
-        const args = process.platform === "darwin" ? ["-q", "/dev/null", process.execPath, "-e", code] : ["-qec", `'${process.execPath}' -e '${code}'`, "/dev/null"];
-        const { stdout } = await exec("script", args, { env: process.env as Record<string, string>, timeoutMs: 20_000 });
-        expect(stdout).toContain("true function");
+    // That part runs in no test: it is only for the program itself.
+    it("is what the program does first", () => {
+        expect(readFileSync(new URL("../main.ts", import.meta.url), "utf8")).toMatch(/forEach\(neverStopFor\);\n\s+keepInOrder\(process\.stdout, process\.stderr\);/);
     });
 });

@@ -151,6 +151,7 @@ export function resolveConfig(
         sshBin: validated.sshBin ?? null,
         configPath,
         includedFiles: [],
+        homePaths: validated.homePaths,
         warnings: validated.warnings,
     };
 }

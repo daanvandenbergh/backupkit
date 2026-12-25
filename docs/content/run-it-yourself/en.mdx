@@ -138,14 +138,18 @@ Ctrl-C stops the scheduler cleanly: it aborts the transfer in flight - that run 
 The schedule dies with the process. Three ways to live with that:
 
 - **A terminal multiplexer.** `tmux new -s backupkit backupkit start` (or screen) keeps it alive across a disconnected SSH session. Simplest, and it keeps the passphrase prompt: you attach, type it once, detach. On Linux run `loginctl enable-linger` once as well: without it your last logout removes `$XDG_RUNTIME_DIR`, and the ssh-agent's socket with it. The backups with a passphrase-protected key then fail with `the folder of backupkit's ssh-agent, ..., is gone`.
-- **Cron, per pass.** With a key that needs no passphrase, drop the scheduler and let cron drive single passes:
+- **Cron, per pass.** With a key that needs no passphrase, drop the scheduler and let cron drive single passes, one every hour:
 
   ```cron
   PATH=/usr/local/bin:/usr/bin:/bin
-  0 3 * * * backupkit run --config /home/dan/.backupkit/config.jsonc
+  5 * * * * backupkit run --config /home/dan/.backupkit/config.jsonc
   ```
 
   The first line has to name the folder that `which node` prints. Cron's own `PATH` is usually just `/usr/bin:/bin`, and `backupkit` needs to find `node` there: without that line the job ends with `env: node: No such file or directory`, and nothing is backed up. Retention still runs after each pass.
+
+  Every hour is not a backup every hour: `backupkit run` backs up what is due by its [`schedule`](/configuration/#schedules) and otherwise says that there is nothing to do. It also catches up when the machine was asleep at night, and tries again after a failure. A schedule of less than an hour needs a job that comes as often. Cron mails what a job prints, if the machine can send mail: `MAILTO=""` on a line above the job stops that, and `backupkit status` has the last failure all the same.
+
+  Do not let cron choose the time of a daily backup. Cron goes by local time and `at` by UTC, so in Amsterdam a job of `0 3 * * *` comes an hour or two before the `"at": "03:00"` of the starter config. Its backup then counts for the day before, and `backupkit status` says `NOT BACKED UP` for most of every day.
 - **A user-level unit.** A systemd **user** unit or a launchd **LaunchAgent** can supervise `backupkit daemon` under your own uid - no root anywhere. `daemon` is the same loop as `start` minus the prompting, so this needs a key with **no** passphrase.
 
 For anything that must survive a reboot on a server, install [the service](/daemon-setup/) instead.

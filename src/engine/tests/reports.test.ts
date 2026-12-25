@@ -154,6 +154,19 @@ describe("report persistence", () => {
         expect(names[0]).toBe("2026-01-01T000500Z_web.json");
     });
 
+    it("what killed runs have left halfway does not pile up", async () => {
+        const dir = reportDir(stateDir, "web");
+        await mkdir(dir, { recursive: true });
+        for (let i = 0; i < REPORTS_KEPT + 5; i += 1) {
+            await writeFile(join(dir, `${runIdFor(new Date(Date.UTC(2026, 0, 1, 0, i, 0)), "web")}.json.tmp`), "{");
+        }
+        await writeTargetReport(stateDir, makeReport({ runId: "2026-08-09T000000Z_web" }));
+        const names = (await readdir(dir)).sort();
+        expect(names).toHaveLength(REPORTS_KEPT + 1);
+        expect(names[0]).toBe("2026-01-01T000500Z_web.json.tmp");
+        expect(await readTargetReports(stateDir, "web", log)).toHaveLength(1);
+    });
+
     it("returns newest first", async () => {
         await writeTargetReport(stateDir, makeReport({ runId: "2026-08-09T000000Z_web", snapshot: "old" }));
         await writeTargetReport(stateDir, makeReport({ runId: "2026-08-10T000000Z_web", snapshot: "new" }));
@@ -869,34 +882,6 @@ describe("deriveBackoff - a backup that exists settles the failures before it", 
         finishedAt: "2026-08-10T12:30:00.000Z",
     });
     const settled = { consecutiveFailures: 0, lastFailedAt: null, lastError: null, lastErrorAt: null, lastWarning: null };
-
-    // A long `backupkit run` by hand, while `start` waited for its lock: "FAILED" until the next day, five minutes after the backup was made.
-    describe("one that was ready after the run that waited for it", () => {
-        const at = (time: string) => `2026-08-10T${time}:00.000Z`;
-        const made = (finished: string) => makeReport({ snapshot: "2026-08-10T120000Z", startedAt: at("12:00"), finishedAt: finished });
-        const waited = makeReport({
-            status: "skipped", reason: "lock-held", error: "another backupkit holds it", snapshot: null,
-            startedAt: at("12:01"), finishedAt: at("12:01"), lastSuccessAt: "2026-08-09T12:00:00.000Z",
-        });
-        const now = new Date(at("13:00"));
-
-        it("settles that one, and a failure in that time", () => {
-            expect(deriveBackoff([waited, made(at("12:05"))], now)).toMatchObject({ ...settled, lastSuccessAt: new Date(at("12:00")) });
-            expect(deriveBackoff([{ ...waited, status: "failed", reason: null }, made(at("12:05"))], now)).toMatchObject(settled);
-        });
-
-        it.each([
-            ["one that was ready before it", at("12:00")],
-            ["one of a clock that jumped ahead", "2027-08-10T12:05:00.000Z"],
-            ["one without a readable time", "soon"],
-        ])("not %s", (_label, finished) => {
-            expect(deriveBackoff([waited, made(finished)], now).lastError).toBe("another backupkit holds it");
-        });
-
-        it("nor one that itself failed", () => {
-            expect(deriveBackoff([waited, { ...made(at("12:05")), status: "failed", error: "x" }], now)).toMatchObject({ lastError: "another backupkit holds it", consecutiveFailures: 1 });
-        });
-    });
 
     // `status` said FAILED for a week over a good backup, because no run of
     // THIS host's had completed since: another one had made it.

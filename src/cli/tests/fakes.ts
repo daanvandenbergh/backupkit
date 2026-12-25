@@ -285,6 +285,13 @@ export function fakeDeps(options: FakeDepsOptions = {}): FakeDeps {
             }
             return { config, engine };
         },
+        configPath: (configArg) => {
+            const given = configArg ?? (options.env?.BACKUPKIT_CONFIG || undefined);
+            if (given === undefined && options.loadFailure !== undefined) {
+                throw options.loadFailure;
+            }
+            return given ?? config.configPath;
+        },
         wireSignals: (stop) => {
             stops.push(stop);
         },

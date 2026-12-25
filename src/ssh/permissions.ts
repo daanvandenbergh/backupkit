@@ -19,6 +19,7 @@ import { mkdir as fsMkdir, stat as fsStat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { describeError, SshError } from "../shared/errors.js";
 import type { ResolvedRemote } from "../shared/types.js";
+import { pasteable } from "./internal/quote.js";
 
 /** The slice of a stat result the permission matrix consumes. */
 export interface FileStatInfo {
@@ -129,7 +130,7 @@ async function checkPrivateFile(path: string, label: string, deps: PermissionDep
         throw new SshError(`${label} ${path} is not a regular file`);
     }
     if ((info.mode & 0o077) !== 0) {
-        throw new SshError(`${label} ${path} is group/other-accessible (mode ${octal(info.mode)}); run: chmod 600 ${path}`);
+        throw new SshError(`${label} ${path} is group/other-accessible (mode ${octal(info.mode)}); run: chmod 600 ${pasteable(path)}`);
     }
     if (!ownershipOk(info, deps.euid)) {
         throw new SshError(`${label} ${path} is owned by uid ${info.uid}, not uid ${deps.euid} or root`);
@@ -142,7 +143,7 @@ async function checkPrivateFile(path: string, label: string, deps: PermissionDep
  */
 function checkNotGroupOtherWritable(path: string, label: string, info: FileStatInfo, requireOwner: number | null): void {
     if ((info.mode & 0o022) !== 0) {
-        throw new SshError(`${label} ${path} is group/other-writable (mode ${octal(info.mode)}); run: chmod go-w ${path}`);
+        throw new SshError(`${label} ${path} is group/other-writable (mode ${octal(info.mode)}); run: chmod go-w ${pasteable(path)}`);
     }
     if (requireOwner !== null && !ownershipOk(info, requireOwner)) {
         throw new SshError(`${label} ${path} is owned by uid ${info.uid}, not uid ${requireOwner} or root`);
@@ -208,7 +209,7 @@ async function checkLoggingFile(path: string, deps: PermissionDeps): Promise<voi
     checkNotGroupOtherWritable(path, "log file", info, deps.euid);
     if ((info.mode & 0o037) !== 0) {
         throw new SshError(
-            `log file ${path} is group/other-accessible (mode ${octal(info.mode)}); run: chmod 640 ${path}`,
+            `log file ${path} is group/other-accessible (mode ${octal(info.mode)}); run: chmod 640 ${pasteable(path)}`,
         );
     }
 }
@@ -230,7 +231,7 @@ async function ensurePrivateDir(path: string, label: string, deps: PermissionDep
         throw new SshError(`${label} ${path} exists but is not a directory`);
     }
     if ((info.mode & 0o077) !== 0) {
-        throw new SshError(`${label} ${path} is group/other-accessible (mode ${octal(info.mode)}); run: chmod 700 ${path}`);
+        throw new SshError(`${label} ${path} is group/other-accessible (mode ${octal(info.mode)}); run: chmod 700 ${pasteable(path)}`);
     }
     if (!ownershipOk(info, deps.euid)) {
         throw new SshError(`${label} ${path} is owned by uid ${info.uid}, not uid ${deps.euid}`);

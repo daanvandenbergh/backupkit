@@ -67,6 +67,8 @@ export interface ValidatedConfig {
     rsyncBin?: string;
     /** Local ssh binary override, if written. */
     sshBin?: string;
+    /** The fields whose path was written with `~`. */
+    homePaths: string[];
     /** Non-fatal findings for the caller to log (e.g. unreferenced remotes). */
     warnings: string[];
 }
@@ -150,6 +152,9 @@ type PathSide = "local" | "remote";
 class Validator {
     /** Non-fatal findings accumulated during validation. */
     readonly warnings: string[] = [];
+
+    /** The fields whose path was written with `~`. */
+    readonly homePaths: string[] = [];
 
     /**
      * Bind the validator to the home directory that `~` expands against (see
@@ -286,6 +291,7 @@ class Validator {
                 this.fail(node, path, expanded.error);
             }
             value = expanded.path;
+            this.homePaths.push(path);
         }
         if (/[\0\n\r]/.test(value)) {
             this.fail(node, path, "path may not contain NUL or newline characters");
@@ -633,17 +639,21 @@ class Validator {
             const source = target.source.replace(/\/+$/, "");
             for (const [index, pattern] of target.exclude.entries()) {
                 // As in a .gitignore. rsync takes it for a name, and nobody heard that the file was in no backup.
-                if (pattern.startsWith("!") && index > 0) {
-                    const name = pattern.slice(1);
+                const name = pattern.slice(1);
+                if (pattern === "!" && index > 0) {
+                    this.warnings.push(`${path}.exclude: "!" cancels every pattern before it`);
+                } else if (pattern.startsWith("!") && name !== "" && target.exclude.length > 1) {
                     this.warnings.push(
-                        name === ""
-                            ? `${path}.exclude: "!" cancels every pattern before it`
-                            : `${path}.exclude: "${pattern}" takes nothing back from the patterns before it, and only excludes what is called that - to keep "${name}" in the backup, write "+ ${name}" before the pattern that excludes it`,
+                        `${path}.exclude: "${pattern}" takes nothing back from the other patterns, and only excludes what is called that - to keep "${name}" in the backup, ` +
+                            `write "+ ${name}" before the pattern that excludes it (if that is the name, write "- ${pattern}")`,
                     );
                 }
-                const inside = source !== "" && pattern.startsWith(`${source}/`) ? pattern.slice(source.length) : /^\.\/./.test(pattern) ? pattern.slice(1) : null;
+                const [, sign, bare] = /^([+-] )?(.*)$/s.exec(pattern) as RegExpExecArray;
+                const inside = source !== "" && bare.startsWith(`${source}/`) ? bare.slice(source.length) : /^\.\/./.test(bare) ? bare.slice(1) : null;
                 if (inside !== null) {
-                    this.warnings.push(`${path}.exclude: "${pattern}" excludes nothing, because a pattern is compared with the path inside the source - write "${inside}"`);
+                    this.warnings.push(
+                        `${path}.exclude: "${pattern}" ${sign === "+ " ? "keeps" : "excludes"} nothing, because a pattern is compared with the path inside the source - write "${sign ?? ""}${inside}"`,
+                    );
                 }
             }
         }
@@ -912,7 +922,7 @@ class Validator {
             "rsyncBin",
             "sshBin",
         ]);
-        const result: ValidatedConfig = { remotes: [], targets: [], warnings: this.warnings };
+        const result: ValidatedConfig = { remotes: [], targets: [], homePaths: this.homePaths, warnings: this.warnings };
 
         const nameNode = obj.entries.get("name");
         if (nameNode !== undefined) {

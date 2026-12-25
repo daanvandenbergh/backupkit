@@ -271,6 +271,7 @@ export function makeConfig(params: {
         sshBin: null,
         configPath: params.configPath,
         includedFiles: [],
+        homePaths: [],
         warnings: [],
     };
 }

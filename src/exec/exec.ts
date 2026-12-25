@@ -9,6 +9,8 @@
 
 import { spawn } from "node:child_process";
 
+import { neverWait } from "../shared/terminal.js";
+
 /** Options for one process execution. */
 export interface ExecOptions {
     /**
@@ -229,6 +231,9 @@ export function exec(bin: string, args: readonly string[], options: ExecOptions 
             if (killTimer !== null) clearTimeout(killTimer);
             if (abortKillTimer !== null) clearTimeout(abortKillTimer);
             signal?.removeEventListener("abort", onAbort);
+            if (stdioMode === "inherit") {
+                neverWait();
+            }
         };
 
         /** Resolve with the child's outcome (idempotent: the promise ignores later calls). */

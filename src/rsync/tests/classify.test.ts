@@ -67,7 +67,7 @@ const MATRIX: MatrixRow[] = [
     { exitCode: 4, stderr: "", cls: "hard", retriable: false, promote: false },
     { exitCode: 5, stderr: "", cls: "hard", retriable: false, promote: false },
     { exitCode: 6, stderr: "", cls: "hard", retriable: false, promote: false },
-    { exitCode: 20, stderr: "", cls: "signal", retriable: false, promote: false },
+    { exitCode: 20, stderr: "", cls: "transient", retriable: true, promote: false },
     { exitCode: null, stderr: "", cls: "signal", retriable: false, promote: false },
     { exitCode: 3, stderr: "", cls: "fatal", retriable: false, promote: false },
     { exitCode: 42, stderr: "", cls: "fatal", retriable: false, promote: false },
@@ -649,6 +649,7 @@ describe("what rsync said", () => {
             'rsync: [sender] read errors mapping "/s/log": Input/output error (5)',
             'rsync: [generator] symlink "/d/l" -> "x" failed: Operation not permitted (1)',
             'rsync: [generator] failed to set times on "/d/a": Operation not permitted (1)',
+            "rsync: [generator] delete_file: unlink(old.txt) failed: Permission denied (13)",
         ])("not one that ends no run: %s", (line) => {
             expect(said(12, line, PIPE)).toBe(PIPE);
             expect(said(12, WHY, line, PIPE)).toBe(WHY);

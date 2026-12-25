@@ -15,6 +15,7 @@ import type { ResolvedConfig } from "../../../config/types.js";
 import { ConfigError } from "../../../shared/errors.js";
 import { sanitize } from "../../../shared/sanitize.js";
 import type { CliDeps } from "../context.js";
+import { pasteable } from "../../../ssh/internal/quote.js";
 import { givenConfigFlag, parseFlags, UsageError } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
 import { readStatus } from "../commands/status.js";
@@ -165,14 +166,14 @@ function assertTrusted(deps: CliDeps, path: string, what: string, configPath: st
     }
     if ((mode & 0o022) !== 0) {
         throw new ConfigError(
-            `${what} is group/other-writable (mode ${(mode & 0o777).toString(8).padStart(3, "0")}); run: chmod go-w ${path}`,
+            `${what} is group/other-writable (mode ${(mode & 0o777).toString(8).padStart(3, "0")}); run: chmod go-w ${pasteable(path)}`,
             { file: configPath },
         );
     }
     // Ownership waived for root (euid 0); mode check above still ran. See docblock.
     if (deps.euid !== null && deps.euid !== 0 && uid !== deps.euid && uid !== 0) {
         throw new ConfigError(
-            `${what} is owned by uid ${uid}, not uid ${deps.euid} or root; run: chown root ${path}`,
+            `${what} is owned by uid ${uid}, not uid ${deps.euid} or root; run: chown root ${pasteable(path)}`,
             { file: configPath },
         );
     }
@@ -261,6 +262,9 @@ async function install(deps: CliDeps, configArg?: string): Promise<number> {
             `Warning: the service runs ${deps.nodeBin}, a path that goes away when Node is upgraded, and backups would then stop at the next reboot. ` +
                 `Run \`${commandFor("install", config.configPath, deps)}\` again after every Node upgrade.`,
         );
+    }
+    if (config.homePaths.length > 0) {
+        deps.stdout(`Note: "~" in ${config.homePaths.join(", ")} is root's own home for the service. Write the whole path if you mean another one.`);
     }
     const running = deps.platform === "darwin" ? await launchdLoaded(deps) : !(await systemdStopped(deps));
     deps.stdout(
