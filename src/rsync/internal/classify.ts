@@ -297,12 +297,20 @@ function rsyncLines(stderr: string): string[] {
 }
 
 /**
- * The first line about an owner, a mode, a time or an attribute that the disk a snapshot is restored to refused, when
- * there is nothing else that went wrong with the copy; null otherwise.
+ * The first line about an owner, a mode, a time or an attribute that the disk a snapshot is restored to refused, or null.
  */
 export function refusedByDisk(stderr: string): string | null {
+    return rsyncLines(stderr).find(isRefusedByDisk) ?? null;
+}
+
+/**
+ * Whether every file of a snapshot was restored, by what rsync says in an exit 23: all lines are about an attribute of a `._name`
+ * file, about something that the disk refused, or about a socket, pipe or device that could not be made. macOS makes no socket
+ * with a path of more than 104 characters, and one of those made every restore "failed".
+ */
+export function isRestored(stderr: string): boolean {
     const lines = rsyncLines(stderr);
-    return lines.every((line) => SIDECAR.test(line) || isRefusedByDisk(line)) ? (lines.find(isRefusedByDisk) ?? null) : null;
+    return lines.length > 0 && lines.every((line) => SIDECAR.test(line) || isRefusedByDisk(line) || (NO_DEVICES.test(line) && CANNOT_STORE.test(line)));
 }
 
 /** Whether all that went wrong in a check of a restored copy is that this user may not look into a file or folder of the copy. */

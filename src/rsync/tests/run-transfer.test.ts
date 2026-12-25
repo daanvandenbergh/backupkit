@@ -1780,6 +1780,15 @@ describe("runTransfer: retry wiring", () => {
             expect([await look(true), await look(false)]).toEqual([4, 3]);
         });
 
+        // A file became a pipe, and that disk has no pipes: the old file stays, and hid one name that the disk had lost.
+        it("the older file of that name in a mirror hides no missing one", async () => {
+            const { fn } = queuedExec([res({ exitCode: 23, stdout: FOUR.replace("reg: 2", "reg: 3"), stderr: `rsync: [generator] mknod "${dir}/pipe" failed: Operation not supported (45)` })]);
+            const local = localSpec();
+            const spec: TransferSpec = { ...local, dst: { kind: "local", path: dir }, options: { ...local.options, preserveDevices: true } };
+            const { ok } = await settle(runTransfer({ rsyncBin: "/bin/rsync", spec, retryAttempts: 5, log: captureLogger().log, execFn: fn }));
+            expect(ok).toMatchObject({ status: "warning", skippedCount: 1, mergedNames: 1 });
+        });
+
         // exFAT: every run of the mirror failed on it.
         it("one that the disk cannot hold is named, and is no missing name as well", async () => {
             rmSync(join(dir, "pipe"));

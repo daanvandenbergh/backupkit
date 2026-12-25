@@ -47,7 +47,7 @@ import {
     isUnreadable,
     lacksHardLinks,
     ofEveryRestoredFile,
-    onlySidecars,
+    isRestored,
     parseStats2,
     probeLocalRsync,
     probeRemoteRsync,
@@ -58,6 +58,7 @@ import {
     onlyContent,
     rsyncOperand,
     TRANSFER_CAPTURE_CHARS,
+    uncopiedPaths,
     withoutSidecars,
 } from "../rsync/rsync.js";
 import type { RetentionPlan } from "../retention/retention.js";
@@ -73,6 +74,7 @@ import {
     type HistoryMark,
     type IsAway,
     isJudged,
+    isStartedOver,
     disownEmpty,
     aheadOf,
     forgetAhead,
@@ -124,7 +126,7 @@ import {
 } from "./internal/places.js";
 import { backoffUntil, BackoffTracker, isOverdue, nextDueAt, REMIND_MS, Scheduler } from "./internal/scheduler.js";
 import { evaluateDiskGuard, shortOf } from "./internal/disk-guard.js";
-import { closeTop, deletePlanned, emptyDestination, isElsewhere, isSameFolder, MOVED, moveAway, NAMELESS, planPruning, runMirror, runTarget, type DestinationFolder, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
+import { closeTop, deletePlanned, emptyDestination, isElsewhere, isNewArchive, isSameFolder, MOVED, moveAway, NAMELESS, planPruning, runMirror, runTarget, type DestinationFolder, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
 import type {
     CheckOptions,
     CheckProgress,
@@ -892,6 +894,8 @@ export class Backupkit {
      * Of every other one, whether the push jail turns it away. The jail answers `rsync --version` for any key it holds, also one
      * that it holds in the folder of another target, so this asks something about the target's own. Of a pull as well: with the
      * key of a jailed one it is turned away too. Any other answer than a refusal is fine: a restricted account need not have `df`.
+     *
+     * And of a pull, whether its source is there: with a typo in it `check` said "ready", and every run failed.
      */
     private async serverProblem(target: ResolvedTarget): Promise<string | null> {
         const place = target.direction === "push" ? target.dst : target.src;
@@ -907,19 +911,35 @@ export class Backupkit {
                 timeoutMs: 20_000,
             });
         /** Whether the server says yes to a test of `path`. */
-        const is = async (test: "-d" | "-e" | "-h" | "-O" | "-w", path: string): Promise<boolean> => (await ask("test", test, path)).exitCode === 0;
+        const is = async (test: "-d" | "-e" | "-h" | "-O" | "-r" | "-w", path: string): Promise<boolean> => (await ask("test", test, path)).exitCode === 0;
         try {
             if (target.dst.kind === "remote" && target.mode === "snapshot") {
                 const store = this.storeFor(target, "unattended");
                 await store.tryWrite();
-                return await this.emptied(target, await store.listComplete());
+                const names = await store.listComplete();
+                const hasBegun = names.length === 0 && (await store.newestPartial()) !== null;
+                return await this.emptied(target, names, hasBegun);
             }
             const { stderr } = await ask("df", "-Pk", "--", place.path);
             if (JAIL_REFUSED.needle.test(stderr)) {
                 return JAIL_REFUSED.meaning;
             }
+            const path = sanitize(place.path);
             if (target.direction === "pull") {
-                return null;
+                const { exitCode, stdout } = await ask("ls", "-A", "--", `${place.path}/`);
+                if (exitCode === 0) {
+                    return stdout.trim() === "" ? await this.emptySource(target) : null;
+                }
+                // A program in the place of rsync, as one for sudo, can read more than the login itself.
+                if (target.rsync.remoteRsyncBin !== null || !(await is("-e", "/"))) {
+                    return null;
+                }
+                if (await is("-d", place.path)) {
+                    return (await is("-r", place.path)) ? null : `the source ${path} on the server cannot be read by this account`;
+                }
+                return (await is("-e", place.path))
+                    ? `the source ${path} on the server is a file - name the folder that it is in`
+                    : `the source ${path} on the server does not exist, or this account may not look there`;
             }
             // One that says no to everything, or knows no `test`, says nothing about this folder.
             if (!(await is("-e", "/"))) {
@@ -927,7 +947,7 @@ export class Backupkit {
             }
             const isThere = await is("-d", place.path);
             if (!isThere && ((await is("-e", place.path)) || (await is("-h", place.path)))) {
-                return `${sanitize(place.path)} on the server is not a folder`;
+                return `${path} on the server is not a folder`;
             }
             // rsync makes the folder itself, but not the one it is in. The top of a copy has the mode of its source, and when
             // that forbids to write, rsync allows it to its owner for the time it takes.
@@ -1221,7 +1241,9 @@ export class Backupkit {
     private async guardedBy(target: ResolvedTarget): Promise<TargetRunReport[]> {
         const moved = await this.movedFrom(target);
         // Everywhere that a folder is written down: one that was renamed on its disk kept its number, and an older report was taken for the one about it.
-        const away = <T extends HistoryMark>(mark: T | null | undefined): T | undefined => (mark ? { ...mark, folder: MOVED } : undefined);
+        // But not what somebody has accepted of the archive where it is now, before the first run there: that one asked for the same `--force` again.
+        const place = this.aboutTarget(target).archive;
+        const away = <T extends HistoryMark & { archive?: string }>(mark: T | null | undefined): T | undefined => (mark ? { ...mark, folder: mark.archive === place ? mark.folder : MOVED } : undefined);
         return moved.length === 0
             ? this.reportsOf(target)
             : moved.map((report) => ({ ...report, folders: [MOVED], historyMark: away(report.historyMark), historyAccepted: away(report.historyAccepted) }));
@@ -1546,9 +1568,11 @@ export class Backupkit {
         const reports = await this.reportsOf(target);
         const settled = toRun && reports.some(({ reason }) => reason === "config-changed") && !(await this.outdated(target, signal));
         let names: string[] = [];
+        // Not what the run that goes on has written down of itself, in case it is killed: a failed one counted for two.
+        const others = ({ runId }: TargetRunReport): boolean => !toRun || runId !== this.going.get(target.name);
         const derive = (all: TargetRunReport[]): DerivedBackoff =>
             deriveBackoff(
-                all.map((report) =>
+                all.filter(others).map((report) =>
                     settled && report.reason === "config-changed"
                         ? // It has the date of the last backup as well, so it counts as a run that was skipped.
                           { ...report, status: "skipped" }
@@ -2111,6 +2135,11 @@ export class Backupkit {
                 lastRunAt: async () => (await this.historyOf(target)).lastSuccessAt,
                 mirroredBefore: async () => lastWroteMirror(await this.reportsOf(target)),
                 snapshotsThere: () => this.snapshotsUnder(target, options.signal),
+                serverTop: async () => {
+                    const { remote, path } = target.dst as Extract<Endpoint, { kind: "remote" }>;
+                    const how = { sshBin: this.sshBin(), context: "unattended" as const, authSock: this.authSockFor(remote), log: this.log, timeoutMs: 20_000 };
+                    return (await runRemote(remote, ["ls", "-A", "--", path], { ...how, signal: options.signal })).stdout.split("\n");
+                },
                 folder: () => this.folderOf(target, options.signal),
                 knownFolders: async () => knownFolders(await this.reportsOf(target)),
                 outdated: () => this.outdated(target, options.signal),
@@ -2144,6 +2173,7 @@ export class Backupkit {
                 removeEmpty: (name) => this.removeEmpty(target, store, name),
                 lastSuccessAt: async () =>
                     (await this.historyOf(target)).lastSuccessAt,
+                startedOver: async () => isStartedOver(await this.reportsOf(target)),
                 saved: (saved) => this.noteProgress(target, saved),
                 beingRestored: (snapshot) => this.restores.reading(target.name, snapshot),
                 folder: () => this.folderOf(target, options.signal),
@@ -2862,7 +2892,7 @@ export class Backupkit {
         const links = !dryRun && (await lacksHardLinks(output)) ? [] : ["-H"];
         /** Whether a pass got everything over; what only concerns macOS's own `._name` files does not count. */
         const whole = (result: ExecResult): boolean =>
-            result.exitCode === 0 || (result.exitCode === 23 && !result.truncated && (onlySidecars(result.stderr) || refusedByDisk(result.stderr) !== null));
+            result.exitCode === 0 || (result.exitCode === 23 && !result.truncated && isRestored(result.stderr));
         /** One rsync, tried again when only its link has dropped. */
         const overLink = (label: string, args: string[]): Promise<ExecResult> => withTransientRetry(
             async () => {
@@ -2916,6 +2946,14 @@ export class Backupkit {
                 target: target.name,
             });
         }
+        const { pipes } = uncopiedPaths(copy.stderr, "", output);
+        if (pipes.length > 0) {
+            this.log.warn(
+                `every file was restored to ${output}, but ${pipes.length} ${pipes.length === 1 ? "socket, pipe or device" : "sockets, pipes or devices"} could not be made there: ` +
+                    `${pipes.slice(0, 5).map((path) => sanitize(readableName(path))).join(", ")}${pipes.length > 5 ? ", ..." : ""}`,
+                { target: target.name },
+            );
+        }
         const stats = parseStats2(copy.stdout);
         if (dryRun) {
             return {
@@ -2942,9 +2980,11 @@ export class Backupkit {
         if (options.verify === true) {
             leaves(`everything is in ${output}, but it was not checked`);
             const unchecked = `Everything is in ${output}, but it was not checked`;
+            // What could not be made was said above, and is no difference as well.
+            const notMade = pipes.length > 0 ? ["--no-devices", "--no-specials"] : [];
             // Its link can drop as well: that was a "difference", in a good copy that the docs then said to delete.
             const verify = await overLink("restore verify", [
-                "-a", "--checksum", "--dry-run", "--itemize-changes", ...hardening, ...recorded, ...onlyContent(target.rsync.xattrs), ...remoteArgs, src, output,
+                "-a", "--checksum", "--dry-run", "--itemize-changes", ...hardening, ...notMade, ...recorded, ...onlyContent(target.rsync.xattrs), ...remoteArgs, src, output,
             ]).catch((error: unknown) => {
                 throw new RestoreError(`restore verify did not finish: ${describeError(error)}. ${unchecked}`);
             });
@@ -3150,7 +3190,8 @@ export class Backupkit {
                 if (newest !== undefined) {
                     const alone = others.filter((name) => left.includes(name));
                     const folder = target.dst.kind === "local" ? (await this.folderOf(target))?.id : undefined;
-                    const mark = { newest, count: left.length - alone.length, ...(alone.length === 0 ? {} : { others: alone }), ...(folder === undefined ? {} : { folder }) };
+                    const { archive } = this.aboutTarget(target);
+                    const mark = { newest, count: left.length - alone.length, archive, ...(alone.length === 0 ? {} : { others: alone }), ...(folder === undefined ? {} : { folder }) };
                     const isAway = await this.awayFrom(target);
                     await this.correctHistory(target, (reports) => acceptHistory(this.config.stateDir, reports, complete, mark, isAway));
                 }
@@ -3382,9 +3423,9 @@ export class Backupkit {
 
     /**
      * What every run says of a destination that was backed up to before and has nothing in it now, or null: its disk is not mounted.
-     * `there` is what is in it. The same questions as each runner asks.
+     * `there` is what is in it, and `hasBegun` whether that is an unfinished snapshot. The same questions as each runner asks.
      */
-    private async emptied(target: ResolvedTarget, there: string[]): Promise<string | null> {
+    private async emptied(target: ResolvedTarget, there: string[], hasBegun = there.some((name) => name.endsWith(".partial"))): Promise<string | null> {
         const isSnapshot = (name: string): boolean => parseSnapshotName(name) !== null;
         const empty = target.mode === "snapshot" ? !there.some(isSnapshot) : there.every((name) => isDiskFolder(name) || name === ".DS_Store");
         if (!empty) {
@@ -3397,9 +3438,17 @@ export class Backupkit {
         // A mirror of a source without files is rightly empty, and so is the very folder that was mirrored to last.
         const rightly = target.mode === "mirror" && (hasNoFiles(newestStats(reports, this.deps.now()) ?? { totalFiles: 0 }) || isSameFolder(seen[0], here?.id));
         const last = (await this.historyOf(target)).lastSuccessAt;
-        const begun = there.some((name) => name.endsWith(".partial"));
-        const wrong = last === null ? !begun && isElsewhere(here, seen) : !rightly;
+        const isNew = target.mode === "snapshot" && isStartedOver(reports) && isNewArchive(here, seen, hasBegun);
+        const wrong = last === null ? !hasBegun && isElsewhere(here, seen) : !rightly && !isNew;
         return wrong ? emptyDestination(sanitize(formatEndpoint(target.dst)), last, target) : null;
+    }
+
+    /** What every run says of a source with nothing in it, or null when that is fine: it had no files before either, and is not mirrored. */
+    private async emptySource(target: ResolvedTarget): Promise<string | null> {
+        const before = newestStats(await this.reportsOf(target), this.deps.now());
+        return target.mode === "mirror" || (before !== null && !hasNoFiles(before))
+            ? `the source ${sanitize(formatEndpoint(target.src))} is EMPTY, so every run is refused - is its disk mounted?`
+            : null;
     }
 
     /**
@@ -3448,8 +3497,9 @@ export class Backupkit {
          * to fail the check. Not for a disabled target: that one stops no backup.
          */
         const complain = (target: ResolvedTarget, problem: string): void => {
+            const line = `target ${target.name}: ${problem}`;
             if (target.enabled) {
-                errors.push(`target ${target.name}: ${problem}`);
+                errors.push(...(errors.includes(line) ? [] : [line]));
             } else {
                 this.log.warn("this disabled target could not be used now", { target: target.name, error: problem });
             }
@@ -3473,6 +3523,11 @@ export class Backupkit {
             if (problem !== null) {
                 complain(target, problem);
             }
+        }
+
+        // One of root, after a run with sudo: every run without it was refused, and `check` said "ready".
+        for (const target of this.config.targets.filter(({ enabled }) => enabled)) {
+            await this.reportsOf(target).catch((error: unknown) => complain(target, describeError(error)));
         }
 
         // Every run would say that it cannot write its history down. What else is wrong with that folder is said elsewhere.
@@ -3590,16 +3645,19 @@ export class Backupkit {
         const pushes = this.config.targets.filter((target) => target.dst.kind === "remote" && answered.has(target.dst.remote.name));
         const usablePushes = await checkRoots(pushes);
         for (const target of this.config.targets.filter(({ enabled, src }) => enabled && src.kind === "local")) {
-            const why = await sourceProblem(target.src.path);
+            const { path } = target.src;
+            const why = await sourceProblem(path)
+                .then(async (found) => found ?? ((await readdir(path)).length === 0 ? await this.emptySource(target) : null))
+                .catch(describeError);
             if (why !== null) {
-                errors.push(`target ${target.name}: ${why}`);
+                complain(target, why);
             }
         }
         for (const target of this.config.targets.filter((entry) => entry.enabled && answered.has(remoteOf(entry)?.name ?? ""))) {
             // In the place of another target it would only make a folder there.
             const why = pushes.includes(target) && !usablePushes.includes(target) ? null : await this.serverProblem(target);
             if (why !== null) {
-                errors.push(`target ${target.name}: ${why}`);
+                complain(target, why);
             }
         }
 

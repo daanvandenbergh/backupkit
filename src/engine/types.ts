@@ -228,7 +228,14 @@ export interface TargetRunReport {
         others?: string[];
         /** As in `historyMark`. */
         folder?: string;
+        /** The archive that was looked at: no run can have been there yet, and then this is on a report about the one that it came from. */
+        archive?: string;
     } | null;
+    /**
+     * Set on a run that began a new archive with `--force` where there was nothing left of the old one, or went on
+     * with that. Until a backup is saved there, the next run goes on with what was copied, without another `--force`.
+     */
+    startedOver?: true;
 }
 
 /** The summary `run()` returns: one invocation over its due (or forced) targets. */

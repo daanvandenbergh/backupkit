@@ -43,6 +43,11 @@ const CONNECT_TIMEOUT_S = 15;
  * Explicit remotes carry the full set: the no-hang baseline, the contextual
  * StrictHostKeyChecking, the dedicated known_hosts file, IdentitiesOnly,
  * PreferredAuthentications=publickey, `-p <port>` and `-i <identityFile>`.
+ * And they go past two lines that people have under `Host *`: `IdentityAgent`,
+ * as 1Password tells them to write, wins over SSH_AUTH_SOCK, so ssh asked an
+ * agent that does not have the unlocked key, and every run failed; and with a
+ * `ControlPath` `check` went through a connection that somebody had opened with
+ * another key, and said "ready" of a key that the server refuses.
  *
  * Alias remotes carry exactly the non-negotiable baseline plus the contextual
  * StrictHostKeyChecking and LogLevel=ERROR - NO identity, port, or
@@ -79,6 +84,8 @@ export function sshArgs(remote: ResolvedRemote, context: SshContext): string[] {
         ...baseline,
         "-o", `UserKnownHostsFile=${remote.knownHostsFile}`,
         "-o", "IdentitiesOnly=yes",
+        "-o", "IdentityAgent=SSH_AUTH_SOCK",
+        "-o", "ControlPath=none",
         "-o", "PreferredAuthentications=publickey",
         "-o", "LogLevel=ERROR",
         "-p", String(remote.port),

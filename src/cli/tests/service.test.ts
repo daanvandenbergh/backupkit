@@ -92,13 +92,40 @@ describe("Linux lifecycle", () => {
         expect(h.out.at(-1)).toContain("sudo backupkit service restart");
     });
 
-    // Alpine, or a container. The unit was written, the error was "spawn systemctl ENOENT", and `uninstall` failed with it too.
-    it("install without systemd changes nothing, and says what to use", async () => {
-        const h = fakeDeps();
-        h.deps.execFn = async () => Promise.reject(new Error("spawn systemctl ENOENT"));
-        expect(await main(["service", "install"], h.deps)).toBe(1);
-        expect(h.err).toEqual([expect.stringMatching(/^Error: this machine has no systemd .*Nothing was changed\. .*`backupkit start`.*cron run `backupkit run`\.$/)]);
-        expect([h.fileMap.has(SYSTEMD_UNIT_PATH), h.mkdirs, h.out]).toEqual([false, [], []]);
+    // Alpine, or a container. The unit was written, the error was "spawn systemctl ENOENT", and `uninstall` failed with it too. In
+    // a WSL without systemd there is a `systemctl`, and it was "daemon-reload failed (exit 1)".
+    it.each(["install", "start", "restart"])("%s without systemd changes nothing, and says what to use", async (verb) => {
+        const files: Record<string, string> = verb === "install" ? {} : { [SYSTEMD_UNIT_PATH]: "old" };
+        const h = fakeDeps({ systemd: false, files });
+        expect(await main(["service", verb], h.deps)).toBe(1);
+        expect(h.err).toEqual([
+            expect.stringMatching(
+                new RegExp(`^Error: this machine does not run systemd, so the service cannot be ${verb === "install" ? "installed" : "started"} here\\. Nothing was changed\\. .*\`backupkit start\`.*cron run \`backupkit run\`\\.$`),
+            ),
+        ]);
+        expect([Object.fromEntries(h.fileMap), h.mkdirs, h.out, h.execCalls]).toEqual([files, [], [], []]);
+    });
+
+    // Version 2.5.0 left its unit file there, and every verb ended in "spawn systemctl ENOENT", `uninstall` as well.
+    it.each([true, false])("a unit file that was left without systemd can be looked at and removed (systemctl: %s)", async (hasTool) => {
+        const h = fakeDeps({ systemd: false, files: { [SYSTEMD_UNIT_PATH]: "old" } });
+        if (!hasTool) {
+            h.deps.execFn = async () => Promise.reject(new Error("spawn systemctl ENOENT"));
+        }
+        expect(await main(["service", "status"], h.deps)).toBe(0);
+        expect(h.out[0]).toBe("Service: installed, but this machine does not run systemd, so nothing starts it");
+        expect(await main(["service", "stop"], h.deps)).toBe(0);
+        expect(h.out.at(-1)).toBe("Service is already stopped.");
+        expect(await main(["service", "uninstall"], h.deps)).toBe(0);
+        expect([h.out.at(-1), h.fileMap.has(SYSTEMD_UNIT_PATH), h.err]).toEqual(["Service uninstalled.", false, []]);
+        // What enables it is a link, and that goes too where there is a tool for it.
+        expect(h.execCalls.map((call) => call.args[0])).toEqual(hasTool ? ["disable", "daemon-reload"] : []);
+    });
+
+    it("a state that systemd does not name is shown as unknown", async () => {
+        const h = fakeDeps({ files: installedFiles("linux") });
+        await main(["service", "status"], h.deps);
+        expect(h.out[0]).toBe("Service: unknown");
     });
 
     it("install writes the unit, reloads, enables, and points at service start", async () => {
@@ -108,12 +135,11 @@ describe("Linux lifecycle", () => {
         expect(unit).toContain("Restart=on-failure");
         expect(unit).toContain('ExecStart="/usr/bin/node" "/opt/backupkit/dist/cli/main.js" "daemon" "--config" "/etc/backupkit/config.jsonc"');
         expect(h.execCalls.map((call) => [call.bin, ...call.args])).toEqual([
-            ["systemctl", "--version"],
             ["systemctl", "daemon-reload"],
             ["systemctl", "enable", "backupkit"],
             ["systemctl", "is-active", "backupkit"],
         ]);
-        expect(h.execCalls[1].options?.stdio).toBe("inherit");
+        expect(h.execCalls[0].options?.stdio).toBe("inherit");
         expect(h.out).toEqual(["Service installed. Start it with: sudo backupkit service start"]);
         expect(h.fileMap.has(NEWSYSLOG_CONF_PATH)).toBe(false);
         // No logging.file in the default fixture: only the stateDir, which is an
@@ -240,19 +266,15 @@ describe("Linux lifecycle", () => {
         expect(h.execCalls.map((call) => [call.bin, ...call.args])).toContainEqual(["systemctl", "daemon-reload"]);
     });
 
-    it("an up-to-date unit is left alone: no rewrite notice, no daemon-reload", async () => {
-        const h = fakeDeps({
-            files: installedFiles("linux"),
-            execResults: [
-                {
-                    match: (bin, args) => bin === "systemctl" && args[0] === "is-active",
-                    result: makeExecResult({ stdout: "inactive\n", exitCode: 3 }),
-                },
-            ],
-        });
-        expect(await main(["service", "start"], h.deps)).toBe(0);
-        expect(h.out).toEqual(["Service started."]);
-        expect(h.execCalls.map((call) => call.args[0])).not.toContain("daemon-reload");
+    // The reload after an earlier change had failed: the file was right, and systemd went on with the unit from before it.
+    it.each([["start", "started"], ["restart", "restarted"]])("%s with an up-to-date unit has no rewrite notice, and systemd reads it first", async (verb, said) => {
+        const h = fakeDeps({ files: installedFiles("linux") });
+        expect(await main(["service", verb], h.deps)).toBe(0);
+        expect(h.out).toEqual([`Service ${said}.`]);
+        expect(h.execCalls.map((call) => call.args[0]).filter((arg) => arg !== "is-active")).toEqual(["daemon-reload", verb]);
+        const bad = fakeDeps({ files: installedFiles("linux"), execResults: [{ match: (_bin, args) => args[0] === "daemon-reload", result: makeExecResult({ exitCode: 1 }) }] });
+        expect(await main(["service", verb], bad.deps)).toBe(1);
+        expect([bad.execCalls.map((call) => call.args[0]), bad.err]).toEqual([["daemon-reload"], ["Error: systemctl daemon-reload failed (exit 1)."]]);
     });
 
     it.each([["start"], ["stop"], ["restart"]])("%s without an installed unit exits 1 naming service install", async (verb) => {
@@ -466,7 +488,8 @@ describe("the node a service unit runs", () => {
     it.each(["darwin", "linux"])("%s: install writes the lasting path without a warning, and start does not change it back", async (platform) => {
         const versioned = nodeIn("Cellar/node/26.1.0/bin");
         const linked = nodeIn("homebrew/bin", versioned);
-        const h = fakeDeps({ platform, env: { PATH: dirname(linked) } });
+        const running = { match: (_bin: string, args: string[]) => args[0] === "print", result: makeExecResult({ stdout: "\tpid = 12\n" }) };
+        const h = fakeDeps({ platform, env: { PATH: dirname(linked) }, execResults: [running] });
         h.deps.nodeBin = versioned;
         expect(await main(["service", "install"], h.deps)).toBe(0);
         const unit = platform === "darwin" ? LAUNCHD_PLIST_PATH : SYSTEMD_UNIT_PATH;
@@ -601,6 +624,21 @@ describe("macOS lifecycle", () => {
         const warm = fakeDeps({ platform: "darwin", files: installedFiles("darwin"), execResults: [loaded()] });
         expect(await main(["service", "start"], warm.deps)).toBe(0);
         expect(warm.out).toEqual(["Service is already running."]);
+    });
+
+    // It ended well, by a `kill` or in Activity Monitor, and launchd does not start one again that does.
+    it("start starts a job that is loaded without a process, and leaves one that runs", async () => {
+        const { h, verbs } = launchd();
+        expect(await main(["service", "start"], h.deps)).toBe(0);
+        expect([verbs(), h.out]).toEqual([["bootout", "bootstrap"], ["Service started."]]);
+        const stuck = launchd(0, 5);
+        expect(await main(["service", "start"], stuck.h.deps)).toBe(1);
+        expect([stuck.verbs(), stuck.h.out]).toEqual([["bootout"], []]);
+        for (const says of ["\tstate = running\n", "\tstate = xpcproxy\n\tpid = 12\n"]) {
+            const h = fakeDeps({ platform: "darwin", files: installedFiles("darwin"), execResults: [loaded(says)] });
+            expect(await main(["service", "start"], h.deps)).toBe(0);
+            expect([h.out, h.execCalls.length]).toEqual([["Service is already running."], 1]);
+        }
     });
 
     /** A launchd that has the job loaded, and is done unloading it `slow` looks after the `bootout`. */

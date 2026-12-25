@@ -580,6 +580,13 @@ describe("targets", () => {
         // Written as advised, these kept nothing, and with the first one there was no warning any more.
         [["*", "! ~/Documents"], '"! ~/Documents" takes nothing back from the other patterns, and only excludes what is called that - to keep "/Documents" in the backup, write "+ /Documents", "+ /Documents/***" right before "*" instead when the source is that home folder (if that is the name, write "- ! ~/Documents")'],
         [["*", "!./x"], '"!./x" takes nothing back from the other patterns, and only excludes what is called that - to keep "/x" in the backup, write "+ /x", "+ /x/***" right before "*" instead (if that is the name, write "- !./x")'],
+        // A no-break space, as from a web page: the advice was the same pattern once more.
+        [["+\u00a0tmp", "*.o"], '"+\u00a0tmp" has U+00A0, an invisible character, and no space after the "+", so it only excludes what is called that - write "+ tmp" (if that is the name, write "- +\u00a0tmp")'],
+        [["*.o", "-\u200b tmp"], '"-\u200b tmp" has U+200B, an invisible character, and no space after the "-", so it only excludes what is called that - write "- tmp" (if that is the name, write "- -\u200b tmp")'],
+        // rsync takes "+ Documents//***" for something that no path looks like.
+        [["*", "!Documents//"], '"!Documents//" takes nothing back from the other patterns, and only excludes what is called that - to keep "Documents/" in the backup, write "+ Documents/***" right before "*" instead (if that is the name, write "- !Documents//")'],
+        [["*", "!/"], '"!/" takes nothing back from the other patterns, and only excludes what is called that (if that is the name, write "- !/")'],
+        [["*", "!~/"], '"!~/" takes nothing back from the other patterns, and only excludes what is called that (if that is the name, write "- !~/")'],
         [["*", "+  keep"], '"+  keep" has more than one space after the "+", so it is about a name that begins with a space - write "+ keep"'],
         [["-  tmp"], '"-  tmp" has more than one space after the "-", so it is about a name that begins with a space - write "- tmp"'],
         // It has to be a string of the config.

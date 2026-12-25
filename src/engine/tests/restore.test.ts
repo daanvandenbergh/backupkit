@@ -539,6 +539,35 @@ describe("restore", () => {
         });
     });
 
+    // With `preserveDevices`: "FAILED ... delete that before you try again", of a copy that has every file, and again at every try.
+    it.each([1, 7])("%i sockets that cannot be made there are a warning, and no difference in the check", async (count) => {
+        const stderr = (dir: string): string => Array.from({ length: count }, (_, at) => `rsync: [generator] mknod "${dir}/d/sock${at}" failed: Invalid argument (22)`).join("\n");
+        const calls: string[][] = [];
+        const { log, lines } = captureLogger("warn");
+        fixture = await makeKit({
+            target: { rsync: { ...makeTarget().rsync, preserveDevices: true } },
+            deps: {
+                logger: log,
+                execFn: async (_bin, args) => {
+                    calls.push([...args]);
+                    await writeFile(join(args.at(-1) as string, "a.txt"), "x");
+                    return makeExecResult(calls.length === 1 ? { exitCode: 23, stderr: stderr(args.at(-1) as string) } : {});
+                },
+            },
+        });
+        await seedSnapshots(fixture);
+        const out = join(fixture.root, "out");
+        expect(await fixture.kit.restore({ target: "web", snapshot: "latest", output: out, verify: true })).toMatchObject({ verified: true });
+        expect(lines).toEqual([
+            expect.stringContaining(
+                count === 1
+                    ? `every file was restored to ${out}, but 1 socket, pipe or device could not be made there: d/sock0`
+                    : `every file was restored to ${out}, but 7 sockets, pipes or devices could not be made there: d/sock0, d/sock1, d/sock2, d/sock3, d/sock4, ...`,
+            ),
+        ]);
+        expect(calls.map((args) => args.includes("--no-specials"))).toEqual([false, true]);
+    });
+
     describe("a snapshot whose attributes macOS keeps in `._name` files", () => {
         const sidecar = 'rsync: [sender] get_xattr_names: llistxattr("/a/2026-08-05T000000Z/._a.txt",1024) failed: Operation not permitted (1)';
 

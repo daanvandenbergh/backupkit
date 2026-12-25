@@ -82,10 +82,11 @@ export {
     isSidecar,
     ofEveryRestoredFile,
     onlyClosed,
-    onlySidecars,
+    isRestored,
     pathOf,
     readableName,
     refusedByDisk,
+    uncopiedPaths,
 } from "./internal/classify.js";
 export { hasKept, isDiskFolder, isUnreadable, lacksHardLinks, mergedNames, withoutSidecars } from "./internal/local-files.js";
 export { parseStats2, type RsyncStats } from "./internal/stats.js";
@@ -704,7 +705,7 @@ export async function runTransfer(params: {
         const counts = stats !== null && dst.kind === "local" && countable;
         const mirrored = counts && params.staging === undefined;
         // A mirror still has its older version of what was not copied.
-        const older = mirrored ? (await existing(dst.path, [...uncopied.vanished, ...uncopied.unopened])).length : 0;
+        const older = mirrored ? (await existing(dst.path, [...uncopied.vanished, ...uncopied.unopened, ...uncopied.pipes])).length : 0;
         /** What another run would still do, with these patterns left out as well, or null when that could not be found out. */
         const lookAgain = (exclude: readonly string[], all = false): Promise<RsyncStats | null> => {
             const other = { ignoreErrors: true, linkDestBase: null, ...(all ? { rewritesNames: false, sidecars: false } : {}) };

@@ -94,6 +94,7 @@ function makeDeps(overrides: Partial<MirrorRunnerDeps> = {}): MirrorRunnerDeps {
         lastRunAt: async () => null,
         mirroredBefore: async () => "no",
         snapshotsThere: async () => NONE,
+        serverTop: async () => [],
         folder: async () => null,
         knownFolders: async () => [],
         outdated: async () => false,
@@ -766,6 +767,25 @@ describe("runMirror pipeline", () => {
             const target = mirrorTarget({ direction: "push", jail: false, destination: "/srv/www", dst: { kind: "remote", remote: await makeRemote(dir), path: "/srv/www" } });
             const report = await runMirror(target, makeDeps({ estimate: async () => makeStats({ createdFiles: 9, deletedFiles: 1 }) }));
             expect(report.error).toMatch(/^\S+:\/srv\/www is not a copy of the source/);
+        });
+
+        // `check` said "ready", and the first run into a new folder that somebody had opened in Finder was refused.
+        it.each([
+            { name: "one of Finder", top: [".DS_Store", ""], asked: 1, status: "success" },
+            { name: "another file", top: ["photo", ""], asked: 1, status: "failed" },
+            { name: "a server that does not say", top: null, asked: 1, status: "failed" },
+            { name: "more than one file", top: [".DS_Store", "photo", ""], deletedFiles: 2, asked: 0, status: "failed" },
+            { name: "a server that is no Mac", top: [".DS_Store", ""], macReceiver: false, asked: 0, status: "failed" },
+            { name: "a copy with files", top: [".DS_Store", "a", ""], createdFiles: 1, asked: 0, status: "success" },
+            { name: "one that the source has too, where there was a backup", top: [".DS_Store", ""], createdFiles: 8, deletedFiles: 0, last: true, asked: 1, status: "failed" },
+        ])("a Mac server is asked for that one file: $name", async ({ top, asked, status, createdFiles = 9, deletedFiles = 1, macReceiver = true, last = false }) => {
+            const target = mirrorTarget({ direction: "push", jail: false, destination: "/srv/www", dst: { kind: "remote", remote: await makeRemote(dir), path: "/srv/www" } });
+            const serverTop = vi.fn(async () => top ?? Promise.reject(new Error("no route to host")));
+            const estimate = async () => makeStats({ createdFiles, deletedFiles });
+            const before = last ? { lastRunAt: async () => new Date("2026-08-09T09:00:00Z"), previousStats: left(9) } : {};
+            const report = await runMirror(target, makeDeps({ macReceiver, serverTop, estimate, ...before }));
+            expect([report.status, serverTop.mock.calls.length > 0 ? 1 : 0]).toEqual([status, asked]);
+            expect(report.error ?? "").toContain(last ? "is EMPTY, but this target was last backed up" : "");
         });
 
         it("a dry run of a copy says how many would go", async () => {

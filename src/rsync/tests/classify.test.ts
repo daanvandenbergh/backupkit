@@ -15,7 +15,7 @@ import {
     noAttributes,
     nonRegularPaths,
     relativePath,
-    onlySidecars,
+    isRestored,
     describeRsyncStderr,
     type Difference,
     type ExitClass,
@@ -351,12 +351,13 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
         expect(linked("a")).toBe(linked("some/other"));
     });
 
-    it("refusedByDisk: the first owner, mode or time that was refused, when nothing else went wrong", () => {
+    it("refusedByDisk: the first owner, mode or time that was refused", () => {
         const chown = 'rsync: [receiver] chown "/o/x" failed: Operation not permitted (1)';
         const sidecar = 'rsync: [sender] failed to read xattr rsync.%stat for "/a/._x": Operation not permitted (1)';
         expect(refusedByDisk(`${sidecar}\n${chown}\nrsync: [generator] failed to set times on "/o/y": Operation not permitted (1)\n${SUMMARY}\n`)).toBe(chown);
         expect(refusedByDisk(`${sidecar}\n${SUMMARY}`)).toBeNull();
-        expect(refusedByDisk(`${chown}\nrsync: [receiver] mkstemp "/o/.y.AbCdEf" failed: Permission denied (13)\n${SUMMARY}`)).toBeNull();
+        expect(isRestored(`${sidecar}\n${chown}\n${SUMMARY}\n`)).toBe(true);
+        expect(isRestored(`${chown}\nrsync: [receiver] mkstemp "/o/.y.AbCdEf" failed: Permission denied (13)\n${SUMMARY}`)).toBe(false);
         expect(refusedByDisk("")).toBeNull();
         // With `xattrs`, every restore to a disk that keeps none failed, and all of it was there.
         const attribute = 'rsync: [receiver] rsync_xal_set: lsetxattr("/o/x","user.a") failed: Operation not supported (95)';
@@ -374,7 +375,8 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
         // Then the file itself was not sent.
         expect(refusedByDisk(`${closed("sender")}\n${SUMMARY}`)).toBeNull();
         expect(refusedByDisk(`${closed("generator").replace("Permission denied (13)", "Input/output error (5)")}\n${SUMMARY}`)).toBeNull();
-        expect(refusedByDisk(`${closed("generator")}\nrsync: [receiver] mkstemp "/o/d/.one.AbCdEf" failed: Permission denied (13)\n${SUMMARY}`)).toBeNull();
+        expect(isRestored(`${closed("generator")}\n${SUMMARY}`)).toBe(true);
+        expect(isRestored(`${closed("generator")}\nrsync: [receiver] mkstemp "/o/d/.one.AbCdEf" failed: Permission denied (13)\n${SUMMARY}`)).toBe(false);
     });
 
     it("onlyClosed: every line is about the copy, and that this user may not look at it", () => {
@@ -386,13 +388,13 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
     });
 
     // A line that a login script of the server prints made a failure of a restore that has every file.
-    it("refusedByDisk, onlySidecars: only what rsync itself says counts", () => {
+    it("refusedByDisk, isRestored: only what rsync itself says counts", () => {
         const noise = "/home/me/.bashrc: line 12: /usr/local/cargo/env: No such file or directory";
         const chown = 'rsync: [receiver] chown "/o/x" failed: Operation not permitted (1)';
         const sidecar = 'rsync: [sender] failed to read xattr rsync.%stat for "/a/._x": Operation not permitted (1)';
         expect(refusedByDisk(`${noise}\n${chown}\n${SUMMARY}`)).toBe(chown);
-        expect(onlySidecars(`${noise}\n${sidecar}\n${SUMMARY}`)).toBe(true);
-        expect(onlySidecars(`${noise}\n${SUMMARY}`)).toBe(false);
+        expect(isRestored(`${noise}\n${sidecar}\n${SUMMARY}`)).toBe(true);
+        expect(isRestored(`${noise}\n${SUMMARY}`)).toBe(false);
         for (const line of [
             "ERROR: x failed verification -- update discarded.",
             'recv_files: "/o/x" is a directory',
@@ -401,8 +403,21 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
             "IO error encountered -- skipping file deletion",
             "cannot delete non-empty directory: x",
         ]) {
-            expect([refusedByDisk(`${chown}\n${line}`), onlySidecars(`${sidecar}\n${line}`)], line).toEqual([null, false]);
+            expect([isRestored(`${chown}\n${line}`), isRestored(`${sidecar}\n${line}`)], line).toEqual([false, false]);
         }
+    });
+
+    // One socket with a path that macOS makes none for, and no restore of that snapshot was ever a success.
+    it("isRestored: a socket, a pipe or a device that cannot be made is no file", () => {
+        const mknod = (reason: string): string => `rsync: [generator] mknod "/o/d/sock" failed: ${reason}`;
+        for (const reason of ["Invalid argument (22)", "File name too long (63)", "Operation not supported (45)", "Operation not permitted (1)"]) {
+            expect(isRestored(`${mknod(reason)}\n${SUMMARY}`), reason).toBe(true);
+        }
+        // This says something of the folder, and so of the files in it.
+        for (const reason of ["No space left on device (28)", "Permission denied (13)", "Input/output error (5)"]) {
+            expect(isRestored(`${mknod(reason)}\n${SUMMARY}`), reason).toBe(false);
+        }
+        expect(isRestored(`${mknod("Invalid argument (22)")}\nrsync: [generator] symlink "/o/l" -> "x" failed: Operation not permitted (1)\n${SUMMARY}`)).toBe(false);
     });
 
     it("pathOf: the name of a difference as a byte string", () => {
@@ -469,7 +484,7 @@ describe("a line without end", () => {
         isMetadataOnly,
         noAttributes,
         nonRegularPaths,
-        onlySidecars,
+        isRestored,
         parseDifference,
         skippedPaths,
         spoiledBy: (text) => spoiledBy(text, false),
@@ -897,7 +912,7 @@ describe("attributes that macOS keeps in `._name` files", () => {
         ["no reason at all", code, false],
         ["nothing", "", false],
     ])("%s -> harmless: %#", (_label, stderr, harmless) => {
-        expect(onlySidecars(stderr)).toBe(harmless);
+        expect(isRestored(stderr)).toBe(harmless);
     });
 
     it("says nothing about the files themselves, so it is no reason for a warning", () => {

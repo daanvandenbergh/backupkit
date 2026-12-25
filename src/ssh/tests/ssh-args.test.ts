@@ -19,7 +19,7 @@ const EXPLICIT: ResolvedRemote = {
 const ALIAS: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "myserver", alias: "myserver" };
 
 /** The option tokens alias mode must never carry. */
-const FORBIDDEN_FOR_ALIAS = ["-i", "-p", "IdentitiesOnly", "PreferredAuthentications", "UserKnownHostsFile"];
+const FORBIDDEN_FOR_ALIAS = ["-i", "-p", "IdentitiesOnly", "PreferredAuthentications", "UserKnownHostsFile", "IdentityAgent", "ControlPath"];
 
 describe("sshArgs", () => {
     it("explicit + unattended: exact full argv with StrictHostKeyChecking=yes", () => {
@@ -34,6 +34,10 @@ describe("sshArgs", () => {
             "-o", "ForwardX11Trusted=no",
             "-o", "UserKnownHostsFile=/etc/backupkit/known_hosts",
             "-o", "IdentitiesOnly=yes",
+            // 1Password has people write another agent under `Host *`, and that wins over the one in the environment.
+            "-o", "IdentityAgent=SSH_AUTH_SOCK",
+            // A connection that somebody opened with another key says nothing about this one.
+            "-o", "ControlPath=none",
             "-o", "PreferredAuthentications=publickey",
             "-o", "LogLevel=ERROR",
             "-p", "2222",

@@ -95,6 +95,11 @@ export type JsoncNode =
 /** Maximum object/array nesting depth. */
 const MAX_DEPTH = 64;
 
+/** How a message names a character that nobody can see. */
+export function invisible(ch: string): string {
+    return `U+${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}, an invisible character`;
+}
+
 /** Recursive-descent JSONC parser over one source text. */
 class Parser {
     /** Current scan position (index into text). */
@@ -204,12 +209,9 @@ class Parser {
     /** What stands here, for a message. With the number of a space that looks like any other one, and is none in JSON. */
     private found(): string {
         const ch = this.peek();
-        return ch === undefined
-            ? "the end of the file"
-            : /[\s\p{Cf}]/u.test(ch)
-              ? `U+${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}, an invisible character - delete it`
-              : JSON.stringify(ch);
+        return ch === undefined ? "the end of the file" : /[\s\p{Cf}]/u.test(ch) ? `${invisible(ch)} - delete it` : JSON.stringify(ch);
     }
+
 
     /** Parse any value at the given nesting depth. */
     private parseValue(depth: number): JsoncNode {
@@ -342,16 +344,27 @@ class Parser {
         const openCol = this.col();
         this.next();
         let value = "";
+        /** Refuse it when a word processor has made only its second quote curly: it goes on to the end of the line, or to the next string. */
+        const refuseCurlyEnd = (): void => {
+            if (/[\u201c-\u201f]/.test(value)) {
+                this.fail("a curly quote does not end a string - use straight double quotes", openLine, openCol);
+            }
+        };
         for (;;) {
             const ch = this.peek();
             if (ch === undefined) {
+                refuseCurlyEnd();
                 this.fail("unterminated string", openLine, openCol);
             }
             if (ch === '"') {
                 this.next();
+                if (!/^($|[\s,:\]}]|\/[/*])/.test(this.text.slice(this.pos, this.pos + 2))) {
+                    refuseCurlyEnd();
+                }
                 return { kind: "string", line: openLine, file: this.file, value };
             }
-            if (ch === "\n") {
+            if (ch === "\n" || ch === "\r") {
+                refuseCurlyEnd();
                 this.fail("multiline strings are not allowed - strings may not contain raw newlines");
             }
             if (ch < " ") {

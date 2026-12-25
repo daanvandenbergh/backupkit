@@ -588,6 +588,10 @@ case $CMD in
         P=${P%"' '-maxdepth' '1' '-mindepth' '1' '-print0'"}
         case $P in *\'*) fail ;; esac
         check_lifecycle_path "$P" || fail
+        # The archive itself may be a symlink to a bigger disk, and `find` does
+        # not look behind one without the slash: the archive was "empty", and
+        # every push sent everything again. Below it no symlink is followed.
+        [ "$P" = "$ROOT" ] && P=$P/
         exec find "$P" -maxdepth 1 -mindepth 1 -print0
         ;;
     "'mv' '--' '"*"' '"*"'")

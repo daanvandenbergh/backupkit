@@ -209,6 +209,8 @@ export interface FakeDepsOptions {
     env?: Record<string, string | undefined>;
     /** Scripted exec results by `bin arg0 arg1...` prefix match; first match wins. Default: exit 0, empty output. */
     execResults?: { match: (bin: string, args: string[]) => boolean; result: ExecResult }[];
+    /** Whether systemd runs this machine. Default true. */
+    systemd?: boolean;
     /** The permission bits of every file. Default 0o755. */
     fileMode?: number;
     /** When set, loadContext throws this (config-error simulation). */
@@ -243,7 +245,7 @@ export function fakeDeps(options: FakeDepsOptions = {}): FakeDeps {
             return scripted?.result ?? makeExecResult();
         },
         files: {
-            exists: (path) => fileMap.has(path),
+            exists: (path) => (path === "/run/systemd/system" ? options.platform !== "darwin" && options.systemd !== false : fileMap.has(path)),
             read: (path) => {
                 const content = fileMap.get(path);
                 if (content === undefined) {

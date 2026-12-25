@@ -14,7 +14,7 @@ import type { ResolvedRemote } from "../../shared/types.js";
 import { clearRemoteVersionCache, probeRemoteRsync } from "../../rsync/rsync.js";
 import { defaultPermissionDeps } from "../../ssh/permissions.js";
 import type { BackupkitDeps } from "../backupkit.js";
-import { captureLogger, makeKit, makeRemote, makeTarget, type KitFixture } from "./fakes.js";
+import { captureLogger, makeKit, makeRemote, makeStats, makeTarget, makeTransferResult, type KitFixture } from "./fakes.js";
 
 /** An explicit remote. */
 type Explicit = Extract<ResolvedRemote, { kind: "explicit" }>;
@@ -39,6 +39,26 @@ describe("a server that is a Mac", () => {
         try {
             await fixture.kit.run();
             expect(seen).toEqual([mac]);
+        } finally {
+            clearRemoteVersionCache();
+            await rm(fixture.root, { recursive: true, force: true });
+        }
+    });
+});
+
+describe("the first mirror into a new folder on a Mac server", () => {
+    it.each([[".DS_Store", "success"], ["photo", "failed"]])("that has %s in it: %s", async (name, status) => {
+        clearRemoteVersionCache();
+        const remote: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" };
+        const fixture = await makeKit({
+            target: { mode: "mirror", direction: "push", jail: false, dst: { kind: "remote", remote, path: "/unused" }, retention: null, minFree: null },
+            ssh: 'case "$*" in *--version*) echo "rsync  version 3.4.4  protocol version 32"; echo "    iconv, stop-at, crtimes";; *) for last; do :; done; eval "$last";; esac',
+            deps: { probeRemote: probeRemoteRsync, estimate: async () => makeStats({ createdFiles: 9, deletedFiles: 1 }), transfer: async () => makeTransferResult() },
+        });
+        fixture.target.dst.path = fixture.destination;
+        await writeFile(join(fixture.destination, name), "x");
+        try {
+            expect((await fixture.kit.run()).targets).toMatchObject([{ status }]);
         } finally {
             clearRemoteVersionCache();
             await rm(fixture.root, { recursive: true, force: true });

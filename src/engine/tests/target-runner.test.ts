@@ -71,6 +71,7 @@ function makeDeps(store: FakeStore, overrides: Partial<TargetRunnerDeps> = {}): 
         folder: async () => null,
         knownFolders: async () => [],
         outdated: async () => false,
+        startedOver: async () => false,
         ...overrides,
     };
 }

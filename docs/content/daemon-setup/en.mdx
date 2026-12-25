@@ -141,9 +141,9 @@ Mind the order in that second case: `/etc/backupkit/` is probed **before** `~/.b
 
 | Verb | What it does |
 | --- | --- |
-| `install` | Write the unit (plus enable on systemd). On a Linux without systemd, such as Alpine or most containers, it changes nothing and exits 1: let the init system there run `backupkit start`, or [cron](/run-it-yourself/) `backupkit run` |
+| `install` | Write the unit (plus enable on systemd). On a Linux that does not run systemd, such as Alpine, most containers or a WSL without it, it changes nothing and exits 1: let the init system there run `backupkit start`, or [cron](/run-it-yourself/) `backupkit run` |
 | `uninstall` | Stop the unit, disable it on systemd, and remove the unit definition. State directories, log directories, and log files are left alone |
-| `start` | Start the unit. Already up? `Service is already running.` and exit 0 |
+| `start` | Start the unit. Already up? `Service is already running.` and exit 0. On macOS it also starts a job that is loaded without a process, as after somebody ended the process by hand |
 | `stop` | Stop the unit. Already down? `Service is already stopped.` and exit 0 |
 | `restart` | Restart the running unit |
 | `status` | The unit-state header line, plus the per-target table |
@@ -152,7 +152,7 @@ Run `start`, `stop`, or `restart` with no unit installed and it says the service
 
 On Linux the verbs drive `systemctl`; on macOS they drive `launchctl bootstrap` / `bootout`. A stop waits until the daemon has ended the backup it was in, at most 45 seconds.
 
-`service status` is the one verb that does not insist on root: anyone may see the one-line unit-state header it puts above the ordinary `status` table. The table comes from the run reports of whoever asks: without `sudo` that is your own history, and a line above it says so - or an error, when `stateDir` is set and root's. It never errors just because the unit is missing: running with its pid, installed but not running, not installed, `loaded, no process running right now` on macOS, or whatever state systemd itself reports (`failed`, `activating`) passed through verbatim.
+`service status` is the one verb that does not insist on root: anyone may see the one-line unit-state header it puts above the ordinary `status` table. The table comes from the run reports of whoever asks: without `sudo` that is your own history, and a line above it says so - or an error, when `stateDir` is set and root's. It never errors just because the unit is missing: running with its pid, installed but not running, not installed, installed on a machine that does not run systemd, `loaded, no process running right now` on macOS, or whatever state systemd itself reports (`failed`, `activating`) passed through verbatim.
 
 `backupkit daemon` is the command the unit's `ExecStart` runs. You never need to type it yourself on a machine with the service installed; it is documented so the unit holds no mystery.
 

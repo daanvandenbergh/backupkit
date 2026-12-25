@@ -121,6 +121,10 @@ describe("parseJsonc: comments", () => {
         expect(toValue(parse('{"a": "*/ still string"}'))).toEqual({ a: "*/ still string" });
     });
 
+    it.each(['{"a": "x\u201dy"}', '["x\u201dy", 1]', '["x\u201dy"]', '"x\u201dy"', '"x\u201dy"// c', '"x\u201dy"/* c */', '"x\u201dy"\n'])("a curly quote is an ordinary character in a string that ends well: %s", (text) => {
+        expect(JSON.stringify(toValue(parseJsonc(text, "test.jsonc")))).toContain("x\u201dy");
+    });
+
     it("handles an escaped quote before a comment", () => {
         expect(toValue(parse('{"a": "x\\" // not a comment"} // real comment'))).toEqual({
             a: 'x" // not a comment',
@@ -252,6 +256,14 @@ describe("parseJsonc: targeted rejections", () => {
         ["a key in curly quotes", "{\u201ca\u201d: 1}", "curly quotes are not valid JSON - use straight double quotes"],
         ["a value in curly quotes", '{"a": \u201dx\u201d}', "curly quotes are not valid JSON - use straight double quotes"],
         ["a value in single curly quotes", '{"a": \u2018x\u2019}', "curly quotes are not valid JSON"],
+        // Only the second one: the string goes on to the next straight quote, or to the end of the line.
+        ["a value that ends in a curly quote", '{"a": "/s\u201d,\n"b": 1}', "test.jsonc:1:7: a curly quote does not end a string - use straight double quotes"],
+        ["one on a line of Windows", '{"a": "/s\u201d,\r\n"b": 1}', "test.jsonc:1:7: a curly quote does not end a string"],
+        ["one with more on its line", '{"a": "/s\u201d, "b": 1}', "test.jsonc:1:7: a curly quote does not end a string"],
+        ["one in a list", '["/s\u201d, "b"]', "test.jsonc:1:2: a curly quote does not end a string"],
+        ["a key that ends in one, before a path", '{"a\u201d: "/srv"}', "test.jsonc:1:2: a curly quote does not end a string"],
+        ["one at the end of the file", '{"a": "/s\u201d}', "test.jsonc:1:7: a curly quote does not end a string"],
+        ["a string over two lines of Windows", '"a\r\nb"', "multiline strings are not allowed"],
         ["a space that is none", '{\u00a0"a": 1}', "object keys must be double-quoted strings, but found U+00A0, an invisible character - delete it"],
         ["one before a value", '{"a":\u00a01}', "unexpected character U+00A0, an invisible character - delete it"],
         ["one before a colon", '{"a"\u200b: 1}', 'expected ":" after key "a" but found U+200B, an invisible character'],

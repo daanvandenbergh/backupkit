@@ -7,7 +7,7 @@
  */
 
 import { exec } from "../../exec/exec.js";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1715,21 +1715,21 @@ describe("Backupkit", () => {
         const remote: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "srv", alias: "myserver" };
 
         /** What `check` finds wrong for a push to `path` below the fixture, whose `closed` folder nobody may write in. */
-        async function problems(path: string, over: Partial<ResolvedTarget> = {}, closed = "closed", ssh = 'eval "$last"', bad = false, last: Partial<TargetRunReport> | null = null): Promise<{ errors: string[]; root: string; asked: string }> {
+        async function problems(path: string, over: Partial<ResolvedTarget> | ((own: ResolvedTarget, root: string) => Partial<ResolvedTarget>) = {}, closed = "closed", ssh = 'eval "$last"', bad = false, last: Partial<TargetRunReport> | null = null): Promise<{ errors: string[]; root: string; asked: string }> {
             const fixture = track(await makeKit());
             const { root } = fixture;
             await mkdir(join(root, "closed", "web"), { recursive: true });
             await writeFile(join(root, "ssh"), `#!/bin/sh\nfor last; do :; done\nprintf '%s\\n' "$last" >> ${join(root, "asked")}\n${ssh}\n`, { mode: 0o755 });
             await chmod(join(root, closed), 0o500);
             const destination = join(root, path);
-            const push = { ...fixture.target, direction: "push" as const, jail: false, destination, dst: { kind: "remote" as const, remote, path: destination }, ...over };
+            const push = { ...fixture.target, direction: "push" as const, jail: false, destination, dst: { kind: "remote" as const, remote, path: destination }, ...(typeof over === "function" ? over(fixture.target, root) : over) };
             const old = { ...push, name: "old", enabled: true, src: { kind: "remote" as const, remote, path: "/srv" }, direction: "pull" as const, dst: fixture.target.dst, destination: fixture.target.destination, mode: "snapshot" as const, retention: null, rsync: { ...push.rsync, remoteRsyncBin: "/old/rsync" } };
             const kit = new Backupkit(
                 { ...makeConfig({ configPath: join(root, "config.jsonc"), stateDir: fixture.stateDir, targets: bad ? [push, old] : [push], remotes: [remote] }), sshBin: join(root, "ssh") },
                 {
                     now: () => fixture.clock.now, runtimeDir: join(root, "run"), env: {}, hasTty: false, logger: captureLogger("error").log,
                     execFn: async () => makeExecResult(), probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }),
-                    probeRemote: async ({ remoteRsyncBin }) => (remoteRsyncBin === null ? "3.4.4" : Promise.reject(new Error("rsync 2.6.9 is too old"))),
+                    probeRemote: async ({ remoteRsyncBin }) => (remoteRsyncBin !== "/old/rsync" ? "3.4.4" : Promise.reject(new Error("rsync 2.6.9 is too old"))),
                 },
             );
             if (last !== null) {
@@ -1802,6 +1802,43 @@ describe("Backupkit", () => {
         it("a mirror whose folder cannot be listed says nothing about what is in it", async () => {
             const { errors } = await problems("web", mirror, "closed", 'mkdir -p "${0%/*}/web"; case "$last" in "\'ls\'"*) exit 2 ;; esac; eval "$last"', false, { snapshot: null });
             expect(errors).toEqual([]);
+        });
+
+        /** What `check` finds of a pull of a folder there, `SRC`, when `make` has made it. */
+        async function pulls(make: (src: string) => void, over: Partial<ResolvedTarget> = {}, ssh?: string, last: Partial<TargetRunReport> | null = null): Promise<string[]> {
+            let src = "";
+            const from = ({ dst, destination }: ResolvedTarget, root: string): Partial<ResolvedTarget> => {
+                src = join(root, "src dir");
+                make(src);
+                return { direction: "pull", source: src, src: { kind: "remote", remote, path: src }, dst, destination, ...over };
+            };
+            const { errors } = await problems("closed", from, "closed", ssh, false, last);
+            // Its archive is empty as well.
+            return errors.filter((line) => line.includes("the source")).map((line) => line.replaceAll(src, "SRC"));
+        }
+
+        // A server without a source that a typo names answered `rsync --version`, so `check` said "ready".
+        it("a pull whose source is not there, is a file, or is not for this account", async () => {
+            expect(await pulls((src) => mkdirSync(join(src, "a"), { recursive: true }))).toEqual([]);
+            expect(await pulls(() => undefined)).toEqual(["target web: the source SRC on the server does not exist, or this account may not look there"]);
+            expect(await pulls((src) => writeFileSync(src, ""))).toEqual(["target web: the source SRC on the server is a file - name the folder that it is in"]);
+            expect(await pulls((src) => mkdirSync(src, 0))).toEqual(["target web: the source SRC on the server cannot be read by this account"]);
+        });
+
+        it("no false alarm for one that only the program for sudo can read, or on a server that knows few commands", async () => {
+            const { rsync } = track(await makeKit()).target;
+            expect(await pulls((src) => mkdirSync(src, 0), { rsync: { ...rsync, remoteRsyncBin: "/opt/sudo-rsync" } })).toEqual([]);
+            expect(await pulls(() => undefined, {}, "echo 'Command not found.' >&2; exit 1")).toEqual([]);
+            expect(await pulls(mkdirSync, {}, `case "$last" in "'ls'"*) exit 1 ;; esac; eval "$last"`)).toEqual([]);
+        });
+
+        it("a pull whose source is empty and was not: is its disk mounted?", async () => {
+            const says = [expect.stringMatching(/^target web: the source myserver:SRC is EMPTY, so every run is refused - is its disk mounted\?$/)];
+            const had = { archive: undefined, stats: { filesTransferred: 3, bytesTransferred: 9, totalFiles: 4, folders: 1, deltaBytes: 9 } };
+            expect(await pulls(mkdirSync)).toEqual([]);
+            expect(await pulls(mkdirSync, {}, undefined, had)).toEqual(says);
+            expect(await pulls(mkdirSync, {}, undefined, { ...had, stats: { ...had.stats, totalFiles: 1 } })).toEqual([]);
+            expect(await pulls(mkdirSync, mirror)).toEqual(says);
         });
 
         // A storage box knows a handful of commands.
@@ -2238,6 +2275,41 @@ describe("Backupkit", () => {
         expect((await fixture.kit.check()).errors).toEqual([expect.stringContaining("is a file")]);
         fixture.target.enabled = false;
         expect((await fixture.kit.check()).ok).toBe(true);
+    });
+
+    // Every run said "is its disk mounted?", and `check` said "ready".
+    it.each(["snapshot", "mirror"] as const)("check: a push whose source is empty is not ready when it had files (%s)", async (mode) => {
+        const fixture = track(await makeKit({ target: mode === "mirror" ? { mode, retention: null, minFree: null } : {} }));
+        const says = [`target web: the source ${fixture.source} is EMPTY, so every run is refused - is its disk mounted?`];
+        const empty = async (): Promise<void> => {
+            await rm(fixture.source, { recursive: true });
+            await mkdir(fixture.source);
+        };
+        await empty();
+        // It can have no files yet. But a mirror of nothing is refused at any time.
+        expect((await fixture.kit.check()).errors).toEqual(mode === "mirror" ? says : []);
+        await writeFile(join(fixture.source, "a"), "x");
+        expect((await fixture.kit.check()).errors).toEqual([]);
+        await writeTargetReport(fixture.stateDir, makeReport({ target: "web", mode, archive: fixture.destination, snapshot: null, stats: { filesTransferred: 1, bytesTransferred: 1, totalFiles: 2, folders: 1, deltaBytes: 1 } }));
+        expect((await fixture.kit.check()).errors.filter((line) => line.includes("the source"))).toEqual([]);
+        await empty();
+        expect((await fixture.kit.check()).errors).toContain(says[0]);
+    });
+
+    // It ran as root once, with a `stateDir` of its own. Every run of a person was refused.
+    it.skipIf(process.getuid?.() === 0)("check: a run history that this user cannot read is not ready, and is said once", async () => {
+        const fixture = track(await makeKit());
+        const runs = join(fixture.stateDir, "runs", "web");
+        await mkdir(runs, { recursive: true });
+        await chmod(fixture.stateDir, 0o700);
+        await chmod(runs, 0);
+        expect((await fixture.kit.check()).errors).toEqual([expect.stringMatching(/^target web: cannot read the run history of web: /)]);
+        // Of an empty archive the history says whether that is right.
+        await mkdir(join(fixture.destination, "2026-08-09T120000Z"));
+        expect((await fixture.kit.check()).errors).toEqual([expect.stringMatching(/^target web: cannot read the run history of web: /)]);
+        fixture.target.enabled = false;
+        expect((await fixture.kit.check()).ok).toBe(true);
+        await chmod(runs, 0o700);
     });
 
     it("a stop that lands before the scheduler exists prevents the loop from starting", async () => {

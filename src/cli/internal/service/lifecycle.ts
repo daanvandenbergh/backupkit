@@ -58,20 +58,33 @@ function isInstalled(deps: CliDeps): boolean {
     return deps.files.exists(unitPath(deps));
 }
 
-/** True when the systemd unit is currently active (Linux). */
-async function systemdActive(deps: CliDeps): Promise<boolean> {
-    const result = await deps.execFn("systemctl", ["is-active", "backupkit"]);
-    return result.stdout.trim() === "active";
+/** There while systemd is what runs this machine, see sd_booted(3). In WSL or a container there can be a `systemctl` without it. */
+const SYSTEMD_BOOTED = "/run/systemd/system";
+
+/** Whether nothing on this machine can start a systemd unit (Linux). */
+const lacksSystemd = (deps: CliDeps): boolean => deps.platform !== "darwin" && !deps.files.exists(SYSTEMD_BOOTED);
+
+/** Say that there is no systemd, so that the service cannot be `what`. The exit code of the verb. */
+function refuseWithoutSystemd(deps: CliDeps, what: string): number {
+    deps.stderr(
+        `Error: this machine does not run systemd, so the service cannot be ${what} here. Nothing was changed. ` +
+            "Let what starts programs on this machine run `backupkit start`, or let cron run `backupkit run`.",
+    );
+    return 1;
+}
+
+/** What systemd calls the state of the unit, or "" when there is no systemd: a unit file can be left there (Linux). */
+async function systemdState(deps: CliDeps): Promise<string> {
+    return lacksSystemd(deps) ? "" : (await deps.execFn("systemctl", ["is-active", "backupkit"])).stdout.trim();
 }
 
 /**
  * True when there is nothing for `systemctl stop` to do. Not the opposite of
- * `systemdActive`: a daemon that ends with an error is "activating" for the 15 s
+ * "active": a daemon that ends with an error is "activating" for the 15 s
  * until systemd starts it again. Taken for stopped, it went on doing so.
  */
 async function systemdStopped(deps: CliDeps): Promise<boolean> {
-    const result = await deps.execFn("systemctl", ["is-active", "backupkit"]);
-    return ["", "inactive", "failed", "unknown"].includes(result.stdout.trim());
+    return ["", "inactive", "failed", "unknown"].includes(await systemdState(deps));
 }
 
 /** True when the launchd job is currently loaded (macOS). */
@@ -233,31 +246,23 @@ function writeUnits(deps: CliDeps, config: ResolvedConfig): boolean {
  * Re-derive the installed unit from the current config before starting the
  * daemon, so a config change since `install` cannot leave the daemon running
  * under a unit that denies it its own archive roots or log file. Returns the
- * platform reload's exit code (0 when nothing changed - the common case, which
- * costs one file read and no subprocess).
+ * platform reload's exit code. systemd is told every time: when it was not, or
+ * that failed, after an earlier change, the file is right and systemd still has the old unit.
  */
 async function syncUnits(deps: CliDeps, configArg: string | undefined): Promise<number> {
     const { config } = deps.loadContext(configArg);
-    if (!writeUnits(deps, config)) {
-        return 0;
+    if (writeUnits(deps, config)) {
+        deps.stdout("Config changed since install - refreshed the service unit.");
     }
-    deps.stdout("Config changed since install - refreshed the service unit.");
     return deps.platform === "darwin" ? 0 : action(deps, "systemctl", ["daemon-reload"]);
 }
 
 /** Write the unit definition (+ enable on systemd). Idempotent: rewrite + reload. */
 async function install(deps: CliDeps, configArg?: string): Promise<number> {
     const { config } = deps.loadContext(configArg);
-    if (deps.platform !== "darwin") {
-        // Before anything is written: the unit stayed, and `uninstall` failed like this did.
-        const missing = await deps.execFn("systemctl", ["--version"]).then(() => false, () => true);
-        if (missing) {
-            deps.stderr(
-                "Error: this machine has no systemd (there is no `systemctl`), so the service cannot be installed here. Nothing was changed. " +
-                    "Let what starts programs on this machine run `backupkit start`, or let cron run `backupkit run`.",
-            );
-            return 1;
-        }
+    // Before anything is written: the unit stayed, and `uninstall` failed like this did.
+    if (lacksSystemd(deps)) {
+        return refuseWithoutSystemd(deps, "installed");
     }
     writeUnits(deps, config);
     if (deps.platform !== "darwin") {
@@ -304,28 +309,42 @@ async function uninstall(deps: CliDeps): Promise<number> {
         if (code !== 0) {
             return code;
         }
-        await deps.execFn("systemctl", ["disable", "backupkit"]);
+        // Without a `systemctl` there is only the file: an older version wrote it before it failed.
+        await deps.execFn("systemctl", ["disable", "backupkit"]).catch(() => undefined);
         deps.files.remove(SYSTEMD_UNIT_PATH);
-        await deps.execFn("systemctl", ["daemon-reload"]);
+        await deps.execFn("systemctl", ["daemon-reload"]).catch(() => undefined);
     }
     deps.stdout("Service uninstalled.");
     return 0;
 }
 
-/** Start the installed unit; "already running" is a success. The unit is re-derived from the config first. */
+/**
+ * Start the installed unit; "already running" is a success. The unit is re-derived from the config first.
+ *
+ * launchd can have the job loaded without a process: it does not start one again that has ended well, as after a `kill`.
+ * That was "already running" as well, and nothing was backed up until the next reboot.
+ */
 async function start(deps: CliDeps, configArg?: string): Promise<number> {
     if (!isInstalled(deps)) {
         deps.stderr(notInstalled(configArg, deps));
         return 1;
+    }
+    if (lacksSystemd(deps)) {
+        return refuseWithoutSystemd(deps, "started");
     }
     const synced = await syncUnits(deps, configArg);
     if (synced !== 0) {
         return synced;
     }
     if (deps.platform === "darwin") {
-        if (await launchdLoaded(deps)) {
+        const job = await deps.execFn("launchctl", ["print", `system/${LAUNCHD_LABEL}`]);
+        if (/^\s*(pid = [0-9]|state = running)/m.test(job.stdout)) {
             deps.stdout("Service is already running.");
             return 0;
+        }
+        const out = job.exitCode === 0 ? await bootout(deps) : 0;
+        if (out !== 0) {
+            return out;
         }
         const code = await action(deps, "launchctl", ["bootstrap", "system", LAUNCHD_PLIST_PATH]);
         if (code === 0) {
@@ -333,7 +352,7 @@ async function start(deps: CliDeps, configArg?: string): Promise<number> {
         }
         return code;
     }
-    if (await systemdActive(deps)) {
+    if ((await systemdState(deps)) === "active") {
         deps.stdout("Service is already running.");
         return 0;
     }
@@ -384,10 +403,12 @@ async function restart(deps: CliDeps, configArg?: string): Promise<number> {
         deps.stderr(notInstalled(configArg, deps));
         return 1;
     }
-    const { config } = deps.loadContext(configArg);
-    const changed = writeUnits(deps, config);
-    if (changed) {
-        deps.stdout("Config changed since install - refreshed the service unit.");
+    if (lacksSystemd(deps)) {
+        return refuseWithoutSystemd(deps, "started");
+    }
+    const synced = await syncUnits(deps, configArg);
+    if (synced !== 0) {
+        return synced;
     }
     if (deps.platform === "darwin") {
         if (!(await launchdLoaded(deps))) {
@@ -404,12 +425,6 @@ async function restart(deps: CliDeps, configArg?: string): Promise<number> {
             deps.stderr(`The service is STOPPED now, so nothing is backed up. Start it with: ${commandFor("start", configArg, deps)}`);
         }
         return code;
-    }
-    if (changed) {
-        const reload = await action(deps, "systemctl", ["daemon-reload"]);
-        if (reload !== 0) {
-            return reload;
-        }
     }
     const code = await action(deps, "systemctl", ["restart", "backupkit"]);
     if (code === 0) {
@@ -444,8 +459,10 @@ async function statusHeader(deps: CliDeps, configArg: string | undefined): Promi
             ? "Service: loaded, no process running right now (backupkit logs shows why)"
             : `Service: running (pid ${pid})`;
     }
-    const active = await deps.execFn("systemctl", ["is-active", "backupkit"]);
-    const raw = active.stdout.trim() === "" ? "unknown" : active.stdout.trim();
+    if (lacksSystemd(deps)) {
+        return "Service: installed, but this machine does not run systemd, so nothing starts it";
+    }
+    const raw = (await systemdState(deps)) || "unknown";
     if (raw !== "active") {
         return raw === "inactive" ? stopped : `Service: ${raw}`;
     }

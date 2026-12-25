@@ -120,6 +120,8 @@ export interface TargetRunnerDeps {
      * what tells a brand-new archive from one whose disk is not mounted.
      */
     lastSuccessAt: () => Promise<Date | null>;
+    /** Whether somebody has begun a new archive with `--force`, and nothing is saved in it yet (`isStartedOver`). */
+    startedOver: () => Promise<boolean>;
     /** Which of these snapshots in the archive are backups (`sortArchive`). */
     sort: (names: string[]) => Promise<ArchiveContents>;
     /** `SnapshotStore.removeEmpty`, which the run history has to hear about as well. */
@@ -554,6 +556,8 @@ export interface MirrorRunnerDeps {
      * this one last wrote there, and are not in the source. Asked only when this run would delete something.
      */
     snapshotsThere: () => Promise<{ all: number; strange: number }>;
+    /** The names at the top of a copy on a server. Asked only of a Mac, for the `.DS_Store` of Finder. */
+    serverTop: () => Promise<string[]>;
     /** What tells the folder of the copy from every other one, also from one on another disk in its place (`folderOf`). */
     folder: () => Promise<DestinationFolder | null>;
     /** Those that earlier runs of this target have mirrored to, the last one first. */
@@ -779,7 +783,10 @@ export async function runMirror(
             spec.mirror = { maxDelete: deletionLimit(estimated) };
             deletes = estimated.deletedFiles;
             // Finder leaves a `.DS_Store` in a new disk that somebody has looked at, and in the empty folder of one that is away.
-            const top = target.dst.kind === "local" ? await readdir(target.dst.path).catch((): string[] => []) : [];
+            // On a server that takes a command, so only when there is one thing in it.
+            const single = deps.macReceiver && deletes + estimated.entries - 1 - estimated.createdFiles === 1;
+            const names = target.dst.kind === "local" ? readdir(target.dst.path) : single ? deps.serverTop() : Promise.resolve([]);
+            const top: string[] = await names.catch(() => []);
             const finder = top.includes(".DS_Store") ? 1 : 0;
             byOldConfig = deletes > finder && (await deps.outdated());
             if (byOldConfig) {
@@ -1000,6 +1007,15 @@ export function isElsewhere(here: DestinationFolder | null, seen: readonly strin
     return here !== null && seen.length > 0 && !isSameFolder(seen[0], here.id) && (here.lasting || seen.includes(here.id));
 }
 
+/**
+ * Whether the empty archive in the folder `here` is the new one that somebody has begun with `--force`, and that has no snapshot
+ * yet. On a server that is not known by its folder, but by what was copied there (`resumed`). Without this a first copy that a
+ * dropped link had cut off was never gone on with: every run after it said again that the archive is empty.
+ */
+export function isNewArchive(here: DestinationFolder | null, seen: readonly string[], resumed: boolean): boolean {
+    return isSameFolder(seen[0], here?.id) || (resumed && !isElsewhere(here, seen));
+}
+
 /** The report fields that say which source files are not in the copy. */
 type MissingFiles = Pick<TargetRunReport, "skippedFiles" | "skippedCount" | "mergedNames" | "stored" | "storedFiles">;
 
@@ -1101,6 +1117,8 @@ export async function runTarget(
     let lastBackup: Date | null = null;
     /** The folder of a local archive, once this run may write to it. */
     let folder: string | undefined;
+    /** Whether this run begins a new archive by `--force`, or goes on with one that such a run has begun. */
+    let startedOver = false;
 
     /** Assemble the final report from the pipeline outcome. */
     const report = (status: TargetRunReport["status"], reason: RunReason | null, error: string | null): TargetRunReport => ({
@@ -1123,6 +1141,7 @@ export async function runTarget(
         ...(lookedUpTo === undefined ? {} : { lookedUpTo }),
         ...(folder === undefined ? {} : { folders: [folder] }),
         ...(saving ? { maybeSaved: true } : {}),
+        ...(startedOver ? { startedOver } : {}),
         // The archive knows it, also when no report does.
         ...(status !== "success" && status !== "warning" && lastBackup !== null ? { lastSuccessAt: lastBackup.toISOString() } : {}),
     });
@@ -1173,7 +1192,12 @@ export async function runTarget(
             const nothingThere = listed.length === 0 && options.override !== true;
             const lastSuccess = nothingThere ? await deps.lastSuccessAt() : null;
             const here = target.dst.kind === "local" ? await deps.folder() : null;
-            if (lastSuccess !== null || (nothingThere && !resumed && isElsewhere(here, await deps.knownFolders()))) {
+            const seen = nothingThere ? await deps.knownFolders() : [];
+            const goesOn = nothingThere && (await deps.startedOver()) && isNewArchive(here, seen, resumed);
+            startedOver = goesOn || (listed.length === 0 && options.override === true);
+            // Somebody has said that this is the place, also when nothing gets as far as being copied.
+            folder = startedOver ? here?.id : undefined;
+            if (lastSuccess !== null ? !goesOn : nothingThere && !resumed && isElsewhere(here, seen)) {
                 const error = emptyDestination(`the archive ${sanitize(formatEndpoint(target.dst))}`, lastSuccess, target);
                 logRunFailure(deps, new Error(error), error, start);
                 return report("failed", null, error);

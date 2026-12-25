@@ -23,7 +23,7 @@ import type {
     ScheduleInput,
     TargetConfig,
 } from "../types.js";
-import type { JsoncArrayNode, JsoncNode, JsoncObjectNode } from "./jsonc.js";
+import { invisible, type JsoncArrayNode, type JsoncNode, type JsoncObjectNode } from "./jsonc.js";
 
 /** One validated remote with its document-order position preserved. */
 export interface ValidatedRemote {
@@ -640,7 +640,7 @@ class Validator {
             const source = target.source.replace(/\/+$/, "");
             for (const [index, pattern] of target.exclude.entries()) {
                 // As in a .gitignore. rsync takes it for a name, and nobody heard that the file was in no backup.
-                const name = pattern.slice(1).trimStart();
+                const name = pattern.slice(1).replace(/^[\s\p{Cf}]+/u, "");
                 const [, sign, bare] = /^([+-] )?(.*)$/s.exec(pattern) as RegExpExecArray;
                 /** A path as rsync sees it, inside the source, or null when it is written as one already. */
                 const within = (path: string): string | null =>
@@ -652,10 +652,11 @@ class Validator {
                 } else if (pattern.startsWith("!") && name !== "" && target.exclude.length > 1) {
                     // The other ones as what they are meant to be: a folder that is let in for one of them needs nothing more.
                     const others = target.exclude.filter((one) => one !== pattern).map((one) => one.replace(/^!(?=.)/, "+ "));
-                    const kept = within(name) ?? name;
-                    const shut = shutOut(kept, others, others);
-                    // A folder without what is in it is not what somebody means who has "*.log" as well.
-                    const write = shut?.write ?? [`+ ${kept}${kept.endsWith("/") ? "***" : ""}`];
+                    const kept = (within(name) ?? name).replace(/\/{2,}/g, "/");
+                    const isAll = /^[.~]?\/$/.test(kept);
+                    const shut = isAll ? null : shutOut(kept, others, others);
+                    // A folder without what is in it is not what somebody means who has "*.log" as well. And nothing takes back all.
+                    const write = shut?.write ?? (isAll ? [] : [`+ ${kept}${kept.endsWith("/") ? "***" : ""}`]);
                     // Nothing is known of what those leave out: the list that this came with kept nothing either, and was not warned about.
                     const isOdd = shut === null && /[^/]\/[^/]/.test(kept) && [kept, ...others].some((one) => /[[\\]/.test(one));
                     this.warnings.push(
@@ -667,7 +668,7 @@ class Validator {
                     );
                 } else if (/^[+-][^ ]/.test(pattern) && target.exclude.length > 1) {
                     this.warnings.push(
-                        `${path}.exclude: "${pattern}" has no space after the "${pattern[0]}", so it only excludes what is called that - write ${quoted([`${pattern[0]} ${name}`])}` +
+                        `${path}.exclude: "${pattern}" has ${/[\s\p{Cf}]/u.test(pattern[1]) ? `${invisible(pattern[1])}, and ` : ""}no space after the "${pattern[0]}", so it only excludes what is called that - write ${quoted([`${pattern[0]} ${name}`])}` +
                             ` (if that is the name, write ${quoted([`- ${pattern}`])})`,
                     );
                 } else if (/^[+-] \s+\S/.test(pattern)) {

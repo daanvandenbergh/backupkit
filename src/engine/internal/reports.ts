@@ -358,6 +358,12 @@ function shrunk(report: TargetRunReport): boolean {
     return (report.contentCollapse ?? null) !== null && report.collapseAccepted !== true;
 }
 
+/** Whether somebody has begun a new archive with `--force` where the old one was gone, and nothing has been saved in it yet (`reports`: newest first). */
+export function isStartedOver(reports: readonly TargetRunReport[]): boolean {
+    const last = reports.find((report) => completed(report) || report.startedOver === true);
+    return last !== undefined && !completed(last);
+}
+
 /** Whether a report claims a snapshot of a source without a single file: a backup only while no other snapshot has any. */
 function savedEmpty(report: TargetRunReport): boolean {
     return completed(report) && report.snapshot !== null && typeof report.stats?.totalFiles === "number" && report.stats.totalFiles <= 1;

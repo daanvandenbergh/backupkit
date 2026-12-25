@@ -54,7 +54,7 @@ That last one deserves a note. Backupkit runs ssh with an agent socket in the en
 
 Both kinds of remote get this baseline, so even an alias remote whose `ssh_config` is lax still gets the strict, no-hang behaviour.
 
-Both kinds also get `LogLevel=ERROR`. An **explicit** remote gets more on top: `IdentitiesOnly=yes`, `PreferredAuthentications=publickey`, a dedicated `UserKnownHostsFile`, and the exact `-i <identityFile>` and `-p <port>` from your config. An **alias** remote gets no identity, port, or known_hosts options at all - its host, user, key, port, and known_hosts come from `ssh_config`, which backupkit deliberately leaves alone.
+Both kinds also get `LogLevel=ERROR`. An **explicit** remote gets more on top: `IdentitiesOnly=yes`, `IdentityAgent=SSH_AUTH_SOCK` (backupkit's own agent, also when a `Host *` entry names the one of a password manager), `ControlPath=none` (a connection of its own, never one that somebody opened with another key), `PreferredAuthentications=publickey`, a dedicated `UserKnownHostsFile`, and the exact `-i <identityFile>` and `-p <port>` from your config. An **alias** remote gets no identity, port, or known_hosts options at all - its host, user, key, port, and known_hosts come from `ssh_config`, which backupkit deliberately leaves alone.
 
 ## The push jail
 
@@ -105,7 +105,7 @@ The jail bounds the damage to one snapshot per command pair rather than a whole 
 
 Checking the text of a path only bounds the *literal* path. rsync transfers symlinks by default, so an attacker who can write inside the jail could plant one and try to make a later `mv` or `mkdir` follow it out.
 
-To stop that, for every path operand `backupkit-remote` walks each existing component from the jail root down and refuses if any of them is a symlink. That bounds the *resolved* path, so a planted symlink in the middle can never be followed out of the jail root. The generated `authorized_keys` line shell-quotes the jail root for you - `backupkit check` single-quotes it and escapes it again for the `command="..."` field - so a root path containing spaces or quotes cannot break out or widen the jail. The script's own half of that deal is to refuse outright to run with a root that is not absolute or that contains `'`, `\`, or `..`.
+To stop that, for every path operand `backupkit-remote` walks each existing component from the jail root down and refuses if any of them is a symlink. That bounds the *resolved* path, so a planted symlink in the middle can never be followed out of the jail root. The root itself may be one, for an archive that you have moved to a bigger disk: only the admin of the server can change that. The generated `authorized_keys` line shell-quotes the jail root for you - `backupkit check` single-quotes it and escapes it again for the `command="..."` field - so a root path containing spaces or quotes cannot break out or widen the jail. The script's own half of that deal is to refuse outright to run with a root that is not absolute or that contains `'`, `\`, or `..`.
 
 ### One key, many sessions
 

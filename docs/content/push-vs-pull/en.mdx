@@ -130,7 +130,7 @@ So a push mirror is an unjailed key by construction, and the config has to say s
 
 ## What changes downstream
 
-Almost nothing. Backupkit turns `direction` into a source endpoint and a destination endpoint once, up front. No transfer, snapshot-store, disk-guard, retention, or restore code branches on the direction again - it survives only in the run reports and in `check`'s jail warning.
+Almost nothing. Backupkit turns `direction` into a source endpoint and a destination endpoint once, up front. No transfer, snapshot-store, disk-guard, retention, or restore code branches on the direction again - it survives only in the run reports, in what `backupkit target` shows, and in what `check` asks of a server.
 
 The archive layout is identical in both directions: snapshots at `<destination>/<timestamp>/`, each run hard-linked against the previous complete one.
 

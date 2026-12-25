@@ -124,6 +124,21 @@ describe("backupkit-remote jail script", () => {
     }
 
     describe("allowed lifecycle forms (executed for real against the tmp jail)", () => {
+        // The admin had moved the archive to a bigger disk and left a symlink in its place: "the archive is EMPTY", and
+        // after the advice of that line every run copied everything again and failed.
+        it("lists an archive that is a symlink itself, and nothing behind one in it", async () => {
+            const [real, link] = [join(jailRoot, "bigger"), join(jailRoot, "archive")];
+            await mkdir(join(real, `${SNAP}.partial`), { recursive: true });
+            await symlink(real, link);
+            const list = (path: string) => jail(quoted(["find", path, "-maxdepth", "1", "-mindepth", "1", "-print0"]), [link]);
+            for (const root of [link, `${link}/`]) {
+                const { exitCode, stdout } = await jail(quoted(["find", link, "-maxdepth", "1", "-mindepth", "1", "-print0"]), [root]);
+                expect([exitCode, stdout.split("\0").map((path) => path.slice(path.lastIndexOf("/") + 1))]).toEqual([0, [`${SNAP}.partial`, ""]]);
+            }
+            await symlink("/etc", join(real, `${BASE}.deleting`));
+            expect((await list(`${link}/${BASE}.deleting`)).stderr).toContain("backupkit-remote: rejected");
+        });
+
         it("runs the full store lifecycle: mkdir -p, find, mv, df, rm, and the lock forms", async () => {
             const mk = await jail(quoted(["mkdir", "-p", "--", `${jailRoot}/${SNAP}.partial`]));
             expect(mk.exitCode).toBe(0);
