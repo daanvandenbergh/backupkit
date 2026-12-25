@@ -16,6 +16,18 @@ import { ConfigError, RestoreError } from "../../shared/errors.js";
 import { Backupkit } from "../backupkit.js";
 import { captureLogger, makeConfig, makeExecResult, makeKit, makeTarget, type KitFixture } from "./fakes.js";
 
+/** Whose a file is said to be, by path: only root can give one away. */
+const owners = vi.hoisted(() => new Map<string, number>());
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+    const real = await importOriginal<typeof import("node:fs/promises")>();
+    const lstat = async (path: string): Promise<unknown> => {
+        const found = await real.lstat(path);
+        return owners.has(path) ? Object.assign(found, { uid: owners.get(path) }) : found;
+    };
+    return { ...real, lstat };
+});
+
 /** Snapshot fixture names, oldest to newest. */
 const OLD_SNAP = "2026-08-01T000000Z";
 const NEW_SNAP = "2026-08-05T000000Z";
@@ -669,11 +681,18 @@ describe("restore", () => {
 
     it("verify: output that was cut off is not a clean pass", async () => {
         let call = 0;
-        fixture = await makeKit({ deps: { execFn: async () => makeExecResult({ truncated: (call += 1) === 2 }) } });
+        const limits: (number | undefined)[] = [];
+        fixture = await makeKit({ deps: { execFn: async (_bin, _args, options) => {
+            limits.push(options?.maxCapturedChars);
+            return makeExecResult({ truncated: (call += 1) === 2 });
+        } } });
         await seedSnapshots(fixture);
-        await expect(
-            fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out"), verify: true }),
-        ).rejects.toThrow(RestoreError);
+        const out = join(fixture.root, "out");
+        // It said "found differences", of a restore without a single one: a disk that keeps no modes differs in every file.
+        await expect(fixture.kit.restore({ target: "web", snapshot: "latest", output: out, verify: true })).rejects.toThrow(
+            new RestoreError(`restore verify did not finish: rsync printed more than backupkit can read. Everything is in ${out}, but it was not checked`),
+        );
+        expect(limits).toEqual([16 * 1024 * 1024, 16 * 1024 * 1024]);
     });
 
     it("verify: a content-change itemize line is a RestoreError listing the path", async () => {
@@ -691,6 +710,41 @@ describe("restore", () => {
         await expect(
             fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out"), verify: true }),
         ).rejects.toThrow(/a\.txt/);
+    });
+});
+
+// A Mac shows root the files on an external disk as those of user 99, and no record says whose they were.
+describe("a restore by root of an archive that was made without it", () => {
+    it.each([
+        { name: "a file of nobody", owner: 99, warns: true },
+        { name: "a file of somebody", owner: 501, warns: false },
+        { name: "not root", owner: 99, uid: 501, warns: false },
+        { name: "not a Mac", owner: 99, platform: "linux" as const, warns: false },
+    ])("$name", async ({ owner, uid = 0, platform = "darwin" as const, warns }) => {
+        const { log, lines } = captureLogger("warn");
+        const copied = async (_bin: string, args: readonly string[]) => {
+            await writeFile(join(args.at(-1) as string, "a"), "x");
+            return makeExecResult();
+        };
+        const fixture = await makeKit({ deps: { logger: log, execFn: copied } });
+        try {
+            await seedSnapshots(fixture);
+            const out = join(fixture.root, "out");
+            owners.set(join(out, "a"), owner);
+            vi.spyOn(process as { getuid: () => number }, "getuid").mockReturnValue(uid);
+            vi.spyOn(process, "platform", "get").mockReturnValue(platform);
+            await fixture.kit.restore({ target: "web", snapshot: "latest", output: out });
+            expect(lines.filter((line) => line.includes("Restore without sudo"))).toHaveLength(warns ? 1 : 0);
+            // Nor for an archive on a server, whose disk is another one.
+            lines.length = 0;
+            const { warnUnknownOwner } = fixture.kit as unknown as { warnUnknownOwner(target: unknown, output: string): Promise<void> };
+            await warnUnknownOwner.call(fixture.kit, { ...fixture.target, dst: { kind: "remote" } }, out);
+            expect(lines).toEqual([]);
+        } finally {
+            vi.restoreAllMocks();
+            owners.clear();
+            await rm(fixture.root, { recursive: true, force: true });
+        }
     });
 });
 

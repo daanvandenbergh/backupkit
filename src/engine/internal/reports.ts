@@ -296,6 +296,14 @@ export function lastWroteMirror(reports: readonly TargetRunReport[]): "whole" | 
     return last !== undefined && completed(last) ? "whole" : mirrors.length > 0 ? "part" : "no";
 }
 
+/** How many folders a report of a mirror names (`TargetRunReport.folders`): that many disks can take turns. */
+export const FOLDERS_KEPT = 20;
+
+/** The folders that the runs of a mirror went to: each run hands on the ones it knew of. */
+export function knownFolders(reports: readonly TargetRunReport[]): readonly string[] {
+    return reports.find((report) => Array.isArray(report.folders))?.folders ?? [];
+}
+
 /** Whether the snapshot of a run has far fewer files than an earlier one, and nobody has said since that this is right. */
 function shrunk(report: TargetRunReport): boolean {
     return (report.contentCollapse ?? null) !== null && report.collapseAccepted !== true;
@@ -457,10 +465,13 @@ export function newestStats(reports: readonly TargetRunReport[], now: Date = new
  * that, `prune` deleted the last full snapshots as if nothing were wrong with them.
  */
 export function openCollapse(reports: readonly TargetRunReport[]): NonNullable<TargetRunReport["contentCollapse"]> | null {
-    const saved = reports.find(completed);
-    if (saved !== undefined) {
-        const collapse = shrunk(saved) ? (saved.contentCollapse ?? null) : null;
-        return collapse === null ? null : { since: saved.snapshot ?? undefined, ...collapse };
+    const saved = reports.filter(completed);
+    if (saved.length > 0) {
+        const whole = saved.findIndex((report) => !shrunk(report));
+        const small = saved.slice(0, whole < 0 ? undefined : whole);
+        // The oldest that any of them knows of: version 2.5.0 did not say, and neither does a run that was killed.
+        const [since] = small.flatMap((report) => [report.contentCollapse?.since, report.snapshot ?? undefined]).filter((name) => name !== undefined).sort();
+        return small.length === 0 ? null : { ...(small[0].contentCollapse as NonNullable<TargetRunReport["contentCollapse"]>), since };
     }
     return reports.find((report) => typeof report.baselineFiles === "number")?.openCollapse ?? null;
 }
@@ -522,8 +533,8 @@ export function insertionProblem({ target, historyInsertion }: Pick<TargetRunRep
     const accept = `or accept them with \`backupkit prune ${target} --force\``;
     return historyInsertion.previousCount === 0
         ? [
-              `there ${added === 1 ? "is 1 older snapshot" : `are ${added} older snapshots`} here that no run of this target is known to have made - no old ones are deleted`,
-              `is "destination" right? Give each target its own, ${accept}`,
+              `there ${added === 1 ? "is 1 older snapshot" : `are ${added} older snapshots`} that no run of this target is known to have made here - no old ones are deleted`,
+              `is "destination" right, and is it the right disk? Give each target its own, ${accept}`,
           ]
         : [
               `${added} older snapshot${added === 1 ? "" : "s"} appeared that this backupkit did not make - retention skipped`,
@@ -588,6 +599,11 @@ export function newestHistoryMark(reports: readonly TargetRunReport[], complete:
     return report === undefined ? null : markOn(report);
 }
 
+/** Whether the snapshots in an archive with this mark are those of the target: some run has counted them, and did not find that they are strange. */
+export function knowsArchive(mark: HistoryMark | null): boolean {
+    return mark !== null && mark.count > 0;
+}
+
 /**
  * Forget the run that made `snapshot`, which `prune` deleted for its date in the
  * future, and that date in the reports that hand it on: once that time came, it
@@ -647,10 +663,11 @@ export async function acceptHistory(
     complete: readonly string[],
     mark: HistoryMark,
 ): Promise<void> {
-    const report = historyReport(reports, complete);
-    if (report !== undefined) {
-        // `status` went on asking for the `prune` that had just been done.
-        await writeTargetReport(stateDir, { ...report, error: without(report.error, insertionProblem(report)), historyAccepted: mark });
+    // The last backup as well, when runs have failed since: `status` went on asking for the `prune` that had just been done.
+    for (const report of new Set([historyReport(reports, complete), reports.find((one) => completed(one) && one.historyInsertion)])) {
+        if (report !== undefined) {
+            await writeTargetReport(stateDir, { ...report, error: without(report.error, insertionProblem(report)), historyAccepted: mark });
+        }
     }
 }
 

@@ -49,6 +49,8 @@ describe.each(["snapshot", "mirror"] as const)("a disk that lists names in anoth
             lastRunAt: async () => null,
             mirroredBefore: async () => "whole" as const,
             snapshotsThere: async () => [],
+            folder: async () => null,
+            knownFolders: async () => [],
         };
         const target = makeTarget({ mode, destination: archive, dst: { kind: "local", path: archive }, minFree: { kind: "bytes", bytes: 0 }, rsync: { ...makeTarget().rsync, verify: true } });
         const report =

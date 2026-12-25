@@ -32,6 +32,7 @@ import {
     extraPath,
     goesRound,
     IN_THE_WAY,
+    isAttributeRefused,
     isMetadataOnly,
     isNotDeleted,
     lostItsBasis,
@@ -56,6 +57,7 @@ import {
     hasSidecar,
     isDiskFolder,
     ignoresOwners,
+    lacksHardLinks,
     listsDecomposed,
     mergedNames,
     sidecarsAmong,
@@ -64,7 +66,7 @@ import {
 } from "./internal/local-files.js";
 import { parseStats2, type RsyncStats } from "./internal/stats.js";
 
-export { buildArgs, type BuildMode, type TransferOptions, type TransferSpec } from "./internal/args.js";
+export { buildArgs, onlyContent, type BuildMode, type TransferOptions, type TransferSpec } from "./internal/args.js";
 export {
     changedPath,
     classifyExit,
@@ -441,8 +443,10 @@ export async function runTransfer(params: {
      * deletes from `Docs` what only `docs` has, and the last one brings it back.
      */
     let adding = false;
-    /** Whether a pass has counted names that the disk merged. */
+    /** Whether a pass has counted names that are missing, as if the disk merged them. */
     let sawMerged = false;
+    /** Whether that was the disk, and not a file with several names that nobody could read. */
+    let surelyMerged = false;
     /** Whether an "apart" pass copied anything. */
     let unlinked = false;
     /** Source paths this run leaves out from now on: `damaged`, and unreadable ones that may have a leftover or hide other names. */
@@ -465,7 +469,7 @@ export async function runTransfer(params: {
     /** Unreadable paths reported by a pass before this one, which no longer mentions them. */
     const unread: SkippedPath[] = [];
     /** What the completed passes before this one copied: the last pass alone would report "nothing changed". */
-    const copied = { files: 0, bytes: 0 };
+    const copied = { files: 0, bytes: 0, created: 0, folders: 0 };
     /** The most files a pass has found in the source. */
     let mostFiles = params.staging?.files ?? 0;
     /** Passes repeated for damaged files and locked folders - bounded, or files failing one after another would never end. */
@@ -520,8 +524,7 @@ export async function runTransfer(params: {
             settled = false;
             links = merges ? "apart" : "kept";
             vanished.clear();
-            copied.files = 0;
-            copied.bytes = 0;
+            Object.assign(copied, { files: 0, bytes: 0, created: 0, folders: 0 });
             return pass();
         };
 
@@ -572,7 +575,7 @@ export async function runTransfer(params: {
         }
         const uncopied = uncopiedPaths(result.stderr, params.spec.src.path, params.spec.dst.path);
         const stats = parseStats2(result.stdout, devicesAsFiles({ ...params.spec, ...how }));
-        // rsync counts a file before it tries to open it.
+        // rsync counts a file before it tries to open it. Not on a pull: there it only counts what arrives.
         const unopened = uncopied.unopened.length;
         if (stats !== null) {
             // The mount point of an unplugged disk is an ordinary empty
@@ -583,12 +586,13 @@ export async function runTransfer(params: {
                 );
             }
             mostFiles = Math.max(mostFiles, stats.totalFiles);
-            stats.filesTransferred = Math.max(0, stats.filesTransferred - unopened);
+            stats.filesTransferred = Math.max(0, stats.filesTransferred - (params.spec.src.kind === "local" ? unopened : 0));
             unlinked ||= links === "apart" && stats.filesTransferred > 0;
             stats.filesTransferred += copied.files;
             stats.totalTransferredSize += copied.bytes;
-            copied.files = stats.filesTransferred;
-            copied.bytes = stats.totalTransferredSize;
+            stats.createdFiles += copied.created;
+            stats.createdFolders += copied.folders;
+            Object.assign(copied, { files: stats.filesTransferred, bytes: stats.totalTransferredSize, created: stats.createdFiles, folders: stats.createdFolders });
         }
         // A mirror still has its old copy of the file. It fails, so that the next
         // run - after its own look at the source - copies the file once more.
@@ -735,6 +739,8 @@ export async function runTransfer(params: {
         // the further name got its content. Where the disk has no hard links at
         // all, that name is missing.
         sawMerged ||= merged > 0;
+        // A further name of a file that could not be read is missing for that reason. The next pass names each of them.
+        surelyMerged ||= merged > 0 && !uncopied.hidesNames;
         merges ||= sawMerged;
         relink &&= !merges && !uncopied.linksRefused;
         // A snapshot has nothing to delete any more by now.
@@ -812,8 +818,15 @@ export async function runTransfer(params: {
         // Only when it is the whole story: rsync also prints one of these for
         // every unreadable file, which is named above.
         const metadata = lines.find(isMetadataOnly);
-        if (metadata !== undefined && skipped.length === 0 && damaged.size === 0 && undeleted === undefined) {
-            params.log.warn(`every file was copied, but some permissions, owners, times or attributes were not: ${sanitize(metadata)}`);
+        const wholeStory = skipped.length === 0 && damaged.size === 0 && undeleted === undefined;
+        // It never prints this one about a file that it could not read.
+        const refusal = lines.find(isAttributeRefused);
+        if (refusal !== undefined || (metadata !== undefined && wholeStory)) {
+            params.log.warn(
+                `${wholeStory ? "every file was copied, but some" : "some"} permissions, owners, times or attributes were not${wholeStory ? "" : " copied"}: ` +
+                    sanitize(refusal ?? (metadata as string)) +
+                    (refusal === undefined || params.staging === undefined ? "" : ". A file that has attributes takes its full size in every snapshot on this disk"),
+            );
         }
         const ownersLost = fakeSuper === "refused";
         if (ownersLost) {
@@ -830,7 +843,7 @@ export async function runTransfer(params: {
         // same. But when this pass has named what the disk did not take, and
         // nothing shows that the source has lost anything, that is all.
         const told = merged === 0 && uncopied.unstorable.length > 0 && uncopied.unreadable.length + uncopied.vanished.length === 0;
-        const nameless = Math.max(adding && sawMerged && !told ? 1 : 0, merged);
+        const nameless = Math.max(adding && surelyMerged && !told ? 1 : 0, merged);
         const incomplete = skipped.length > 0 || leftOut.size > 0 || nameless > 0;
         // Not a warning: that would be on every run from the first such file on.
         if (extras && params.staging === undefined && params.spec.rewritesNames === true && !incomplete && !notAllDeleted) {
@@ -930,7 +943,11 @@ export async function dryRunStats(params: {
     execFn?: ExecFn;
 }): Promise<RsyncStats> {
     const execFn = params.execFn ?? exec;
-    const argv = buildArgs(params.spec, "estimate");
+    const { dst, linkDestBase } = params.spec;
+    // Without hard links rsync copies an unchanged file out of the last snapshot. It counts that as nothing, and
+    // every snapshot of an exFAT disk was a full one until the disk was.
+    const copies = linkDestBase !== null && dst.kind === "local" && (await lacksHardLinks(dirname(dst.path)));
+    const argv = buildArgs(copies ? { ...params.spec, linkDestBase: null } : params.spec, "estimate");
     return withTransientRetry(
         async () => {
             // The stats come last, after a line for every socket in the source.

@@ -26,6 +26,7 @@ describe("parseStats2", () => {
             totalTransferredSize: 10485760,
             deletedFiles: 2,
             createdFiles: 5,
+            createdFolders: 0,
             entries: 120433,
             folders: 20432,
         });
@@ -46,7 +47,7 @@ describe("parseStats2", () => {
             "Number of regular files transferred: 2",
             "Total transferred file size: 999 bytes",
         ].join("\n");
-        expect(parseStats2(output)).toEqual({ filesTransferred: 2, totalFiles: 3, totalTransferredSize: 999, deletedFiles: 0, createdFiles: 0, entries: 3, folders: 1 });
+        expect(parseStats2(output)).toEqual({ filesTransferred: 2, totalFiles: 3, totalTransferredSize: 999, deletedFiles: 0, createdFiles: 0, createdFolders: 0, entries: 3, folders: 1 });
     });
 
     it("parses an all-zero dry-run (nothing to transfer)", () => {
@@ -55,12 +56,18 @@ describe("parseStats2", () => {
             "Number of regular files transferred: 0",
             "Total transferred file size: 0 bytes",
         ].join("\n");
-        expect(parseStats2(output)).toEqual({ filesTransferred: 0, totalFiles: 10, totalTransferredSize: 0, deletedFiles: 0, createdFiles: 0, entries: 10, folders: 1 });
+        expect(parseStats2(output)).toEqual({ filesTransferred: 0, totalFiles: 10, totalTransferredSize: 0, deletedFiles: 0, createdFiles: 0, createdFolders: 0, entries: 10, folders: 1 });
     });
 
     it("survives transfer noise before the stats block", () => {
         const output = "sent 42 bytes\nsome/file\n" + FULL_STATS + "\n\nsent 10,500,000 bytes  received 12,345 bytes\n";
         expect(parseStats2(output)?.totalTransferredSize).toBe(10485760);
+    });
+
+    it("tells the folders among the created files, from the last block too", () => {
+        const block = (created: string): string => FULL_STATS.replace(/^Number of created files: .*$/m, `Number of created files: ${created}`);
+        expect(parseStats2(block("1,009 (reg: 3, dir: 1,002, link: 4)"))).toMatchObject({ createdFiles: 1009, createdFolders: 1002, folders: expect.any(Number) });
+        expect(parseStats2(`${block("9 (reg: 1, dir: 8)")}\n${block("2 (dir: 2)")}`)).toMatchObject({ createdFiles: 2, createdFolders: 2 });
     });
 
     it('does not confuse "Number of created files" with "Number of files"', () => {
@@ -85,6 +92,7 @@ describe("parseStats2", () => {
             totalTransferredSize: 10485760,
             deletedFiles: 2,
             createdFiles: 5,
+            createdFolders: 0,
             entries: 120433,
             folders: 20432,
         });

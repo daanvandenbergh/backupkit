@@ -19,6 +19,8 @@ export interface RsyncStats {
     totalTransferredSize: number;
     /** "Number of created files": what was not at the destination yet - all of `entries`, when the destination is empty. 0 when not printed. */
     createdFiles: number;
+    /** How many of `createdFiles` are directories. 0 when not printed. */
+    createdFolders: number;
     /** "Number of deleted files": what this pass removed from the destination, or would remove on a dry run. 0 when not printed. */
     deletedFiles: number;
     /**
@@ -75,13 +77,15 @@ export function parseStats2(output: string, devicesAsFiles = false): RsyncStats 
         return null;
     }
     // "Number of files: 9 (reg: 6, dir: 2, link: 1)", from the last block for the same reason as above.
-    const kinds = [...output.matchAll(/^Number of files: [0-9,]+ \((.*)\)/gm)].at(-1)?.[1] ?? "";
-    const count = (kind: RegExp): number => [...kinds.matchAll(kind)].reduce((sum, [, found]) => sum + Number(found.replaceAll(",", "")), 0);
+    const kinds = (label: string): string => [...output.matchAll(new RegExp(`^${label}: [0-9,]+ \\((.*)\\)`, "gm"))].at(-1)?.[1] ?? "";
+    const count = (kind: RegExp, label = "Number of files"): number =>
+        [...kinds(label).matchAll(kind)].reduce((sum, [, found]) => sum + Number(found.replaceAll(",", "")), 0);
     return {
         filesTransferred,
         totalFiles,
         totalTransferredSize,
         createdFiles: statValue(output, "Number of created files") ?? 0,
+        createdFolders: count(/dir: ([0-9,]+)/g, "Number of created files"),
         deletedFiles: statValue(output, "Number of deleted files") ?? 0,
         entries: count(devicesAsFiles ? /(?:reg|dir|link|dev|special): ([0-9,]+)/g : /(?:reg|dir|link): ([0-9,]+)/g),
         folders: count(/dir: ([0-9,]+)/g),

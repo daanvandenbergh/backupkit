@@ -52,7 +52,7 @@ const MODES: BuildMode[] = ["transfer", "estimate", "verify"];
 function modeSuffix(mode: BuildMode): string[] {
     if (mode === "transfer") return [];
     if (mode === "estimate") return ["--dry-run"];
-    return ["--dry-run", "--out-format=%i %n%L [%l %M]"];
+    return ["--dry-run", "--out-format=%i %n%L [%l %M]", "--no-perms", "--no-owner", "--no-group"];
 }
 
 describe("buildArgs: exact full-argv equality across all three modes", () => {
@@ -128,7 +128,7 @@ describe("buildArgs: exact full-argv equality across all three modes", () => {
             "--info=stats2",
             "--no-owner",
             "--no-group",
-            "--fake-super",
+            "-M--fake-super",
             "--xattrs",
             "--bwlimit=10M",
             "--exclude=cache/",
@@ -138,8 +138,10 @@ describe("buildArgs: exact full-argv equality across all three modes", () => {
             "--exclude=semi;colon'quo\"te",
             "-e",
             "ssh -o BatchMode=yes",
-            "--link-dest=../2026-08-09T031500Z",
+            // Not to check: a file that is missing in the copy is found there.
+            ...(mode === "verify" ? [] : ["--link-dest=../2026-08-09T031500Z"]),
             ...modeSuffix(mode),
+            ...(mode === "verify" ? ["--no-xattrs"] : []),
             "/var/www/",
             "myserver:/backups/web/2026-08-10T031500Z.partial",
         ]);
@@ -155,8 +157,8 @@ describe("buildArgs: exact full-argv equality across all three modes", () => {
 
     it("a disk that keeps no owner is given none, unless they go in attributes", () => {
         const spec: TransferSpec = { ...pushMaximal, options: { ...pushMaximal.options, preserveOwnership: true } };
-        const owners = (over: Partial<TransferSpec>): string[] => buildArgs({ ...spec, ...over }, "transfer").filter((arg) => /^--(no-owner|no-group|fake-super)$/.test(arg));
-        expect(owners({ ignoresOwners: true, fakeSuper: true })).toEqual(["--fake-super"]);
+        const owners = (over: Partial<TransferSpec>): string[] => buildArgs({ ...spec, ...over }, "transfer").filter((arg) => /^(--no-owner|--no-group|-M--fake-super)$/.test(arg));
+        expect(owners({ ignoresOwners: true, fakeSuper: true })).toEqual(["-M--fake-super"]);
         expect(owners({ ignoresOwners: true, fakeSuper: "refused" })).toEqual(["--no-owner", "--no-group"]);
         expect(owners({ fakeSuper: "refused" })).toEqual([]);
     });
@@ -235,7 +237,7 @@ describe("buildArgs: modes in a snapshot", () => {
     });
 
     it("asks for --fake-super only while the disk takes it", () => {
-        expect(MODES.map((mode) => [true, "refused" as const, false].map((fakeSuper) => buildArgs({ ...spec, fakeSuper }, mode).includes("--fake-super")))).toEqual(
+        expect(MODES.map((mode) => [true, "refused" as const, false].map((fakeSuper) => buildArgs({ ...spec, fakeSuper }, mode).includes("-M--fake-super")))).toEqual(
             MODES.map(() => [true, false, false]),
         );
     });
@@ -485,9 +487,26 @@ describe("buildArgs: option toggles", () => {
         expect(args).not.toContain("--no-specials");
     });
 
+    // For both sides of a local copy it read the records of the source: a file out of an archive that says "I am a pipe"
+    // was not in the backup, and one nobody could read the attributes of was a warning on every run, excluded or not.
+    it("--fake-super is about the copy alone, also when the source is on this machine", () => {
+        const asked = (over: Partial<TransferSpec>) => buildArgs({ ...spec(defaultOptions(), true), ...over }, "transfer").filter((arg) => arg.includes("fake-super"));
+        expect(asked({ src: explicitRemote("/src") })).toEqual(["--fake-super"]);
+        expect(asked({ src: local("/src") })).toEqual(["-M--fake-super"]);
+    });
+
+    // A mirror of an archive that was made without root had lost every owner and mode, and said "Success".
+    it("--xattrs twice in a mirror, which copies the records of --fake-super as well", () => {
+        const asked = (over: Partial<TransferSpec>, xattrs = true) =>
+            buildArgs({ ...spec(defaultOptions({ xattrs })), ...over }, "transfer").filter((arg) => arg === "--xattrs");
+        expect(asked({})).toHaveLength(1);
+        expect(asked({ mirror: { maxDelete: 1 } })).toHaveLength(2);
+        expect(asked({ mirror: { maxDelete: 1 } }, false)).toHaveLength(0);
+    });
+
     it("--fake-super appears only for a non-root receiver", () => {
-        expect(buildArgs(spec(defaultOptions()), "transfer")).not.toContain("--fake-super");
-        expect(buildArgs(spec(defaultOptions(), true), "transfer")).toContain("--fake-super");
+        expect(buildArgs(spec(defaultOptions()), "transfer")).not.toContain("-M--fake-super");
+        expect(buildArgs(spec(defaultOptions(), true), "transfer")).toContain("-M--fake-super");
     });
 
     it("compress false drops -z", () => {

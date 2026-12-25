@@ -10,6 +10,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
     acceptHistory,
+    insertionProblem,
+    knownFolders,
     acceptShrink,
     collapseProblem,
     deriveBackoff,
@@ -171,6 +173,13 @@ describe("report persistence", () => {
         expect(deriveBackoff(read)).toMatchObject({ lastResult: "success", lastError: null });
     });
 
+    it("knownFolders: those of the newest run that knows any, and none of a report that is not in order", () => {
+        const mirror = (folders?: unknown) => makeReport({ mode: "mirror", snapshot: null, folders: folders as string[] });
+        expect(knownFolders([mirror(), mirror(["b", "a"]), mirror(["c"])])).toEqual(["b", "a"]);
+        expect(knownFolders([mirror("x"), mirror()])).toEqual([]);
+        expect(knownFolders([])).toEqual([]);
+    });
+
     it("acceptHistory marks the run that the guard goes by, and writes nothing when there is none", async () => {
         const mark = { newest: "2026-08-10T120000Z", count: 2 };
         const clean = makeReport({ completeCount: 5 });
@@ -183,6 +192,16 @@ describe("report persistence", () => {
         const tripped = { ...clean, historyInsertion: { previousNewest: "2026-08-01T000000Z", previousCount: 1, count: 4 } };
         await acceptHistory(stateDir, [makeReport({ status: "failed" }), tripped], [], mark);
         expect(await readTargetReports(stateDir, "web", log)).toEqual([{ ...tripped, historyAccepted: mark }]);
+        // A run that failed since hands the mark on. The accept went there, and `status` asked for it again, from the last backup.
+        const [text] = [insertionProblem(tripped).join("; ")];
+        // It can say it as well, when the answer to its promote was lost.
+        const failedSince = onDay("11", { status: "failed", snapshot: null, historyMark: { newest: "2026-08-01T000000Z", count: 1 }, historyInsertion: tripped.historyInsertion });
+        await acceptHistory(stateDir, [failedSince, { ...tripped, status: "warning", error: `${text}; something else` }], ["2026-08-01T000000Z"], mark);
+        expect(await readTargetReports(stateDir, "web", log)).toEqual([
+            { ...failedSince, historyAccepted: mark },
+            { ...tripped, status: "warning", error: "something else", historyAccepted: mark },
+        ]);
+        await rm(join(stateDir, "runs"), { recursive: true });
         // The one that counts for the archive at hand, which a failed run can be as well.
         const carrier = onDay("12", { status: "failed", snapshot: null, historyMark: { newest: "2026-08-01T000000Z", count: 1 } });
         await acceptHistory(stateDir, [onDay("13", { completeCount: 3 }), carrier], ["2026-08-01T000000Z"], mark);
@@ -972,6 +991,12 @@ describe("newestStats - the content-collapse baseline", () => {
             expect(openCollapse([failed, small])).toEqual({ ...collapse, since: small.snapshot });
             // The runs before it said the same.
             expect(openCollapse([{ ...small, contentCollapse: { ...collapse, since: "2026-08-01T000000Z" } }])).toEqual({ ...collapse, since: "2026-08-01T000000Z" });
+            // Version 2.5.0 did not say so, and the ones before the last were listed as if nothing were wrong with them.
+            const on = (day: string, since?: string): TargetRunReport =>
+                ({ ...small, snapshot: `2026-08-${day}T000000Z`, contentCollapse: { ...collapse, ...(since === undefined ? {} : { since }) } });
+            expect(openCollapse([failed, on("09"), on("08"), on("07"), withFiles(101), on("05")])?.since).toBe("2026-08-07T000000Z");
+            expect(openCollapse([on("09", "2026-08-03T000000Z"), on("08")])?.since).toBe("2026-08-03T000000Z");
+            expect(openCollapse([on("09"), on("08", "2026-08-02T000000Z")])?.since).toBe("2026-08-02T000000Z");
             expect(openCollapse([failed, { ...small, collapseAccepted: true }])).toBeNull();
             expect(openCollapse([failed, withFiles(101)])).toBeNull();
             expect(openCollapse([makeReport({ status: "failed", stats: null })])).toBeNull();

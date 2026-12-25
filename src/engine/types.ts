@@ -85,6 +85,12 @@ export interface TargetRunReport {
      * Absent when rsync did not say, and in reports of version 2.5.0.
      */
     stored?: number;
+    /**
+     * Of a mirror: what tells the folder of its copy from every other one, for this
+     * run first and then for the runs before it that went to another disk. Absent
+     * when the run did not get to the transfer, or where nothing tells.
+     */
+    folders?: string[];
     /** Sanitized error message when the run did not succeed cleanly, or null. */
     error: string | null;
     /**

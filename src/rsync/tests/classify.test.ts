@@ -9,6 +9,7 @@ import {
     deletionsStopped,
     deletionSwitchedOff,
     goesRound,
+    isAttributeRefused,
     isMetadataOnly,
     isNotDeleted,
     noAttributes,
@@ -624,6 +625,22 @@ describe("unreadableDifferences: what a checksum pass was not allowed to read", 
     });
 });
 
+describe("parseDifference: a further name of a file", () => {
+    // On an external disk of a Mac one such name made every checksum pass fail, for ever: its group is never the one of the source.
+    it.each([
+        ["hf.....g... second [6 2026/08/10-03:15:00]", null],
+        ["hf...po.... second [6 2026/08/10-03:15:00]", null],
+        ["hL.....g... second [6 2026/08/10-03:15:00]", null],
+        ["hf+++++++++ second => first [6 2026/08/10-03:15:00]", "second"],
+        ["hf          second => first [6 2026/08/10-03:15:00]", "second"],
+        ["hf.....g... second => first [6 2026/08/10-03:15:00]", "second"],
+        ["hf+++++++++ second [6 2026/08/10-03:15:00]", "second"],
+        [">f.st...... second [6 2026/08/10-03:15:00]", "second"],
+    ])("%s", (line, name) => {
+        expect(parseDifference(line)?.name ?? null).toBe(name);
+    });
+});
+
 describe("sourceGone", () => {
     it("tells the source itself from something inside it, and from the destination", () => {
         expect(sourceGone('x\nrsync: [sender] change_dir "/s" failed: Permission denied (13)')).toContain("change_dir");
@@ -681,6 +698,17 @@ describe("attributes that macOS keeps in `._name` files", () => {
     it("says nothing about the files themselves, so it is no reason for a warning", () => {
         expect(isMetadataOnly(stat)).toBe(false);
         expect(isMetadataOnly(stat.replace("._a", "a"))).toBe(true);
+    });
+});
+
+describe("isAttributeRefused", () => {
+    it.each([
+        ['rsync: [receiver] rsync_xal_set: lsetxattr(""/d/a"","user.x") failed: Operation not supported (45)', true],
+        ['rsync: [receiver] failed to write xattr rsync.%stat for "/d/a": Operation not permitted (1)', false],
+        // The content of a file did not arrive, whatever its name is.
+        ['rsync: [receiver] mkstemp "/d/xattr/.a.x" failed: Operation not supported (45)', false],
+    ])("%s: %s", (line, refused) => {
+        expect(isAttributeRefused(line)).toBe(refused);
     });
 });
 

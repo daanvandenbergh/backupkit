@@ -116,6 +116,14 @@ export interface TransferSpec {
     checksum?: boolean;
 }
 
+/**
+ * The options that compare no owners, modes and attributes, for a checksum pass: it is about content. A disk that keeps none of them
+ * differs in every file, and with 200,000 lines about that every run failed on more output than is read.
+ */
+export function onlyContent(xattrs: boolean): string[] {
+    return ["--no-perms", "--no-owner", "--no-group", ...(xattrs ? ["--no-xattrs"] : [])];
+}
+
 /** Argv flavor: "estimate" = transfer + --dry-run; "verify" = transfer + --dry-run --checksum and a line for every difference. */
 export type BuildMode = "transfer" | "estimate" | "verify";
 
@@ -264,11 +272,15 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     if (!o.preserveOwnership || (spec.ignoresOwners === true && spec.fakeSuper !== true)) {
         args.push("--no-owner", "--no-group");
     }
+    // In a local copy the plain option is about the source as well: a file there that has such a record of its own,
+    // out of an archive, was saved as what the record says, and one that says "a pipe" was not saved at all.
     if (spec.fakeSuper === true) {
-        args.push("--fake-super");
+        args.push(spec.src.kind === "local" ? "-M--fake-super" : "--fake-super");
     }
     if (o.xattrs) {
-        args.push("--xattrs");
+        // Twice in a mirror, for the records of --fake-super: the source can be an archive, and a copy without
+        // them has lost its owners and modes. Next to --fake-super itself rsync does not take it.
+        args.push("--xattrs", ...(spec.mirror === undefined ? [] : ["--xattrs"]));
         // macOS gives each file this mark of the program that wrote it, and lets
         // nobody change it: no file ever matched its copy, so each snapshot was a
         // full one, under "no new or changed files". Any rule about attributes
@@ -309,7 +321,8 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     if (spec.src.kind === "remote" || spec.dst.kind === "remote") {
         args.push("-e", spec.sshTokens.join(" "));
     }
-    if (spec.linkDestBase !== null) {
+    // Only the copy itself is checked: with it a file that is missing there is found in the snapshot before.
+    if (spec.linkDestBase !== null && mode !== "verify") {
         if (parseSnapshotName(spec.linkDestBase) === null) {
             throw new TransferError(`invalid link-dest base "${spec.linkDestBase}": not a snapshot name`, {
                 exitCode: null,
@@ -324,7 +337,7 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     }
     if (mode === "verify") {
         // The format of --itemize-changes, plus size and time (see `parseDifference`).
-        args.push("--out-format=%i %n%L [%l %M]");
+        args.push("--out-format=%i %n%L [%l %M]", ...onlyContent(o.xattrs));
     }
     args.push(withTrailingSlash(formatEndpoint(spec.src)), withoutTrailingSlash(formatEndpoint(spec.dst)));
     return args;

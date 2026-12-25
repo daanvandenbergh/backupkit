@@ -5,7 +5,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chown, lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, stat, statfs, writeFile } from "node:fs/promises";
+import { chown, link, lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, stat, statfs, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -108,6 +108,21 @@ export async function ignoresOwners(dir: string): Promise<boolean> {
         }
     } catch {
         return false;
+    }
+}
+
+/** Whether the disk under the folder `dir` has no hard links. Found out by making a file there and removing it again; false where that is not possible. */
+export async function lacksHardLinks(dir: string): Promise<boolean> {
+    const made = join(dir, `.backupkit-${randomUUID()}`);
+    try {
+        await writeFile(made, "", { flag: "wx", mode: 0o600 });
+    } catch {
+        return false;
+    }
+    try {
+        return await link(made, `${made}-2`).then(() => false, () => true);
+    } finally {
+        await Promise.all([made, `${made}-2`].map((path) => rm(path, { force: true }).catch(() => undefined)));
     }
 }
 

@@ -175,7 +175,7 @@ describe("two push destinations on one server", () => {
     });
 
     /** Runs the command that ssh is given here, as a server does: this disk is the server. */
-    const SERVER = 'echo x >> asked; for last; do :; done; exec sh -c "$last"';
+    const SERVER = 'for last; do :; done; echo "$last" >> asked; exec sh -c "$last"';
 
     /**
      * `web`, which pushes to `<root>/server/web`, where a snapshot is, and the
@@ -205,7 +205,7 @@ describe("two push destinations on one server", () => {
         });
         fixtures.push(fixture);
         fixture.target.dst.path = join(fixture.root, "server", "web");
-        return { ...fixture, ran, asked: () => existsSync(join(fixture.root, "asked")) };
+        return { ...fixture, ran, asked: () => existsSync(join(fixture.root, "asked")) && readFileSync(join(fixture.root, "asked"), "utf8").includes("for root;") };
     }
 
     it("are refused for both targets when they are one folder, by every verb, before anything is written", async () => {

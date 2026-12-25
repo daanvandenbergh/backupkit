@@ -37,6 +37,8 @@ The copy runs `rsync -a --sparse -H --no-inc-recursive --numeric-ids --chmod=ug-
 
 **Use `restore` rather than `cp` on an archive that was written without root, or to a disk that ignores owners.** Backupkit then cannot give files their real owner, or a mode such as `0400`, so it records them in an extended attribute next to the file - and on Linux it stores a symlink as a small text file. `restore` reads those records (`--fake-super`) and gives back the real thing; a plain copy gives you the stand-ins.
 
+**An archive on an external Mac disk that you made without `sudo` is best restored without it.** Such a disk ignores owners, and macOS shows root the files on it as those of user 99, "unknown". Backupkit records the owner only where it differs from what the disk shows, so nothing says whose the other files were. Restored as root, they are of user 99 as well, and the restore warns about it.
+
 Symlinks are copied as symlinks and never followed. `--delete` is never passed - restore only ever writes into a fresh path.
 
 Restoring a **push** target works the same way: the snapshot is pulled back from the remote archive over ssh onto the machine you run the command on. Restore probes the remote rsync first and refuses with `remote rsync check failed for <remote> - refusing to restore` if it is missing or below 3.2.5, because a restore is the one path where the server is the sender.
@@ -100,7 +102,7 @@ A restore does not wait for a running backup, and a backup does not wait for a r
 
 ## Verify the copy
 
-Add `--verify` for an integrity check after the copy. It runs a second `rsync --checksum --dry-run --itemize-changes` pass over the snapshot and the restored tree; if anything differs, the restore fails and lists up to 20 of the differing entries as rsync itemize lines. (Files that vanished from the source mid-pass are tolerated, not treated as a mismatch. A pass whose output is too long to read in full is not: that fails too.)
+Add `--verify` for an integrity check after the copy. It runs a second `rsync --checksum --dry-run --itemize-changes` pass over the snapshot and the restored tree; if the content of anything differs, the restore fails and lists up to 20 of the differing entries as rsync itemize lines. Owners, modes and attributes are not compared, because not every disk can store them. (Files that vanished from the source mid-pass are tolerated, not treated as a mismatch. A pass whose output is too long to read in full is not: that fails too.)
 
 The verify pass runs **after** the copy is on disk, and a failure cleans nothing up: the restored tree stays where it is, so delete it or pick a new `--output` before retrying - restore refuses an existing path.
 

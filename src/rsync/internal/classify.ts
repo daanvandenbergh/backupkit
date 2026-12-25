@@ -238,6 +238,11 @@ export function isMetadataOnly(line: string): boolean {
     return METADATA_ONLY.test(line) && !SIDECAR.test(line);
 }
 
+/** Whether an rsync stderr line says that the disk of the copy refused an attribute of a file, because it stores none. */
+export function isAttributeRefused(line: string): boolean {
+    return isMetadataOnly(line) && /xattr.*: Operation not supported \(\d+\)$/.test(line);
+}
+
 /** Whether every problem behind an exit 23 is an unreadable attribute of one of macOS's own `._name` files: nothing is missing. */
 export function onlySidecars(stderr: string): boolean {
     const lines = stderrLines(stderr).filter((line) => line !== "" && !line.startsWith("rsync error: "));
@@ -645,10 +650,11 @@ export interface Difference {
 /**
  * The difference that one stdout line of a checksum pass (`buildArgs`,
  * "verify") reports, or null for any other line and for one about attributes
- * only, which starts with a dot.
+ * only. That starts with a dot, or, for a further name of a file, with an `h`: one that is to be linked again
+ * has the name it is linked to behind it.
  */
 export function parseDifference(line: string): Difference | null {
-    if (!/^[<>ch*]/.test(line)) {
+    if (!/^[<>ch*]/.test(line) || (/^h[fLDS]\.\./.test(line) && !line.includes(" => "))) {
         return null;
     }
     const [, shown, stamp = ""] = /^(.*?)(?: \[(\d+ \S+)\])?$/.exec(line.trim()) ?? ["", line, ""];

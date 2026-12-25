@@ -46,7 +46,7 @@ import type { SnapshotStore } from "../../snapshots/store.js";
 import { splitFutureSnapshots } from "../../snapshots/types.js";
 import type { ArchiveContents } from "./contents.js";
 import { evaluateDiskGuard } from "./disk-guard.js";
-import { COLLAPSE_FRACTION, collapseProblem, detectHistoryInsertion, type HistoryMark, insertionProblem, NO_FILES, runIdFor, savedFiles, snapshotCaveat } from "./reports.js";
+import { COLLAPSE_FRACTION, collapseProblem, detectHistoryInsertion, type HistoryMark, insertionProblem, knowsArchive, NO_FILES, runIdFor, savedFiles, snapshotCaveat } from "./reports.js";
 import type { RunReason, RunStats, TargetRunReport } from "../types.js";
 
 /** The exec/ spawn function shape (re-declared to avoid importing the value module). */
@@ -480,6 +480,10 @@ export interface MirrorRunnerDeps {
     mirroredBefore: () => Promise<"whole" | "part" | "no">;
     /** The names of the snapshots in the destination, asked only when this run would delete something there. */
     snapshotsThere: () => Promise<string[]>;
+    /** What tells the folder of the copy from every other one, also from one on another disk in its place (`folderOf`). */
+    folder: () => Promise<string | null>;
+    /** Those that earlier runs of this target have mirrored to. */
+    knownFolders: () => Promise<readonly string[]>;
 }
 
 /**
@@ -492,10 +496,11 @@ export interface MirrorRunnerDeps {
  *
  * Every run looks, however often it mirrored to that path before: a second disk
  * with the name of the first is mounted in the same place, and it was emptied
- * because "the last run was a mirror too". `left` is how many files and folders
+ * because "the last run was a mirror too". What settles it is whether the folder
+ * is `known`, the very one that an earlier run mirrored to. Where a disk or a
+ * server cannot tell, counting has to do. `left` is how many files and folders
  * that run left there. A source whose every file is new since then deletes them
- * all, and rightly: they are still there, and nothing else is. A run that was cut
- * off has only added to them.
+ * all, and rightly: they are still there, and nothing else is.
  *
  * Not when there are snapshots in it that the last mirror cannot have put there. An
  * older copy that lay next to them had more in common with the source than all of
@@ -506,18 +511,17 @@ async function foreignFolder(
     target: ResolvedTarget,
     mirrored: "whole" | "part" | "no",
     left: number,
+    known: () => Promise<boolean>,
     snapshotsThere: () => Promise<string[]>,
 ): Promise<string | null> {
-    // Finder leaves a `.DS_Store` in a new disk that somebody has looked at.
-    const top = target.dst.kind === "local" ? await readdir(target.dst.path).catch((): string[] => []) : [];
-    const deleted = estimated.deletedFiles - (top.includes(".DS_Store") ? 1 : 0);
+    const deleted = estimated.deletedFiles;
     if (deleted <= 0) {
         return null;
     }
     const shared = estimated.entries - 1 - estimated.createdFiles;
     const few = 1 + left / 100;
     const ours = deleted <= shared || (left > 0 && shared + deleted >= left - few && deleted <= left + few);
-    if (ours && (mirrored === "part" || shared + deleted <= left + few)) {
+    if ((ours && (mirrored === "part" || shared + deleted <= left + few)) || (await known())) {
         return null;
     }
     const there = sanitize(formatEndpoint(target.dst));
@@ -568,6 +572,8 @@ export async function runMirror(
     let stats: RunStats | null = null;
     let missing: MissingFiles = { skippedFiles: [] };
     let contentCollapse: TargetRunReport["contentCollapse"] = null;
+    /** The folder that this run mirrors to, once it may. */
+    let folder: string | null = null;
 
     /** Assemble the final report. A mirror has no snapshot and no archive listing, so those fields stay null. */
     const report = (status: TargetRunReport["status"], reason: RunReason | null, error: string | null): TargetRunReport => ({
@@ -586,6 +592,7 @@ export async function runMirror(
         contentCollapse,
         historyInsertion: null,
         completeCount: null,
+        ...(folder === null ? {} : { folders: [folder] }),
     });
 
     try {
@@ -620,6 +627,11 @@ export async function runMirror(
         /** What the first look said that would be deleted. That was fine, and a retry goes on with the same. */
         let agreed = 0;
         const mirrored = await deps.mirroredBefore();
+        /** Whether this is the folder of this run, or of an earlier one. Then its disk is there too, however little is in it. */
+        const known = async (): Promise<boolean> => {
+            const there = await deps.folder();
+            return there !== null && (there === folder || (await deps.knownFolders()).includes(there));
+        };
         const look = async (): Promise<RunStats> => {
             const estimated = await deps.estimate({
                 rsyncBin: deps.rsyncBin,
@@ -630,18 +642,28 @@ export async function runMirror(
             });
             spec.mirror = { maxDelete: deletionLimit(estimated) };
             deletes = estimated.deletedFiles;
+            // Finder leaves a `.DS_Store` in a new disk that somebody has looked at, and in the empty folder of one that is away.
+            const top = target.dst.kind === "local" ? await readdir(target.dst.path).catch((): string[] => []) : [];
+            const finder = top.includes(".DS_Store") ? 1 : 0;
             foreign =
                 options.override === true || deletes <= agreed
                     ? null
-                    : await foreignFolder(estimated, target, mirrored, (previous?.totalFiles ?? 1) - 1, deps.snapshotsThere);
+                    : await foreignFolder(
+                          { ...estimated, deletedFiles: deletes - finder },
+                          target,
+                          mirrored,
+                          (previous?.totalFiles ?? 1) - 1,
+                          known,
+                          deps.snapshotsThere,
+                      );
             // Nothing to delete and everything to create, up to the destination
             // directory itself: there is nothing in it, or it is not there.
             const nothingThere =
-                estimated.deletedFiles === 0 &&
-                estimated.createdFiles >= estimated.entries - 1 &&
+                estimated.deletedFiles <= finder &&
+                estimated.createdFiles >= estimated.entries - 1 - finder &&
                 !(spec.rewritesNames === true && (await hasKept(spec.dst.path)));
             emptyCopy =
-                last !== null && hadFiles && nothingThere && estimated.entries > 1
+                last !== null && hadFiles && nothingThere && estimated.entries > 1 && !(await known())
                     ? emptyDestination(`the copy ${sanitize(formatEndpoint(target.dst))}`, last, target)
                     : null;
             return {
@@ -706,6 +728,7 @@ export async function runMirror(
             return report("success", "dry-run", null);
         }
 
+        folder = await deps.folder();
         let deleted = 0;
         /** Copy, also a second time for `checkCopy`. */
         const copy = async (earlier: RunStats | null): Promise<TransferResult> => {
@@ -950,8 +973,10 @@ export async function runTarget(
                 return report("failed", null, error);
             }
 
-            // Window dedup: a complete snapshot already in this schedule bucket = idempotent skip.
-            if (options.force !== true && newest !== null) {
+            // Window dedup: a complete snapshot already in this schedule bucket = idempotent skip. Not one that can be
+            // of another target (`isOurs` in the engine).
+            const ours = knowsArchive(await deps.previousHistory(listed));
+            if (options.force !== true && newest !== null && ours) {
                 const newestDate = parseSnapshotName(newest);
                 if (newestDate !== null && windowIndex(target.schedule, newestDate) === windowIndex(target.schedule, start)) {
                     deps.log.debug("already backed up in this window - nothing to do", { newest });
@@ -1184,6 +1209,28 @@ export async function runTarget(
                 deps.log.warn(changing);
             }
 
+            // The snapshots of something else: of a target whose `destination` was copied along, or on the disk of
+            // another machine that is mounted in the same place. Retention deleted 11 of the 12 there were. This run
+            // knows by what it had to copy, and only this one can tell: the next one finds its snapshot here. What a run
+            // that was cut off had copied is not in its count.
+            const interrupted = resumed || attempts.some((attempt) => attempt.class !== "ok" && attempt.class !== "warning");
+            const created = (result.stats?.createdFiles ?? 0) - (result.stats?.createdFolders ?? 0);
+            const strange =
+                interrupted ||
+                stats === null ||
+                Math.max(stats.filesTransferred, created) * 2 > savedFiles(stats, missing) - (result.stats?.folders ?? 0);
+            /** What an archive with the snapshots `names` is compared with. Nothing in it is known when it is a strange one. */
+            const markOf = async (names: string[]): Promise<HistoryMark | null> => {
+                const mark = await deps.previousHistory(names);
+                const older = names.filter((name) => name < snapName).at(-1);
+                return strange && older !== undefined && !names.includes(mark?.newest ?? "") ? { newest: older, count: 0 } : mark;
+            };
+            historyInsertion = detectHistoryInsertion(complete, await markOf(complete));
+            if (historyInsertion) {
+                // Also when this process is killed before it has reported anything.
+                await deps.saved(report("failed", null, "backupkit stopped while it saved the snapshot"));
+            }
+
             // Promote: atomic rename <name>.partial -> <name>.
             await deps.store.promote(snapName);
             if (onlyFiles && stats !== null && stats.totalFiles > 1) {
@@ -1245,13 +1292,7 @@ export async function runTarget(
             let completeNow: string[] | null = null;
             try {
                 const listed = await deps.store.listComplete();
-                // The first run in an archive with snapshots that have little in common with its source: they are of
-                // another target, whose `destination` was copied along, and retention deleted 11 of its 12. A run that
-                // went on with an unfinished one did not count what that one had copied.
-                const older = listed.filter((name) => name < snapName).at(-1);
-                const strange = resumed || stats === null || stats.filesTransferred * 2 > stats.totalFiles - (result.stats?.folders ?? 0);
-                const mark = (await deps.previousHistory(listed)) ?? (older !== undefined && strange ? { newest: older, count: 0 } : null);
-                historyInsertion = detectHistoryInsertion(listed, mark);
+                historyInsertion = detectHistoryInsertion(listed, await markOf(listed));
                 completeCount = listed.filter((name) => name <= snapName).length;
                 completeNow = listed;
             } catch (error) {
@@ -1273,8 +1314,9 @@ export async function runTarget(
             }
 
             // While the lock is held: a `prune` that waits for it goes by what the reports say, and
-            // deleted full snapshots after a source had shrunk in the run just before it.
-            if (contentCollapse !== null || historyInsertion) {
+            // deleted full snapshots after a source had shrunk in the run just before it. And a second first run has to
+            // see that there was one.
+            if (contentCollapse !== null || historyInsertion || !ours) {
                 await deps.saved(outcome());
             }
 

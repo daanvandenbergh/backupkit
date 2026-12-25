@@ -1,14 +1,15 @@
-import { chmod, chown, lstat, mkdtemp, mkdir, readdir, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, chown, link, lstat, mkdtemp, mkdir, readdir, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { deleteRewritten, hasKept, ignoresOwners, listsDecomposed } from "../internal/local-files.js";
-import { fitToDisk, type TransferSpec } from "../rsync.js";
+import { deleteRewritten, hasKept, ignoresOwners, lacksHardLinks, listsDecomposed } from "../internal/local-files.js";
+import { Logger } from "../../shared/logger.js";
+import { dryRunStats, fitToDisk, type TransferSpec } from "../rsync.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
     const real = await importOriginal<typeof import("node:fs/promises")>();
-    return { ...real, chown: vi.fn(real.chown), lstat: vi.fn(real.lstat), mkdir: vi.fn(real.mkdir), readdir: vi.fn(real.readdir), rename: vi.fn(real.rename), rm: vi.fn(real.rm) };
+    return { ...real, chown: vi.fn(real.chown), link: vi.fn(real.link), lstat: vi.fn(real.lstat), mkdir: vi.fn(real.mkdir), readdir: vi.fn(real.readdir), rename: vi.fn(real.rename), rm: vi.fn(real.rm) };
 });
 const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
 
@@ -39,6 +40,7 @@ beforeEach(async () => {
 afterEach(async () => {
     vi.restoreAllMocks();
     vi.mocked(chown).mockImplementation(real.chown);
+    vi.mocked(link).mockImplementation(real.link);
     vi.mocked(lstat).mockImplementation(real.lstat);
     vi.mocked(readdir).mockImplementation(real.readdir);
     vi.mocked(mkdir).mockImplementation(real.mkdir);
@@ -113,6 +115,50 @@ describe("ignoresOwners", () => {
         expect(await ignoresOwners(dir)).toBe(false);
         expect(await real.readdir(dir)).toEqual([]);
         expect(await ignoresOwners(join(dir, "gone"))).toBe(false);
+    });
+});
+
+describe("lacksHardLinks", () => {
+    const refuse = () => vi.mocked(link).mockRejectedValue(Object.assign(new Error("ENOTSUP"), { code: "ENOTSUP" }));
+
+    it("asks the disk, and leaves nothing behind", async () => {
+        expect(await lacksHardLinks(dir)).toBe(false);
+        refuse();
+        expect(await lacksHardLinks(dir)).toBe(true);
+        expect(await lacksHardLinks(join(dir, "gone"))).toBe(false);
+        expect(await real.readdir(dir)).toEqual([]);
+    });
+
+    // An exFAT disk: "no new or changed files" on each run, and each took the size of the whole source until it was full.
+    it("a snapshot that will be a full copy is counted as one", async () => {
+        const base = "--link-dest=../2026-08-09T031500Z";
+        const stats = "Number of files: 1 (dir: 1)\nNumber of regular files transferred: 0\nTotal transferred file size: 0 bytes\n";
+        /** The options of one look at what a run would copy, to this disk or to a server. */
+        const look = async (dst: TransferSpec["dst"], linkDestBase: string | null = "2026-08-09T031500Z"): Promise<string[]> => {
+            let argv: string[] = [];
+            await dryRunStats({
+                rsyncBin: "/bin/rsync",
+                spec: {
+                    src: { kind: "local", path: "/src" }, dst, exclude: [], sshTokens: [], linkDestBase, fakeSuper: false,
+                    options: { compress: false, bwlimit: null, ioTimeoutSec: 600, xattrs: false, preserveOwnership: true, preserveDevices: false, remoteRsyncBin: null },
+                },
+                log: new Logger({ level: "error" }),
+                execFn: async (_bin, args) => {
+                    argv = [...args];
+                    return { exitCode: 0, signal: null, stdout: stats, stderr: "", timedOut: false, truncated: false, durationMs: 1 };
+                },
+            });
+            return argv;
+        };
+        const partial: TransferSpec["dst"] = { kind: "local", path: join(dir, "2026-08-10T031500Z.partial") };
+        expect(await look(partial)).toContain(base);
+        vi.mocked(link).mockClear();
+        expect(await look(partial, null)).not.toContain(base);
+        const remote = { kind: "alias" as const, restrictedShell: false, name: "srv", alias: "srv" };
+        expect(await look({ kind: "remote", remote, path: join(dir, "2026-08-10T031500Z.partial") })).toContain(base);
+        expect(link).not.toHaveBeenCalled();
+        refuse();
+        expect(await look(partial)).not.toContain(base);
     });
 });
 

@@ -135,6 +135,8 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
                 lastRunAt: async () => null,
                 mirroredBefore: async () => "part" as const,
                 snapshotsThere: async () => [],
+                folder: async () => null,
+                knownFolders: async () => [],
             },
             options,
         );
@@ -525,6 +527,25 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
         expect(await contents((await complete())[0])).toEqual(rest);
     });
 
+    // Copied out of an archive with `cp` or Finder, a file has the record of --fake-super with it. This one says that it
+    // is a pipe: it was not in the backup, under "Success".
+    it.skipIf(process.platform !== "darwin")("the record of another backup on a file at the source is only an attribute", async () => {
+        const record = async (path: string, value: string) => exec("/usr/bin/xattr", ["-w", "rsync.%stat", value, path]);
+        await record(join(src, "a"), "10000 0,0 0:0");
+        await record(join(src, "b"), "100600 0,0 12:34");
+        await record(join(src, "c"), "nonsense");
+        await chmod(join(src, "b"), 0o640);
+        expect(await backup()).toMatchObject({ status: "success", error: null });
+        const [name] = await complete();
+        expect(await contents(name)).toEqual(GOOD);
+        expect((await stat(join(archive, name, "b"))).mode & 0o777).toBe(0o640);
+        // An archive can be the source of a mirror, and these records are all it has of its owners and modes.
+        await rm(join(archive, name), { recursive: true });
+        await mirror(undefined, { xattrs: true });
+        const { stdout } = await exec("/usr/bin/xattr", ["-p", "rsync.%stat", join(archive, "b")]);
+        expect(stdout.trim()).toBe("100600 0,0 12:34");
+    });
+
     // Something always comes and goes on a machine that is in use. Asking for a
     // pass that loses nothing threw the unfinished backup away on every run, so
     // a first backup that takes more than one run never got done.
@@ -542,7 +563,7 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
             await rm(join(src, `busy${call}`));
             await chmod(join(src, call === 1 ? "a" : "b"), 0o000);
             const result = await run();
-            return { ...result, exitCode: 23, stderr: `${result.stderr}\nfile has vanished: "${src}/busy${call}"` };
+            return { ...result, exitCode: result.exitCode === 0 ? 24 : 23, stderr: `${result.stderr}\nfile has vanished: "${src}/busy${call}"` };
         });
         expect(report.status).toBe("warning");
         // Without `a`, then one that copies every name of a file by itself, and

@@ -270,6 +270,26 @@ describe("runTransfer: retry wiring", () => {
         );
         expect(outcome.ok).toMatchObject({ status: "warning", skippedFiles: [] });
         expect(lines.some((l) => l.includes("every file was copied, but some permissions, owners, times or attributes were not"))).toBe(true);
+        // One of these comes with each file that could not be read, and that is what is said then.
+        const more = queuedExec([res({ exitCode: 23, stderr: `${stderr}\nrsync: [sender] send_files failed to open "/src/a": Permission denied (13)` })]);
+        const said = captureLogger();
+        await settle(runTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), retryAttempts: 5, log: said.log, execFn: more.fn }));
+        expect(said.lines.some((l) => l.includes("some permissions"))).toBe(false);
+    });
+
+    // The disk stores none. Nothing said so when a file could not be read either, nor that each snapshot is a full copy of those files.
+    it.each([
+        { name: "a snapshot", staging: { resumed: false, discard: async () => undefined }, also: "", says: "every file was copied, but some permissions, owners, times or attributes were not: ", full: true },
+        { name: "a mirror", staging: undefined, also: "", says: "every file was copied, but some permissions, owners, times or attributes were not: ", full: false },
+        { name: "one with an unreadable file", staging: undefined, also: '\nrsync: [sender] send_files failed to open "/src/a": Permission denied (13)', says: "some permissions, owners, times or attributes were not copied: ", full: false },
+    ])("attributes that the disk refused are always named: $name", async ({ staging, also, says, full }) => {
+        const refused = 'rsync: [receiver] rsync_xal_set: lsetxattr("/dst/b","user.x") failed: Operation not supported (45)';
+        const { fn } = queuedExec([res({ exitCode: 23, stderr: refused + also })]);
+        const { log, lines } = captureLogger();
+        await settle(runTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), retryAttempts: 5, log, execFn: fn, staging }));
+        const [line] = lines.filter((l) => l.includes("attributes were not"));
+        expect(line).toContain(`${says}${refused}`);
+        expect(line.includes("takes its full size in every snapshot on this disk")).toBe(full);
     });
 
     it("exit 23 caps the extracted paths at 100", async () => {
@@ -561,14 +581,14 @@ describe("runTransfer: retry wiring", () => {
         });
 
         /** Run over scripted results and return the outcome, the excludes of every pass, and the discards. */
-        async function damagedRun(results: ExecResult[], staged = true) {
+        async function damagedRun(results: ExecResult[], staged = true, over: Partial<TransferSpec> = {}) {
             const { fn, calls } = queuedExec(results);
             let discards = 0;
             const { log, lines } = captureLogger();
             const outcome = await settle(
                 runTransfer({
                     rsyncBin: "/bin/rsync",
-                    spec: { ...localSpec(), exclude: ["*.tmp"] },
+                    spec: { ...localSpec(), exclude: ["*.tmp"], ...over },
                     retryAttempts: 5,
                     log,
                     execFn: fn,
@@ -577,6 +597,8 @@ describe("runTransfer: retry wiring", () => {
             );
             return { outcome, excludes: calls.map((call) => call.excludes), discards, lines };
         }
+        /** The same from a server. */
+        const PULL: Partial<TransferSpec> = { src: { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: "/src" } };
         const damage = (...names: string[]): string => names.map((name) => `ERROR: ${name} failed verification -- update discarded.`).join("\n");
 
         it("an unreadable file left out of a resumed run is still named, with its reason", async () => {
@@ -748,9 +770,16 @@ describe("runTransfer: retry wiring", () => {
             expect(outcome.ok?.stats?.filesTransferred).toBe(10);
         });
 
+        // Of a pull, rsync counts what arrived. Taken off again, a first run that copied everything seemed to have copied little.
+        it("unless this side only counts what arrives", async () => {
+            const { outcome } = await damagedRun([res({ exitCode: 23, stderr: UNREADABLE }), res({ exitCode: 23, stderr: UNREADABLE, stdout: NOTHING_NEW })], true, PULL);
+            expect(outcome.ok?.stats?.filesTransferred).toBe(12);
+        });
+
         it("the stats add up over the repeated passes", async () => {
-            const { outcome } = await damagedRun([res({ exitCode: 24 }), res()]);
-            expect(outcome.ok?.stats).toMatchObject({ filesTransferred: 24, totalTransferredSize: 8192, totalFiles: 100 });
+            const stdout = `${STATS_OUT}\nNumber of created files: 9 (reg: 6, dir: 3)`;
+            const { outcome } = await damagedRun([res({ exitCode: 24, stdout }), res({ stdout })]);
+            expect(outcome.ok?.stats).toMatchObject({ filesTransferred: 24, totalTransferredSize: 8192, totalFiles: 100, createdFiles: 18, createdFolders: 6 });
         });
 
         it("damage reported by a pass that then lost its link is not forgotten by the retry", async () => {
@@ -1313,6 +1342,31 @@ describe("runTransfer: retry wiring", () => {
         });
     });
 
+    // rsync names one of the names of a file that it cannot read. The pass that copies every name by itself names them all,
+    // and brings what a disk that does merge names lost: it may not be left out because of the unreadable file.
+    it.each([
+        { name: "is what was missing", second: ["b", "a"], merged: 0 },
+        { name: "is not all that was missing", second: ["b"], merged: 1 },
+    ])("an unreadable file with another name $name", async ({ second, merged }) => {
+        const dir = mkdtempSync(join(tmpdir(), "backupkit-merged-"));
+        const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+        try {
+            writeFileSync(join(dir, "README"), "x");
+            const stdout = STATS_OUT.replace(/^Number of files: [^\n]*/, "Number of files: 4 (reg: 3, dir: 1)");
+            const denied = (names: string[]) => names.map((path) => `rsync: [sender] send_files failed to open "/src/${path}": Permission denied (13)`).join("\n");
+            const { fn, calls } = queuedExec([res({ exitCode: 23, stdout, stderr: denied(["b"]) }), res({ exitCode: 23, stdout, stderr: denied(second) })]);
+            const spec: TransferSpec = { ...localSpec(), dst: { kind: "local", path: dir } };
+            const { log, lines } = captureLogger();
+            const { ok } = await settle(runTransfer({ rsyncBin: "/bin/rsync", spec, retryAttempts: 5, log, execFn: fn, staging: { resumed: false, discard: async () => undefined } }));
+            expect(calls.map(({ args }) => args.includes("-H"))).toEqual([true, false]);
+            expect(ok).toMatchObject({ status: "warning", mergedNames: merged, skippedCount: second.length });
+            expect(lines.some((line) => line.includes("NOT in this backup: the disk"))).toBe(merged > 0);
+        } finally {
+            platform.mockRestore();
+            rmSync(dir, { recursive: true });
+        }
+    });
+
     // rsync links a further name to the PATH of the first, and another file may have that path by then.
     it("where the disk merged names, every name is copied by itself and not linked again", async () => {
         const dir = mkdtempSync(join(tmpdir(), "backupkit-merged-"));
@@ -1640,20 +1694,20 @@ describe("runTransfer: retry wiring", () => {
             const { log, lines } = captureLogger();
             const spec = { ...localSpec(), fakeSuper: true };
             const { ok } = await settle(runTransfer({ rsyncBin: "/bin/rsync", spec, retryAttempts: 5, log, execFn: fn, staging: { resumed: false, discard: async () => undefined } }));
-            expect(calls.map(({ args }) => args.includes("--fake-super"))).toEqual([true, false]);
+            expect(calls.map(({ args }) => args.includes("-M--fake-super"))).toEqual([true, false]);
             expect(ok).toMatchObject({ status: "warning", skippedCount: 0, how: { fakeSuper: "refused" } });
             expect(lines.some((l) => l.includes("owners are not in this backup"))).toBe(true);
 
             await settle(verifyTransfer({ rsyncBin: "/bin/rsync", spec, transferred: ok as TransferResult, log, execFn: fn }));
             expect(calls[2].args).toContain("--checksum");
-            expect(calls[2].args).not.toContain("--fake-super");
+            expect(calls[2].args).not.toContain("-M--fake-super");
         });
 
         it("a dropped link does not switch it on again", async () => {
             const { fn, calls } = queuedExec([res({ exitCode: 23, stderr: REFUSED }), res({ exitCode: 12 }), res()]);
             const spec = { ...localSpec(), fakeSuper: true };
             const { ok } = await settle(runTransfer({ rsyncBin: "/bin/rsync", spec, retryAttempts: 5, log: captureLogger().log, execFn: fn }));
-            expect(calls.map(({ args }) => args.includes("--fake-super"))).toEqual([true, false, false]);
+            expect(calls.map(({ args }) => args.includes("-M--fake-super"))).toEqual([true, false, false]);
             expect(ok?.how.fakeSuper).toBe("refused");
         });
 
@@ -1791,7 +1845,7 @@ describe("dryRunStats", () => {
         const { fn, calls } = queuedExec([res()]);
         const { log } = captureLogger();
         const outcome = await settle(dryRunStats({ rsyncBin: "/bin/rsync", spec: localSpec(), log, execFn: fn }));
-        expect(outcome.ok).toEqual({ filesTransferred: 12, totalFiles: 100, totalTransferredSize: 4096, deletedFiles: 0, createdFiles: 0, entries: 100, folders: 10 });
+        expect(outcome.ok).toEqual({ filesTransferred: 12, totalFiles: 100, totalTransferredSize: 4096, deletedFiles: 0, createdFiles: 0, createdFolders: 0, entries: 100, folders: 10 });
         // The stats are the last thing rsync prints, after a line for every socket.
         expect(calls[0].options?.maxCapturedChars).toBe(16 * 1024 * 1024);
         expect(calls[0].args).toContain("--dry-run");

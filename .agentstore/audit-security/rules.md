@@ -1614,3 +1614,32 @@ the sink, not the file.
     ```
     *graduated: `src/engine/tests/engine.integration.test.ts` ("a file that did not change is on the disk once, also with its
     attributes"), `src/rsync/tests/names.test.ts` ("root records owners in attributes for snapshots on a disk that keeps none").*
+103. What makes a place "ours" is written down only after every guard has let the run through, and is judged before
+    anything can go wrong that hides it. The folder of a mirror is known by its number and its birth time
+    (`folderOf`): recorded before the guards, a folder that a run refused, or a disk that is not ours, would be a
+    known one at the next run, and be emptied. The first run in an archive is judged before the promote: a reply
+    that got lost after it left a snapshot of ours and no word, and the next run deleted the snapshots of the other
+    target. And as long as a mark counts nothing as ours (`knowsArchive`), a snapshot that no report of this target
+    names is not its backup: the target was never backed up, and `status` said that all was well.
+    ✗ `const folder = await deps.folder(); refuseForeign(...)`   / ✗ `if (newest !== null && inWindow) { return null; }`
+    ✓ `refuseForeign(...); folder = await deps.folder(); await transfer()`   / ✓ `if (ours && inWindow) { return null; }`
+    ```hunt
+    rg -n "folderOf\(|deps\.folder\(|knownFolders\(|knowsArchive\(|isOurs\(|markOf\(" src/engine --glob '!**/tests/**'
+    expect: >= 17
+    witness: src/engine/internal/target-runner.ts
+    ```
+    *graduated: `src/engine/tests/mirror-runner.test.ts` ("is not: $name, and that one is not on record afterwards"),
+    `src/engine/tests/target-runner.test.ts` ("the answer to the promote was lost") and `src/engine/tests/run-history.test.ts` ("a copied destination").*
+104. `--fake-super` is for the side that WRITES the archive, or reads one back. On the side that reads the live source it
+    takes the record of another backup (`user.rsync.%stat`) for the truth: a file that has one was saved with the wrong
+    owner and mode, or as a device, or not at all. So a local source gets `-M--fake-super`, a pull `--fake-super`, and
+    never both. And what checks a copy compares only what every disk can keep: the content.
+    ✗ `args.push("--fake-super")` for a push from a local source
+    ✓ `args.push(spec.src.kind === "local" ? "-M--fake-super" : "--fake-super")`
+    ```hunt
+    rg -n "fake-super|onlyContent" src/rsync src/engine --glob '!**/tests/**'
+    expect: >= 20
+    witness: src/rsync/internal/args.ts
+    ```
+    *graduated: `src/rsync/tests/args.test.ts` ("--fake-super is about the copy alone") and `src/engine/tests/snapshot-integrity.test.ts`
+    ("the record of another backup on a file at the source").*

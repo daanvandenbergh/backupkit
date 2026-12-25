@@ -48,6 +48,7 @@ import {
     probeRemoteRsync,
     readableName,
     runTransfer,
+    onlyContent,
     TRANSFER_CAPTURE_CHARS,
     withoutSidecars,
 } from "../rsync/rsync.js";
@@ -72,6 +73,9 @@ import {
     lastWroteMirror,
     newestHistoryMark,
     newestStats,
+    knownFolders,
+    knowsArchive,
+    FOLDERS_KEPT,
     ofMode,
     openCollapse,
     readTargetReports,
@@ -976,6 +980,22 @@ export class Backupkit {
     }
 
     /**
+     * Whether the backup of `at` can be one of this target. A snapshot that none of its
+     * runs made is not, until one of them has counted what is in the archive, and as
+     * long as that count says that nothing there is known to be ours (`markOf` in
+     * `runTarget`). It can be of another target, whose `destination` was copied along and
+     * that is backed up at the same times: this one never had a first run, or never a
+     * second, and `run` and `status` said that all was well.
+     */
+    private async isOurs(target: ResolvedTarget, at: Date): Promise<boolean> {
+        return (
+            target.mode === "mirror" ||
+            knowsArchive(newestHistoryMark(await this.reportsOf(target))) ||
+            (await this.reportsOf(target, true)).some(({ snapshot }) => snapshot === formatSnapshotName(at))
+        );
+    }
+
+    /**
      * When a target last fulfilled a schedule window, or null when it never
      * has - the single input to every due-ness decision (`run`, the scheduler
      * tick, and the `status` row).
@@ -1025,6 +1045,9 @@ export class Backupkit {
         }
         const now = this.deps.now();
         const seen = parseSnapshotName(genuine ?? "");
+        if (seen !== null && !(await this.isOurs(target, seen))) {
+            return null;
+        }
         if (seen !== null) {
             await this.ensureBackoffState(target);
             const settled = this.backoff.sawBackup(target.name, seen, !isDue(target.schedule, seen, now));
@@ -1065,6 +1088,38 @@ export class Backupkit {
         // Two servers behind one router differ in nothing else, and the second had "had its backup".
         const port = dst.kind === "remote" && dst.remote.kind === "explicit" && dst.remote.port !== 22 ? ` (port ${dst.remote.port})` : "";
         return { archive: `${formatEndpoint(dst)}${port}`, mode };
+    }
+
+    /**
+     * What tells the folder of a mirror's copy from every other one, whatever is in it
+     * and also when another disk is mounted in its place: its number, and when it was
+     * made. With the source, because the copy of another one is something else. Null
+     * when the disk or the server does not say.
+     */
+    private async folderOf({ src, dst }: ResolvedTarget, signal?: AbortSignal): Promise<string | null> {
+        const ask = async (): Promise<string> => {
+            if (dst.kind === "local") {
+                const { ino, birthtimeNs } = await stat(dst.path, { bigint: true });
+                return `${ino}:${birthtimeNs}`;
+            }
+            // Linux, and then a Mac or BSD.
+            for (const format of [["-c", "%i:%W"], ["-f", "%i:%B"]]) {
+                const { exitCode, stdout } = await runRemote(dst.remote, ["stat", "-L", ...format, "--", dst.path], {
+                    sshBin: this.sshBin(),
+                    context: "unattended",
+                    authSock: this.authSockFor(dst.remote),
+                    log: this.log,
+                    timeoutMs: 20_000,
+                    signal,
+                });
+                if (exitCode === 0) {
+                    return stdout.trim();
+                }
+            }
+            return "";
+        };
+        const id = await ask().catch(() => "");
+        return /^\d+:[1-9]\d*$/.test(id) ? `${id} ${formatEndpoint(src)}` : null;
     }
 
     /** The run reports of `reportsOf` as they are on disk. */
@@ -1244,6 +1299,10 @@ export class Backupkit {
             if (report.lastSuccessAt !== undefined) {
                 report.baselineFiles = newestStats(earlier, this.deps.now())?.totalFiles;
                 report.openCollapse = openCollapse(earlier) ?? undefined;
+            }
+            const folders = [...new Set([...(report.folders ?? []), ...knownFolders(earlier)])].slice(0, FOLDERS_KEPT);
+            if (folders.length > 0) {
+                report.folders = folders;
             }
             if (typeof report.completeCount !== "number") {
                 report.historyMark = newestHistoryMark(earlier) ?? undefined;
@@ -1630,6 +1689,8 @@ export class Backupkit {
                 mirroredBefore: async () => lastWroteMirror(await this.reportsOf(target)),
                 // Only a list of names: nothing is ever deleted through this store.
                 snapshotsThere: () => this.storeFor({ ...target, mode: "snapshot" }, "unattended", options.signal).listComplete(),
+                folder: () => this.folderOf(target, options.signal),
+                knownFolders: async () => knownFolders(await this.reportsOf(target)),
             };
             // No lock to contend for, so nothing can throw LockHeldError here.
             report = await runMirror(target, mirrorDeps, options);
@@ -1992,6 +2053,7 @@ export class Backupkit {
             // so a snapshot another writer added shows up here only after this
             // host's next run - the same trade this row has always made.
             const newest = derived.lastSuccessAt;
+            const counts = newest !== null && (await this.isOurs(target, newest)) ? newest : null;
             // Named after the last backup rather than taken from the last report
             // that created one: another host may have made it, or a run that lost
             // the reply to its last command. A snapshot's name IS its start time.
@@ -2011,8 +2073,8 @@ export class Backupkit {
             return {
                 target: target.name,
                 lastSnapshot,
-                nextDueAt: target.enabled ? nextDueAt(target.schedule, newest, until, now).toISOString() : null,
-                due: target.enabled && isDue(target.schedule, newest, now),
+                nextDueAt: target.enabled ? nextDueAt(target.schedule, counts, until, now).toISOString() : null,
+                due: target.enabled && isDue(target.schedule, counts, now),
                 overdue: target.enabled && isOverdue(target.schedule, newest, now),
                 lastResult: derived.lastResult,
                 lastSuccessAt: derived.lastSuccessAt === null ? null : derived.lastSuccessAt.toISOString(),
@@ -2421,8 +2483,8 @@ export class Backupkit {
             leaves(`everything is in ${output}, but it was not checked`);
             const verify = await this.deps.execFn(
                 bin,
-                ["-a", "--checksum", "--dry-run", "--itemize-changes", ...hardening, ...recorded, ...remoteArgs, src, output],
-                { env, signal },
+                ["-a", "--checksum", "--dry-run", "--itemize-changes", ...hardening, ...recorded, ...onlyContent(target.rsync.xattrs), ...remoteArgs, src, output],
+                { env, signal, maxCapturedChars: TRANSFER_CAPTURE_CHARS },
             );
             const changed: string[] = [];
             const closed: string[] = [];
@@ -2440,7 +2502,10 @@ export class Backupkit {
                         `${closed.length === 1 ? "it" : "them"}: ${closed.slice(0, 5).join(", ")}${closed.length > 5 ? ", ..." : ""}`,
                 );
             }
-            if ((!whole(verify) && verify.exitCode !== 24) || verify.truncated || changed.length > 0) {
+            if (verify.truncated) {
+                throw new RestoreError(`restore verify did not finish: rsync printed more than backupkit can read. Everything is in ${output}, but it was not checked`);
+            }
+            if ((!whole(verify) && verify.exitCode !== 24) || changed.length > 0) {
                 throw new RestoreError(
                     `restore verify found differences (exit ${verify.exitCode ?? "signal"})` +
                         (changed.length === 0 ? "" : `: ${changed.slice(0, 20).map(sanitize).join(", ")}`),
@@ -2448,7 +2513,28 @@ export class Backupkit {
             }
             verified = true;
         }
+        await this.warnUnknownOwner(target, output);
         return { target: target.name, snapshot, output, verified, plan: null };
+    }
+
+    /**
+     * Say so when root has restored files that now belong to nobody (user 99). A Mac shows every file on an external
+     * disk as one of the user who looks, and to root as one of that user. Backupkit records only an owner that is not
+     * the user it runs as, so of an archive made without root nothing says that the files were theirs.
+     */
+    private async warnUnknownOwner(target: ResolvedTarget, output: string): Promise<void> {
+        if (process.platform !== "darwin" || process.getuid?.() !== 0 || target.dst.kind !== "local") {
+            return;
+        }
+        const paths = [output, ...(await readdir(output).catch((): string[] => [])).map((name) => join(output, name))];
+        const owners = await Promise.all(paths.map((path) => lstat(path).then(({ uid }) => uid, () => null)));
+        if (owners.includes(99)) {
+            this.log.warn(
+                `files in ${output} have no known owner (user 99): the disk of the archive ignores owners, and the backups were made without sudo. ` +
+                    "Restore without sudo, as the user who made them, to get files that belong to that user",
+                { target: target.name },
+            );
+        }
     }
 
     /**
@@ -2797,7 +2883,9 @@ export class Backupkit {
         const empty =
             target.mode === "snapshot"
                 ? snapshots.length === 0
-                : there.every(isDiskFolder) && (newestStats(reports, this.deps.now())?.totalFiles ?? 0) > 1;
+                : there.every((name) => isDiskFolder(name) || name === ".DS_Store") &&
+                  (newestStats(reports, this.deps.now())?.totalFiles ?? 0) > 1 &&
+                  !knownFolders(reports).includes((await this.folderOf(target)) ?? "");
         const last = empty ? (await this.historyOf(target)).lastSuccessAt : null;
         return last === null ? null : emptyDestination(target.dst.path, last, target);
     }

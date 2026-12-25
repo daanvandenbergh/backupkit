@@ -7,7 +7,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -159,6 +159,78 @@ describe.skipIf(rsyncProbe === null)("engine integration (real local rsync, full
         const [target] = (await makeEngine(null, "mirror").run()).targets;
         expect(target).toMatchObject({ status: "failed", error: expect.stringMatching(/ is not only a copy of the source: .* with 1 snapshot\. Nothing was changed\./) });
         expect(await readdir(join(destination, "2026-08-11T120000Z"))).toHaveLength(3);
+    });
+
+    // Each of these was refused as "not a copy of the source", on every run from then on, whatever `--force` had said.
+    describe("a mirror whose files are all new since the last run", () => {
+        /** Replace the source by `count` files that are named after `day`. */
+        const dumps = async (day: string, count = 24): Promise<void> => {
+            await rm(source, { recursive: true });
+            await mkdir(source, { mode: 0o700 });
+            await Promise.all(Array.from({ length: count }, (_, index) => writeFile(join(source, `${day}-${index}.sql`), day)));
+            clock.now = new Date(`2026-08-${day}T12:00:00Z`);
+        };
+        const run = async () => (await makeEngine(null, "mirror").run()).targets[0];
+        const copy = async () => (await readdir(destination)).sort();
+
+        it.skipIf(process.getuid?.() === 0)("goes on with files that nobody can read, or with what a locked folder kept in the copy", async () => {
+            for (const day of ["10", "11", "12"]) {
+                await dumps(day);
+                await Promise.all(["a", "b", "c"].map((name) => writeFile(join(source, name), "x", { mode: 0o000 })));
+                await mkdir(join(source, "locked"), { mode: 0o000 });
+                expect(await run()).toMatchObject({ status: "warning", folders: day === "10" ? [expect.any(String)] : expect.any(Array) });
+            }
+            // Nothing was deleted until the folder that cannot be read is gone.
+            expect((await copy()).length).toBeGreaterThan(48);
+            await chmod(join(destination, "locked"), 0o700);
+            await dumps("13");
+            expect(await run()).toMatchObject({ status: "success", error: null });
+            expect(await copy()).toEqual((await readdir(source)).sort());
+        });
+
+        it("goes on when a run was cut off after it had deleted, and before it had copied", async () => {
+            await dumps("10");
+            await run();
+            await rm(destination, { recursive: true });
+            await mkdir(destination, { mode: 0o700 });
+            await dumps("11");
+            // Another folder in its place is a disk that is not mounted.
+            expect(await run()).toMatchObject({ status: "failed", error: expect.stringContaining("is EMPTY") });
+            expect((await makeEngine(null, "mirror").run({ force: true, targets: ["web"] })).targets[0]).toMatchObject({ status: "success" });
+            await dumps("12");
+            await Promise.all((await copy()).map((name) => rm(join(destination, name))));
+            expect((await makeEngine(null, "mirror").check()).errors).toEqual([]);
+            expect(await run()).toMatchObject({ status: "success", error: null });
+            expect(await copy()).toEqual((await readdir(source)).sort());
+        });
+
+        it("goes on on two disks that take turns, and never on a third", async () => {
+            const away = (name: string): string => join(root, `disk-${name}`);
+            /** Mount `next` in the place of `now`. */
+            const swap = async (now: string, next: string): Promise<void> => {
+                await rename(destination, away(now));
+                await rename(away(next), destination);
+            };
+            await mkdir(away("b"), { mode: 0o700 });
+            await dumps("10");
+            await run();
+            await swap("a", "b");
+            clock.now = new Date("2026-08-11T12:00:00Z");
+            expect((await makeEngine(null, "mirror").run({ force: true, targets: ["web"] })).targets[0]).toMatchObject({ status: "success" });
+            for (const [day, now, next, count] of [["12", "b", "a", 40], ["13", "a", "b", 60]] as const) {
+                await dumps(day, count);
+                await swap(now, next);
+                expect(await run()).toMatchObject({ status: "success", error: null, folders: [expect.any(String), expect.any(String)] });
+                expect(await copy()).toEqual((await readdir(source)).sort());
+            }
+            // The disk of another machine, with as many files as were left here.
+            await mkdir(away("c"), { mode: 0o700 });
+            await Promise.all(Array.from({ length: 90 }, (_, index) => writeFile(join(away("c"), `photo ${index}`), "x")));
+            await swap("b", "c");
+            await dumps("14", 70);
+            expect(await run()).toMatchObject({ status: "failed", error: expect.stringContaining("is not a copy of the source: a mirror would delete 90 files") });
+            expect(await copy()).toHaveLength(90);
+        });
     });
 
     it("a target that becomes a mirror keeps its snapshots until the operator lets them go", async () => {
