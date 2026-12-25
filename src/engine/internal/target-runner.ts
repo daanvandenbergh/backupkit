@@ -56,6 +56,7 @@ import {
     NO_FILES,
     runIdFor,
     savedFiles,
+    type SeenArchive,
     snapshotCaveat,
     STOPPED_WHILE_SAVING,
 } from "./reports.js";
@@ -97,11 +98,9 @@ export interface TargetRunnerDeps {
     /**
      * How much history there was in the archive with the snapshots `complete` at
      * the newest recorded run, or null when there is no such run - the baseline
-     * for the past-dated-insertion check. With `stranger`, a snapshot in it that is
-     * of something else: how many of those up to that one are known to be of this
-     * target (`markBelow`).
+     * for the past-dated-insertion check, corrected by what this run has `seen` there (`markFor`).
      */
-    previousHistory: (complete: string[], stranger?: string) => Promise<HistoryMark | null>;
+    previousHistory: (complete: string[], seen: SeenArchive) => Promise<HistoryMark | null>;
     /**
      * Those of the snapshots `names` that are backups of this target, as far as its
      * run reports can tell (`ownAmong`). Another one can be of another target, whose
@@ -423,10 +422,18 @@ async function deleteEmpty(contents: ArchiveContents, deps: TargetRunnerDeps): P
  * that is no backup takes no place either. Both are the first to go, but one with
  * files that a run without a source saved stays: they can be the only copy.
  * Without a single backup dated in the past everything stays, for the same reason.
+ * Those of which nobody knows whose they are (`others`) take no place, and stay.
  */
-export function planPruning(names: readonly string[], contents: ArchiveContents, rules: ResolvedTarget["retention"], now: Date): RetentionPlan {
+export function planPruning(
+    names: readonly string[],
+    contents: ArchiveContents,
+    rules: ResolvedTarget["retention"],
+    now: Date,
+    others: readonly string[] = [],
+): RetentionPlan {
     const { genuine, future } = splitFutureSnapshots(names, now);
-    const good = genuine.filter((name) => contents.good.includes(name));
+    const good = genuine.filter((name) => contents.good.includes(name) && !others.includes(name));
+    const alone = genuine.filter((name) => contents.good.includes(name) && others.includes(name));
     /** Entries for `keep`, all with one reason. */
     const kept = (list: string[], reason: string): RetentionPlan["keep"] => list.map((name) => ({ name, reasons: [reason] }));
     /** Newest first, like every RetentionPlan. */
@@ -437,7 +444,7 @@ export function planPruning(names: readonly string[], contents: ArchiveContents,
     const plan = planRetention(good, rules, now);
     const leftover = names.filter((name) => contents.leftover.includes(name));
     const garbage = [...genuine.filter((name) => contents.empty.includes(name)), ...future.filter((name) => !leftover.includes(name))];
-    return { keep: sorted([...plan.keep, ...kept(leftover, "not complete, not deleted")]), prune: [...garbage.reverse(), ...plan.prune] };
+    return { keep: sorted([...plan.keep, ...kept(leftover, "not complete, not deleted"), ...kept(alone, "not known to be of this target, left alone")]), prune: [...garbage.reverse(), ...plan.prune] };
 }
 
 /**
@@ -547,7 +554,7 @@ export interface DestinationFolder {
  * and nobody else may write in a destination: every run after the first was refused.
  * When it does not work, the next run says so.
  */
-async function closeTop(path: string): Promise<void> {
+export async function closeTop(path: string): Promise<void> {
     const mode = await stat(path).then((found) => found.mode & 0o7777, () => 0);
     if ((mode & 0o022) !== 0) {
         await chmod(path, mode & ~0o022).catch(() => undefined);
@@ -646,6 +653,8 @@ export async function runMirror(
     let stats: RunStats | null = null;
     let missing: MissingFiles = { skippedFiles: [] };
     let contentCollapse: TargetRunReport["contentCollapse"] = null;
+    /** Whether the last look refused this run because it goes by an old config. */
+    let byOldConfig = false;
     /** The folder that this run mirrors to, once it may, by each name it has had since (`remember`). */
     const folders: string[] = [];
 
@@ -743,10 +752,11 @@ export async function runMirror(
             // Finder leaves a `.DS_Store` in a new disk that somebody has looked at, and in the empty folder of one that is away.
             const top = target.dst.kind === "local" ? await readdir(target.dst.path).catch((): string[] => []) : [];
             const finder = top.includes(".DS_Store") ? 1 : 0;
-            if (deletes > finder && (await deps.outdated())) {
+            byOldConfig = deletes > finder && (await deps.outdated());
+            if (byOldConfig) {
                 foreign =
-                    `the config was changed since this scheduler was started, and by the old one a mirror would delete ${deletes} ` +
-                    `${deletes === 1 ? "file or folder" : "files and folders"} in ${sanitize(formatEndpoint(target.dst))}. Nothing was changed. Stop the scheduler and start it again`;
+                    `${CONFIG_CHANGED}, and by the old one a mirror would delete ${deletes} ` +
+                    `${deletes === 1 ? "file or folder" : "files and folders"} in ${sanitize(formatEndpoint(target.dst))}. Nothing was changed. Stop backupkit and start it again`;
             } else if (options.override === true || deletes <= agreed) {
                 foreign = null;
             } else {
@@ -822,7 +832,7 @@ export async function runMirror(
         }
         if (foreign !== null) {
             logRunFailure(deps, new Error(foreign), foreign, start);
-            return report("failed", null, foreign);
+            return report("failed", byOldConfig ? "config-changed" : null, foreign);
         }
         if (options.dryRun === true) {
             stats = { ...before, deletedFiles: deletes };
@@ -929,9 +939,12 @@ export async function runMirror(
             return report("aborted", "aborted", message);
         }
         logRunFailure(deps, error, message, start);
-        return report("failed", null, message);
+        return report("failed", byOldConfig ? "config-changed" : null, message);
     }
 }
+
+/** What is said when nothing is deleted because the config is another one by now (`outdated`), by the scheduler or by a run that takes long. */
+const CONFIG_CHANGED = "the config was changed or moved since backupkit read it";
 
 /** What a run writes down for a folder that says neither its number nor when it was made, such as a whole exFAT disk. */
 const NAMELESS = "?";
@@ -1042,6 +1055,8 @@ export async function runTarget(
     let contentCollapse: TargetRunReport["contentCollapse"] = null;
     let historyInsertion: TargetRunReport["historyInsertion"] = null;
     let completeCount: number | null = null;
+    /** The snapshots of which nobody knows whose they are, and that are left alone. */
+    let others: string[] = [];
     let lookedUpTo: string | undefined;
     let lastBackup: Date | null = null;
     /** The folder of a local archive, once this run may write to it. */
@@ -1064,6 +1079,7 @@ export async function runTarget(
         contentCollapse,
         historyInsertion,
         completeCount,
+        ...(others.length === 0 ? {} : { others }),
         ...(lookedUpTo === undefined ? {} : { lookedUpTo }),
         ...(folder === undefined ? {} : { folders: [folder] }),
         // The archive knows it, also when no report does.
@@ -1143,6 +1159,10 @@ export async function runTarget(
                 }
             }
 
+            /** What an archive with the snapshots `names` is compared with. */
+            const markOf = (names: string[]): Promise<HistoryMark | null> =>
+                deps.previousHistory(names, { newest: names.filter((name) => name < snapName).at(-1), strange, ours });
+
             // Window dedup: a complete snapshot already in this schedule bucket = idempotent skip.
             if (options.force !== true && ours.length > 0) {
                 const newestDate = parseSnapshotName(ours.at(-1) as string);
@@ -1210,7 +1230,7 @@ export async function runTarget(
                 if (target.retention !== null) {
                     // With the snapshot that a real run would make.
                     const planned = { ...contents, good: [...complete, snapName] };
-                    const plan = planPruning([...listed, snapName], planned, target.retention, start);
+                    const plan = planPruning([...listed, snapName], planned, target.retention, start, (await markOf(complete))?.others);
                     deps.log.info(`dry run: retention would prune ${plan.prune.length} snapshot${plan.prune.length === 1 ? "" : "s"}`, {
                         count: plan.prune.length,
                     });
@@ -1333,6 +1353,8 @@ export async function runTarget(
                 return null;
             };
             folder = target.dst.kind === "local" ? (here?.id ?? NAMELESS) : undefined;
+            // A power cut during the first one left nothing on record, and without its disk the next run filled the bare mount point.
+            await deps.saved(report("aborted", "unfinished", "backupkit was stopped while it copied"));
             let result = await copy(null);
             const refused = await nothingToSave(result);
             if (refused !== null) {
@@ -1375,9 +1397,6 @@ export async function runTarget(
                 deps.log.warn(changing);
             }
 
-            /** What an archive with the snapshots `names` is compared with. */
-            const markOf = (names: string[]): Promise<HistoryMark | null> =>
-                deps.previousHistory(names, strange ? names.filter((name) => name < snapName).at(-1) : undefined);
             historyInsertion = detectHistoryInsertion(complete, await markOf(complete));
             // Also when this process is killed before it has reported anything: whose snapshot is it then, and what did it find?
             await deps.saved(report("failed", null, STOPPED_WHILE_SAVING));
@@ -1443,7 +1462,10 @@ export async function runTarget(
             let completeNow: string[] | null = null;
             try {
                 const listed = await deps.store.listComplete();
-                historyInsertion = detectHistoryInsertion(listed, await markOf(listed));
+                const mark = await markOf(listed);
+                historyInsertion = detectHistoryInsertion(listed, mark);
+                // Of a mark about another disk, none is here.
+                others = listed.filter((name) => mark?.others?.includes(name));
                 completeCount = listed.filter((name) => name <= snapName).length;
                 completeNow = listed;
             } catch (error) {
@@ -1478,9 +1500,8 @@ export async function runTarget(
             const mayPrune = target.retention !== null && completeNow !== null && contentCollapse === null && historyInsertion === null;
             const outdated = mayPrune && (await deps.outdated());
             if (outdated) {
-                const problem = "no old snapshots are deleted, because the config was changed since this scheduler was started - stop it and start it again";
-                problems.push(problem);
-                deps.log.warn(problem);
+                // Not in the report: nothing is wrong with the backup, and `status` went on about it long after that restart.
+                deps.log.warn(`no old snapshots are deleted, because ${CONFIG_CHANGED} - stop backupkit and start it again`);
             }
             if (target.retention !== null && completeNow !== null && mayPrune && !outdated) {
                 try {
@@ -1512,7 +1533,7 @@ export async function runTarget(
                     // What this run saved needs no look.
                     const now = await deps.sort(completeNow.filter((name) => name !== snapName));
                     now.good.push(snapName);
-                    const { prune } = planPruning(completeNow, now, target.retention, at);
+                    const { prune } = planPruning(completeNow, now, target.retention, at, others);
                     // One with files that a run without a source saved, while the
                     // clock was ahead: that is ours, and can be the only copy.
                     const planted = future.filter((name) => prune.includes(name));

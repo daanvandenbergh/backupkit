@@ -723,7 +723,7 @@ describe("status", () => {
         expect(await main(["status"], h.deps)).toBe(0);
         expect(h.out).toContain("web: NOT BACKED UP - last successful backup was 19d ago (2026-08-22T03:00:00Z)");
         expect(h.out.find((line) => line.includes("No failed run"))).toBe(
-            "  No failed run is on record: is `backupkit start` or the service running, was it started again after the last change of the config, " +
+            "  No failed run is on record, and one can be going on right now. If not: is `backupkit start` or the service running, was it started again after the last change of the config, " +
                 "and can it reach the server? `backupkit run web` backs it up now, or says what is wrong.",
         );
         // A known failure explains itself; one block per target.

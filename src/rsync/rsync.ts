@@ -21,6 +21,7 @@ import { sanitize } from "../shared/sanitize.js";
 import { describeTransientSshStderr, sshStderrTail } from "../ssh/classify.js";
 import { buildArgs, DISK_FOLDERS, REWRITTEN, REWRITTEN_PATTERNS, type TransferSpec } from "./internal/args.js";
 import {
+    changedPath,
     classifyExit,
     damagedFiles,
     DELETIONS_STOPPED,
@@ -57,6 +58,7 @@ import {
     hasDiskFolder,
     hasSidecar,
     isDiskFolder,
+    isUnreadable,
     ignoresOwners,
     lacksHardLinks,
     sizeOf,
@@ -82,7 +84,7 @@ export {
     readableName,
     refusedByDisk,
 } from "./internal/classify.js";
-export { hasKept, isDiskFolder, lacksHardLinks, mergedNames, withoutSidecars } from "./internal/local-files.js";
+export { hasKept, isDiskFolder, isUnreadable, lacksHardLinks, mergedNames, withoutSidecars } from "./internal/local-files.js";
 export { parseStats2, type RsyncStats } from "./internal/stats.js";
 
 /** The exec/ spawn function shape, injectable for tests (fake exec, no real child). */
@@ -722,7 +724,7 @@ export async function runTransfer(params: {
             const look = await lookAgain([...ownFolders, ...(params.spec.rewritesNames === true ? REWRITTEN_PATTERNS : [])], all);
             if (look !== null) {
                 const seen = all
-                    ? mergedNames(dst.path, look.entries + look.deletedFiles, look.createdFiles, uncopied.unreadable, skipOwn)
+                    ? mergedNames(dst.path, look.entries + look.deletedEntries, look.createdFiles, uncopied.unreadable, skipOwn)
                     : mergedNames(dst.path, look.entries, look.createdFiles, undefined, (path) => skipOwn(path) || REWRITTEN.test(path));
                 merged = Math.max(merged, await seen);
             }
@@ -1020,6 +1022,9 @@ export async function dryRunStats(params: {
  * What the transfer already reported as missing is left out here. Counting it
  * as a difference meant that one unreadable file and `verify` together never
  * produced a backup at all.
+ *
+ * Nor is a file in the copy that this user may not read back: one of mode `0000` from a
+ * server where the account of the source may read it. rsync could not open it either, and said that it differs.
  */
 export async function verifyTransfer(params: {
     /** Absolute local rsync binary (from probeLocalRsync). */
@@ -1090,8 +1095,23 @@ export async function verifyTransfer(params: {
             const changed = [...unreadableDifferences(result.stderr, params.spec.src.path, listed), ...listed.filter((entry) => !expected(entry.line))];
             const extras = changed.map((entry) => extraPath(entry.line)).filter((path) => path !== null);
             const madeByMac = dst.kind === "local" ? await sidecarsAmong(dst.path, extras) : new Set<string>();
+            /** The changed files that nobody can compare. */
+            const closed = new Set<Difference>();
+            for (const entry of dst.kind === "local" ? changed : []) {
+                const path = changedPath(entry.line);
+                if (path !== null && (await isUnreadable(dst.path, path))) {
+                    closed.add(entry);
+                }
+            }
+            if (closed.size > 0) {
+                const names = [...closed].slice(0, 5).map(({ name }) => sanitize(name));
+                params.log.warn(
+                    `${closed.size} file${closed.size === 1 ? "" : "s"} in the copy could not be checked, because you may not read ` +
+                        `${closed.size === 1 ? "it" : "them"}: ${names.join(", ")}${closed.size > 5 ? ", ..." : ""}`,
+                );
+            }
             return changed
-                .filter((entry) => !madeByMac.has(extraPath(entry.line) ?? ""))
+                .filter((entry) => !closed.has(entry) && !madeByMac.has(extraPath(entry.line) ?? ""))
                 .map((entry) => ({ ...entry, line: sanitize(entry.line), name: sanitize(entry.name) }));
         },
         CONTROL_RETRY_POLICY,

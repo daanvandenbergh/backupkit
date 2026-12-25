@@ -5,7 +5,7 @@ import { parseStats2 } from "../internal/stats.js";
 const FULL_STATS = [
     "Number of files: 120,433 (reg: 100,001, dir: 20,432)",
     "Number of created files: 5 (reg: 5)",
-    "Number of deleted files: 2",
+    "Number of deleted files: 2 (reg: 1, special: 1)",
     "Number of regular files transferred: 812",
     "Total file size: 5,678,901,234 bytes",
     "Total transferred file size: 10,485,760 bytes",
@@ -25,6 +25,7 @@ describe("parseStats2", () => {
             totalFiles: 120433,
             totalTransferredSize: 10485760,
             deletedFiles: 2,
+            deletedEntries: 1,
             createdFiles: 5,
             createdFolders: 0,
             entries: 120433,
@@ -47,7 +48,7 @@ describe("parseStats2", () => {
             "Number of regular files transferred: 2",
             "Total transferred file size: 999 bytes",
         ].join("\n");
-        expect(parseStats2(output)).toEqual({ filesTransferred: 2, totalFiles: 3, totalTransferredSize: 999, deletedFiles: 0, createdFiles: 0, createdFolders: 0, entries: 3, folders: 1 });
+        expect(parseStats2(output)).toEqual({ filesTransferred: 2, totalFiles: 3, totalTransferredSize: 999, deletedFiles: 0, deletedEntries: 0, createdFiles: 0, createdFolders: 0, entries: 3, folders: 1 });
     });
 
     it("parses an all-zero dry-run (nothing to transfer)", () => {
@@ -56,7 +57,7 @@ describe("parseStats2", () => {
             "Number of regular files transferred: 0",
             "Total transferred file size: 0 bytes",
         ].join("\n");
-        expect(parseStats2(output)).toEqual({ filesTransferred: 0, totalFiles: 10, totalTransferredSize: 0, deletedFiles: 0, createdFiles: 0, createdFolders: 0, entries: 10, folders: 1 });
+        expect(parseStats2(output)).toEqual({ filesTransferred: 0, totalFiles: 10, totalTransferredSize: 0, deletedFiles: 0, deletedEntries: 0, createdFiles: 0, createdFolders: 0, entries: 10, folders: 1 });
     });
 
     it("survives transfer noise before the stats block", () => {
@@ -91,6 +92,7 @@ describe("parseStats2", () => {
             totalFiles: 120433,
             totalTransferredSize: 10485760,
             deletedFiles: 2,
+            deletedEntries: 1,
             createdFiles: 5,
             createdFolders: 0,
             entries: 120433,

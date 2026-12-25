@@ -239,7 +239,7 @@ A target can also go without backups while nothing fails: the server cannot be r
 
 ```
 persistance: NOT BACKED UP - last successful backup was 19d ago (2026-08-03T12:00:00Z)
-  No failed run is on record: is `backupkit start` or the service running, was it started again after the last change of the config, and can it reach the server? `backupkit run persistance` backs it up now, or says what is wrong.
+  No failed run is on record, and one can be going on right now. If not: is `backupkit start` or the service running, was it started again after the last change of the config, and can it reach the server? `backupkit run persistance` backs it up now, or says what is wrong.
 ```
 
 A target that is backed up, but not completely, gets a block that names what is missing:

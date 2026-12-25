@@ -243,7 +243,7 @@ function contentArrived(line: string): boolean {
  * every name by itself, and says what is missing then.
  */
 export function ofEveryFile(line: string): string | null {
-    const refused = /^rsync: (\[\w+\] )?link "/.test(line) && /: Operation not (supported|permitted) \(\d+\)$/.test(line.slice(-60));
+    const refused = /^rsync: (\[\w+\] )?link "/.test(line) && /: (Operation not (supported|permitted)|Function not implemented) \(\d+\)$/.test(line.slice(-60));
     return refused || contentArrived(line) ? sayingOf(line) : null;
 }
 
@@ -254,7 +254,7 @@ export function isSidecar(line: string): boolean {
 
 /** The same in a restore, where the copy is what is read. */
 export function ofEveryRestoredFile(line: string): string | null {
-    return SIDECAR.test(line) || REFUSED_BY_DISK.test(line) ? sayingOf(line) : null;
+    return SIDECAR.test(line) || isRefusedByDisk(line) ? sayingOf(line) : null;
 }
 
 /** The line up to the first name in it, and its error. */
@@ -265,13 +265,26 @@ function sayingOf(line: string): string {
 /** Lines of a restore about a file that is there, but for an owner, a mode or a time that the disk does not take. */
 const REFUSED_BY_DISK = /^rsync: (\[\w+\] )?(chown |chgrp |failed to set (times|permissions) )/;
 
+/** Whether it is one of those lines, or one about an extended attribute that the disk does not take. */
+function isRefusedByDisk(line: string): boolean {
+    return REFUSED_BY_DISK.test(line) || isAttributeRefused(line);
+}
+
+/** How the lines begin that are rsync's own. A login script of the server can print others. */
+const BY_RSYNC = /^(rsync: |recv_|send_|ERROR|WARNING|IO error|Invalid |cannot |could not |skipping |filename |(file|directory) has vanished)/;
+
+/** What rsync itself says on stderr, without the line that sums it up. */
+function rsyncLines(stderr: string): string[] {
+    return stderrLines(stderr).filter((line) => BY_RSYNC.test(line));
+}
+
 /**
- * The first line about an owner, a mode or a time that the disk a snapshot is restored to refused, when there is
- * nothing else that went wrong with the copy; null otherwise.
+ * The first line about an owner, a mode, a time or an attribute that the disk a snapshot is restored to refused, when
+ * there is nothing else that went wrong with the copy; null otherwise.
  */
 export function refusedByDisk(stderr: string): string | null {
-    const lines = stderrLines(stderr).filter((line) => line !== "" && !line.startsWith("rsync error: "));
-    return lines.every((line) => SIDECAR.test(line) || REFUSED_BY_DISK.test(line)) ? (lines.find((line) => REFUSED_BY_DISK.test(line)) ?? null) : null;
+    const lines = rsyncLines(stderr);
+    return lines.every((line) => SIDECAR.test(line) || isRefusedByDisk(line)) ? (lines.find(isRefusedByDisk) ?? null) : null;
 }
 
 /** Whether an rsync stderr line reports a metadata failure, i.e. the content did arrive. */
@@ -286,7 +299,7 @@ export function isAttributeRefused(line: string): boolean {
 
 /** Whether every problem behind an exit 23 is an unreadable attribute of one of macOS's own `._name` files: nothing is missing. */
 export function onlySidecars(stderr: string): boolean {
-    const lines = stderrLines(stderr).filter((line) => line !== "" && !line.startsWith("rsync error: "));
+    const lines = rsyncLines(stderr);
     return lines.length > 0 && lines.every((line) => SIDECAR.test(line));
 }
 
@@ -700,7 +713,8 @@ export function parseDifference(line: string): Difference | null {
         return null;
     }
     const [, shown, stamp = ""] = /^(.*?)(?: \[(\d+ \S+)\])?$/.exec(line.trim()) ?? ["", line, ""];
-    const name = shown.slice("*deleting   ".length).replace(/ [-=]> .*$/, "");
+    // Only a symlink and a further name of a file have something behind the name. Any other can have an arrow in it.
+    const name = shown.slice("*deleting   ".length).replace(shown.startsWith("h") ? / => .*$/ : /^[^*]L/.test(shown) ? / -> .*$/ : /$/, "");
     return { line: shown, name, stamp, damaged: /^[<>c][fL]c\.\./.test(shown) };
 }
 

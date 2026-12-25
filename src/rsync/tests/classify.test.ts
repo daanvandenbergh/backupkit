@@ -308,10 +308,13 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
         { line: 'rsync: [generator] chgrp "/d/x" failed: Operation not permitted (1)', copy: true, restore: true, sidecar: false },
         { line: 'rsync: [generator] failed to set times on "/d/x": Operation not permitted (1)', copy: true, restore: true, sidecar: false },
         { line: 'rsync: [generator] failed to set permissions on "/d/x": Operation not permitted (1)', copy: true, restore: true, sidecar: false },
-        { line: 'rsync: [receiver] failed to write xattr rsync.%stat for "/d/x": Operation not supported (45)', copy: true, restore: false, sidecar: false },
+        { line: 'rsync: [receiver] failed to write xattr rsync.%stat for "/d/x": Operation not supported (45)', copy: true, restore: true, sidecar: false },
         { line: 'rsync: [generator] failed to hard-link /d/2026/l with l: Operation not supported (45)', copy: true, restore: false, sidecar: false },
         { line: 'rsync: [generator] link "/d/b" => a failed: Operation not supported (45)', copy: true, restore: false, sidecar: false },
         { line: 'rsync: link "/d/b" => a failed: Operation not permitted (1)', copy: true, restore: false, sidecar: false },
+        // Some disks that a program provides (FUSE), and one that keeps no attributes.
+        { line: 'rsync: [generator] link "/d/b" => a failed: Function not implemented (38)', copy: true, restore: false, sidecar: false },
+        { line: 'rsync: [receiver] rsync_xal_set: lsetxattr("/d/x","user.a") failed: Operation not supported (95)', copy: true, restore: true, sidecar: false },
         // One that can be anything, and what is missing for sure.
         { line: 'rsync: [generator] link "/d/b" => a failed: No such file or directory (2)', copy: false, restore: false, sidecar: false },
         { line: 'rsync: [generator] symlink "/d/b" -> "a" failed: Operation not permitted (1)', copy: false, restore: false, sidecar: false },
@@ -343,6 +346,30 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
         expect(refusedByDisk(`${sidecar}\n${SUMMARY}`)).toBeNull();
         expect(refusedByDisk(`${chown}\nrsync: [receiver] mkstemp "/o/.y.AbCdEf" failed: Permission denied (13)\n${SUMMARY}`)).toBeNull();
         expect(refusedByDisk("")).toBeNull();
+        // With `xattrs`, every restore to a disk that keeps none failed, and all of it was there.
+        const attribute = 'rsync: [receiver] rsync_xal_set: lsetxattr("/o/x","user.a") failed: Operation not supported (95)';
+        expect(refusedByDisk(`${attribute}\n${chown}\n${SUMMARY}`)).toBe(attribute);
+        expect(refusedByDisk(attribute.replace("Operation not supported (95)", "No space left on device (28)"))).toBeNull();
+    });
+
+    // A line that a login script of the server prints made a failure of a restore that has every file.
+    it("refusedByDisk, onlySidecars: only what rsync itself says counts", () => {
+        const noise = "/home/me/.bashrc: line 12: /usr/local/cargo/env: No such file or directory";
+        const chown = 'rsync: [receiver] chown "/o/x" failed: Operation not permitted (1)';
+        const sidecar = 'rsync: [sender] failed to read xattr rsync.%stat for "/a/._x": Operation not permitted (1)';
+        expect(refusedByDisk(`${noise}\n${chown}\n${SUMMARY}`)).toBe(chown);
+        expect(onlySidecars(`${noise}\n${sidecar}\n${SUMMARY}`)).toBe(true);
+        expect(onlySidecars(`${noise}\n${SUMMARY}`)).toBe(false);
+        for (const line of [
+            "ERROR: x failed verification -- update discarded.",
+            'recv_files: "/o/x" is a directory',
+            "could not make way for new regular file: x",
+            'file has vanished: "/a/x"',
+            "IO error encountered -- skipping file deletion",
+            "cannot delete non-empty directory: x",
+        ]) {
+            expect([refusedByDisk(`${chown}\n${line}`), onlySidecars(`${sidecar}\n${line}`)], line).toEqual([null, false]);
+        }
     });
 
     it("pathOf: the name of a difference as a byte string", () => {
@@ -696,6 +723,11 @@ describe("parseDifference: a further name of a file", () => {
         ["hf.....g... second => first [6 2026/08/10-03:15:00]", "second"],
         ["hf+++++++++ second [6 2026/08/10-03:15:00]", "second"],
         [">f.st...... second [6 2026/08/10-03:15:00]", "second"],
+        // Only those two kinds have something behind the name.
+        [">fcst...... a -> b => c [6 2026/08/10-03:15:00]", "a -> b => c"],
+        ["*deleting   a -> b => c", "a -> b => c"],
+        ["cLc.t...... link -> to [6 2026/08/10-03:15:00]", "link"],
+        ["cd+++++++++ a -> b/ [6 2026/08/10-03:15:00]", "a -> b/"],
     ])("%s", (line, name) => {
         expect(parseDifference(line)?.name ?? null).toBe(name);
     });

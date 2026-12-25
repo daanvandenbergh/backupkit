@@ -114,9 +114,17 @@ export async function answers(path: string, patienceMs = ANSWER_MS, signal?: Abo
     });
 }
 
-/** When the file at `path` was last changed, or null when it is not there, or its disk does not answer. */
-export async function modifiedAt(path: string, signal?: AbortSignal): Promise<number | null> {
-    return (await answers(path, undefined, signal)) ? stat(path).then((found) => found.mtimeMs, () => null) : null;
+/**
+ * What tells the file at `path` from a later version of it: "" once it is not there any more, or cannot be read. Not
+ * its time alone: a copy can have the time of the original.
+ */
+export async function versionOf(path: string): Promise<string> {
+    return stat(path).then(({ mtimeMs, size, ino }) => `${mtimeMs} ${size} ${ino}`, () => "");
+}
+
+/** `versionOf`, or null when the disk of the file does not answer. */
+export async function versionNow(path: string, signal?: AbortSignal): Promise<string | null> {
+    return (await answers(path, undefined, signal)) ? versionOf(path) : null;
 }
 
 /** Why the folder at `path` cannot be the source of a push, or null. rsync says the same, but only once a backup is due. */

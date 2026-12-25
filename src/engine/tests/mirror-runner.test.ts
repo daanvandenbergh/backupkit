@@ -517,8 +517,9 @@ describe("runMirror pipeline", () => {
             const { report, transfers } = await run(0, 1, options, outdated);
             expect([report.status, transfers]).toEqual(["failed", 0]);
             expect(report.error).toMatch(
-                /^the config was changed since this scheduler was started, and by the old one a mirror would delete 1 file or folder in .*\. Nothing was changed\. Stop the scheduler and start it again$/,
+                /^the config was changed or moved since backupkit read it, and by the old one a mirror would delete 1 file or folder in .*\. Nothing was changed\. Stop backupkit and start it again$/,
             );
+            expect(report.reason).toBe("config-changed");
             expect((await run(0, 2, options, outdated)).report.error).toContain("would delete 2 files and folders in");
             // What only adds and changes files goes on.
             expect((await run(3, 0, options, outdated)).report.status).toBe("success");
@@ -530,6 +531,7 @@ describe("runMirror pipeline", () => {
                 transfer: async (params) => (await params.recheck?.(), makeTransferResult()),
             });
             expect(later.report.error).toContain("would delete 3 files and folders in");
+            expect(later.report.reason).toBe("config-changed");
         });
 
         it("the `.DS_Store` of Finder is not worth a refusal", async () => {

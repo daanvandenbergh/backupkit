@@ -5,7 +5,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chown, link, lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, stat, statfs, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, chown, link, lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, stat, statfs, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -337,6 +338,12 @@ export async function sidecarsAmong(dir: string, extras: string[]): Promise<Set<
 
 /** Whether to leave out a path, relative to the folder that is being counted; its folder was not left out. */
 export type SkipPath = (path: string) => boolean;
+
+/** Whether there is a file at `path` (a byte string) below the folder `dir` that this user may not read, whatever is in it. */
+export async function isUnreadable(dir: string, path: string): Promise<boolean> {
+    const file = Buffer.from(join(Buffer.from(dir).toString("latin1"), path), "latin1");
+    return access(file, constants.R_OK).then(() => false, (error: NodeJS.ErrnoException) => error.code === "EACCES");
+}
 
 /**
  * How many files, directories and symlinks there are at and below `dir`, itself

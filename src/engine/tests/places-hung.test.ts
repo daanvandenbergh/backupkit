@@ -9,13 +9,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { loadConfig } from "../../config/config.js";
+import type { ResolvedTarget } from "../../config/types.js";
 import { exec, type ExecResult } from "../../exec/exec.js";
 import type { Logger } from "../../shared/logger.js";
 import { Backupkit } from "../backupkit.js";
-import { answers, checkPlace, modifiedAt, sourceProblem } from "../internal/places.js";
+import { answers, checkPlace, sourceProblem, versionNow, versionOf } from "../internal/places.js";
 import { captureLogger, type KitFixture, makeConfig, makeExecResult, makeKit, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
 
 vi.mock("../../exec/exec.js", async (original) => ({ ...(await original<object>()), exec: vi.fn() }));
+vi.mock("../../config/config.js", async (original) => ({ ...(await original<object>()), loadConfig: vi.fn() }));
 
 let root: string;
 
@@ -188,6 +191,25 @@ describe("of a whole configuration", () => {
         await started;
     });
 
+    it("a config that does not answer is not read, and nothing is deleted by the old one", async () => {
+        const { kit, root } = fixture;
+        const file = join(root, "config.jsonc");
+        await writeFile(file, "{}", { mode: 0o600 });
+        const inside = kit as unknown as { config: { targets: ResolvedTarget[] }; outdated: (target: ResolvedTarget, signal?: AbortSignal) => Promise<boolean> };
+        Object.assign(inside.config, { configPath: file, includedFiles: [] });
+        const [target] = inside.config.targets;
+        await kit.preflight();
+        vi.mocked(exec).mockResolvedValue(makeExecResult());
+        expect(await inside.outdated(target)).toBe(false);
+        vi.mocked(exec).mockResolvedValue(makeExecResult({ exitCode: null, timedOut: true }));
+        expect(await inside.outdated(target)).toBe(true);
+        // A stop does not wait for the answer. It is no change of the config.
+        const stopped = new AbortController();
+        stopped.abort();
+        expect(await inside.outdated(target, stopped.signal)).toBe(false);
+        expect(loadConfig).not.toHaveBeenCalled();
+    });
+
     // One after another, three archives on one share kept `start` busy for a minute and a half.
     it("the archives of all targets are asked at once, and a stop ends that", async () => {
         const { clock, root, stateDir } = fixture;
@@ -243,19 +265,26 @@ it("is asked once at a time, given up on when that cannot be ended, and asked ag
     expect(await check()).toBe("refused");
 });
 
-describe("modifiedAt and sourceProblem", () => {
+describe("versionNow and sourceProblem", () => {
     it("look at a file or folder only after its disk answered", async () => {
         const file = join(root, "file");
         await writeFile(file, "x");
         vi.mocked(exec).mockResolvedValue(makeExecResult({ exitCode: 1 }));
-        expect(await modifiedAt(file)).toBe((await stat(file)).mtimeMs);
-        expect(await modifiedAt(join(root, "gone"))).toBeNull();
+        const { mtimeMs, size, ino } = await stat(file);
+        expect(await versionNow(file)).toBe(`${mtimeMs} ${size} ${ino}`);
+        expect(await versionOf(file)).toBe(await versionNow(file));
+        // Not there is an answer: the file was moved, or has another name now.
+        expect(await versionNow(join(root, "gone"))).toBe("");
+        // `cp -p` over it keeps the time.
+        await writeFile(join(root, "copy"), "y");
+        await utimes(join(root, "copy"), mtimeMs / 1000, mtimeMs / 1000);
+        expect(await versionOf(join(root, "copy"))).not.toBe(await versionOf(file));
         expect(await sourceProblem(root)).toBeNull();
         expect(await sourceProblem(file)).toBe(`the source ${file} is a file - name the folder that it is in`);
         expect(await sourceProblem(join(root, "gone"))).toBe(`the source ${join(root, "gone")} does not exist`);
         expect(await sourceProblem(join(file, "in"))).toBe(`the source ${join(file, "in")} does not exist`);
         vi.mocked(exec).mockResolvedValue(makeExecResult({ exitCode: null, timedOut: true }));
-        expect(await modifiedAt(file)).toBeNull();
+        expect(await versionNow(file)).toBeNull();
         expect(await sourceProblem(root)).toBe(`the disk of ${root} does not answer - a network share whose server is gone?`);
     });
 

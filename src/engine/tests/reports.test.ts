@@ -17,7 +17,8 @@ import {
     handOnFolders,
     knownFolders,
     lastMirrorAt,
-    markBelow,
+    leftAlone,
+    markFor,
     ownAmong,
     acceptShrink,
     collapseProblem,
@@ -30,6 +31,7 @@ import {
     newestStats,
     ofMode,
     openCollapse,
+    unattestedBelow,
     readTargetReports,
     recordEmpty,
     reportDir,
@@ -221,6 +223,9 @@ describe("report persistence", () => {
     describe("whose a snapshot is", () => {
         const [A, B, C, D] = ["2026-08-01T000000Z", "2026-08-02T000000Z", "2026-08-03T000000Z", "2026-08-04T000000Z"];
         const none = new Set<string>();
+        /** What the guard goes by in a run that finds `stranger`, the newest there, to be of something else. */
+        const markBelow = (stranger: string, complete: string[], reports: TargetRunReport[], made: ReadonlySet<string>) =>
+            markFor(complete, reports, { newest: stranger, strange: true, ours: [...made] });
 
         it("ownAmong: what was counted, and what this target is known to have made since", () => {
             const counted = [makeReport({ snapshot: B, completeCount: 2 })];
@@ -238,17 +243,17 @@ describe("report persistence", () => {
             expect(ownAmong([A, B], [], new Set([A, D]))).toEqual([A]);
         });
 
-        it("markBelow: only the own ones up to the strange one count, so that it shows as one too many", () => {
+        it("markFor: only the own ones up to the strange one count, so that it shows as one too many", () => {
             const counted = [makeReport({ snapshot: B, completeCount: 2 })];
-            expect(markBelow(C, [A, B, C], counted, none)).toEqual({ newest: C, count: 2, strangers: [C] });
-            expect(markBelow(D, [A, B, C, D], counted, new Set([C]))).toEqual({ newest: D, count: 3, strangers: [D] });
+            expect(markBelow(C, [A, B, C], counted, none)).toEqual({ newest: C, count: 2, strangers: [C], others: [] });
+            expect(markBelow(D, [A, B, C, D], counted, new Set([C]))).toEqual({ newest: D, count: 3, strangers: [D], others: [] });
             // Retention took one of those that were counted: it is no longer there to count.
-            expect(markBelow(C, [B, C], counted, none)).toEqual({ newest: C, count: 1, strangers: [C] });
+            expect(markBelow(C, [B, C], counted, none)).toEqual({ newest: C, count: 1, strangers: [C], others: [] });
             // One was put among those that were counted: that one is still one too many.
-            expect(markBelow(C, [A, B, C], [makeReport({ snapshot: B, completeCount: 1 })], none)).toEqual({ newest: C, count: 1, strangers: [C] });
+            expect(markBelow(C, [A, B, C], [makeReport({ snapshot: B, completeCount: 1 })], none)).toEqual({ newest: C, count: 1, strangers: [C], others: [] });
             // Not of this archive, or nothing on record.
-            expect(markBelow(C, [A, C], counted, none)).toEqual({ newest: C, count: 0, strangers: [A, C] });
-            expect(markBelow(A, [A], [], none)).toEqual({ newest: A, count: 0, strangers: [A] });
+            expect(markBelow(C, [A, C], counted, none)).toEqual({ newest: C, count: 0, strangers: [A, C], others: [] });
+            expect(markBelow(A, [A], [], none)).toEqual({ newest: A, count: 0, strangers: [A], others: [] });
         });
 
         // Somebody deleted the snapshots of the one target, as both had asked for. Those of the other were fewer than
@@ -271,15 +276,17 @@ describe("report persistence", () => {
             it("are gone, and so is the guard", () => {
                 const reports = found(C, 2, [C]);
                 expect(detectHistoryInsertion([A, B, D], newestHistoryMark(reports, [A, B, D]))).toBeNull();
-                expect(ownAmong([A, B], [{ ...reports[0], snapshot: B }], new Set([B]))).toEqual([B]);
+                expect(ownAmong([A, B], [{ ...reports[0], snapshot: null }], new Set([B]))).toEqual([B]);
+                // The snapshot of the run that found them is there, so this is the archive that was counted.
+                expect(ownAmong([A, B], [{ ...reports[0], snapshot: B }], new Set([B]))).toEqual([A, B]);
             });
 
             it("tell the archive when the newest of them was deleted, and an archive without any of them is another one", () => {
                 const reports = found(C, 1, [B, C]);
                 expect(ownAmong([A, B], reports, none)).toEqual([A]);
-                expect(markBelow(D, [A, B, D], reports, none)).toEqual({ newest: D, count: 1, strangers: [B, D] });
+                expect(markBelow(D, [A, B, D], reports, none)).toEqual({ newest: D, count: 1, strangers: [B, D], others: [] });
                 expect(ownAmong([A], reports, none)).toEqual([]);
-                expect(markBelow(D, [A, D], reports, none)).toEqual({ newest: D, count: 0, strangers: [A, D] });
+                expect(markBelow(D, [A, D], [{ ...reports[0], snapshot: null }], none)).toEqual({ newest: D, count: 0, strangers: [A, D], others: [] });
                 // Another disk has a newer report, and this one is of this archive.
                 const other = makeReport({ snapshot: "2026-07-01T000000Z", completeCount: 9 });
                 expect(newestHistoryMark([other, { ...reports[0], snapshot: null }], [A, B])).toMatchObject({ newest: C });
@@ -294,13 +301,79 @@ describe("report persistence", () => {
             });
 
             it("add up over the runs, and each is named once", () => {
-                expect(markBelow(D, [A, B, C, D], found(B, 1, [B]), new Set([C]))).toEqual({ newest: D, count: 2, strangers: [B, D] });
+                expect(markBelow(D, [A, B, C, D], found(B, 1, [B]), new Set([C]))).toEqual({ newest: D, count: 2, strangers: [B, D], others: [] });
             });
 
-            it.each(["B", [1], {}])("a report that has something else in their place is not used: %j", async (strangers) => {
+            it.each(["B", [1], {}])("a report that has something else in their place is not used: %j", async (names) => {
                 const [report] = found(C, 1, [C]);
-                await writeTargetReport(stateDir, { ...report, historyInsertion: { ...report.historyInsertion, strangers } as TargetRunReport["historyInsertion"] });
-                expect(await readTargetReports(stateDir, "web", log)).toEqual([]);
+                for (const over of [{ historyInsertion: { ...report.historyInsertion, strangers: names } }, { historyInsertion: { ...report.historyInsertion, others: names } }, { others: names }]) {
+                    await writeTargetReport(stateDir, { ...report, ...over } as TargetRunReport);
+                    expect(await readTargetReports(stateDir, "web", log)).toEqual([]);
+                }
+            });
+
+            // There are only 50 reports. The backups of this target from before those were called foreign, in a warning
+            // that asks to delete them, and nothing was pruned any more after the foreign ones had gone.
+            it("while there are any, each run goes on from the last one", () => {
+                const reports = found(B, 1, [B]);
+                // Its own newest one, and one that came with it.
+                expect(markFor([A, B, C, D], reports, { newest: D, strange: false, ours: [D] })).toEqual({ newest: D, count: 2, strangers: [B], others: [C] });
+                expect(markFor([A, B, C, D], reports, { newest: D, strange: true, ours: [C] })).toEqual({ newest: D, count: 2, strangers: [B, D], others: [] });
+                // Every one of them was deleted, and there is a new one: the snapshot of the run tells which archive this is.
+                const deleted = [makeReport({ ...reports[0], snapshot: C })];
+                expect(markFor([A, C, D], deleted, { newest: D, strange: true, ours: [C] })).toEqual({ newest: D, count: 2, strangers: [D], others: [] });
+                expect(ownAmong([A, C], deleted, new Set([C]))).toEqual([A, C]);
+            });
+        });
+
+        // A second machine with the same files made them, or another target: nobody has looked.
+        describe("those of which nobody knows whose they are", () => {
+            const counted = [makeReport({ snapshot: A, completeCount: 1 })];
+            /** The report of a run after which B was one of them. */
+            const after = [makeReport({ snapshot: C, completeCount: 3, others: [B] })];
+
+            it("have come since the last run, and the newest is a backup of the same source", () => {
+                const mark = markFor([A, B, C], counted, { newest: C, strange: false, ours: [A, C] });
+                expect(mark).toEqual({ newest: A, count: 1, others: [B] });
+                expect(detectHistoryInsertion([A, B, C], mark)).toBeNull();
+                expect(markFor([A], counted, { newest: A, strange: false, ours: [] })).toEqual({ newest: A, count: 1, others: [] });
+                // Nothing in the archive, or no run on record, is nothing to go by.
+                expect(markFor([], counted, { newest: undefined, strange: false, ours: [] })).toEqual({ newest: A, count: 1 });
+                expect(markFor([A, B], [], { newest: B, strange: false, ours: [B] })).toBeNull();
+                // The counts of another disk say nothing about this one.
+                expect(markFor([B, C], counted, { newest: C, strange: false, ours: [C] })).toEqual({ newest: A, count: 1 });
+            });
+
+            it("stay that from run to run, in no count, and are not of this target", () => {
+                expect(newestHistoryMark(after, [A, B, C])).toEqual({ newest: C, count: 2, others: [B] });
+                expect(detectHistoryInsertion([A, B, C], newestHistoryMark(after, [A, B, C]))).toBeNull();
+                expect(ownAmong([A, B, C], after, none)).toEqual([A, C]);
+                expect(markFor([A, B, C, D], after, { newest: D, strange: false, ours: [A, C, D] })).toEqual({ newest: C, count: 2, others: [B] });
+                // Once it was deleted, it is forgotten.
+                expect(markFor([A, C], after, { newest: C, strange: false, ours: [A, C] })).toEqual({ newest: C, count: 2, others: [] });
+            });
+
+            it("do not hide one that was put among the others, and are named with it", () => {
+                const planted = "2026-08-02T120000Z";
+                const found = detectHistoryInsertion([A, B, planted, C], newestHistoryMark(after, [A, B, planted, C]));
+                expect(found).toEqual({ previousNewest: C, previousCount: 2, count: 3, others: [B] });
+                expect(newestHistoryMark([makeReport({ snapshot: D, completeCount: 5, historyInsertion: found })], [D])).toEqual({ newest: C, count: 2, others: [B] });
+                expect(unattestedBelow([A, B, planted, C], [], { newest: C, count: 2, others: [B] })).toEqual([A, planted, C]);
+            });
+
+            it("stay out of the strange ones as well", () => {
+                const mark = markFor([A, B, C, D], after, { newest: D, strange: true, ours: [A, C] });
+                expect(mark).toEqual({ newest: D, count: 2, strangers: [D], others: [B] });
+                expect(detectHistoryInsertion([A, B, C, D], mark)).toEqual({ previousNewest: D, previousCount: 2, count: 3, strangers: [D], others: [B] });
+            });
+
+            it("leftAlone: `prune` knows of those that came since the last run too", () => {
+                expect(leftAlone([A, B, C, D], after, new Set([D]))).toEqual([B]);
+                expect(leftAlone([A, B, C, D], after, none)).toEqual([B, D]);
+                // Nothing on record: all is judged as it is.
+                expect(leftAlone([A, B], [], none)).toEqual([]);
+                // Not about this archive: only what it has made.
+                expect(leftAlone([A, B, D], [makeReport({ snapshot: C, completeCount: 3 })], new Set([B]))).toEqual([A, D]);
             });
         });
 

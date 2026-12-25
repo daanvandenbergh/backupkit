@@ -451,7 +451,7 @@ describe("restore", () => {
             // Nothing that a second pass can do about it.
             expect(calls).toHaveLength(2);
             expect(lines.filter((line) => line.includes("WARN"))).toEqual([
-                expect.stringContaining(`every file was restored, but the disk of ${out} does not keep all of their owners, permissions or times: ${chown}`),
+                expect.stringContaining(`every file was restored, but the disk of ${out} does not keep all of their owners, permissions, times or attributes: ${chown}`),
             ]);
         });
 

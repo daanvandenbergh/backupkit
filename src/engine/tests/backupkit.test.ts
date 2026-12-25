@@ -1875,16 +1875,18 @@ describe("Backupkit", () => {
         }
         // Other rights, the same content.
         await chmod(files[0], 0o400);
-        // Gone for a moment, as an editor saves it, is no change yet.
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        await rm(files[0]);
         await new Promise((resolve) => setTimeout(resolve, 100));
         expect(said()).toBe(2);
+        // It has another name now, or is in another folder. That is said, once.
+        await rm(files[0]);
+        await vi.waitFor(() => expect(said()).toBe(3), 10_000);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(said()).toBe(3);
         await kit.stop();
         await started;
         await writeFile(files[0], "{ }");
         await new Promise((resolve) => setTimeout(resolve, 100));
-        expect(said()).toBe(2);
+        expect(said()).toBe(3);
     });
 
     // It went on with the old config, by which a mirror emptied a disk that the new one had put snapshots on.
@@ -1927,10 +1929,13 @@ describe("Backupkit", () => {
             // It is said once that the config was changed, and that does not make it the one that is used.
             await kit["lookAtConfig"](new AbortController().signal);
             expect(await outdated()).toBe(changed);
-            // An editor can put it away for a moment.
+            // It has another name, `config.jsonc` for `config.json`, or is in /etc now.
             await rm(file);
-            expect(await outdated()).toBe(false);
+            expect(await outdated()).toBe(true);
+            await kit["lookAtConfig"](new AbortController().signal);
+            expect(await outdated()).toBe(true);
         });
+
 
         // The daemon goes on with the config that it read, also when others could write to the file at first.
         it("a second preflight does not take the changed file for the one that was read", async () => {

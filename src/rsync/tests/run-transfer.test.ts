@@ -1351,7 +1351,7 @@ describe("runTransfer: retry wiring", () => {
                 expect(looks.every(({ args }) => args.includes("--exclude=/.Trashes"))).toBe(true);
                 // The source no longer has the other file: it stays, and makes up for the one that is missing.
                 const kept = res({ exitCode: 23, stderr: LOCKED, stdout: SKIPPED + listing(3) });
-                const look = res({ exitCode: 23, stderr: LOCKED, stdout: `Number of deleted files: 1\n${listing(3)}` });
+                const look = res({ exitCode: 23, stderr: LOCKED, stdout: `Number of deleted files: 1 (reg: 1)\n${listing(3)}` });
                 expect((await run([kept, look, kept, look], "mirror", false)).ok).toMatchObject({ mergedNames: 1 });
             });
 
@@ -1378,9 +1378,9 @@ describe("runTransfer: retry wiring", () => {
         // had other names too, and one of those got the content of `readme`.
         describe("a mirror that could not read all of the source still counts the names that the disk merged", () => {
             const LOCKED = 'rsync: [sender] opendir "/src/private" failed: Permission denied (13)';
-            const results = (deletions: number) => [
+            const results = (deletions: number, kinds = `reg: ${deletions}`) => [
                 res({ exitCode: 23, stderr: LOCKED, stdout: SKIPPED + listing(4) }),
-                res({ exitCode: 23, stderr: LOCKED, stdout: `Number of deleted files: ${deletions}\n${listing(4)}` }),
+                res({ exitCode: 23, stderr: LOCKED, stdout: `Number of deleted files: ${deletions} (${kinds})\n${listing(4)}` }),
             ];
             /** Alternates between the copy and the look at what it kept. */
             const mirror = async (deletions: number) => {
@@ -1392,6 +1392,12 @@ describe("runTransfer: retry wiring", () => {
                 const { ok, linked } = await mirror(deletions);
                 expect(linked).toEqual([true, false]);
                 expect(ok).toMatchObject({ status: "warning", mergedNames: merged });
+            });
+
+            // Nobody counts those in the copy, so each looked like one more name that was missing.
+            it("a pipe or a device that the source no longer has is none of them", async () => {
+                const [copy, look] = results(4, "reg: 1, dev: 1, special: 2");
+                expect((await run([copy, look, copy, look], "mirror", false)).ok).toMatchObject({ mergedNames: 2 });
             });
 
             // Kept from that look, a name with an accent hid a merged one, and the files of macOS were taken for merged ones.
@@ -1932,7 +1938,7 @@ describe("dryRunStats", () => {
         const { fn, calls } = queuedExec([res()]);
         const { log } = captureLogger();
         const outcome = await settle(dryRunStats({ rsyncBin: "/bin/rsync", spec: localSpec(), log, execFn: fn }));
-        expect(outcome.ok).toEqual({ filesTransferred: 12, totalFiles: 100, totalTransferredSize: 4096, deletedFiles: 0, createdFiles: 0, createdFolders: 0, entries: 100, folders: 10 });
+        expect(outcome.ok).toEqual({ filesTransferred: 12, totalFiles: 100, totalTransferredSize: 4096, deletedFiles: 0, deletedEntries: 0, createdFiles: 0, createdFolders: 0, entries: 100, folders: 10 });
         // The stats are the last thing rsync prints, after a line for every socket.
         expect(calls[0].options?.maxCapturedChars).toBe(16 * 1024 * 1024);
         expect(calls[0].options?.fewOf).toBe(ofEveryFile);
@@ -2032,6 +2038,37 @@ describe("verifyTransfer", () => {
         expect((await verify([listed], done(), push)).ok).toHaveLength(2);
         expect((await verify([listed], done(), push)).ok?.map(({ line }) => line.slice(0, 9))).toEqual(["*deleting", ">fc......"]);
         expect((await verify([listed])).ok).toHaveLength(3);
+    });
+
+    // Mode 0000, like /etc/shadow of some servers, where the account of the source may read it: every run of a mirror failed,
+    // and said that a disk may be failing.
+    it.skipIf(process.getuid?.() === 0)("a file in the copy that this user may not read back is named, and no difference", async () => {
+        const dir = mkdtempSync(join(tmpdir(), "backupkit-closed-"));
+        for (const [name, mode] of [["shadow \u00e9", 0o000], ["open", 0o600]] as const) {
+            writeFileSync(join(dir, name), "x", { mode });
+        }
+        const spec: TransferSpec = { ...localSpec(), dst: { kind: "local", path: dir } };
+        const { log, lines } = captureLogger();
+        const check = async (stdout: string, to = spec) =>
+            (await settle(verifyTransfer({ rsyncBin: "/bin/rsync", spec: to, transferred: done(), log, execFn: queuedExec([res({ stdout })]).fn }))).ok?.map(({ name }) => name);
+        const closed = ">fc........ shadow \\#303\\#251 [9 2026/08/01-00:00:00]\n";
+        expect(await check(closed)).toEqual([]);
+        expect(lines).toEqual([expect.stringMatching(/WARN.*1 file in the copy could not be checked, because you may not read it: shadow/)]);
+        lines.length = 0;
+        // One that can be read, or is not there, is a difference as ever. So is a name that is deleted.
+        expect(await check(`${closed}>fc........ open\n>f+++++++++ gone\n*deleting   open\n`)).toEqual(["open", "gone", "open"]);
+        expect(lines).toHaveLength(1);
+        lines.length = 0;
+        // Nobody can look on a server.
+        const remote: Endpoint = { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: dir };
+        expect(await check(closed, { ...spec, dst: remote })).toHaveLength(1);
+        expect(lines).toEqual([]);
+        for (let i = 0; i < 6; i += 1) {
+            writeFileSync(join(dir, `c${i}`), "x", { mode: 0o000 });
+        }
+        expect(await check(Array.from({ length: 6 }, (_, i) => `>fc........ c${i}\n`).join(""))).toEqual([]);
+        expect(lines).toEqual([expect.stringContaining("6 files in the copy could not be checked, because you may not read them: c0, c1, c2, c3, c4, ...")]);
+        rmSync(dir, { recursive: true });
     });
 
     it("tells a file that changed from one whose content differs all the same", async () => {

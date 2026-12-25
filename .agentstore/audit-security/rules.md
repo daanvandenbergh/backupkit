@@ -1647,18 +1647,19 @@ the sink, not the file.
     ("the record of another backup on a file at the source").*
 105. The scheduler runs for weeks with the config it read, and other processes (`run`, `check`, another machine) go by
     other facts meanwhile. So what DELETES by the config asks first whether the file still says the same of this target
-    (`outdated`), and what the next run judges a place by is on record BEFORE the run writes to it, not after: a mirror that
+    (`outdated`; a file that has gone, or has another name, does not), and what the next run judges a place by is on record BEFORE the run writes to it, not after: a mirror that
     had got a folder of its own went on emptying the whole disk with the new snapshots on it, and a killed run left
     no word, so its own copy was a stranger's at every later run. And what is known of something else is remembered by
     NAME (`strangers`). By their number the guard went away once somebody had deleted as many of our own, and the
-    next run deleted the archive of the other target.
+    next run deleted the archive of the other target. What is known of nothing at all (`others`: come since the last run, and
+    not the newest, which is the only one that is compared) is in no count and in no plan: it is not ours because it is there.
     ✗ `return { newest: insertion.previousNewest, count: insertion.previousCount }`   / ✗ `await transfer(); await deps.saved(report)`
-    ✓ `return { newest, count, strangers }`   / ✓ `if (deletes > 0 && (await deps.outdated())) { refuse }; await begin(); await transfer()`
+    ✓ `return { newest, count, strangers, others }`   / ✓ `planPruning(names, contents, rules, now, others)`   / ✓ `if (deletes > 0 && (await deps.outdated())) { refuse }; await begin(); await transfer()`
     ```hunt
-    rg -n "outdated\(|begin\(\)|deps\.saved\(|strangers" src/engine --glob '!**/tests/**'
-    expect: >= 25
+    rg -n "outdated\(|begin\(\)|deps\.saved\(|strangers|planPruning\(|leftAlone\(|markFor\(" src/engine --glob '!**/tests/**'
+    expect: >= 35
     witness: src/engine/internal/target-runner.ts
     ```
     *graduated: `src/engine/tests/mirror-runner.test.ts` ("nothing is deleted by an old config", "is on record before the copy starts"),
     `src/engine/tests/target-runner.test.ts` ("a scheduler with an old config deletes no old snapshots") and `src/engine/tests/reports.test.ts`
-    ("those that are known to be of something else").*
+    ("those that are known to be of something else", "those of which nobody knows whose they are").*

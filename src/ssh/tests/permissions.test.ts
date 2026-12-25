@@ -444,6 +444,16 @@ describe("checkDestinationRoot", () => {
         await expect(checkDestinationRoot("/srv/backups", deps)).rejects.toThrowError(message);
     });
 
+    // rsync gives the copy of a mirror the mode of the source, until the run ends. After a power cut every run was refused.
+    it("a mode that a run of this mirror gave it is no reason to refuse, and an owner still is", async () => {
+        const root = (mode: number, uid = 501) => makeDeps(501, { ...goodEntries(501), "/srv/backups": dir(mode, uid) }).deps;
+        await expect(checkDestinationRoot("/srv/backups", root(0o775), async () => true)).resolves.toBeUndefined();
+        await expect(checkDestinationRoot("/srv/backups", root(0o775), async () => false)).rejects.toThrowError(/group\/other-writable \(mode 775\)/);
+        await expect(checkDestinationRoot("/srv/backups", root(0o775, 1000), async () => true)).rejects.toThrowError(/owned by uid 1000/);
+        // It is not asked for nothing: that takes a look at the reports.
+        await checkDestinationRoot("/srv/backups", root(0o755), () => Promise.reject(new Error("asked")));
+    });
+
     // With the disk not mounted, a folder made here is a second archive on the
     // system disk.
     it("refuses a missing root, names the disk, and never creates it", async () => {

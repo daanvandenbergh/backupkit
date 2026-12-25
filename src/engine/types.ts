@@ -175,7 +175,15 @@ export interface TargetRunReport {
         count: number;
         /** The ones among them that are of something else, once a run has found out which. The guard stays up while one of them is there. */
         strangers?: string[];
+        /** As in the report itself. They are not in the counts. */
+        others?: string[];
     } | null;
+    /**
+     * The snapshots in the archive that no run of this target is known to have made, or has compared with the
+     * source, when nothing says that they are of something else: a second machine with the same files can have made them. They
+     * do not count, and nothing deletes them, but for `backupkit prune --force`. Absent when there is none.
+     */
+    others?: string[];
     /**
      * On a run without a `completeCount`: what the next run compares with, handed
      * on from the run before, so that it outlives the report it comes from.
@@ -184,10 +192,12 @@ export interface TargetRunReport {
     historyMark?: {
         /** Newest complete snapshot at that moment. */
         newest: string;
-        /** How many complete snapshots there were. */
+        /** How many complete snapshots there were, without the ones below. */
         count: number;
         /** As in `historyInsertion`. */
         strangers?: string[];
+        /** As in the report itself. */
+        others?: string[];
     };
     /**
      * Set by `backupkit prune --force`, and by a `prune` that deleted something,
@@ -197,8 +207,10 @@ export interface TargetRunReport {
     historyAccepted?: {
         /** Newest complete snapshot at that moment. */
         newest: string;
-        /** How many complete snapshots there were. */
+        /** How many complete snapshots there were, without the `others`. */
         count: number;
+        /** As in the report itself. A `prune` with `--force` accepts them as well, and leaves none. */
+        others?: string[];
     } | null;
 }
 
@@ -242,7 +254,7 @@ export type RunReason =
     | "verify-failed"
     /** Stopped by a shutdown signal. */
     | "aborted"
-    /** A mirror that is being updated now, or whose run was killed in the middle of that. */
+    /** A run that goes on now, or was killed while it copied. */
     | "unfinished"
     /** A dry run - nothing was written. */
     | "dry-run"
@@ -252,6 +264,8 @@ export type RunReason =
     | "destination-unavailable"
     /** The disk of the local source does not answer. */
     | "source-unavailable"
+    /** A mirror would delete by a config that is not the one on disk any more. */
+    | "config-changed"
     /** The source holds far fewer files than at the last run. */
     | "content-collapse"
     /** Another backupkit run holds this target's destination lock. */

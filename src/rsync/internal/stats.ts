@@ -23,6 +23,8 @@ export interface RsyncStats {
     createdFolders: number;
     /** "Number of deleted files": what this pass removed from the destination, or would remove on a dry run. 0 when not printed. */
     deletedFiles: number;
+    /** How many of `deletedFiles` are regular files, directories or symlinks, like `entries`. 0 when not printed. */
+    deletedEntries: number;
     /**
      * How many of `totalFiles` are regular files, directories or symlinks (the
      * source directory itself included) - what must exist at the destination
@@ -87,6 +89,7 @@ export function parseStats2(output: string, devicesAsFiles = false): RsyncStats 
         createdFiles: statValue(output, "Number of created files") ?? 0,
         createdFolders: count(/dir: ([0-9,]+)/g, "Number of created files"),
         deletedFiles: statValue(output, "Number of deleted files") ?? 0,
+        deletedEntries: count(/(?:reg|dir|link): ([0-9,]+)/g, "Number of deleted files"),
         entries: count(devicesAsFiles ? /(?:reg|dir|link|dev|special): ([0-9,]+)/g : /(?:reg|dir|link): ([0-9,]+)/g),
         folders: count(/dir: ([0-9,]+)/g),
     };

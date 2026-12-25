@@ -202,7 +202,7 @@ describe("runTarget pipeline", () => {
             const deps = makeDeps(store, {
                 log,
                 ours: async (names) => names.filter((name) => name < "2026-08-10"),
-                previousHistory: async (_names, stranger) => (stranger === undefined ? null : { newest: stranger, count: 1 }),
+                previousHistory: async (_names, { newest = "", strange }) => (strange ? { newest, count: 1 } : null),
                 estimate: async (params) => (asked.push(params), makeStats(look)),
                 saved: async (early) => void saved.push(early),
                 ...over,
@@ -226,7 +226,7 @@ describe("runTarget pipeline", () => {
             const { report, saved } = await beside({ totalFiles: 10, folders: 2, filesTransferred: 5 }, { transfer });
             const historyInsertion = { previousNewest: "2026-08-10T031500Z", previousCount: 1, count: 2 };
             expect(report).toMatchObject({ status: "warning", snapshot: SNAP, completeCount: 3, historyInsertion });
-            expect(saved).toMatchObject([{ status: "failed", historyInsertion }, { status: "warning", historyInsertion }]);
+            expect(saved).toMatchObject([{ status: "aborted" }, { status: "failed", historyInsertion }, { status: "warning", historyInsertion }]);
             expect(links).toEqual(["2026-08-09T031500Z"]);
         });
 
@@ -272,7 +272,7 @@ describe("runTarget pipeline", () => {
         const store = new FakeStore();
         const saved: boolean[] = [];
         await runTarget(makeTarget(), makeDeps(store, { saved: async () => void saved.push(store.locked) }));
-        expect(saved).toEqual([true, true]);
+        expect(saved).toEqual([true, true, true]);
     });
 
     // The power went off between the last command and the report, and every file was new: the snapshot was a stranger's.
@@ -280,7 +280,18 @@ describe("runTarget pipeline", () => {
         const store = new FakeStore();
         const saved: [string, string | null, number][] = [];
         await runTarget(makeTarget(), makeDeps(store, { saved: async (early) => void saved.push([early.status, early.error, store.names.length]) }));
-        expect(saved).toEqual([["failed", "backupkit stopped while it saved the snapshot", 0], ["success", null, 1]]);
+        expect(saved.slice(1)).toEqual([["failed", "backupkit stopped while it saved the snapshot", 0], ["success", null, 1]]);
+    });
+
+    // The power went off in the first run, which takes a day, and the disk was not mounted after that.
+    it("and before it copies anything, with the folder that it fills", async () => {
+        const events: unknown[] = [];
+        const transfer: TargetRunnerDeps["transfer"] = async () => (events.push("copy"), makeTransferResult());
+        const target = makeTarget({ destination: "/data/archive", dst: { kind: "local", path: "/data/archive" } });
+        const folder = async () => ({ id: "5:1 /src", lasting: true });
+        const saved = async ({ status, reason, error, folders }: TargetRunReport) => void events.push([status, reason, error, folders]);
+        await runTarget(target, makeDeps(new FakeStore(), { transfer, folder, saved }));
+        expect(events.slice(0, 2)).toEqual([["aborted", "unfinished", "backupkit was stopped while it copied", ["5:1 /src"]], "copy"]);
     });
 
     // The disk dropped out in the first run, and the second one filled the system disk and called it a backup.
@@ -323,6 +334,28 @@ describe("runTarget pipeline", () => {
         });
     });
 
+    // A second machine with the same files, and between two of its snapshots one of a target with other files: nobody had
+    // looked at that one, and retention deleted it without a word.
+    it("retention counts and deletes only what is known to be of this target", async () => {
+        const store = new FakeStore();
+        store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z", "2026-08-03T000000Z"];
+        const seen: unknown[] = [];
+        const others = ["2026-08-02T000000Z"];
+        const deps = makeDeps(store, {
+            previousHistory: async (_names, archive) => (seen.push(archive), { newest: "2026-08-01T000000Z", count: 1, others }),
+        });
+        const target = makeTarget({ retention: { keepLast: 2 } });
+        expect(await runTarget(target, deps)).toMatchObject({ status: "success", completeCount: 3, others, historyInsertion: null });
+        expect(store.names).toEqual(["2026-08-02T000000Z", "2026-08-03T000000Z", SNAP]);
+        expect(seen).toEqual(Array(2).fill({ newest: "2026-08-03T000000Z", strange: false, ours: ["2026-08-01T000000Z", "2026-08-02T000000Z", "2026-08-03T000000Z"] }));
+        // The preview says the same.
+        store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z", "2026-08-03T000000Z"];
+        const { log, lines } = captureLogger();
+        await runTarget(target, { ...deps, log }, { dryRun: true });
+        expect(lines.some((line) => line.includes("retention would prune 1 snapshot "))).toBe(true);
+        expect((await runTarget(target, makeDeps(new FakeStore()))).others).toBeUndefined();
+    });
+
     // The new config keeps more of them, or there is a mirror now.
     it("a scheduler with an old config deletes no old snapshots, and says so", async () => {
         const store = new FakeStore();
@@ -330,7 +363,8 @@ describe("runTarget pipeline", () => {
         const { log, lines } = captureLogger("warn");
         const outdated = vi.fn(async () => true);
         const report = await runTarget(makeTarget({ retention: { keepLast: 1 } }), makeDeps(store, { log, outdated }));
-        expect(report).toMatchObject({ status: "warning", error: expect.stringMatching(/^no old snapshots are deleted, because the config was changed/) });
+        // The backup is fine. In the report it stayed in `status` until the next one, however soon backupkit was started again.
+        expect(report).toMatchObject({ status: "success", error: null });
         expect(store.names).toHaveLength(3);
         expect(lines).toEqual([expect.stringContaining("no old snapshots are deleted")]);
         // Nothing is deleted anyway.
@@ -1047,8 +1081,9 @@ describe("runTarget pipeline", () => {
                     saved: async (early) => void saved.push([early, [...store.names]]),
                 }),
             );
-            expect(saved).toHaveLength(2);
-            const [early, names] = saved[1];
+            // Before the copy, before its name and before retention.
+            expect(saved).toHaveLength(3);
+            const [early, names] = saved[2];
             expect(early).toMatchObject({ runId: report.runId, snapshot: SNAP, status, skippedFiles: skipped, error });
             // Promoted, and nothing deleted yet.
             expect(names).toEqual(["2026-08-01T000000Z", "2026-08-02T000000Z", SNAP]);
@@ -1266,7 +1301,7 @@ describe("runTarget pipeline", () => {
                 makeTarget({ retention: { keepLast: 1 } }),
                 makeDeps(store, {
                     previousStats: async () => null,
-                    previousHistory: async (_names, stranger) => (stranger === undefined ? null : { newest: stranger, count: 0 }),
+                    previousHistory: async (_names, { newest = "", strange }) => (strange ? { newest, count: 0 } : null),
                     ours: async (names) => (known === true ? names : []),
                     // The transfer itself says nothing about it: the link can have dropped halfway.
                     estimate: async ({ compare }) => makeStats(compare === true ? stats : {}),
@@ -1287,7 +1322,7 @@ describe("runTarget pipeline", () => {
                 const report = await runTarget(
                     makeTarget({ retention: { keepLast: 1 } }),
                     makeDeps(store, {
-                        previousHistory: async (_names, stranger) => (stranger === undefined ? null : { newest: stranger, count: 0 }),
+                        previousHistory: async (_names, { newest = "", strange }) => (strange ? { newest, count: 0 } : null),
                         ours: async () => [],
                         estimate: async () => makeStats({ filesTransferred: 10 }),
                         saved: async (early) => void saved.push([early, [...store.names]]),
@@ -1316,7 +1351,7 @@ describe("runTarget pipeline", () => {
 
             it("the process was killed right after it", async () => {
                 const { saved } = await first(() => undefined);
-                expect(saved[0]).toEqual([expect.objectContaining({ status: "failed", historyInsertion: seen }), ["2026-08-01T000000Z", "2026-08-02T000000Z"]]);
+                expect(saved[1]).toEqual([expect.objectContaining({ status: "failed", historyInsertion: seen }), ["2026-08-01T000000Z", "2026-08-02T000000Z"]]);
             });
 
             it("not when somebody emptied the archive meanwhile", async () => {

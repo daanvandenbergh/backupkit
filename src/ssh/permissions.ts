@@ -240,8 +240,11 @@ async function ensurePrivateDir(path: string, label: string, deps: PermissionDep
  *
  * It never CREATES the root: with the disk not mounted that is a new, empty
  * archive on the system disk.
+ *
+ * `isOwnCopy` is asked when others may write in it: whether that is a mode that backupkit itself has given it, for as
+ * long as a run of a mirror takes.
  */
-export async function checkDestinationRoot(root: string, deps: PermissionDeps): Promise<void> {
+export async function checkDestinationRoot(root: string, deps: PermissionDeps, isOwnCopy: () => Promise<boolean> = async () => false): Promise<void> {
     const info = await deps.stat(root);
     if (info === null) {
         throw new SshError(
@@ -251,7 +254,8 @@ export async function checkDestinationRoot(root: string, deps: PermissionDeps): 
     if (info.kind !== "directory") {
         throw new SshError(`destination root ${root} is not a directory`);
     }
-    checkNotGroupOtherWritable(root, "destination root", info, deps.euid);
+    const mode = (info.mode & 0o022) !== 0 && (await isOwnCopy()) ? info.mode & ~0o022 : info.mode;
+    checkNotGroupOtherWritable(root, "destination root", { ...info, mode }, deps.euid);
     // The parent's owner can rename the whole archive aside and put their own
     // tree in its place, which the next run then promotes snapshots into.
     await checkParentDir(root, "destination root", deps);

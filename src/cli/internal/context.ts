@@ -399,6 +399,7 @@ const REASON_TEXT: Record<RunReason, string> = {
     "remote-unavailable": "could not reach the backup server",
     "destination-unavailable": "the destination folder cannot be used",
     "source-unavailable": "the source cannot be read",
+    "config-changed": "the config was changed since backupkit read it",
     "content-collapse": "the source holds far fewer files than last time",
     "lock-held": "the archive is locked",
     backoff: "waiting after a failure",
