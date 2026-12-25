@@ -54,6 +54,7 @@ import {
 } from "./internal/classify.js";
 import {
     deleteRewritten,
+    entriesIn,
     existing,
     hasDiskFolder,
     hasSidecar,
@@ -70,7 +71,7 @@ import {
 } from "./internal/local-files.js";
 import { parseStats2, type RsyncStats } from "./internal/stats.js";
 
-export { buildArgs, onlyContent, type BuildMode, type TransferOptions, type TransferSpec } from "./internal/args.js";
+export { buildArgs, onlyContent, rsyncOperand, type BuildMode, type TransferOptions, type TransferSpec } from "./internal/args.js";
 export {
     changedPath,
     classifyExit,
@@ -79,6 +80,7 @@ export {
     type ExitClassification,
     isSidecar,
     ofEveryRestoredFile,
+    onlyClosed,
     onlySidecars,
     pathOf,
     readableName,
@@ -501,10 +503,14 @@ export async function runTransfer(params: {
             await deleteRewritten(params.spec.dst.path, unwanted, sweep).catch(params.staging.discard);
             sweep = undefined;
         }
+        // The look before the run did not count these: rsync only skips a pipe, also where the copy has a folder.
+        const { mirror } = params.spec;
+        const extra = mirror === undefined ? 0 : await entriesIn(params.spec.dst, replaced ?? []);
+        const limits = mirror === undefined ? {} : { mirror: { maxDelete: mirror.maxDelete + extra } };
         const result = await withExcludeFile(
             unwanted,
             (excludeFile) =>
-                execFn(params.rsyncBin, buildArgs({ ...params.spec, ...how, excludeFile, ignoreErrors: sweeping, adding }, "transfer"), {
+                execFn(params.rsyncBin, buildArgs({ ...params.spec, ...how, ...limits, excludeFile, ignoreErrors: sweeping, adding }, "transfer"), {
                     env: params.env,
                     maxCapturedChars: TRANSFER_CAPTURE_CHARS,
                     fewOf: ofEveryFile,

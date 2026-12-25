@@ -17,7 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SshError, TransferError } from "../../shared/errors.js";
 import type { dryRunStats, RsyncStats, runTransfer, TransferResult } from "../../rsync/rsync.js";
-import { runMirror, type MirrorRunnerDeps, type TargetRunOptions } from "../internal/target-runner.js";
+import { emptyDestination, runMirror, type MirrorRunnerDeps, type TargetRunOptions } from "../internal/target-runner.js";
 import { captureLogger, makeExecResult, makeRemote, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
 import type { RunStats } from "../types.js";
 
@@ -298,6 +298,20 @@ describe("runMirror pipeline", () => {
             } finally {
                 fit.rewritesNames = undefined;
                 await rm(dir, { recursive: true });
+            }
+        });
+
+        // Below a disk that was mounted later, a systemd unit goes on seeing the bare folder, and `check` in a shell does not.
+        it.each<{ platform: NodeJS.Platform; dst: ReturnType<typeof mirrorTarget>["dst"]; says: boolean }>([
+            { platform: "linux", dst: { kind: "local", path: "/mnt/b" }, says: true },
+            { platform: "darwin", dst: { kind: "local", path: "/mnt/b" }, says: false },
+            { platform: "linux", dst: { kind: "remote", path: "/mnt/b", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" } }, says: false },
+        ])("names the restart of the service that a disk can need: $platform, $dst.kind", ({ platform, dst, says }) => {
+            vi.spyOn(process, "platform", "get").mockReturnValue(platform);
+            try {
+                expect(emptyDestination("the copy", null, mirrorTarget({ dst })).includes("only after `sudo backupkit service restart`")).toBe(says);
+            } finally {
+                vi.restoreAllMocks();
             }
         });
 
@@ -773,6 +787,25 @@ describe("runMirror pipeline", () => {
         const seen: { spec: { fakeSuper: boolean } }[] = [];
         await runMirror(mirrorTarget(), makeDeps({ transfer: fakeTransfer(makeTransferResult(), seen) }));
         expect(seen[0].spec.fakeSuper).toBe(false);
+    });
+
+    // The owner's right to look into it; see `ownerReads`. Root here can look into anything, and an account on a server may not be root.
+    it.each([
+        { uid: 501, push: false, reads: true },
+        { uid: 0, push: false, reads: false },
+        { uid: 0, push: true, reads: true },
+    ])("stays open to its owner, unless that is root on this machine: $uid, $push", async ({ uid, push, reads }) => {
+        const root = vi.spyOn(process as { getuid: () => number }, "getuid").mockReturnValue(uid);
+        try {
+            const seen: { spec: { ownerReads?: boolean; jail?: boolean } }[] = [];
+            const { src, dst } = mirrorTarget();
+            const remote = { kind: "remote" as const, path: "/srv/copy", remote: { kind: "alias" as const, restrictedShell: false, name: "srv", alias: "srv" } };
+            const target = mirrorTarget(push ? { src: { kind: "local", path: "/data" }, dst: remote, direction: "push", jail: false } : { src, dst });
+            await runMirror(target, makeDeps({ transfer: fakeTransfer(makeTransferResult(), seen) }));
+            expect(seen[0].spec).toMatchObject({ ownerReads: reads, jail: false });
+        } finally {
+            root.mockRestore();
+        }
     });
 
     it("says how many files it deleted from the copy", async () => {

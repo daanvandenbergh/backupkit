@@ -127,6 +127,8 @@ export interface LoadContextOptions {
      * back to the terminal after a week cannot place.
      */
     longRunning?: boolean;
+    /** Stdout is for one JSON document (`--json`): log lines that go there otherwise go to stderr. */
+    json?: boolean;
 }
 
 /**
@@ -137,7 +139,7 @@ export interface LoadContextOptions {
  * format: that is what the service wants, because its console IS the journal.
  * Everything else is a person at a terminal.
  */
-export function logStyleFor(options?: LoadContextOptions): Pick<LoggerOptions, "human" | "timestamps" | "consoleMute"> | undefined {
+export function logStyleFor(options?: LoadContextOptions): Pick<LoggerOptions, "human" | "timestamps" | "consoleMute" | "stdout"> | undefined {
     if (options?.service === true) {
         return undefined;
     }
@@ -145,6 +147,7 @@ export function logStyleFor(options?: LoadContextOptions): Pick<LoggerOptions, "
         human: true,
         timestamps: options?.longRunning === true,
         consoleMute: options?.printsFailures === true ? ["error"] : undefined,
+        stdout: options?.json === true ? process.stderr : undefined,
     };
 }
 

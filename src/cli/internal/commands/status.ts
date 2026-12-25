@@ -112,7 +112,7 @@ export async function statusCommand(argv: string[], deps: CliDeps): Promise<numb
         deps.stdout(COMMAND_HELP.status);
         return 0;
     }
-    const { config, engine } = deps.loadContext(values.config as string | undefined);
+    const { config, engine } = deps.loadContext(values.config as string | undefined, { json: values.json === true });
     const targets = selectTargets(positionals, config);
     const rows = await engine.status(targets === undefined ? undefined : { targets });
     if (values.json === true) {

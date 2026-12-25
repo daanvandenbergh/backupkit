@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 import { exec } from "../../exec/exec.js";
+import type { Endpoint } from "../../shared/types.js";
 import { DISK_FOLDERS, REWRITTEN } from "./args.js";
 import { relativePath } from "./classify.js";
 
@@ -63,9 +64,9 @@ async function withRuleFile<T>(rules: string[], fn: (file: string) => Promise<T>
  * a letter of its own, whatever it was given - as HFS+, exFAT and FAT do on a
  * Mac. Found out by making a folder there and removing it again.
  *
- * True where that is not possible (the disk is full, or this user may not write
- * to `dir`). Then a mirror keeps a file too many, and `verify` does not count
- * one. After a wrong "no" the mirror deletes files that the source still has.
+ * Where that is not possible (the disk is full, or this user may not write to `dir`, the mirror of a read-only
+ * folder), only a disk like that of the system itself, APFS, is known not to. For any other: true. Then a mirror
+ * keeps a file too many, and `verify` does not count one. After a wrong "no" the mirror deletes files that the source still has.
  */
 export async function listsDecomposed(dir: string): Promise<boolean> {
     if (process.platform !== "darwin") {
@@ -80,8 +81,13 @@ export async function listsDecomposed(dir: string): Promise<boolean> {
             await rmdir(join(dir, made)).catch(() => undefined);
         }
     } catch {
-        return true;
+        return !(await isLikeSystemDisk(dir).catch(() => false));
     }
+}
+
+/** Whether the disk under `dir` has the same kind of file system as the one of this machine itself. */
+async function isLikeSystemDisk(dir: string): Promise<boolean> {
+    return (await statfs(dir)).type === (await statfs("/")).type;
 }
 
 /**
@@ -314,7 +320,7 @@ export async function hasDiskFolder(dir: string): Promise<boolean> {
  * of the Mac, so `mount` has to say which disks have it.
  */
 async function mayHaveSidecars(dir: string): Promise<boolean> {
-    if (process.platform !== "darwin" || (await statfs(dir)).type === (await statfs("/")).type) {
+    if (process.platform !== "darwin" || (await isLikeSystemDisk(dir))) {
         return false;
     }
     const { stdout } = await exec("/sbin/mount", ["-t", "hfs"], { timeoutMs: 10_000 });
@@ -343,6 +349,16 @@ export type SkipPath = (path: string) => boolean;
 export async function isUnreadable(dir: string, path: string): Promise<boolean> {
     const file = Buffer.from(join(Buffer.from(dir).toString("latin1"), path), "latin1");
     return access(file, constants.R_OK).then(() => false, (error: NodeJS.ErrnoException) => error.code === "EACCES");
+}
+
+/** How many entries there are at and below the `paths` of a copy, byte strings relative to it. Of one on a server only `paths` themselves are known. */
+export async function entriesIn(copy: Endpoint, paths: readonly string[]): Promise<number> {
+    let total = 0;
+    for (const path of paths) {
+        const here = copy.kind === "local" ? join(copy.path, Buffer.from(path, "latin1").toString("utf8")) : null;
+        total += here === null ? 1 : await countEntries(here, [], () => false).then(({ entries }) => entries, () => 1);
+    }
+    return total;
 }
 
 /**

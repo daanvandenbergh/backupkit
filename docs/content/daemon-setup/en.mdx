@@ -47,7 +47,7 @@ sudo backupkit service install    # rewrites the unit
 sudo backupkit service restart    # stops the old version and starts the new one
 ```
 
-If you run `backupkit start` in a terminal instead, stop it and start it again.
+If the service was installed with `--config`, give `service install` the same one again. If you run `backupkit start` in a terminal instead, stop it and start it again.
 
 Do this before you run anything else with the new version. Version 2.5.0 and older judge a lock less carefully: one that is still running can take the lock of a backup the new version is making, and then both write into the same archive.
 
@@ -70,7 +70,7 @@ A config kept anywhere else has to be named at install time - see [Root service,
 
 The unit names the `node` binary it runs, because the OS starts it without your shell's `PATH`. Homebrew and version managers such as nvm keep each version of Node in a folder of its own and delete the old one on an upgrade, so a unit naming that folder would not start at the next reboot - and could not log why.
 
-`service install` therefore writes a path that outlives an upgrade when your `PATH` has one to the same binary, such as Homebrew's `/opt/homebrew/bin/node`. When it finds none, which is usual with nvm and fnm, it prints a warning. Then run `sudo backupkit service install` again after every Node upgrade.
+`service install` therefore writes a path that outlives an upgrade when your `PATH` has one to the same binary, such as Homebrew's `/opt/homebrew/bin/node`. When it finds none, which is usual with nvm and fnm, it prints a warning. Then run `sudo backupkit service install` again after every Node upgrade, with the same `--config` as before if you gave one.
 
 ## A service cannot hold an encrypted key
 
@@ -161,6 +161,8 @@ Parts of the unit are derived from the config. The important one is `ReadWritePa
 
 Under `ProtectSystem=strict` the rest of the filesystem is read-only. So a unit written *before* you added a target would leave the daemon unable to write that target's archive at all.
 
+The service has a `/tmp` and a `/var/tmp` of its own (`PrivateTmp=true`), so it cannot see a source or a destination there, while `backupkit check` in your shell can. Use another folder, such as `/var/backups`.
+
 The unit also has `PrivateDevices=true`, which keeps every device file away from the daemon, unless a target sets [`preserveDevices`](/configuration/): with it no device can be made in a backup.
 
 You do not have to remember this. `start` and `restart` both re-derive the unit from the current config and rewrite it when it differs, printing `Config changed since install - refreshed the service unit.` **`restart` is the verb that makes the new unit take effect** - on macOS it always unloads and loads the job again (`bootout` plus `bootstrap`), because launchd would otherwise start the plist it has in memory. `start` against an already-running service refreshes the file on disk and then reports `Service is already running.` without reloading anything.
@@ -239,13 +241,16 @@ The probe can only ever delay a backup, never stop one, and it never decides tha
 
 ## One bad disk does not stop the others
 
-A pull target's destination folder is checked before every run of that target. If it is not there - an external disk that is unplugged, a share that is not mounted - or others can write to it, **that target fails** with the reason and the date of its last successful backup, and is retried like after any other failure. Every other target is backed up as usual, and once the disk is back the next retry uses it, without a restart. Backupkit never creates the folder: with the disk away, that would start a second, empty archive on the system disk.
+A pull target's destination folder is checked before every run of that target. If it is not there - an external disk that is unplugged, a share that is not mounted - or others can write to it, **that target fails** with the reason and the date of its last successful backup, and is retried like after any other failure. Every other target is backed up as usual, and once the disk is back the next retry uses it, without a restart (on Linux, see below for a disk that was away when the service started). Backupkit never creates the folder: with the disk away, that would start a second, empty archive on the system disk.
 
 A disk that gives no answer at all, such as a network share whose server is gone, gets a minute. After that the target fails in the same way. That goes for the source of a push target as well.
 
 While the backup of the current schedule window is on record nothing is due, so putting the disk away after its backup is not a failure.
 
-On Linux the unit may only write to folders that existed when the service started. After creating a new destination folder, run `sudo backupkit service restart`.
+On Linux the service has to be restarted, with `sudo backupkit service restart`, in two cases:
+
+- **You created a new destination folder.** The unit may only write to folders that existed when the service started.
+- **The disk was mounted for the first time after the service started**: plugged in later, or an `/etc/fstab` line with `nofail` that was slow. The service keeps seeing the empty folder below it, and its runs fail with `is its disk mounted?` although `sudo backupkit check` finds nothing wrong. A disk that was mounted when the service started may come and go.
 
 ## Severity says who has to act
 

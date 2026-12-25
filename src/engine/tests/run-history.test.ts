@@ -528,6 +528,28 @@ describe("run history", () => {
             expect(said()).toHaveLength(2);
         });
 
+        // Those that a run had made and not written down were nobody's afterwards, and stayed for good.
+        it("retention goes on with what this process has made, also after there is room again", async () => {
+            const fixture = await kit({ target: { retention: { keepLast: 2 } }, deps: { transfer: savesFile } });
+            const at = async (minute: number): Promise<string[]> => {
+                fixture.clock.now = new Date(Date.UTC(2026, 7, 10, 12, minute));
+                expect((await fixture.kit.run({ force: true })).targets[0].status).toBe("success");
+                return (await readdir(fixture.destination)).filter((name) => name.startsWith("2026")).sort();
+            };
+            await at(0);
+            await at(1);
+            await freeze(fixture);
+            await at(2);
+            await at(3);
+            expect(await at(4)).toEqual(["2026-08-10T120300Z", "2026-08-10T120400Z"]);
+            await chmod(join(fixture.stateDir, "runs", "web"), 0o700);
+            expect(await at(5)).toEqual(["2026-08-10T120400Z", "2026-08-10T120500Z"]);
+            // From then on it is on record for everybody.
+            fixture.clock.now = new Date(Date.UTC(2026, 7, 10, 12, 6));
+            expect((await again(fixture, { transfer: savesFile }).run({ force: true })).targets[0].others).toBeUndefined();
+            expect((await readdir(fixture.destination)).filter((name) => name.startsWith("2026")).sort()).toEqual(["2026-08-10T120500Z", "2026-08-10T120600Z"]);
+        });
+
         it("still spaces out the retries of a failing target", async () => {
             const fixture = await kit({ deps: { transfer: badTransfer } });
             await fixture.kit.preflight();
@@ -1594,6 +1616,24 @@ describe("run history", () => {
             await chmod(fixture.destination, 0o775);
             expect((await archive().run({ force: true })).targets[0]).toMatchObject(refused);
             expect(await mode()).toBe(0o775);
+        });
+
+        // The top of nearly every disk has number 2, so another disk in its place was taken for the copy.
+        it("the number of the top of a disk alone does not make a folder this target's own", async () => {
+            const fixture = await kit({ target: { mode: "mirror", retention: null, minFree: null }, deps: source(10) });
+            let id = "2:100 /src";
+            const folderOf = vi.spyOn(Backupkit.prototype as unknown as { folderOf: () => Promise<{ id: string; lasting: boolean }> }, "folderOf");
+            folderOf.mockImplementation(async () => ({ id, lasting: true }));
+            try {
+                await again(fixture, source(10)).run();
+                await chmod(fixture.destination, 0o775);
+                const errors = async (): Promise<string[]> => (await again(fixture, source(10)).check()).errors;
+                expect(await errors()).toEqual([]);
+                id = "2:200 /src";
+                expect(await errors()).toEqual([expect.stringContaining("is group/other-writable")]);
+            } finally {
+                folderOf.mockRestore();
+            }
         });
 
         // Only the runs that write to the copy count, and what they have on record is whole when they are killed.

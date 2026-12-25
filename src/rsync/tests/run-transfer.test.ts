@@ -1626,6 +1626,23 @@ describe("runTransfer: retry wiring", () => {
             expect(ok).toMatchObject({ status: "success", skippedCount: 0 });
         });
 
+        // The look before the run counted nothing: a folder of 300 files took weeks, under "is its disk going away?".
+        it("what is deleted for that does not count for the limit of a mirror", async () => {
+            rmSync(join(dir, "x"));
+            mkdirSync(join(dir, "x", "sub"), { recursive: true });
+            ["a", "b", "sub/c"].forEach((name) => writeFileSync(join(dir, "x", name), ""));
+            const limits = async (over: Partial<TransferSpec>): Promise<(string | undefined)[]> => {
+                const { fn, calls } = queuedExec([res({ stdout: SKIPPED })]);
+                const spec = { ...localSpec(), dst: { kind: "local" as const, path: dir }, mirror: { maxDelete: 10 }, ...over };
+                await settle(runTransfer({ rsyncBin: "/bin/rsync", spec, retryAttempts: 1, log: captureLogger().log, execFn: fn }));
+                return calls.map(({ args }) => args.find((arg) => arg.startsWith("--max-delete")));
+            };
+            expect(await limits({})).toEqual(["--max-delete=10", "--max-delete=15"]);
+            // There nobody can count them, but there are two names.
+            const remote: Endpoint = { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: dir };
+            expect(await limits({ dst: remote })).toEqual(["--max-delete=10", "--max-delete=12"]);
+        });
+
         it("nothing of the kind can be in a snapshot that started empty", async () => {
             expect((await run([res({ stdout: SKIPPED })], "fresh")).excludes).toEqual([[]]);
         });

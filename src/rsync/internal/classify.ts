@@ -265,9 +265,13 @@ function sayingOf(line: string): string {
 /** Lines of a restore about a file that is there, but for an owner, a mode or a time that the disk does not take. */
 const REFUSED_BY_DISK = /^rsync: (\[\w+\] )?(chown |chgrp |failed to set (times|permissions) )/;
 
-/** Whether it is one of those lines, or one about an extended attribute that the disk does not take. */
+/**
+ * Whether it is one of those lines, or one about an extended attribute that the disk does not take, or that nobody may
+ * look at: those of a restored file of mode 0000, which is there with all that is in it.
+ */
 function isRefusedByDisk(line: string): boolean {
-    return REFUSED_BY_DISK.test(line) || isAttributeRefused(line);
+    const closed = /^rsync: \[(generator|receiver)\] get_xattr_names: llistxattr\("/.test(line) && /"[^"]*\) failed: Permission denied \(\d+\)$/.test(line.slice(-60));
+    return closed || REFUSED_BY_DISK.test(line) || isAttributeRefused(line);
 }
 
 /** How the lines begin that are rsync's own. A login script of the server can print others. */
@@ -285,6 +289,11 @@ function rsyncLines(stderr: string): string[] {
 export function refusedByDisk(stderr: string): string | null {
     const lines = rsyncLines(stderr);
     return lines.every((line) => SIDECAR.test(line) || isRefusedByDisk(line)) ? (lines.find(isRefusedByDisk) ?? null) : null;
+}
+
+/** Whether all that went wrong in a check of a restored copy is that this user may not look into a file or folder of the copy. */
+export function onlyClosed(stderr: string): boolean {
+    return rsyncLines(stderr).every((line) => line.startsWith("rsync: [generator] ") && line.endsWith(": Permission denied (13)"));
 }
 
 /** Whether an rsync stderr line reports a metadata failure, i.e. the content did arrive. */
@@ -675,9 +684,13 @@ export function nonRegularPaths(stdout: string): string[] {
     return [...stdout.matchAll(/^skipping non-regular file "(.*)"$/gm)].map((match) => relativePath(unescapeName(match[1]))).filter((path) => path !== null);
 }
 
-/** The path in an `--itemize-changes` line about a file with other content, as a byte string, or null for any other line. */
+/**
+ * The path in an `--itemize-changes` line about a file with other content or a folder that is not there, as a
+ * byte string without its trailing slash, or null for any other line.
+ */
 export function changedPath(line: string): string | null {
-    const name = /^[<>]f\S{9} (.*)$/.exec(line)?.[1];
+    // A file with a slash at the end does not exist, and a folder always has one.
+    const name = (/^[<>]f\S{9} (.*)$/.exec(line) ?? /^cd\S{9} (.*)\/$/.exec(line))?.[1];
     return name === undefined ? null : relativePath(unescapeName(name));
 }
 

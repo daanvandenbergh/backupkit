@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { isBackupkitError } from "../../shared/errors.js";
 import type { Endpoint } from "../../shared/types.js";
-import { buildArgs, type BuildMode, type TransferOptions, type TransferSpec } from "../internal/args.js";
+import { buildArgs, rsyncOperand, type BuildMode, type TransferOptions, type TransferSpec } from "../internal/args.js";
 
 /** Default resolved rsync options (every config default filled). */
 function defaultOptions(overrides?: Partial<TransferOptions>): TransferOptions {
@@ -217,6 +217,30 @@ describe("buildArgs: a mirror", () => {
     });
 });
 
+// `Photos [2020]` was `Photos 2` to the shell of the server, and that folder was saved under "Success".
+describe("rsyncOperand: the signs that the shell of a server expands", () => {
+    const NAME = "/srv/Photos [2020]*?\\$x";
+
+    it("have a backslash in front in a remote path, and nothing else has", () => {
+        expect(rsyncOperand(aliasRemote(NAME), false)).toBe("myserver:/srv/Photos \\[2020\\]\\*\\?\\$x");
+        expect(rsyncOperand(explicitRemote("/a[1]", "fe80::1"), false)).toBe("backup@[fe80::1]:/a\\[1\\]");
+    });
+
+    it("stay as they are where no shell reads them", () => {
+        expect(rsyncOperand(local(NAME), false)).toBe(NAME);
+        expect(rsyncOperand(aliasRemote(NAME), true)).toBe(`myserver:${NAME}`);
+        const remote = { kind: "alias" as const, restrictedShell: true, name: "srv", alias: "myserver" };
+        expect(rsyncOperand({ kind: "remote", remote, path: NAME }, false)).toBe(`myserver:${NAME}`);
+    });
+
+    it.each(MODES)("both ends of a run go through it: %s", (mode) => {
+        const base = { options: defaultOptions(), exclude: [], sshTokens: ["ssh"], linkDestBase: null, fakeSuper: false };
+        expect(buildArgs({ ...base, src: aliasRemote("/s[1]"), dst: local("/d[1]") }, mode).slice(-2)).toEqual(["myserver:/s\\[1\\]/", "/d[1]"]);
+        expect(buildArgs({ ...base, src: local("/s[1]"), dst: aliasRemote("/d[1]") }, mode).slice(-2)).toEqual(["/s[1]/", "myserver:/d\\[1\\]"]);
+        expect(buildArgs({ ...base, src: local("/s[1]"), dst: aliasRemote("/d[1]"), jail: true }, mode).slice(-2)).toEqual(["/s[1]/", "myserver:/d[1]"]);
+    });
+});
+
 describe("buildArgs: modes in a snapshot", () => {
     const spec: TransferSpec = { src: local("/s"), dst: local("/d/p"), options: defaultOptions(), exclude: [], sshTokens: ["ssh"], linkDestBase: null, fakeSuper: true };
     /** The `--chmod` option of every mode, which must be the same one. */
@@ -234,6 +258,16 @@ describe("buildArgs: modes in a snapshot", () => {
         const added = chmod({ fakeSuper: "refused" })[0].replace("--chmod=", "").split(",").filter((change) => change.includes("+"));
         expect(added).toHaveLength(2);
         added.forEach((change) => expect(change).toMatch(/^[DF]u\+[rwx]+$/));
+    });
+
+    // With a folder of mode 0000 in it, no look before a run and no check could see what is in there.
+    it("a mirror stays open to an owner who is not root, and no more than that", () => {
+        const mirror = { mirror: { maxDelete: 10 }, fakeSuper: false };
+        expect(chmod({ ...mirror, ownerReads: true })).toEqual(["--chmod=ug-s,Du+rx,Fu+r"]);
+        expect(chmod({ ...mirror, ownerReads: true, dst: aliasRemote("/d/p") })).toEqual(["--chmod=ug-s,Du+rx,Fu+r"]);
+        expect(chmod({ ...mirror, ownerReads: false })).toEqual(["--chmod=ug-s"]);
+        expect(chmod(mirror)).toEqual(["--chmod=ug-s"]);
+        expect(chmod({ ownerReads: true })).toEqual(["--chmod=ug-s"]);
     });
 
     it("asks for --fake-super only while the disk takes it", () => {

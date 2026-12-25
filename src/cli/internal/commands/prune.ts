@@ -37,7 +37,8 @@ export async function pruneCommand(argv: string[], deps: CliDeps): Promise<numbe
         }
         pruned += entry.plan.prune.length;
         if (entry.plan.prune.length === 0 && entry.errors.length === 0) {
-            deps.stdout("    Nothing to prune - every snapshot is still within retention.");
+            // Not "all within retention": one can be held back by a restore, or because nobody knows who made it.
+            deps.stdout("    Nothing to prune now.");
         }
         for (const error of entry.errors) {
             deps.stderr(`Error: could not prune ${entry.target}: ${error}`);
@@ -48,7 +49,8 @@ export async function pruneCommand(argv: string[], deps: CliDeps): Promise<numbe
     // "did this do anything, and did all of it work?" is the question the exit
     // code answers but a screen of snapshot names does not.
     if (failed > 0) {
-        deps.stdout(`Done, with ${count(failed, "error")} - see above.`);
+        const errors = `${count(failed, "error")} - see above.`;
+        deps.stdout(dryRun ? `Dry run - nothing was deleted. It had ${errors}` : `Done, with ${errors}`);
         return 1;
     }
     if (dryRun) {
@@ -58,6 +60,6 @@ export async function pruneCommand(argv: string[], deps: CliDeps): Promise<numbe
         );
         return 0;
     }
-    deps.stdout(pruned === 0 ? "Done. Nothing needed pruning." : `Done. Pruned ${count(pruned, "snapshot")}.`);
+    deps.stdout(pruned === 0 ? "Done. Nothing was pruned." : `Done. Pruned ${count(pruned, "snapshot")}.`);
     return 0;
 }

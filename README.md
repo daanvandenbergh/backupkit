@@ -20,7 +20,7 @@ npm install -g @daanvandenbergh/backupkit
 
 Requires **rsync >= 3.2.5** and **ssh** on both hosts (macOS ships openrsync - `brew install rsync`). Node >= 20.
 
-**Upgrading?** Restart what is still running the old version: `sudo backupkit service install && sudo backupkit service restart`, or stop and start `backupkit start`. Do not leave version 2.5.0 or older running next to a newer one: it can take the lock of a backup that the new version is making.
+**Upgrading?** Restart what is still running the old version: `sudo backupkit service install && sudo backupkit service restart` (with the same `--config` as at the first install, if you gave one), or stop and start `backupkit start`. Do not leave version 2.5.0 or older running next to a newer one: it can take the lock of a backup that the new version is making.
 
 ## Quick start
 

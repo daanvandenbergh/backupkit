@@ -30,7 +30,7 @@ export async function listCommand(argv: string[], deps: CliDeps): Promise<number
         deps.stdout(COMMAND_HELP.list);
         return 0;
     }
-    const { config, engine } = deps.loadContext(values.config as string | undefined);
+    const { config, engine } = deps.loadContext(values.config as string | undefined, { json: values.json === true });
     const targets = selectTargets(positionals, config);
     const chosen = config.targets.filter((target) => targets === undefined || targets.includes(target.name));
     const archives = chosen.filter((target) => target.mode !== "mirror");
@@ -81,6 +81,11 @@ export async function listCommand(argv: string[], deps: CliDeps): Promise<number
     );
     for (const line of lines) {
         deps.stdout(line);
+    }
+    // Without a word, one that was never backed up looked like one that was not asked for.
+    const unlisted = new Set([...infos.map(({ target }) => target), ...[...failed.values()].flat()]);
+    for (const { name } of archives.filter((target) => !unlisted.has(target.name))) {
+        deps.stdout(`${name}: no snapshots yet`);
     }
     // Under the table, only when there is something to say: which of these
     // must not be mistaken for a full backup when choosing one to restore.

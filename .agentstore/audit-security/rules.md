@@ -1663,3 +1663,15 @@ the sink, not the file.
     *graduated: `src/engine/tests/mirror-runner.test.ts` ("nothing is deleted by an old config", "is on record before the copy starts"),
     `src/engine/tests/target-runner.test.ts` ("a scheduler with an old config deletes no old snapshots") and `src/engine/tests/reports.test.ts`
     ("those that are known to be of something else", "those of which nobody knows whose they are").*
+106. A remote path on an rsync command line is read by the login shell of the server. rsync itself quotes all of it but
+    `* ? [ ]`, on purpose. So `Photos [2020]` was the folder `Photos 2` when the server had one: another folder was saved
+    under "Success", `verify` compared it with itself, and a push mirror would have deleted in it. Such an argument is made
+    by `rsyncOperand`; `formatEndpoint` is for people to read. The push jail reads a path as it is, and refuses a backslash.
+    ✗ `args.push(formatEndpoint(spec.src) + "/")`
+    ✓ `args.push(rsyncOperand(spec.src, spec.jail === true) + "/")`
+    ```hunt
+    rg -n "rsyncOperand\(|formatEndpoint\(" src/rsync src/engine --glob '!**/tests/**'
+    expect: >= 12
+    witness: src/rsync/internal/args.ts
+    ```
+    *graduated: `src/rsync/tests/args.test.ts` ("rsyncOperand: the signs that the shell of a server expands").*

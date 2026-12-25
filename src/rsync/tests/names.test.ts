@@ -1,4 +1,4 @@
-import { chmod, chown, link, lstat, mkdtemp, mkdir, readdir, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, chown, link, lstat, mkdtemp, mkdir, readdir, rename, rm, statfs, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +9,7 @@ import { dryRunStats, fitToDisk, type TransferSpec } from "../rsync.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
     const real = await importOriginal<typeof import("node:fs/promises")>();
-    return { ...real, chown: vi.fn(real.chown), link: vi.fn(real.link), lstat: vi.fn(real.lstat), mkdir: vi.fn(real.mkdir), readdir: vi.fn(real.readdir), rename: vi.fn(real.rename), rm: vi.fn(real.rm) };
+    return { ...real, chown: vi.fn(real.chown), link: vi.fn(real.link), lstat: vi.fn(real.lstat), mkdir: vi.fn(real.mkdir), readdir: vi.fn(real.readdir), rename: vi.fn(real.rename), rm: vi.fn(real.rm), statfs: vi.fn(real.statfs) };
 });
 const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
 
@@ -30,6 +30,11 @@ function pretend(list: (names: string[]) => string[], platform: NodeJS.Platform 
         options === undefined ? list(await real.readdir(path)) : real.readdir(path, options)) as unknown as typeof readdir);
 }
 
+/** Pretend that the disk of the system has file system `system`, and every other one `here`. */
+function kinds(system: number, here: number): void {
+    vi.mocked(statfs).mockImplementation((async (path: string) => ({ type: path === "/" ? system : here })) as unknown as typeof statfs);
+}
+
 /** What HFS+, exFAT and FAT do on a Mac. */
 const asMacDisk = (names: string[]): string[] => names.map((name) => name.normalize("NFD"));
 
@@ -46,6 +51,7 @@ afterEach(async () => {
     vi.mocked(mkdir).mockImplementation(real.mkdir);
     vi.mocked(rename).mockImplementation(real.rename);
     vi.mocked(rm).mockImplementation(real.rm);
+    vi.mocked(statfs).mockImplementation(real.statfs);
     await real.rm(dir, { recursive: true, force: true });
 });
 
@@ -67,13 +73,25 @@ describe("listsDecomposed", () => {
     // After "no" a mirror on a full disk deleted every name with an accent, and copied them again.
     it("the answer is yes where it cannot try", async () => {
         pretend((names) => names);
-        expect(await listsDecomposed(join(dir, "gone"))).toBe(true);
+        kinds(0x1c, 0x19);
+        vi.mocked(mkdir).mockRejectedValue(Object.assign(new Error("permission denied"), { code: "EACCES" }));
+        expect(await listsDecomposed(dir)).toBe(true);
         vi.mocked(mkdir).mockRejectedValue(Object.assign(new Error("no space left on device"), { code: "ENOSPC" }));
         expect(await listsDecomposed(dir)).toBe(true);
         vi.mocked(mkdir).mockImplementation(real.mkdir);
         vi.mocked(readdir).mockRejectedValue(new Error("EIO"));
         expect(await listsDecomposed(dir)).toBe(true);
         expect(await real.readdir(dir)).toEqual([]);
+        vi.mocked(statfs).mockRejectedValue(new Error("EIO"));
+        expect(await listsDecomposed(dir)).toBe(true);
+    });
+
+    // The mirror of a read-only folder (`/root` of Red Hat has mode 0550) kept every name with an accent that the source had deleted.
+    it("but no when it cannot try on a disk like that of the system itself", async () => {
+        pretend((names) => names);
+        kinds(0x1c, 0x1c);
+        vi.mocked(mkdir).mockRejectedValue(Object.assign(new Error("permission denied"), { code: "EACCES" }));
+        expect(await listsDecomposed(dir)).toBe(false);
     });
 });
 

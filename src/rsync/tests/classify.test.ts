@@ -32,6 +32,7 @@ import {
     ofEveryFile,
     ofEveryRestoredFile,
     pathOf,
+    onlyClosed,
     refusedByDisk,
 } from "../internal/classify.js";
 
@@ -352,6 +353,27 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
         expect(refusedByDisk(attribute.replace("Operation not supported (95)", "No space left on device (28)"))).toBeNull();
     });
 
+    // `/etc/shadow` of mode 0000: every restore with `xattrs` and without root failed, with the file there.
+    it("refusedByDisk: the attributes of a restored file that this user may not look at", () => {
+        const closed = (who: string, path = "/o/shadow"): string => `rsync: [${who}] get_xattr_names: llistxattr("${path}",1024) failed: Permission denied (13)`;
+        for (const line of [closed("generator"), closed("receiver", "/o/.shadow.AbCdEf"), closed("receiver", `/o/${"long/".repeat(200)}x`), closed("generator", '/o/a "b", (c)')]) {
+            expect(refusedByDisk(`${line}\n${SUMMARY}`), line).toBe(line);
+            expect(ofEveryRestoredFile(line), line).not.toBeNull();
+        }
+        // Then the file itself was not sent.
+        expect(refusedByDisk(`${closed("sender")}\n${SUMMARY}`)).toBeNull();
+        expect(refusedByDisk(`${closed("generator").replace("Permission denied (13)", "Input/output error (5)")}\n${SUMMARY}`)).toBeNull();
+        expect(refusedByDisk(`${closed("generator")}\nrsync: [receiver] mkstemp "/o/d/.one.AbCdEf" failed: Permission denied (13)\n${SUMMARY}`)).toBeNull();
+    });
+
+    it("onlyClosed: every line is about the copy, and that this user may not look at it", () => {
+        const stat = 'rsync: [generator] recv_generator: failed to stat "/o/d/one": Permission denied (13)';
+        const opendir = 'rsync: [generator] opendir "/o/d" failed: Permission denied (13)';
+        expect(onlyClosed(`${stat}\n${opendir}\n${SUMMARY}`)).toBe(true);
+        expect(onlyClosed(`${stat}\nrsync: [sender] opendir "/a/d" failed: Permission denied (13)\n${SUMMARY}`)).toBe(false);
+        expect(onlyClosed(`${stat}\nrsync: [generator] opendir "/o/e" failed: Input/output error (5)\n${SUMMARY}`)).toBe(false);
+    });
+
     // A line that a login script of the server prints made a failure of a restore that has every file.
     it("refusedByDisk, onlySidecars: only what rsync itself says counts", () => {
         const noise = "/home/me/.bashrc: line 12: /usr/local/cargo/env: No such file or directory";
@@ -633,6 +655,7 @@ describe("a name that is no path in the copy", () => {
         expect(damagedFiles(`ERROR: ${name} failed verification -- update discarded.`, "/s")).toBeNull();
         expect(nonRegularPaths(`skipping non-regular file "${name}"\nskipping non-regular file "ok"\n`)).toEqual(["ok"]);
         expect(changedPath(`>f+++++++++ ${name}`)).toBeNull();
+        expect(changedPath(`cd+++++++++ ${name}`.replace(/\/$/, "//"))).toBeNull();
         const { unreadable, vanished, unopened, unstorable, blocked } = uncopiedPaths(
             [
                 `rsync: [sender] send_files failed to open "/s/${name}": Permission denied (13)`,
@@ -822,6 +845,8 @@ describe("changedPath", () => {
         [">fc.t...... sub/a b", "sub/a b"],
         ["<fcst...... caf\\#303\\#251", "caf\xc3\xa9"],
         [">f+++++++++ new", "new"],
+        ["cd+++++++++ sub/new folder/", "sub/new folder"],
+        ["cd+++++++++ ../up/", null],
         ["*deleting   old", null],
         [".d..t...... ./", null],
         ["cL+++++++++ l -> x", null],

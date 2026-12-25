@@ -408,18 +408,19 @@ describe("restore", () => {
     }
 
     // Without root and with --xattrs, rsync closes a read-only directory before
-    // its files are in; the next pass gets them in.
-    it("what the first pass could not write gets a second one, and only one", async () => {
+    // its files are in. One of mode 0000 stayed empty in a second pass as well.
+    it("what the first pass could not write gets one with every folder open, and one that gives the modes", async () => {
         const denied = { exitCode: 23, stderr: 'rsync: [receiver] mkstemp "/out/ro/.f.x" failed: Permission denied (13)' };
-        const fine = await scripted([denied, {}]);
+        const fine = await scripted([denied, {}, {}]);
         expect(fine.outcome).toMatchObject({ snapshot: NEW_SNAP });
-        expect(fine.calls).toHaveLength(2);
-        expect(fine.calls[1]).toEqual(fine.calls[0]);
+        expect(fine.calls).toHaveLength(3);
+        expect(fine.calls[1]).toEqual(fine.calls[0].map((arg) => (arg === "--chmod=ug-s" ? "--chmod=ug-s,Du+rwx" : arg)));
+        expect(fine.calls[2]).toEqual(fine.calls[0]);
         await rm(fixture?.root as string, { recursive: true, force: true });
 
         const failed = await scripted([denied]);
         expect(failed.outcome).toBeInstanceOf(RestoreError);
-        expect(failed.calls).toHaveLength(2);
+        expect(failed.calls).toHaveLength(3);
         await rm(fixture?.root as string, { recursive: true, force: true });
 
         // A preview writes nothing a second pass could build on.
@@ -451,7 +452,7 @@ describe("restore", () => {
             // Nothing that a second pass can do about it.
             expect(calls).toHaveLength(2);
             expect(lines.filter((line) => line.includes("WARN"))).toEqual([
-                expect.stringContaining(`every file was restored, but the disk of ${out} does not keep all of their owners, permissions, times or attributes: ${chown}`),
+                expect.stringContaining(`every file was restored to ${out}, but not with all of their owners, permissions, times or attributes: ${chown}`),
             ]);
         });
 
@@ -571,6 +572,35 @@ describe("restore", () => {
         expect(lines.some((line) => line.includes("1 restored file could not be checked, because you may not read it: caf\u00e9"))).toBe(true);
         differs = [...differs, ">fc........ open"];
         await expect(restore("two")).rejects.toThrow(/open/);
+    });
+
+    it.skipIf(process.getuid?.() === 0)("verify: nor is a folder below one that you may not look into", async () => {
+        const stat = 'rsync: [generator] recv_generator: failed to stat "/out/d/e": Permission denied (13)';
+        let stderr = stat;
+        const { log, lines } = captureLogger("info");
+        fixture = await makeKit({
+            deps: {
+                logger: log,
+                execFn: async (_bin, args) => {
+                    if (args.includes("--dry-run")) {
+                        return makeExecResult({ exitCode: 23, stdout: "cd+++++++++ d/e/\n>f+++++++++ d/e/x\n", stderr });
+                    }
+                    await mkdir(join(args.at(-1) as string, "d", "e"), { recursive: true });
+                    await writeFile(join(args.at(-1) as string, "d", "e", "x"), "x");
+                    await chmod(join(args.at(-1) as string, "d"), 0o000);
+                    return makeExecResult();
+                },
+            },
+        });
+        await seedSnapshots(fixture);
+        const { kit, root } = fixture;
+        const restore = (name: string) =>
+            kit.restore({ target: "web", snapshot: "latest", output: join(root, name), verify: true }).finally(() => chmod(join(root, name, "d"), 0o700));
+        expect(await restore("one")).toMatchObject({ verified: true });
+        expect(lines.some((line) => line.includes("2 restored files could not be checked, because you may not read them: d/e, d/e/x"))).toBe(true);
+        // Something that the check itself could not read is no answer.
+        stderr = `${stat}\nrsync: [sender] read errors mapping "/a/y": Input/output error (5)`;
+        await expect(restore("two")).rejects.toThrow("restore verify found differences (exit 23)");
     });
 
     it("a failing copy is a RestoreError, never a silent success", async () => {

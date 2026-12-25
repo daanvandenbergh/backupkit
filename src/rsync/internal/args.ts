@@ -85,6 +85,14 @@ export interface TransferSpec {
      * are then the only ones there are.
      */
     fakeSuper: boolean | "refused";
+    /**
+     * True when the copy is a mirror that has to stay open to its owner, who is not root as far as is known here: every folder
+     * and file gets the owner's right to look into it. In one with a folder of mode 0000 (Docker has them) the look before a run
+     * saw nothing to delete, so the run stopped at its limit, and no check and no later deletion came through.
+     */
+    ownerReads?: boolean;
+    /** True when the key of the server runs the push jail, which reads a path as it is; see `rsyncOperand`. */
+    jail?: boolean;
     /** True when the disk of the copy, here, takes every new owner or group and keeps none; see `ignoresOwners`. */
     ignoresOwners?: boolean;
     /** True when the machine with the copy, this one or the far end, is a Mac. */
@@ -182,6 +190,18 @@ export const DISK_FOLDERS: readonly string[] = [
  */
 const KEEP_SIDECARS = "P,p ._*";
 
+/**
+ * An endpoint as rsync takes it on its command line. The login shell of the server reads a remote path, and rsync
+ * quotes everything in it for that but `* ? [ ]`: `Photos [2020]` was the folder `Photos 2` when there was one, and in
+ * zsh, the shell of every Mac, an error. Not for the push jail and a restricted account, where no shell reads it.
+ */
+export function rsyncOperand(endpoint: Endpoint, jail: boolean): string {
+    if (endpoint.kind === "local" || jail || endpoint.remote.restrictedShell) {
+        return formatEndpoint(endpoint);
+    }
+    return formatEndpoint({ ...endpoint, path: endpoint.path.replace(/[*?[\]]/g, "\\$&") });
+}
+
 /** Ensure a formatted endpoint ends with exactly one "/" (rsync contents-of semantics). */
 function withTrailingSlash(formatted: string): string {
     return formatted.endsWith("/") ? formatted : formatted + "/";
@@ -228,7 +248,8 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
     // and --fake-super records the mode and keeps the file open to its owner -
     // unless the disk refuses to record it.
     const ownModes = spec.mirror === undefined && (spec.dst.kind === "remote" || spec.fakeSuper === "refused");
-    args.push(ownModes ? "--chmod=ug-s,Du+rwx,Fu+r" : "--chmod=ug-s");
+    const mirrorModes = spec.mirror !== undefined && spec.ownerReads === true;
+    args.push(ownModes ? "--chmod=ug-s,Du+rwx,Fu+r" : mirrorModes ? "--chmod=ug-s,Du+rx,Fu+r" : "--chmod=ug-s");
     if (o.compress) {
         args.push("-z");
     }
@@ -339,6 +360,6 @@ export function buildArgs(spec: TransferSpec, mode: BuildMode): string[] {
         // The format of --itemize-changes, plus size and time (see `parseDifference`).
         args.push("--out-format=%i %n%L [%l %M]", ...onlyContent(o.xattrs));
     }
-    args.push(withTrailingSlash(formatEndpoint(spec.src)), withoutTrailingSlash(formatEndpoint(spec.dst)));
+    args.push(withTrailingSlash(rsyncOperand(spec.src, spec.jail === true)), withoutTrailingSlash(rsyncOperand(spec.dst, spec.jail === true)));
     return args;
 }

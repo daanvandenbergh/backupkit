@@ -530,6 +530,19 @@ describe("list", () => {
         expect(parsed[0].name).toBe("2026-08-10T031500Z");
     });
 
+    it("names each target that has no snapshot yet, when others have one", async () => {
+        const h = withTargets({ name: "web" }, { name: "db" }, { name: "usb" }, { name: "photos", mode: "mirror", dst: { kind: "local", path: "/srv/photos" } });
+        h.engine.snapshots = [snapshotOf("web")];
+        h.engine.listFailures = { usb: new SshError("gone") };
+        expect(await main(["list"], h.deps)).toBe(1);
+        expect(h.out).toHaveLength(3);
+        expect(h.out[2]).toBe("db: no snapshots yet");
+        const json = withTargets({ name: "web" }, { name: "db" });
+        json.engine.snapshots = [snapshotOf("web")];
+        expect(await main(["list", "--json"], json.deps)).toBe(0);
+        expect(JSON.parse(json.out.join("\n"))).toHaveLength(1);
+    });
+
     // One disk that was not plugged in hid the snapshots of every other target.
     describe("an archive that cannot be opened", () => {
         const gone = new SshError("destination root /mnt/usb does not exist");
@@ -945,6 +958,18 @@ describe("prune", () => {
         expect(await main(["prune"], h.deps)).toBe(1);
         expect(h.err[0]).toContain("Error: could not prune web: 2026-08-01T031500Z: permission denied");
         expect(h.out.at(-1)).toBe("Done, with 1 error - see above.");
+        h.out.length = 0;
+        expect(await main(["prune", "--dry-run"], h.deps)).toBe(1);
+        expect(h.out.at(-1)).toBe("Dry run - nothing was deleted. It had 1 error - see above.");
+    });
+
+    // "every snapshot is still within retention", right below a line about one that was held back.
+    it("does not say why there is nothing to prune", async () => {
+        const h = fakeDeps();
+        const keep = [{ name: "2026-08-10T031500Z", reasons: ["newest"] }];
+        h.engine.pruneReport = { targets: [{ target: "web", plan: { keep, prune: [] }, executed: false, errors: [] }] };
+        expect(await main(["prune"], h.deps)).toBe(0);
+        expect(h.out).toEqual(["web:", "    keep   2026-08-10T031500Z  (newest)", "    Nothing to prune now.", "Done. Nothing was pruned."]);
     });
 });
 
@@ -1234,6 +1259,21 @@ describe("logStyleFor - who is reading the log lines", () => {
         // same sentence appeared twice, once as an ERROR log line directly above
         // the report row - which is exactly what made the output unreadable.
         expect(logStyleFor({ printsFailures: true })).toEqual({ human: true, timestamps: false, consoleMute: ["error"] });
+    });
+
+    // `loaded key ... into the agent` stood in front of the document, and `jq` failed.
+    it("with --json nothing but the document goes to stdout", () => {
+        expect(logStyleFor({ json: true })).toEqual({ human: true, timestamps: false, consoleMute: undefined, stdout: process.stderr });
+        expect(logStyleFor({ json: false })).toEqual({ human: true, timestamps: false, consoleMute: undefined, stdout: undefined });
+    });
+
+    it.each(["list", "status"])("%s asks for that", async (verb) => {
+        for (const json of [true, false]) {
+            const h = fakeDeps();
+            const load = vi.spyOn(h.deps, "loadContext");
+            await main(json ? [verb, "--json"] : [verb], h.deps);
+            expect(load).toHaveBeenCalledWith(undefined, { json });
+        }
     });
 
     it.each(["run", "check", "unlock"])("%s is such a verb", async (verb) => {

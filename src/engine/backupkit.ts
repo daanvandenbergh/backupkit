@@ -54,7 +54,9 @@ import {
     readableName,
     refusedByDisk,
     runTransfer,
+    onlyClosed,
     onlyContent,
+    rsyncOperand,
     TRANSFER_CAPTURE_CHARS,
     withoutSidecars,
 } from "../rsync/rsync.js";
@@ -322,6 +324,9 @@ function jailCommandPrefix(destination: string): string {
  */
 const DISK_LOW_RECHECK_MS = 5 * 60_000;
 
+/** What a restore takes away from every mode, as a run does: a program that runs as its owner. */
+const NO_SETUID = "--chmod=ug-s";
+
 /**
  * One `CheckReport.errors` entry for a problem with a remote - the SINGLE
  * wording, so `backupkit check` can recognise which of its collected errors a
@@ -451,6 +456,9 @@ export class Backupkit {
 
     /** Targets whose last run report could not be written, so the reports on disk are behind what this process knows. */
     private readonly unsaved = new Set<string>();
+
+    /** The snapshots that runs of this process made of each target and could not write down. */
+    private readonly unwritten = new Map<string, Set<string>>();
 
     /** The running scheduler while `start()` is active. */
     private scheduler: Scheduler | null = null;
@@ -831,11 +839,12 @@ export class Backupkit {
     /**
      * Whether the folder of a mirror on this machine is one that a run of it wrote to. rsync gives it the mode of the source when
      * it begins, where a group often may write, and backupkit takes that right away at the end. After a power cut nobody had, and
-     * every run was refused until somebody did it by hand. By its number alone: a Mac also gives it another date meanwhile.
+     * every run was refused until somebody did it by hand. By its number alone, because a Mac also gives it another date meanwhile;
+     * but not by the 2 that the top of nearly every disk has, or another disk in its place was taken for it.
      */
     private async isOwnCopy(target: ResolvedTarget): Promise<boolean> {
         const here = target.mode === "mirror" ? await this.folderOf(target) : null;
-        return here !== null && knownFolders(await this.reportsOf(target)).some((id) => id.split(":")[0] === here.id.split(":")[0]);
+        return here !== null && knownFolders(await this.reportsOf(target)).some((id) => id === here.id || (!id.startsWith("2:") && id.split(":")[0] === here.id.split(":")[0]));
     }
 
     /**
@@ -1051,7 +1060,8 @@ export class Backupkit {
     private async madeBy(target: ResolvedTarget): Promise<ReadonlySet<string>> {
         const reports = await this.reportsOf(target, true);
         const last = [...reports.map(({ lastSuccessAt }) => validDate(lastSuccessAt ?? "")), this.backoff.lastSuccessFor(target.name)];
-        return new Set([...reports.flatMap((report) => madeSnapshot(report) ?? []), ...last.flatMap((at) => (at === null ? [] : [formatSnapshotName(at)]))]);
+        const unwritten = this.unwritten.get(target.name) ?? [];
+        return new Set([...unwritten, ...reports.flatMap((report) => madeSnapshot(report) ?? []), ...last.flatMap((at) => (at === null ? [] : [formatSnapshotName(at)]))]);
     }
 
     /** Those of the snapshots `names` in the archive that are backups of this target (`ownAmong`). */
@@ -1431,6 +1441,11 @@ export class Backupkit {
                 );
             }
         } catch (error) {
+            const made = madeSnapshot(report);
+            if (made !== null) {
+                // Retention left them alone for good: as far as it knew, nobody had made them.
+                this.unwritten.set(target.name, (this.unwritten.get(target.name) ?? new Set()).add(made));
+            }
             if (!this.unsaved.has(target.name)) {
                 this.unsaved.add(target.name);
                 // A warning, not an error: `backupkit run` mutes errors because
@@ -2522,7 +2537,7 @@ export class Backupkit {
                 ? { ...minimalEnv(), SSH_AUTH_SOCK: this.authSockFor(target.dst.remote) as string }
                 : undefined;
         const remoteArgs = sshTokens.length === 0 ? [] : ["-e", sshTokens.join(" ")];
-        const src = formatEndpoint(snapEndpoint) + "/";
+        const src = rsyncOperand(snapEndpoint, target.jail) + "/";
 
         // Restore writes with the SAME hardening ingest applies (invariant 12).
         // `-a` implies -p and -D, so without these a snapshot holding a
@@ -2532,7 +2547,7 @@ export class Backupkit {
         // `backupkit restore`. The output is deliberately forced outside every
         // archive root, so the nosuid/nodev mount that covers the archive cannot
         // cover it either. `preserveDevices` is honored exactly as on ingest.
-        const hardening = ["--numeric-ids", "--chmod=ug-s"];
+        const hardening = ["--numeric-ids", NO_SETUID];
         if (!target.rsync.preserveDevices) {
             hardening.push("--no-devices", "--no-specials");
         }
@@ -2598,9 +2613,13 @@ export class Backupkit {
         });
         let copy = await pass();
         // With --xattrs and without root, a read-only directory gets its mode
-        // before its files, which then cannot be written. A second pass finds
-        // the directory there and gets them in.
+        // before its files, which then cannot be written. A pass that leaves every
+        // directory open to its owner gets them in, and one more gives the modes.
         if (copy.exitCode === 23 && !whole(copy) && !dryRun) {
+            const chmod = hardening.indexOf(NO_SETUID);
+            hardening[chmod] = `${NO_SETUID},Du+rwx`;
+            await pass();
+            hardening[chmod] = NO_SETUID;
             copy = await pass();
         }
         // On a disk that keeps attributes in `._name` files, macOS lets nobody
@@ -2618,7 +2637,7 @@ export class Backupkit {
         }
         const refused = refusedByDisk(copy.stderr);
         if (refused !== null) {
-            this.log.warn(`every file was restored, but the disk of ${output} does not keep all of their owners, permissions, times or attributes: ${sanitize(refused)}`, {
+            this.log.warn(`every file was restored to ${output}, but not with all of their owners, permissions, times or attributes: ${sanitize(refused)}`, {
                 target: target.name,
             });
         }
@@ -2673,7 +2692,8 @@ export class Backupkit {
             if (verify.truncated) {
                 throw new RestoreError(`restore verify did not finish: rsync printed more than backupkit can read. Everything is in ${output}, but it was not checked`);
             }
-            if ((!whole(verify) && verify.exitCode !== 24) || changed.length > 0) {
+            const finished = whole(verify) || verify.exitCode === 24 || (closed.length > 0 && onlyClosed(verify.stderr));
+            if (!finished || changed.length > 0) {
                 throw new RestoreError(
                     `restore verify found differences (exit ${verify.exitCode ?? "signal"})` +
                         (changed.length === 0 ? "" : `: ${changed.slice(0, 20).map(sanitize).join(", ")}`),

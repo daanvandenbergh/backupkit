@@ -193,6 +193,8 @@ function specFor(
         // none either: it is there to be used as it is, and on Linux
         // --fake-super stores every symlink as a small text file.
         fakeSuper: target.mode === "snapshot" && target.dst.kind === "local" && (process.getuid?.() ?? 0) !== 0,
+        ownerReads: target.mode === "mirror" && (target.dst.kind === "remote" || (process.getuid?.() ?? 0) !== 0),
+        jail: target.jail,
     };
 }
 
@@ -478,11 +480,16 @@ function startLine(target: ResolvedTarget, destination: string, options: TargetR
  * name of the destination, with what it is. Without `lastAt` no run was ever
  * finished, but an earlier one wrote to another folder in that place: a disk that
  * dropped out in the first run, and the second one filled the system disk.
+ * A systemd unit keeps seeing the bare folder below a disk that was mounted after it was started.
  */
 export function emptyDestination(what: string, lastAt: Date | null, target: ResolvedTarget): string {
     return (
         `${what} is EMPTY, but ${lastAt === null ? "an earlier run had begun to fill it" : `this target was last backed up ${formatUtc(lastAt)}`} - ` +
-        "is its disk mounted? If you moved or " +
+        "is its disk mounted? " +
+        (process.platform === "linux" && target.dst.kind === "local"
+            ? "If it is: a service that was started before that sees it only after `sudo backupkit service restart`. "
+            : "") +
+        "If you moved or " +
         `emptied it yourself, start a new one with \`backupkit run ${target.name} --force\``
     );
 }
