@@ -1907,7 +1907,11 @@ describe("run history", () => {
                 fixture.clock.now = new Date(`2026-08-${at}T12:00:00Z`);
                 return (await engine().run()).targets[0];
             };
-            expect(await day("11")).toMatchObject({ status: "success", error: null, historyInsertion: null, others: [other] });
+            const seen = captureLogger("warn");
+            fixture.clock.now = new Date("2026-08-11T12:00:00Z");
+            const [eleventh] = (await again(fixture, { ...seams, logger: seen.log }).run()).targets;
+            expect(eleventh).toMatchObject({ status: "success", error: null, historyInsertion: null, others: [other] });
+            expect(seen.lines).toEqual([expect.stringContaining("1 snapshot came since the last run on record, and nothing says that this target made it, so retention leaves it alone - if it is a backup of this target, accept it with")]);
             expect(await there()).toEqual([other, mate, "2026-08-11T120000Z"]);
             for (const at of ["12", "13"]) {
                 expect(await day(at)).toMatchObject({ status: "success", error: null, others: [other] });

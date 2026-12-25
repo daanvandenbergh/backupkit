@@ -97,7 +97,7 @@ describe("diagnoseAliasAuth (fake binaries)", () => {
         );
         // The whole message, asserted literally: this is a terminal line, and
         // it stops being one the moment it grows a second sentence.
-        expect(message).toBe(`the SSH key needs a passphrase and no ssh-agent is running. Fix: ssh-add ${keyPath}`);
+        expect(message).toBe(`the SSH key needs a passphrase and no ssh-agent is running. Fix: eval "$(ssh-agent)"; ssh-add ${keyPath}, and start backupkit again from that same terminal`);
     });
 
     it("encrypted key with an agent that does not answer: says so, never claims the key is missing", async () => {
@@ -105,7 +105,7 @@ describe("diagnoseAliasAuth (fake binaries)", () => {
             "archive",
             options(resolvesFixtureKey(), [LOCKED], [{ exit: 2, stderr: "Error connecting to agent" }], "/run/dead.sock"),
         );
-        expect(message).toBe(`the SSH key needs a passphrase and the ssh-agent is not answering. Fix: ssh-add ${keyPath}`);
+        expect(message).toBe(`the SSH key needs a passphrase and the ssh-agent is not answering. Fix: ssh-add ${keyPath}, and start backupkit again from that same terminal`);
     });
 
     it("encrypted key with an EMPTY agent (ssh-add -l exit 1): the agent holds no keys at all", async () => {
@@ -233,7 +233,7 @@ describe("diagnoseAliasAuth (fake binaries)", () => {
 
     it("an empty SSH_AUTH_SOCK counts as no agent, not as a dead one", async () => {
         const message = await diagnoseAliasAuth("archive", options(resolvesFixtureKey(), [LOCKED], [], ""));
-        expect(message).toBe(`the SSH key needs a passphrase and no ssh-agent is running. Fix: ssh-add ${keyPath}`);
+        expect(message).toBe(`the SSH key needs a passphrase and no ssh-agent is running. Fix: eval "$(ssh-agent)"; ssh-add ${keyPath}, and start backupkit again from that same terminal`);
     });
 
     it("names every locked key once and offers a single ssh-add that loads them all", async () => {
@@ -243,7 +243,17 @@ describe("diagnoseAliasAuth (fake binaries)", () => {
             "archive",
             options([{ exit: 0, stdout: sshConfigOutput(keyPath, second) }], [LOCKED]),
         );
-        expect(message).toBe(`the SSH key needs a passphrase and no ssh-agent is running. Fix: ssh-add ${keyPath} ${second}`);
+        expect(message).toBe(`the SSH key needs a passphrase and no ssh-agent is running. Fix: eval "$(ssh-agent)"; ssh-add ${keyPath} ${second}, and start backupkit again from that same terminal`);
+    });
+
+    it("a path that a shell would take apart is quoted, so that the command can be pasted", async () => {
+        const second = join(home, "it's my key");
+        await writeFile(second, "also locked\n");
+        const message = await diagnoseAliasAuth(
+            "archive",
+            options([{ exit: 0, stdout: sshConfigOutput(second) }], [LOCKED], [{ exit: 1, stderr: "The agent has no identities." }], "/run/a.sock"),
+        );
+        expect(message).toBe(`the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add '${home}/it'\\''s my key'`);
     });
 
     it("de-duplicates an identity file ssh -G printed twice", async () => {

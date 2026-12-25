@@ -355,9 +355,13 @@ async function primeKey(
 ): Promise<void> {
     const key = remote.identityFile;
     const pubPath = `${key}.pub`;
-    /** Whether the agent already holds the key that the sidecar names. */
+    /** Whether the agent already holds the key that the sidecar names, or the key itself when there is something else in it. */
     const isLoaded = async (): Promise<boolean> => {
-        const fingerprint = await keyFingerprint(pubPath, deps);
+        const fingerprint = await keyFingerprint(pubPath, deps).catch((error: unknown) =>
+            keyFingerprint(key, deps).catch(() => {
+                throw error;
+            }),
+        );
         if (fingerprint === null || !loaded.has(fingerprint)) {
             return false;
         }

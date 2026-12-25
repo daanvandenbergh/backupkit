@@ -6,9 +6,12 @@
  * design: no test here ever calls loadContext.
  */
 
+import { statSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
 import { describe, expect, it } from "vitest";
 
-import { main } from "../main.js";
+import { defaultDeps, main } from "../main.js";
 import { fakeDeps } from "./fakes.js";
 
 /** The shipped script path implied by the fake deps' cliPath (/opt/backupkit/dist/cli/main.js). */
@@ -83,6 +86,20 @@ describe("jail status", () => {
         expect(await main(["jail", "status"], h.deps)).toBe(0);
         expect(h.out[0]).toContain("up to date");
         expect(h.out[0]).toContain("0.1.0-test");
+    });
+
+    // The check that the docs give for monitoring: "is up to date", and every push was rejected.
+    it.each([0o644, 0o600, 0o700, 0o711])("reports a copy that not everybody can run: mode %o", async (fileMode) => {
+        const h = jailDeps({ files: { [DEST]: "#!/bin/sh\nv2\n" }, fileMode });
+        expect(await main(["jail", "status"], h.deps)).toBe(1);
+        expect(h.out).toEqual([
+            `Jail script: ${DEST} is up to date, but not every account may read and run it (mode 0${fileMode.toString(8)}), so pushes can be rejected. Repair it with: sudo backupkit jail install`,
+        ]);
+    });
+
+    it("reads the mode of the file itself", () => {
+        const file = fileURLToPath(import.meta.url);
+        expect(defaultDeps().files.mode(file)).toBe(statSync(file).mode & 0o7777);
     });
 
     it("reports not installed with exit 1 and the install command", async () => {

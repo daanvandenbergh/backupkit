@@ -196,6 +196,11 @@ describe("wantsColor", () => {
         expect(wantsColor({}, {})).toBe(false);
     });
 
+    it("is false for a terminal that knows no colours", () => {
+        expect(wantsColor({ isTTY: true }, { TERM: "dumb" })).toBe(false);
+        expect(wantsColor({ isTTY: true }, { TERM: "xterm-256color" })).toBe(true);
+    });
+
     it("honours a non-empty NO_COLOR even on a TTY", () => {
         expect(wantsColor({ isTTY: true }, { NO_COLOR: "1" })).toBe(false);
     });

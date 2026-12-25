@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmod, link, mkdir, mkdtemp, readdir, rm, stat, statfs, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, rename, rm, stat, statfs, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -374,6 +374,23 @@ describe("LocalSnapshotStore", () => {
             expect(tried).toHaveLength(2);
             // Only the names that need it, at every level.
             expect(tried[1]).toEqual([".deleting-1", ".deleting-1/plain", ".deleting-1/sub", ".deleting-1/sub/.deleting-2", "file.txt"]);
+        });
+
+        // rsync wrote it from inside the folder. Every run was a warning, and the disk filled up.
+        it("deletes what lies too deep for its whole path to be used", async () => {
+            await makeDir(NEW);
+            const names = ["a", "b", "c", "d"].map((letter) => letter.repeat(200));
+            for (const [index, half] of ["upper", "lower"].entries()) {
+                await mkdir(join(tmp, half, ...names), { recursive: true });
+                await writeFile(join(tmp, half, ...names, "file"), "x");
+                await chmod(join(tmp, half, names[0], names[1]), index === 0 ? 0o755 : 0o555);
+            }
+            await makeDir(OLD);
+            // Put together with moves, because no call can make it at once.
+            await rename(join(tmp, "lower"), join(tmp, "upper", ...names, "lower"));
+            await rename(join(tmp, "upper"), join(root, OLD, "upper"));
+            await store.remove(OLD);
+            expect(await readdir(root)).toEqual([NEW]);
         });
 
         it("a folder that is not empty for another reason fails, after one more try", async () => {

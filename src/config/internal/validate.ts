@@ -728,6 +728,18 @@ class Validator {
             }
             target.jail = this.expectBool(jailNode, `${path}.jail`);
         }
+        // The same trap, and `check` said that all is well here too: rsync puts a backslash before these, and the jail lets
+        // none through. An rsync without a jail does not double the last one of a path, and wrote into the folder without it.
+        const signs = (target.jail ?? true) ? /[\\!#$&;|<>(){}`]/ : /\\$/;
+        if (target.direction === "push" && signs.test(target.destination)) {
+            this.fail(
+                obj.entries.get("destination")!,
+                `${path}.destination`,
+                (target.jail ?? true)
+                    ? "the jail lets no path through with one of \\ ! # $ & ; | < > ( ) { } ` in it, so no backup would ever arrive - give that folder on the server another name"
+                    : "a push destination may not end in a backslash - rsync would write to the folder without it",
+            );
+        }
         // Cross-field rule: a JAILED push cannot be a mirror, and this has to be
         // refused here or it fails as a mystery at run time. The jail's forced
         // command pins every rsync destination to `$ROOT/<snap>.partial` - that

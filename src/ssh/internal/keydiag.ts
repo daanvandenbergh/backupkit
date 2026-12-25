@@ -21,6 +21,7 @@ import { isAbsolute, join } from "node:path";
 
 import { exec, type ExecResult } from "../../exec/exec.js";
 import { sanitize } from "../../shared/sanitize.js";
+import { quoteShellArg } from "./quote.js";
 
 /** Inputs for one alias-auth diagnosis. */
 export interface AliasAuthDiagnosisOptions {
@@ -173,9 +174,16 @@ async function agentState(options: AliasAuthDiagnosisOptions): Promise<AgentStat
  * WHY `ssh <alias>` works by hand while backupkit cannot is true, useful, and
  * belongs in the docs, not stapled to the end of every failure line.
  */
-function withFix(problem: string, keys: readonly string[]): string {
-    return `${problem}. Fix: ssh-add ${keys.map((key) => sanitize(key)).join(" ")}`;
+function withFix(problem: string, keys: readonly string[], first = "", then = ""): string {
+    const words = keys.map((key) => sanitize(key)).map((key) => (/^[\w./@:=+,-]+$/.test(key) ? key : quoteShellArg(key)));
+    return `${problem}. Fix: ${first}ssh-add ${words.join(" ")}${then}`;
 }
+
+/**
+ * What comes after `ssh-add` when this process has no agent that works. Alone it fails then, or it fills the agent of
+ * another login: "Identity added", and the scheduler went on failing with the same advice.
+ */
+const AND_START_AGAIN = ", and start backupkit again from that same terminal";
 
 /**
  * The actionable reason an alias's authentication failed - one sentence and
@@ -212,10 +220,10 @@ export async function diagnoseAliasAuth(
 
     const agent = await agentState(options);
     if (agent.kind === "absent") {
-        return withFix("the SSH key needs a passphrase and no ssh-agent is running", encrypted);
+        return withFix("the SSH key needs a passphrase and no ssh-agent is running", encrypted, 'eval "$(ssh-agent)"; ', AND_START_AGAIN);
     }
     if (agent.kind === "unreachable") {
-        return withFix("the SSH key needs a passphrase and the ssh-agent is not answering", encrypted);
+        return withFix("the SSH key needs a passphrase and the ssh-agent is not answering", encrypted, "", AND_START_AGAIN);
     }
     if (agent.fingerprints.size === 0) {
         return withFix("the SSH key needs a passphrase and the ssh-agent is empty", encrypted);

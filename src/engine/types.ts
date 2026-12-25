@@ -114,6 +114,11 @@ export interface TargetRunReport {
      */
     openCollapse?: NonNullable<TargetRunReport["contentCollapse"]>;
     /**
+     * On a run that failed or was stopped: the connection went while its snapshot got its name, so the
+     * server may have saved it. Without this, the target's own snapshot was called foreign from then on.
+     */
+    maybeSaved?: boolean;
+    /**
      * Set when this run found files in the archive, and nothing empty is left in
      * it: every snapshot up to this name has files, so nobody has to look again.
      */

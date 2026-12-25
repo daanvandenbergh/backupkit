@@ -957,6 +957,14 @@ describe("Backupkit", () => {
             expect(row).toMatchObject({ reason: "lock-held" });
         }
         expect(await readdir(join(fixture.stateDir, "runs", "web"))).toEqual(after);
+
+        // Another one holds it the next day: `status` named the one of the day before.
+        await writeFile(join(lockDir, "meta"), JSON.stringify({ pid: process.ppid, ...(await startTime(process.ppid)), hostname: hostname(), createdAt: fixture.clock.now.toISOString() }));
+        (fixture.kit as unknown as { lockHeldSince: Map<string, number> }).lockHeldSince.clear();
+        fixture.clock.now = new Date("2026-08-11T12:00:00Z");
+        await fixture.kit.run({ force: true });
+        expect(await readdir(join(fixture.stateDir, "runs", "web"))).toHaveLength(3);
+        expect((await fixture.kit.status())[0].lastError).toContain(`pid ${process.ppid}`);
     });
 
     // ...and a lock on ONE target must not take the rest of the pass down with
@@ -1859,6 +1867,14 @@ describe("Backupkit", () => {
         fixture.clock.now = new Date("2026-08-10T12:06:30Z");
         await fixture.kit.run({ force: true });
         expect(estimateCalls).toBe(3);
+        // A cron job is a new process each time: fifty of them pushed out the report that says what is missing in the only backup there is.
+        const { diskLowTargets, diskLowCheckedAt } = fixture.kit as unknown as { diskLowTargets: Set<string>; diskLowCheckedAt: Map<string, unknown> };
+        diskLowTargets.clear();
+        diskLowCheckedAt.clear();
+        fixture.clock.now = new Date("2026-08-10T12:20:00Z");
+        expect((await fixture.kit.run()).targets[0].reason).toBe("disk-low");
+        expect(estimateCalls).toBe(4);
+        expect(await readdir(join(fixture.stateDir, "runs", "web"))).toHaveLength(1);
     });
 
     // The daemon wires SIGTERM/SIGINT to stop() BEFORE preflight, and both

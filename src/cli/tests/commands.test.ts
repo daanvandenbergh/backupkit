@@ -477,14 +477,14 @@ describe("start", () => {
     });
 });
 
-describe("list", () => {
-    /** Deps over a config with these targets. */
-    function withTargets(...targets: Partial<ResolvedTarget>[]): FakeDeps {
-        return fakeDeps({
-            config: makeConfig({ configPath: "/etc/backupkit/config.jsonc", stateDir: "/var/lib/backupkit", targets: targets.map(makeTarget) }),
-        });
-    }
+/** Deps over a config with these targets. */
+function withTargets(...targets: Partial<ResolvedTarget>[]): FakeDeps {
+    return fakeDeps({
+        config: makeConfig({ configPath: "/etc/backupkit/config.jsonc", stateDir: "/var/lib/backupkit", targets: targets.map(makeTarget) }),
+    });
+}
 
+describe("list", () => {
     /** One snapshot of a target. */
     const snapshotOf = (target: string) => ({ target, name: "2026-08-10T031500Z", createdAt: new Date("2026-08-10T03:15:00Z"), caveat: null });
 
@@ -570,6 +570,13 @@ describe("list", () => {
             expect(await main(["list"], h.deps)).toBe(1);
             expect(h.err).toEqual(["Error: could not list usb, usb2: destination root /mnt/usb does not exist"]);
             expect(h.out).toEqual([]);
+        });
+
+        it("does not hide that another one has no snapshots yet", async () => {
+            const h = withTargets({ name: "usb" }, { name: "web" });
+            h.engine.listFailures = { usb: gone };
+            expect(await main(["list"], h.deps)).toBe(1);
+            expect(h.out).toEqual(["web: no snapshots yet"]);
         });
 
         it("gives a single target its own error", async () => {
@@ -961,6 +968,19 @@ describe("prune", () => {
         h.out.length = 0;
         expect(await main(["prune", "--dry-run"], h.deps)).toBe(1);
         expect(h.out.at(-1)).toBe("Dry run - nothing was deleted. It had 1 error - see above.");
+    });
+
+    // "Done. Nothing was pruned." was all there was to read.
+    it.each([
+        { asked: ["prune", "photos"], first: "photos: a mirror has no snapshots to prune, only the one live copy in /srv/photos" },
+        { asked: ["prune"], first: "Done. Nothing was pruned." },
+        { asked: ["prune", "web"], first: "Done. Nothing was pruned." },
+    ])("says what a mirror is when one is asked for: $asked", async ({ asked, first }) => {
+        const h = withTargets({ name: "web" }, { name: "photos", mode: "mirror", dst: { kind: "local", path: "/srv/photos" } });
+        h.engine.pruneReport = { targets: [] };
+        expect(await main(asked, h.deps)).toBe(0);
+        expect(h.out[0]).toBe(first);
+        expect(h.out.at(-1)).toBe("Done. Nothing was pruned.");
     });
 
     // "every snapshot is still within retention", right below a line about one that was held back.

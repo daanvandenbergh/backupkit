@@ -7,7 +7,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import { LockHeldError, SshError, TransferError } from "../../shared/errors.js";
+import { LockHeldError, SnapshotStoreError, SshError, TransferError } from "../../shared/errors.js";
 import type { dryRunStats, RsyncStats, runTransfer } from "../../rsync/rsync.js";
 import type { TransferResult } from "../../rsync/rsync.js";
 import { sortArchive } from "../internal/contents.js";
@@ -283,6 +283,33 @@ describe("runTarget pipeline", () => {
         expect(saved.slice(1)).toEqual([["failed", "backupkit stopped while it saved the snapshot", 0], ["success", null, 1]]);
     });
 
+    // The link dropped in the one round trip in which the server gave it its name. With mostly new files it was called foreign from
+    // the next run on, with a warning every time, and nothing was pruned until somebody accepted it.
+    it.each([
+        ["a dropped link says that it may be saved", new SshError("connection lost"), false, "failed", true],
+        ["a stop does as well", new Error("stopped"), true, "aborted", true],
+        ["one of that name that was there already is not of this run", new SnapshotStoreError("refusing to promote"), false, "failed", undefined],
+    ])("while its snapshot gets its name, %s", async (_label, error, stop, status, maybeSaved) => {
+        const store = new FakeStore();
+        const stopping = new AbortController();
+        store.promote = async () => {
+            if (stop) {
+                stopping.abort();
+            }
+            throw error;
+        };
+        const report = await runTarget(makeTarget(), makeDeps(store), { signal: stopping.signal });
+        expect([report.status, report.maybeSaved]).toEqual([status, maybeSaved]);
+    });
+
+    it("a run that failed before or after that says nothing of the kind", async () => {
+        const before = await runTarget(makeTarget(), makeDeps(new FakeStore(), { transfer: async () => { throw new SshError("connection lost"); } }));
+        expect(before).toMatchObject({ status: "failed" });
+        const after = await runTarget(makeTarget(), makeDeps(new FakeStore()));
+        expect(after).toMatchObject({ status: "success" });
+        expect([before.maybeSaved, after.maybeSaved]).toEqual([undefined, undefined]);
+    });
+
     // The power went off in the first run, which takes a day, and the disk was not mounted after that.
     it("and before it copies anything, with the folder that it fills", async () => {
         const events: unknown[] = [];
@@ -347,6 +374,14 @@ describe("runTarget pipeline", () => {
         const target = makeTarget({ retention: { keepLast: 2 } });
         expect(await runTarget(target, deps)).toMatchObject({ status: "success", completeCount: 3, others, historyInsertion: null });
         expect(store.names).toEqual(["2026-08-02T000000Z", "2026-08-03T000000Z", SNAP]);
+        // Nor does a run go on about those that the one before it has named.
+        const heard = captureLogger("warn");
+        const again = async () => ({ newest: "2026-08-01T000000Z", count: 1, others, appeared });
+        let appeared: string[] | undefined;
+        for (appeared of [undefined, others]) {
+            await runTarget(target, makeDeps(Object.assign(new FakeStore(), { names: ["2026-08-01T000000Z", ...others, "2026-08-03T000000Z"] }), { log: heard.log, previousHistory: again }));
+            expect(heard.lines.filter((line) => line.includes("1 snapshot came since the last run on record"))).toHaveLength(appeared === undefined ? 0 : 1);
+        }
         expect(seen).toEqual(Array(2).fill({ newest: "2026-08-03T000000Z", strange: false, ours: ["2026-08-01T000000Z", "2026-08-02T000000Z", "2026-08-03T000000Z"] }));
         // The preview says the same.
         store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z", "2026-08-03T000000Z"];
@@ -363,7 +398,8 @@ describe("runTarget pipeline", () => {
             expect(lines.filter((line) => line.includes("retention would"))).toEqual([expect.stringContaining(`dry run: retention would delete nothing: ${why}`)]);
         }
         lines.length = 0;
-        await runTarget(makeTarget({ retention: null }), { ...deps, log }, { dryRun: true });
+        const planted = async () => ({ newest: "2026-08-03T000000Z", count: 2 });
+        await runTarget(makeTarget({ retention: null }), { ...deps, log, previousHistory: planted }, { dryRun: true });
         expect(lines.filter((line) => line.includes("retention would"))).toEqual([]);
         expect((await runTarget(target, makeDeps(new FakeStore()))).others).toBeUndefined();
         // Those of another disk in the same place are not here: they made the count of this one too low, down to below zero.
@@ -827,6 +863,14 @@ describe("runTarget pipeline", () => {
             const { report, saved } = await run([LOG(10), "*deleting   tmp/1 [0 1970/01/01-00:00:00]\n>f+++++++++ tmp/2 [1 2026/08/10-12:00:00]\n"]);
             expect(report.status).toBe("warning");
             expect(report.error).toContain("tmp/1, tmp/2 kept changing during the backup, so they could not");
+            expect(saved).toBe(true);
+        });
+
+        // The journal of a database: there at both copies, gone at both checks. A line about a deletion always has the time of 1970, so the run failed.
+        it("nor one that comes and goes under the same name", async () => {
+            const gone = "*deleting   db-journal [0 1970/01/01-00:00:00]\n";
+            const { report, saved } = await run([gone, gone]);
+            expect(report).toMatchObject({ status: "warning", error: "db-journal kept changing during the backup, so it could not be verified; everything else was" });
             expect(saved).toBe(true);
         });
 

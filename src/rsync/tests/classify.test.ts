@@ -1,7 +1,7 @@
 import { performance } from "node:perf_hooks";
 
 import { describe, expect, it } from "vitest";
-import { isPermanentSshStderr } from "../../ssh/classify.js";
+import { isPermanentSshStderr, sshStderrTail } from "../../ssh/classify.js";
 import {
     changedPath,
     classifyExit,
@@ -618,12 +618,39 @@ describe("uncopiedPaths", () => {
     });
 });
 
+// A sanitized tail is one line. With a warning of ssh before it, or a long stderr, nothing of what rsync had said was quoted.
+describe("what rsync said", () => {
+    const LINE = 'rsync: [Receiver] some new failure "x" (71)';
+    const END = "rsync error: protocol (code 22) at main.c(801) [Receiver=3.4.4]";
+
+    it.each([
+        ["alone", ""],
+        ["after a warning of ssh", "** WARNING: connection is not using a post-quantum key exchange algorithm.\n"],
+        ["after a lot more", "x".repeat(5000) + "\n"],
+    ])("is quoted: %s", (_label, first) => {
+        const stderr = `${first}${LINE}\n${END}\n`;
+        expect(classifyExit(22, sshStderrTail(stderr), stderr).message).toBe(`rsync failed (exit 22) - not retried [rsync said: ${LINE}]`);
+    });
+
+    it("without control characters", () => {
+        expect(classifyExit(22, "", "rsync: a\u001b[31mb\r\n").message).toContain("[rsync said: rsync: a[31mb]");
+    });
+
+    // A Mac that pulls from Linux failed on every run, and "exit 22" was all there was to go by.
+    it("a path that is too long for the receiving side is named by the one before it", () => {
+        const stderr = `overflow: xflags=0x20f8 l1=255 l2=845 lastname=docs/deep/one [Receiver]\n[Receiver] buffer overflow: recv_file_entry (file=flist.c, line=740)\nrsync error: error allocating core memory buffers (code 22) at util2.c(129) [Receiver=3.4.4]\n`;
+        const { message, retriable } = classifyExit(22, sshStderrTail(stderr), stderr);
+        expect(message).toMatch(/^one path in the source is longer than the rsync that receives it can take .* add its folder to the exclude list.* \(rsync exit 22\) \[rsync said: overflow: .*lastname=docs\/deep\/one \[Receiver\]\]$/);
+        expect(retriable).toBe(false);
+    });
+});
+
 describe("skippedPaths", () => {
     it("names every file with rsync's own reason, and does not stop at 100", () => {
         const many = Array.from({ length: 3000 }, (_, i) => `rsync: [sender] send_files failed to open "/s/f${i}": Permission denied (13)`).join("\n");
         const found = skippedPaths(`${many}\n${SUMMARY}`);
         expect(found).toHaveLength(3000);
-        expect(found[2999]).toEqual({ path: "/s/f2999", reason: "Permission denied" });
+        expect(found[2999]).toEqual({ path: "/s/f2999", inCopy: false, reason: "Permission denied" });
     });
 
     it.each([
@@ -636,8 +663,12 @@ describe("skippedPaths", () => {
         ['recv_files: "/d/BUILD" is a directory', "/d/BUILD", "the disk of the copy takes this name, or that of its folder, for another one"],
         ['rsync: [receiver] rename "/d/.Ab.bmyivZ" -> "Ab": Is a directory (21)', "/d/Ab", "the disk of the copy takes this name, or that of its folder, for another one"],
         ['rsync: [generator] link "/d/.two.56036" => one failed: Operation not supported (45)', "/d/two", "Operation not supported"],
+        // A pull prints codes for every letter outside English, and a name that is no text keeps them.
+        ['rsync: [sender] send_files failed to open "/s/r\\#303\\#251sum\\#303\\#251": Permission denied (13)', "/s/r\u00e9sum\u00e9", "Permission denied"],
+        ['rsync: [sender] send_files failed to open "/s/\u00c9t\u00e9": Permission denied (13)', "/s/\u00c9t\u00e9", "Permission denied"],
+        ['rsync: [receiver] mkstemp "/d/.\\#351a.AbCdEf" failed: Illegal byte sequence (92)', "/d/\\#351a", "Illegal byte sequence"],
     ])("%s", (line, path, reason) => {
-        expect(skippedPaths(line)).toEqual([{ path, reason }]);
+        expect(skippedPaths(line)).toEqual([{ path, reason, inCopy: path.startsWith("/d/") }]);
     });
 
     it("says nothing about metadata, or about a file rsync copied after all", () => {

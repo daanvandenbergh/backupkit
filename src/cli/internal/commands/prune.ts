@@ -7,6 +7,7 @@
 import type { CliDeps } from "../context.js";
 import { count, parseFlags, selectTargets } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
+import { formatEndpoint } from "../../../shared/format.js";
 
 /** The `backupkit prune` command entry. */
 export async function pruneCommand(argv: string[], deps: CliDeps): Promise<number> {
@@ -44,6 +45,9 @@ export async function pruneCommand(argv: string[], deps: CliDeps): Promise<numbe
             deps.stderr(`Error: could not prune ${entry.target}: ${error}`);
             failed += 1;
         }
+    }
+    for (const mirror of config.targets.filter(({ name, mode }) => mode === "mirror" && targets?.includes(name))) {
+        deps.stdout(`${mirror.name}: a mirror has no snapshots to prune, only the one live copy in ${formatEndpoint(mirror.dst)}`);
     }
     // A closing line, like every other verb: the per-target rows scroll, and
     // "did this do anything, and did all of it work?" is the question the exit

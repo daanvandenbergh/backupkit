@@ -54,6 +54,9 @@ const META_GRACE_MS = 30_000;
  */
 const FOREIGN_LOCK_TTL_MS = 24 * 60 * 60 * 1000;
 
+/** A folder with a longer path than this moves up before it is deleted: a name of 255 bytes below it still fits in the 1023 of a Mac. */
+const DEEP_BYTES = 700;
+
 /**
  * Delete a directory and everything in it, also what cannot be deleted as it
  * is. Without that, no old snapshot was ever freed:
@@ -64,11 +67,13 @@ const FOREIGN_LOCK_TTL_MS = 24 * 60 * 60 * 1000;
  * - macOS 15 on exFAT lists a name with an accent in another way than it was
  *   written, and says there is no such file when that name is to be deleted.
  *   Renaming works, so it gets another name.
+ * - A path that rsync wrote from inside its folder can be too long from the top
+ *   (1023 bytes on a Mac). A folder that deep moves up, to right below `root`.
  */
 async function removeTree(root: string): Promise<void> {
     const remove = () => rm(root, { recursive: true, force: true });
     await remove().catch(async (error) => {
-        if (!["EACCES", "ENOTEMPTY"].includes(errnoCode(error) ?? "")) {
+        if (!["EACCES", "ENOTEMPTY", "ENAMETOOLONG"].includes(errnoCode(error) ?? "")) {
             throw error;
         }
         let renamed = 0;
@@ -84,6 +89,12 @@ async function removeTree(root: string): Promise<void> {
                     path = await rename(path, plain).then(() => plain, () => path);
                 }
                 if (entry.isDirectory()) {
+                    if (Buffer.byteLength(path) > DEEP_BYTES) {
+                        // Its own mode decides as well, because its `..` changes.
+                        await chmod(path, 0o700).catch(() => undefined);
+                        const up = join(root, `.deleting-${(renamed += 1)}`);
+                        path = await rename(path, up).then(() => up, () => path);
+                    }
                     todo.push(path);
                 }
             }

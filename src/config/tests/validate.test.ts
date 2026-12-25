@@ -994,6 +994,31 @@ describe("cross-field rules", () => {
         );
     });
 
+    // `check` said that all was well, and every run was "REFUSED", with advice about authorized_keys.
+    describe("a push destination with a sign that rsync puts a backslash before", () => {
+        const push = (destination: string, jail?: boolean) =>
+            base({ targets: { web: { mode: "snapshot", direction: "push", remote: "r1", source: "/var/www", destination, ...(jail === undefined ? {} : { jail }) } } });
+
+        it.each([..."\\!#$&;|<>(){}`"])("%s: refused with the jail, fine without it", (sign) => {
+            for (const jail of [undefined, true]) {
+                expectFail(push(`/srv/R${sign}D`, jail), "targets.web.destination", "the jail lets no path through with one of");
+            }
+            expect(() => validate(push(`/srv/R${sign}D`, false))).not.toThrow();
+        });
+
+        it("a backslash at the end is refused without it as well: rsync writes to the folder next to it", () => {
+            expectFail(push("/srv/web\\", false), "targets.web.destination", "a push destination may not end in a backslash");
+        });
+
+        it.each([..."[]*?%+=,@:~^\u00e9"])("%s is fine with it", (sign) => {
+            expect(() => validate(push(`/srv/R${sign}D`))).not.toThrow();
+        });
+
+        it("a pull destination may have them all", () => {
+            expect(() => validate(base({ targets: { web: { ...TARGET, destination: "/srv/R&D (old)\\" } } }))).not.toThrow();
+        });
+    });
+
     it("accepts the same whitespace destination for a pull target", () => {
         const validated = validate(
             base({ targets: { web: { ...TARGET, destination: "/Volumes/My Backups" } } }),

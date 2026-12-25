@@ -302,6 +302,21 @@ describe("ssh agent lifecycle (fake binaries)", () => {
         expect([...failures.keys()].sort()).toEqual(["example", "other"]);
     });
 
+    // An empty file, or something else by that name: ssh does not need it, and the target failed on every run.
+    it.each([
+        ["asks the key itself, which is loaded", [{ exit: 255, stderr: "is not a public key file." }, { stdout: "256 SHA256:DDDD c (ED25519)\n" }], [], undefined],
+        ["and it is not loaded: adds it", [{ exit: 255, stderr: "is not a public key file." }, { stdout: "256 SHA256:EEEE c (ED25519)\n" }, { stdout: "ssh-ed25519 EEEE c\n" }], [["KEY"]], undefined],
+        ["and it cannot tell either: names the .pub", [{ exit: 255, stderr: "is not a public key file." }, { exit: 255, stderr: "is not a key file." }], [], expect.stringMatching(/id_[^ ]*\.pub failed \(exit 255\): is not a public key file/)],
+    ])("a .pub that is no public key %s", async (_label, keygen, added, failure) => {
+        await writeFile(pubPath, "", { mode: 0o644 });
+        const { failures } = await loadKeys([explicitRemote(keyPath, null)], deps({
+            "ssh-add": [{ exit: 0 }, { exit: 0, stdout: "256 SHA256:DDDD c (ED25519)\n" }, { exit: 0 }], "ssh-keygen": keygen,
+        }));
+        expect(failures.get("example")).toEqual(failure);
+        const calls = (await fake.calls()).filter((c) => c.bin === "ssh-add" && c.argv[0] !== "-l").map((c) => c.argv);
+        expect(calls).toEqual(added.map((argv) => argv.map(() => keyPath)));
+    });
+
     it("generates a missing .pub for an unencrypted key (0644) and reuses the probe for the add", async () => {
         const pub = "ssh-ed25519 DDDD c\n";
         await loadKeys([explicitRemote(keyPath, null)], deps({

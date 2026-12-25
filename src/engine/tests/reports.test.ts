@@ -317,7 +317,7 @@ describe("report persistence", () => {
             it("while there are any, each run goes on from the last one", () => {
                 const reports = found(B, 1, [B]);
                 // Its own newest one, and one that came with it.
-                expect(markFor([A, B, C, D], reports, { newest: D, strange: false, ours: [D] })).toEqual({ newest: D, count: 2, strangers: [B], others: [C] });
+                expect(markFor([A, B, C, D], reports, { newest: D, strange: false, ours: [D] })).toEqual({ newest: D, count: 2, strangers: [B], others: [C], appeared: [C] });
                 expect(markFor([A, B, C, D], reports, { newest: D, strange: true, ours: [C] })).toEqual({ newest: D, count: 2, strangers: [B, D], others: [] });
                 // Every one of them was deleted, and there is a new one: the snapshot of the run tells which archive this is.
                 const deleted = [makeReport({ ...reports[0], snapshot: C })];
@@ -334,7 +334,8 @@ describe("report persistence", () => {
 
             it("have come since the last run, and the newest is a backup of the same source", () => {
                 const mark = markFor([A, B, C], counted, { newest: C, strange: false, ours: [A, C] });
-                expect(mark).toEqual({ newest: C, count: 2, others: [B] });
+                // The first run after it says so, although this target has a newer one of its own. The next one does not.
+                expect(mark).toEqual({ newest: C, count: 2, others: [B], appeared: [B] });
                 expect(detectHistoryInsertion([A, B, C], mark)).toBeNull();
                 expect(markFor([A], counted, { newest: A, strange: false, ours: [] })).toEqual({ newest: A, count: 1, others: [] });
                 // Nothing in the archive, or no run on record, is nothing to go by.
@@ -416,6 +417,8 @@ describe("report persistence", () => {
             expect(madeSnapshot(makeReport({ snapshot: A, status: "warning" }))).toBe(A);
             expect(madeSnapshot(makeReport({ snapshot: A, status: "failed", error: "no route to host" }))).toBeNull();
             expect(madeSnapshot(makeReport({ snapshot: A, status: "failed", error: STOPPED_WHILE_SAVING }))).toBe(A);
+            // The connection went in that moment: the server may have saved it.
+            expect(madeSnapshot(makeReport({ snapshot: A, status: "failed", error: "no route to host", maybeSaved: true }))).toBe(A);
         });
     });
 

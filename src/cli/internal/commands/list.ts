@@ -62,8 +62,8 @@ export async function listCommand(argv: string[], deps: CliDeps): Promise<number
             deps.stdout(`${mirror.name}: a mirror has no snapshots, only the one live copy in ${formatEndpoint(mirror.dst)}`);
         }
     }
-    if (infos.length === 0) {
-        if (archives.length > 0 && code === 0) {
+    if (infos.length === 0 && code === 0) {
+        if (archives.length > 0) {
             deps.stdout("No snapshots yet. Create the first one with: backupkit run");
         }
         return code;
@@ -79,7 +79,7 @@ export async function listCommand(argv: string[], deps: CliDeps): Promise<number
         ["TARGET", "SNAPSHOT", "AGE"],
         infos.map((info) => [info.target, info.name, timeAgo(info.createdAt.toISOString(), now)]),
     );
-    for (const line of lines) {
+    for (const line of infos.length === 0 ? [] : lines) {
         deps.stdout(line);
     }
     // Without a word, one that was never backed up looked like one that was not asked for.

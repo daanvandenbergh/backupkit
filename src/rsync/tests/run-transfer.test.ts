@@ -1727,8 +1727,27 @@ describe("runTransfer: retry wiring", () => {
             rmSync(join(dir, "pipe"));
             const { ok } = await run([res({ exitCode: 23, stdout: FOUR, stderr: `rsync: [generator] mknod "${dir}/pipe" failed: Operation not supported (45)` })], false);
             expect(ok).toMatchObject({ status: "warning", skippedCount: 1, mergedNames: 0, stored: 3, leftOut: ["pipe"] });
-            expect(ok?.skippedFiles[0]).toBe(`${dir}/pipe`);
+            expect(ok?.skippedFiles[0]).toBe("pipe");
         });
+    });
+
+    // The path was that of the unfinished snapshot, which has another name by then, and the advice was to see whether it is readable.
+    it("a name that the disk of the copy cannot store is named as in the source, with what can be done about it", async () => {
+        const at = localSpec().dst.path;
+        const store = (name: string): string => `rsync: [receiver] mkstemp "${at}/${name}" failed: Illegal byte sequence (92)`;
+        const read = 'rsync: [sender] send_files failed to open "/s/secret": Permission denied (13)';
+        const { lines, log } = captureLogger();
+        const named = async (stderr: string): Promise<string> => {
+            lines.length = 0;
+            const { fn } = queuedExec([res({ exitCode: 23, stderr }), res({ exitCode: 23, stderr }), res({ exitCode: 23, stderr })]);
+            await settle(runTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), retryAttempts: 5, log, execFn: fn }));
+            return lines.find((line) => line.includes("could not copy")) ?? "";
+        };
+        expect(await named(store(".\\#351a.AbCdEf"))).toContain(
+            "could not copy \\#351a (Illegal byte sequence), so the copy has at most an older version. The disk of the copy cannot store it - rename it, use another disk, or add it to this target's exclude list.",
+        );
+        expect(await named(`${store(".a.AbCdEf")}\n${store(".b.AbCdEf")}`)).toContain("cannot store them - rename them, use another disk, or add them to");
+        expect(await named(`${store(".a.AbCdEf")}\n${read}`)).toContain("Check that they exist and are readable, or add them to");
     });
 
     // With --xattrs, rsync gives a new read-only folder its mode too early.

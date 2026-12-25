@@ -98,6 +98,8 @@ export interface FileOps {
     mkdir(path: string, mode?: number): void;
     /** Set a file's mode exactly (unlike write()'s mode, not masked by umask). */
     chmod(path: string, mode: number): void;
+    /** The permission bits of the file at the path. */
+    mode(path: string): number;
     /** Atomically rename `from` to `to`, replacing an existing `to`. */
     rename(from: string, to: string): void;
 }

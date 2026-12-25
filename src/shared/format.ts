@@ -178,12 +178,12 @@ export function formatEndpoint(endpoint: Endpoint): string {
 
 /**
  * True when ANSI color may be written to this stream: a terminal is on the
- * other end, and the user has not opted out with a non-empty `NO_COLOR`
- * (https://no-color.org). A pipe, a file, the journal, launchd's log - none
+ * other end that knows colours (not `TERM=dumb`), and the user has not opted
+ * out with a non-empty `NO_COLOR` (https://no-color.org). A pipe, a file, the journal, launchd's log - none
  * is a TTY - so those keep the plain bytes they are grepped for.
  */
 export function wantsColor(stream: { isTTY?: boolean }, env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-    return stream.isTTY === true && (env.NO_COLOR ?? "") === "";
+    return stream.isTTY === true && (env.NO_COLOR ?? "") === "" && env.TERM !== "dumb";
 }
 
 /** What a printed line means at a glance: it worked, look at it, or it did not work. */

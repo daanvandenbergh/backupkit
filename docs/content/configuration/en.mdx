@@ -159,7 +159,7 @@ Backupkit still adds its own safety options on the command line, which override 
 ssh-add /path/to/that/key      # once per agent, in the session backupkit runs from
 ```
 
-Without that, `ssh myserver` still works for you - ssh prompts on your terminal - while every backupkit run fails to authenticate. When it does, backupkit names the cause and the fix in one line: `the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /path/to/that/key`.
+Without that, `ssh myserver` still works for you - ssh prompts on your terminal - while every backupkit run fails to authenticate. When it does, backupkit names the cause and the fix in one line: `the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /path/to/that/key`. A `start` that is already running sees only the agent it was started with. When that one has ended - you logged out and in again, say - the line reads `the ssh-agent is not answering`: run `ssh-add`, and start backupkit again from the same terminal.
 
 A root service is a different session again, with root's `ssh_config` and root's agent - if you want a schedule that survives a logout without an agent to babysit, use an explicit remote with a key that has no passphrase.
 
@@ -302,7 +302,7 @@ Paths are normalized when the config loads: duplicate slashes collapse and a tra
 
 That matters most for push targets. The destination is written verbatim into the archive host's forced command as the jail root, and the jail compares it against incoming paths as a literal prefix - so an un-normalized form would be rejected on every operation.
 
-**A push `destination` also may not contain whitespace or quote characters**, jailed or not. rsync backslash-escapes a space when it re-serializes its own `--server` argv, and the receiving side word-splits that argv. So a destination like `/Volumes/My Backups` passes validation, prints a plausible-looking jail line, lets every lifecycle command through - and then fails the actual data transfer on every run. A pull destination is purely local and is unaffected.
+**A push `destination` also may not contain whitespace or quote characters**, jailed or not. rsync backslash-escapes a space when it re-serializes its own `--server` argv, and the receiving side word-splits that argv. So a destination like `/Volumes/My Backups` passes validation, prints a plausible-looking jail line, lets every lifecycle command through - and then fails the actual data transfer on every run. The same goes for ``\ ! # $ & ; | < > ( ) { } ` `` in the destination of a jailed target: rsync puts a backslash before them, and the jail lets none through. Without the jail they work, except for a backslash at the very end. A pull destination is purely local and is unaffected.
 
 `minFree` is either `"N%"` (0-50) or an absolute binary size with a `K`/`M`/`G`/`T` suffix - `"500M"`, `"10G"`, `"1.5T"`. Both forms accept a decimal.
 

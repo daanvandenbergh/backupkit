@@ -12,7 +12,7 @@
  * tools through exec/.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { loadConfig } from "../config/config.js";
@@ -95,6 +95,7 @@ export function defaultDeps(): CliDeps {
             chmod: (path, mode) => {
                 chmodSync(path, mode);
             },
+            mode: (path) => statSync(path).mode & 0o7777,
             rename: (from, to) => {
                 renameSync(from, to);
             },
@@ -238,15 +239,30 @@ export function isEntryPoint(moduleUrl: string, argv1: string | undefined): bool
     return moduleUrl === pathToFileURL(resolved).href;
 }
 
+/**
+ * Make sure that output which cannot be written stops nothing.
+ *
+ * Nobody is reading (`| head`, a `tee` that died) or nothing can be written
+ * (`> file` on a full disk). Node turns an `error` event without a listener
+ * into a crash, and that ended a scheduler halfway through a backup, its lock
+ * left behind. The line is lost; the next one is tried again.
+ *
+ * And Node waits for a terminal with every line. Ctrl-S holds one until Ctrl-Q:
+ * one such key, weeks ago, and no target had a backup since, below a green line.
+ * Now the lines wait, and the backups go on.
+ */
+export function neverStopFor(stream: NodeJS.WriteStream): void {
+    stream.on("error", () => undefined);
+    // ponytail: Node has no public way to say this; without the handle it is as it was.
+    const { _handle: handle } = stream as { _handle?: { setBlocking?: (blocking: boolean) => unknown } };
+    if (stream.isTTY) {
+        handle?.setBlocking?.(false);
+    }
+}
+
 // Run only when executed as the bin entry, not when imported by tests.
 if (isEntryPoint(import.meta.url, process.argv[1])) {
-    // Nobody is reading (`| head`, a `tee` that died) or nothing can be written
-    // (`> file` on a full disk). Node turns an `error` event without a listener
-    // into a crash, and that ended a scheduler halfway through a backup, its lock
-    // left behind. The line is lost; the next one is tried again.
-    for (const stream of [process.stdout, process.stderr]) {
-        stream.on("error", () => undefined);
-    }
+    [process.stdout, process.stderr].forEach(neverStopFor);
     main(process.argv.slice(2)).then(
         (code) => {
             process.exitCode = code;

@@ -519,7 +519,7 @@ export async function runTransfer(params: {
             params.staging === undefined ? leftOut : [],
         );
         const tail = sshStderrTail(result.stderr);
-        const cls = classifyExit(result.exitCode, tail);
+        const cls = classifyExit(result.exitCode, tail, result.stderr);
         attempts.push({ exitCode: result.exitCode, class: cls.class, durationMs: result.durationMs, stderrTail: tail });
 
         /** End the run without a backup. */
@@ -800,7 +800,11 @@ export async function runTransfer(params: {
         // By path: what the disk cannot store is reported by every pass.
         const skipped = [
             ...new Map([...unread, ...(result.exitCode === 23 ? skippedPaths(result.stderr) : [])].map((entry) => [entry.path, entry])).values(),
-        ];
+        ].map((entry) => {
+            // The unfinished snapshot has another name by the time that somebody reads this.
+            const copy = `${sanitize(params.spec.dst.path)}/`;
+            return entry.inCopy && entry.path.startsWith(copy) ? { ...entry, path: entry.path.slice(copy.length) } : entry;
+        });
         const notIntact = [...damaged].map((path) => sanitize(readableName(path)));
         if (damaged.size > 0) {
             const paths = notIntact;
@@ -820,6 +824,8 @@ export async function runTransfer(params: {
             const them = one ? "it" : "them";
             const advice = skipped.every((entry) => entry.reason === IN_THE_WAY)
                 ? `Delete what has ${one ? "that name" : "those names"} from the copy yourself`
+                : skipped.every((entry) => entry.inCopy)
+                ? `The disk of the copy cannot store ${them} - rename ${them}, use another disk`
                 : `Check that ${one ? "it exists and is readable" : "they exist and are readable"}`;
             const missing =
                 params.staging === undefined
@@ -985,7 +991,7 @@ export async function dryRunStats(params: {
             // The stats come last, after a line for every socket in the source.
             const result = await execFn(params.rsyncBin, argv, { env: params.env, maxCapturedChars: TRANSFER_CAPTURE_CHARS, fewOf: ofEveryFile });
             const tail = sshStderrTail(result.stderr);
-            const cls = classifyExit(result.exitCode, tail);
+            const cls = classifyExit(result.exitCode, tail, result.stderr);
             if (!cls.promote) {
                 throw new TransferError(`sizing up the changes failed: ${cls.message}`, {
                     exitCode: result.exitCode,
@@ -1062,7 +1068,7 @@ export async function verifyTransfer(params: {
                 }),
             );
             const tail = sshStderrTail(result.stderr);
-            const cls = classifyExit(result.exitCode, tail);
+            const cls = classifyExit(result.exitCode, tail, result.stderr);
             /** Give up on this pass: not everything was compared. */
             const unfinished = (why: string): never => {
                 throw new TransferError(`checking the copy against the source did not finish: ${why}`, {

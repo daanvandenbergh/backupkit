@@ -341,7 +341,8 @@ async function checkCopy(
     const before = new Map(first.map((entry) => [entry.name, entry.stamp]));
     await sleep(NEXT_SECOND_MS, signal);
     const second = await check();
-    const wrong = second.filter((entry) => entry.damaged || before.get(entry.name) === entry.stamp);
+    // One that is in the copy only always has the stamp of 1970. The second copy deleted it, so it was made and deleted once more: a journal of a database.
+    const wrong = second.filter((entry) => entry.damaged || (before.get(entry.name) === entry.stamp && !entry.line.startsWith("*deleting")));
     const names = second.filter((entry) => !wrong.includes(entry)).map((entry) => entry.name);
     const one = names.length === 1;
     // Nor what could not be read any more, which looks like other content: that was not copied again, and says nothing about a disk.
@@ -1065,6 +1066,8 @@ export async function runTarget(
     /** The snapshots of which nobody knows whose they are, and that are left alone. */
     let others: string[] = [];
     let lookedUpTo: string | undefined;
+    /** Whether the snapshot is getting its name: what goes wrong then does not say that it has not. */
+    let saving = false;
     let lastBackup: Date | null = null;
     /** The folder of a local archive, once this run may write to it. */
     let folder: string | undefined;
@@ -1089,6 +1092,7 @@ export async function runTarget(
         ...(others.length === 0 ? {} : { others }),
         ...(lookedUpTo === undefined ? {} : { lookedUpTo }),
         ...(folder === undefined ? {} : { folders: [folder] }),
+        ...(saving ? { maybeSaved: true } : {}),
         // The archive knows it, also when no report does.
         ...(status !== "success" && status !== "warning" && lastBackup !== null ? { lastSuccessAt: lastBackup.toISOString() } : {}),
     });
@@ -1150,7 +1154,6 @@ export async function runTarget(
             // the same files, or the run reports are gone. What would have to be copied tells. Asked before the
             // transfer, and as if there were no unfinished one: a link that drops halfway leaves counts that say nothing.
             let strange = false;
-            const latestOwn = ours.at(-1) ?? "";
             if (newest !== null && newest <= formatSnapshotName(deps.now()) && !ours.includes(newest)) {
                 const dst = partialEndpoint(target, formatSnapshotName(new Date(start.getTime() + 1000)));
                 const { totalFiles, folders, filesTransferred, createdFiles, createdFolders } = await deps.estimate({
@@ -1415,12 +1418,17 @@ export async function runTarget(
                 deps.log.warn(changing);
             }
 
-            historyInsertion = detectHistoryInsertion(complete, await markOf(complete));
+            const before = await markOf(complete);
+            // Now: the report that follows names them, and then they are no news.
+            const recent = before?.appeared?.length ?? 0;
+            historyInsertion = detectHistoryInsertion(complete, before);
             // Also when this process is killed before it has reported anything: whose snapshot is it then, and what did it find?
             await deps.saved(report("failed", null, STOPPED_WHILE_SAVING));
 
             // Promote: atomic rename <name>.partial -> <name>.
+            saving = true;
             await deps.store.promote(snapName);
+            saving = false;
             if (onlyFiles && stats !== null && stats.totalFiles > 1) {
                 lookedUpTo = snapName;
             }
@@ -1485,7 +1493,6 @@ export async function runTarget(
                 // Of a mark about another disk, none is here.
                 others = listed.filter((name) => mark?.others?.includes(name));
                 // Once, by the first run after them. Backups of this target can be among them, when its reports are gone or could not be written.
-                const recent = others.filter((name) => name > latestOwn).length;
                 if (recent > 0) {
                     deps.log.warn(
                         `${recent} snapshot${recent === 1 ? "" : "s"} came since the last run on record, and nothing says that this target made ` +
@@ -1640,6 +1647,8 @@ export async function runTarget(
         if (isBackupkitError(error) && error.code === "lock-held") {
             throw error;
         }
+        // One that was there already is not of this run.
+        saving &&= !(error instanceof SnapshotStoreError);
         const message = describeError(error);
         if (options.signal?.aborted === true) {
             deps.log.failure("warn", "stopped before finishing - shutdown requested", { snapshot: snapName });

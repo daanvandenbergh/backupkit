@@ -95,7 +95,7 @@ import {
     recordEmpty,
     runIdFor,
     snapshotCaveat,
-    STOPPED_WHILE_SAVING,
+    maybeSaved,
     unattestedBelow,
     writeTargetReport,
 } from "./internal/reports.js";
@@ -1172,6 +1172,11 @@ export class Backupkit {
         return empty.length < kinds.length ? disownEmpty(reports, empty) : reports;
     }
 
+    /** The newest report of a target, if there is one: for the skips that are put on record once and not every time. */
+    private async lastReport(target: ResolvedTarget): Promise<TargetRunReport | undefined> {
+        return (await this.reportsOf(target).catch(() => []))[0];
+    }
+
     /** What every report has to say of the target it is about, or it would count for another archive or mode. */
     private aboutTarget({ dst, mode }: ResolvedTarget): Required<Pick<TargetRunReport, "archive" | "mode">> {
         return { archive: this.placeOf(dst), mode };
@@ -1337,8 +1342,8 @@ export class Backupkit {
                     settled && report.reason === "config-changed"
                         ? // It has the date of the last backup as well, so it counts as a run that was skipped.
                           { ...report, status: "skipped" }
-                        : report.error === STOPPED_WHILE_SAVING && names.includes(report.snapshot ?? "")
-                          ? // Killed right after its snapshot had got its name: that is the backup.
+                        : maybeSaved(report) && names.includes(report.snapshot ?? "")
+                          ? // Killed, or cut off, right after its snapshot had got its name: that is the backup.
                             { ...report, status: "success" }
                           : report,
                 ),
@@ -1915,7 +1920,8 @@ export class Backupkit {
                 // rehydration and `status` derive from, so the evidence of what
                 // went wrong was destroyed by the reporting of it. So did a cron
                 // job, a new process every ten minutes, during one long backup.
-                const repeat = this.lockHeldSince.has(target.name) || (await this.reportsOf(target).catch(() => []))[0]?.reason === "lock-held";
+                // Another holder is another episode: `status` named the one of yesterday.
+                const repeat = this.lockHeldSince.has(target.name) || (await this.lastReport(target))?.error === held.error;
                 if (!this.lockHeldSince.has(target.name)) {
                     this.lockHeldSince.set(target.name, this.deps.now().getTime());
                 }
@@ -1939,8 +1945,9 @@ export class Backupkit {
 
         // A repeat disk-low skip is not persisted: one report per episode keeps
         // the condition from erasing the 50-report history that backoff
-        // rehydration and status() derive from.
-        const repeatDiskLow = wasDiskLow && report.status === "skipped" && report.reason === "disk-low";
+        // rehydration and status() derive from. A cron job is a new process
+        // each time, so what is on disk is asked as well.
+        const repeatDiskLow = report.status === "skipped" && report.reason === "disk-low" && (wasDiskLow || (await this.lastReport(target))?.reason === "disk-low");
         if (options.dryRun !== true && !repeatDiskLow) {
             await this.persistReport(target, report);
         }
@@ -2599,7 +2606,7 @@ export class Backupkit {
                 );
                 // Only a dropped link is thrown here, and so retried: it goes on
                 // where it stopped, where a second `restore` has to start over.
-                const cls = classifyExit(result.exitCode, sshStderrTail(result.stderr));
+                const cls = classifyExit(result.exitCode, sshStderrTail(result.stderr), result.stderr);
                 if (cls.retriable) {
                     throw new TransferError(cls.message, { exitCode: result.exitCode, retriable: true, stderrTail: "" });
                 }

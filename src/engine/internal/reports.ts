@@ -273,9 +273,14 @@ function completed(report: TargetRunReport): boolean {
 /** The error of a run that was killed while it gave its snapshot its name, or right after. */
 export const STOPPED_WHILE_SAVING = "backupkit stopped while it saved the snapshot";
 
+/** Whether a run ended while its snapshot got its name, so that only the archive knows whether it has it. */
+export function maybeSaved(report: TargetRunReport): boolean {
+    return report.error === STOPPED_WHILE_SAVING || report.maybeSaved === true;
+}
+
 /** The snapshot that a run made, or may have, and null for one that failed before: another target can have made one of that name in the same second. */
 export function madeSnapshot(report: TargetRunReport): string | null {
-    return completed(report) || report.error === STOPPED_WHILE_SAVING ? report.snapshot : null;
+    return completed(report) || maybeSaved(report) ? report.snapshot : null;
 }
 
 /** Whether a run wrote something to the destination, or may have. */
@@ -589,6 +594,8 @@ export interface HistoryMark {
      * another source was not the newest at any run, so nobody looked at it, and retention deleted it without a word.
      */
     others?: string[];
+    /** Those of the `others` that were not among them at the last run: they are worth a line in the log. Never in a report. */
+    appeared?: string[];
 }
 
 /** Whether the mark on `report` is about the archive with the snapshots `complete`, and not about another disk in its place. */
@@ -712,6 +719,7 @@ export function markFor(complete: readonly string[], reports: readonly TargetRun
         count: Math.min(known.count, counted) + since.length - unknown.length,
         ...(strangers.length === 0 ? {} : { strangers }),
         others: strange ? others : [...others, ...unknown],
+        ...(strange || unknown.length === 0 ? {} : { appeared: unknown }),
     };
 }
 

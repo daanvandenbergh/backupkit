@@ -60,7 +60,7 @@ The easy fix is to install backupkit on the archive server too, and run this aft
 
 ```bash
 sudo backupkit jail install     # atomic and idempotent
-backupkit jail status           # exits 1 unless the installed copy matches the package
+backupkit jail status           # exits 1 unless the installed copy matches the package and every account may run it
 ```
 
 `jail install` reads no config. It copies the shipped script to `/usr/local/bin/backupkit-remote` via a temp file and a rename, so an interrupted install never leaves half a jail behind. `jail status` needs no root, which makes it a cheap monitoring check.

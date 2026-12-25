@@ -205,6 +205,8 @@ export interface FakeDepsOptions {
     env?: Record<string, string | undefined>;
     /** Scripted exec results by `bin arg0 arg1...` prefix match; first match wins. Default: exit 0, empty output. */
     execResults?: { match: (bin: string, args: string[]) => boolean; result: ExecResult }[];
+    /** The permission bits of every file. Default 0o755. */
+    fileMode?: number;
     /** When set, loadContext throws this (config-error simulation). */
     loadFailure?: Error;
     /** Pre-existing in-memory files (path -> content). */
@@ -257,6 +259,7 @@ export function fakeDeps(options: FakeDepsOptions = {}): FakeDeps {
             chmod: (path, mode) => {
                 chmods.push({ path, mode });
             },
+            mode: () => options.fileMode ?? 0o755,
             rename: (from, to) => {
                 const content = fileMap.get(from);
                 if (content === undefined) {

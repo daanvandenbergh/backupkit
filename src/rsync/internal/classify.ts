@@ -95,6 +95,13 @@ const STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
         needle: /@ERROR: auth failed/,
         meaning: "the rsync DAEMON on the far side refused the login (this is rsync's own auth, not ssh's)",
     },
+    {
+        needle: /overflow: xflags=|buffer overflow: recv_file_entry/,
+        meaning:
+            "one path in the source is longer than the rsync that receives it can take (1023 bytes on a Mac, 4095 on Linux, " +
+            "and most letters outside English are 2 or 3), and that ends every run - shorten that path, or add its folder to the " +
+            "exclude list; it comes right after the one that rsync names behind lastname=",
+    },
     { needle: /@ERROR: (chdir|Unknown module)/, meaning: "the rsync daemon has no such module, or cannot enter it" },
     {
         needle: /protocol version mismatch/,
@@ -602,8 +609,10 @@ function unstorablePath(line: string): string | null {
 
 /** One source path that is not in the backup. */
 export interface SkippedPath {
-    /** The path as rsync printed it, sanitized. */
+    /** The path as rsync printed it, sanitized, with its accents where it wrote codes for them. */
     path: string;
+    /** Whether it is the path in the copy, whose disk could not store it, and not the one at the source. */
+    inCopy: boolean;
     /** rsync's own reason ("Permission denied"), or null when the line had none. */
     reason: string | null;
 }
@@ -619,15 +628,19 @@ export function skippedPaths(stderr: string, onlyUnreadable = false): SkippedPat
     for (const line of stderrLines(stderr).filter((line) => !onlyUnreadable || unreadablePath(line) !== null)) {
         const unlisted = UNLISTED.find((kind) => kind.line.test(line));
         const noRoom = NO_ROOM.exec(line)?.[1];
-        const path = unreadablePath(line) ?? unstorablePath(line) ?? unlisted?.line.exec(line)?.[1] ?? noRoom;
+        const inCopy = unstorablePath(line);
+        const path = unreadablePath(line) ?? inCopy ?? unlisted?.line.exec(line)?.[1] ?? noRoom;
         if (path === undefined) {
             continue;
         }
         // rsync's tail is `...: <reason> (<errno>)`; keep the words, drop the number.
         // Of the end only: the line can be as long as the other machine likes.
         const reason = /:\s*([A-Za-z][^:()]*?)\s*\(\d+\)\s*$/.exec(line.slice(-200))?.[1] ?? null;
+        // Not of a name that is no text: the codes say more of that one.
+        const text = readableName(unescapeName(path));
         found.push({
-            path: sanitize(path.replaceAll("/./", "/")),
+            path: sanitize((text.includes("\ufffd") ? path : text).replaceAll("/./", "/")),
+            inCopy: inCopy !== null,
             reason:
                 unlisted !== undefined
                     ? unlisted.reason
@@ -746,19 +759,16 @@ function stderrLines(stderr: string): string[] {
     return stderr.split("\n").map((line) => line.trim());
 }
 
-/** The last non-empty line of a sanitized tail that looks like rsync reporting an error, or null. */
-function rsyncErrorLine(stderrTail: string): string | null {
-    const lines = stderrTail
-        .split("\n")
-        .map((line) => line.trim())
-        .filter((line) => line !== "");
+/** The last line of a raw stderr that looks like rsync reporting an error, sanitized, or null. */
+function rsyncErrorLine(stderr: string): string | null {
+    const lines = stderrLines(stderr);
     // Last match, not first: rsync prints the specific failure and THEN its
     // generic `rsync error: ... at main.c(...)` summary, so scanning forward
     // for the useful line means walking back past the summary.
     for (let i = lines.length - 1; i >= 0; i -= 1) {
         const line = lines[i];
-        if (/^(rsync:|ERROR:|@ERROR|backupkit-remote:)/.test(line) && !/^rsync error: .* at [a-z_]+\.c\(/.test(line)) {
-            return line;
+        if (/^(rsync:|ERROR:|@ERROR|backupkit-remote:|overflow:)/.test(line)) {
+            return sanitize(line);
         }
     }
     return null;
@@ -767,10 +777,13 @@ function rsyncErrorLine(stderrTail: string): string | null {
 /** How much of rsync's own stderr line is carried into the message before it is trimmed. */
 const SAID_MAX_CHARS = 300;
 
-/** The matched meaning (or null) and the quoted `[rsync said: ...]` clause (or "") for one tail. */
-function rsyncStderrParts(stderrTail: string): { meaning: string | null; quoted: string } {
+/**
+ * The matched meaning (or null) and the quoted `[rsync said: ...]` clause (or "") for one tail. The line comes out of the
+ * raw `stderr`: a sanitized tail is one line, and nothing was quoted as soon as ssh had printed a warning before it.
+ */
+function rsyncStderrParts(stderrTail: string, stderr: string): { meaning: string | null; quoted: string } {
     const meaning = STDERR_MEANING.find(({ needle }) => needle.test(stderrTail))?.meaning ?? null;
-    const said = rsyncErrorLine(stderrTail);
+    const said = rsyncErrorLine(stderr);
     const trimmed = said === null || said.length <= SAID_MAX_CHARS ? said : `${said.slice(0, SAID_MAX_CHARS)}...`;
     return { meaning, quoted: trimmed === null ? "" : ` [rsync said: ${trimmed}]` };
 }
@@ -781,7 +794,7 @@ function rsyncStderrParts(stderrTail: string): { meaning: string | null; quoted:
  * already be sanitized.
  */
 export function describeRsyncStderr(stderrTail: string): string | null {
-    const { meaning, quoted } = rsyncStderrParts(stderrTail);
+    const { meaning, quoted } = rsyncStderrParts(stderrTail, stderrTail);
     if (meaning === null && quoted === "") {
         return null;
     }
@@ -801,8 +814,8 @@ export function describeRsyncStderr(stderrTail: string): string | null {
  * the far side went away before finishing ... or a jail that refused". The
  * exit code stays, because it is the fact that decided retry vs fail.
  */
-function transferMessage(generic: string, exitCode: number | null, stderrTail: string): string {
-    const { meaning, quoted } = rsyncStderrParts(stderrTail);
+function transferMessage(generic: string, exitCode: number | null, stderrTail: string, stderr: string): string {
+    const { meaning, quoted } = rsyncStderrParts(stderrTail, stderr);
     if (meaning === null) {
         return `${generic}${quoted}`;
     }
@@ -846,7 +859,7 @@ function row(cls: ExitClass, retriable: boolean, promote: boolean, message: stri
  * (shared/sanitize) - the permanent ssh patterns are matched against the
  * sanitized tail by contract.
  */
-export function classifyExit(exitCode: number | null, stderrTail: string): ExitClassification {
+export function classifyExit(exitCode: number | null, stderrTail: string, stderr = stderrTail): ExitClassification {
     if (exitCode === null || exitCode === 20) {
         return row("signal", false, false, "rsync terminated by signal - not retried (shutdown path)");
     }
@@ -857,14 +870,14 @@ export function classifyExit(exitCode: number | null, stderrTail: string): ExitC
         return row("warning", false, true, "rsync completed with vanished source files (exit 24)");
     }
     if (exitCode === 23) {
-        return row("warning", false, true, transferMessage("rsync completed with skipped files (exit 23)", exitCode, stderrTail));
+        return row("warning", false, true, transferMessage("rsync completed with skipped files (exit 23)", exitCode, stderrTail, stderr));
     }
     if (JAIL_REJECTED.test(stderrTail)) {
         return row(
             "fatal",
             false,
             false,
-            transferMessage(`the backup server refused the command (rsync exit ${exitCode})`, exitCode, stderrTail),
+            transferMessage(`the backup server refused the command (rsync exit ${exitCode})`, exitCode, stderrTail, stderr),
         );
     }
     if (TRANSIENT_EXIT_CODES.has(exitCode)) {
@@ -876,6 +889,7 @@ export function classifyExit(exitCode: number | null, stderrTail: string): ExitC
                 `the link to the remote died mid-transfer (rsync exit ${exitCode}) - a network drop, not your data`,
                 exitCode,
                 stderrTail,
+                stderr,
             ),
         );
     }
@@ -892,7 +906,7 @@ export function classifyExit(exitCode: number | null, stderrTail: string): ExitC
             "disk",
             false,
             false,
-            transferMessage("rsync file I/O error (exit 11) - disk full or destination unwritable", exitCode, stderrTail),
+            transferMessage("rsync file I/O error (exit 11) - disk full or destination unwritable", exitCode, stderrTail, stderr),
         );
     }
     if (exitCode === 25) {
@@ -910,8 +924,9 @@ export function classifyExit(exitCode: number | null, stderrTail: string): ExitC
                 `rsync hard failure (exit ${exitCode}) - likely a backupkit bug or an unsupported rsync; not retried`,
                 exitCode,
                 stderrTail,
+                stderr,
             ),
         );
     }
-    return row("fatal", false, false, transferMessage(`rsync failed (exit ${exitCode}) - not retried`, exitCode, stderrTail));
+    return row("fatal", false, false, transferMessage(`rsync failed (exit ${exitCode}) - not retried`, exitCode, stderrTail, stderr));
 }

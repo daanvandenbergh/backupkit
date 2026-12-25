@@ -92,7 +92,7 @@ function installCommandFor(dest: string): string {
         : `sudo backupkit jail install --path ${dest}`;
 }
 
-/** Report whether the installed copy at `dest` matches the shipped script. Exit 0 only when it does. */
+/** Report whether the installed copy at `dest` matches the shipped script and can be run. Exit 0 only when both are so. */
 function status(deps: CliDeps, dest: string): number {
     const shipped = readShipped(deps);
     if (shipped === null) {
@@ -105,6 +105,14 @@ function status(deps: CliDeps, dest: string): number {
     if (deps.files.read(dest) !== shipped) {
         deps.stdout(
             `Jail script: ${dest} differs from the version this package ships (${deps.version}) - an old copy can miss a security fix or reject backups. Update it with: ${installCommandFor(dest)}`,
+        );
+        return 1;
+    }
+    const mode = deps.files.mode(dest);
+    if ((mode & 0o555) !== 0o555) {
+        // sshd starts it as the account that logs in, and that one gets a bare "Permission denied".
+        deps.stdout(
+            `Jail script: ${dest} is up to date, but not every account may read and run it (mode ${mode.toString(8).padStart(4, "0")}), so pushes can be rejected. Repair it with: ${installCommandFor(dest)}`,
         );
         return 1;
     }

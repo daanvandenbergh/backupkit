@@ -10,12 +10,14 @@
 import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it, vi } from "vitest";
 
+import { exec } from "../../exec/exec.js";
 import { ConfigError, LockHeldError, SshError } from "../../shared/errors.js";
-import { defaultDeps, isEntryPoint, main } from "../main.js";
+import { defaultDeps, isEntryPoint, main, neverStopFor } from "../main.js";
 import { fakeDeps } from "./fakes.js";
 
 describe("bare invocation and global flags", () => {
@@ -264,5 +266,39 @@ describe("bin entry detection", () => {
     it("does not match another script, an unresolvable path, or no argv[1]", () => {
         expect(isEntryPoint(import.meta.url, join(tmpdir(), "some-other-script.js"))).toBe(false);
         expect(isEntryPoint(import.meta.url, undefined)).toBe(false);
+    });
+});
+
+// Ctrl-S in the terminal of `backupkit start` held up every target for as long as nobody pressed Ctrl-Q: no backup, and no line about it.
+describe("neverStopFor", () => {
+    /** A stream as Node makes one, with a handle that notes what it is told. */
+    function streamWith(isTTY: boolean, handle: boolean): { stream: NodeJS.WriteStream; told: boolean[] } {
+        const told: boolean[] = [];
+        const stream = Object.assign(new PassThrough(), { isTTY, ...(handle ? { _handle: { setBlocking: (on: boolean) => told.push(on) } } : {}) });
+        return { stream: stream as unknown as NodeJS.WriteStream, told };
+    }
+
+    it.each([
+        ["a terminal", true, [false]],
+        ["a pipe or a file, which Node does not wait for or cannot do without", false, []],
+    ])("%s", (_label, isTTY, expected) => {
+        const { stream, told } = streamWith(isTTY, true);
+        neverStopFor(stream);
+        expect(told).toEqual(expected);
+        expect(() => stream.emit("error", new Error("EPIPE"))).not.toThrow();
+    });
+
+    it("does without the handle, which is private to Node", () => {
+        const { stream } = streamWith(true, false);
+        neverStopFor(stream);
+        expect(() => stream.emit("error", new Error("EIO"))).not.toThrow();
+    });
+
+    // Should a later Node take it away, then this says so, and not a scheduler that stands still.
+    it("this Node has it, on a real terminal", async () => {
+        const code = "console.log(`${process.stdout.isTTY} ${typeof process.stdout._handle?.setBlocking}`)";
+        const args = process.platform === "darwin" ? ["-q", "/dev/null", process.execPath, "-e", code] : ["-qec", `'${process.execPath}' -e '${code}'`, "/dev/null"];
+        const { stdout } = await exec("script", args, { env: process.env as Record<string, string>, timeoutMs: 20_000 });
+        expect(stdout).toContain("true function");
     });
 });

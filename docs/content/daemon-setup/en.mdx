@@ -87,6 +87,7 @@ Two ways forward:
 **Give the service its own passphrase-less key.** The usual answer for an unattended backup: a key that exists only for this, with only the access the backup needs.
 
 ```bash
+sudo mkdir -p /etc/backupkit/keys
 sudo ssh-keygen -t ed25519 -N "" -f /etc/backupkit/keys/archive_ed25519
 ssh-copy-id -i /etc/backupkit/keys/archive_ed25519.pub backup@archive.example.com
 ```
