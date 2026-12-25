@@ -113,7 +113,14 @@ It prints one line on startup naming how many targets are scheduled, then logs e
 "logging": { "level": "info", "file": "/home/dan/.backupkit/backupkit.log" },
 ```
 
-Closing the terminal stops `start` and `run` the way Ctrl-C does: the transfer ends, the lock is released, and the next run resumes it. To let one outlive its terminal, use `tmux`, or send its output elsewhere: `nohup backupkit start > /dev/null 2>&1 &`.
+Closing the terminal stops `start` and `run` the way Ctrl-C does: the transfer ends, the lock is released, and the next run resumes it. To let one outlive its terminal, use `tmux`. Or load the keys first, and then start it without a terminal:
+
+```bash
+backupkit check
+nohup backupkit start < /dev/null > /dev/null 2>&1 &
+```
+
+Keep the `< /dev/null`: without it, a key that is not loaded asks for its passphrase in the background, where nobody can answer, and the shell stops the whole scheduler. With it, that target fails and `backupkit status` says why.
 
 Output that cannot be written never stops a backup. Ctrl-S in the terminal only holds the text back: the backups go on, and Ctrl-Q shows what happened meanwhile. When `logging.file` cannot be written - its disk is full, say - backupkit reports that once in the terminal, tries again on every line, and notes in the file how many lines are missing once it can. Only a log file that is not safe or not possible to begin with is refused, before anything runs: its folder does not exist, or other users may write to it.
 

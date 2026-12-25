@@ -109,10 +109,16 @@ function status(deps: CliDeps, dest: string): number {
         return 1;
     }
     const mode = deps.files.mode(dest);
-    if ((mode & 0o555) !== 0o555) {
-        // sshd starts it as the account that logs in, and that one gets a bare "Permission denied".
+    const wrong =
+        (mode & 0o022) !== 0
+            ? ["other accounts may change it", "it is no jail"]
+            : // sshd starts it as the account that logs in, and that one gets a bare "Permission denied".
+              (mode & 0o555) !== 0o555
+              ? ["not every account may read and run it", "pushes can be rejected"]
+              : null;
+    if (wrong !== null) {
         deps.stdout(
-            `Jail script: ${dest} is up to date, but not every account may read and run it (mode ${mode.toString(8).padStart(4, "0")}), so pushes can be rejected. Repair it with: ${installCommandFor(dest)}`,
+            `Jail script: ${dest} is up to date, but ${wrong[0]} (mode ${mode.toString(8).padStart(4, "0")}), so ${wrong[1]}. Repair it with: ${installCommandFor(dest)}`,
         );
         return 1;
     }

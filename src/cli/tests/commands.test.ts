@@ -359,6 +359,44 @@ describe("schedule preview", () => {
     });
 });
 
+// With one of them, the table was gone, and nobody saw that another target had failed for days.
+describe("status of a target whose run history cannot be read", () => {
+    const UNREADABLE = new Error("cannot read the run history of db: EACCES");
+
+    it.each([["status"], ["service", "status"]])("%s %s says so, and shows the others", async (...argv) => {
+        const h = fakeDeps();
+        h.engine.statusRows = [statusRow({ target: "web" })];
+        h.engine.statusFailures = [UNREADABLE];
+        expect(await main(argv, h.deps)).toBe(1);
+        expect(h.err).toEqual([expect.stringMatching(/^Error: cannot read the run history of db: EACCES/)]);
+        expect(h.out.join("\n")).toMatch(/TARGET[^]*\nweb /);
+    });
+
+    it("without any other, there is no table that says that nothing is configured", async () => {
+        for (const argv of [["status"], ["service", "status"]]) {
+            const h = fakeDeps();
+            h.engine.statusFailures = [UNREADABLE, UNREADABLE];
+            expect(await main(argv, h.deps)).toBe(1);
+            expect(h.err).toHaveLength(2);
+            expect(h.out.filter((line) => !line.startsWith("Service: "))).toEqual([]);
+        }
+    });
+
+    it("a config without targets is no error", async () => {
+        const h = fakeDeps();
+        expect(await main(["status"], h.deps)).toBe(0);
+        expect(h.out).toEqual(["no targets configured"]);
+    });
+
+    it("--json has the other rows, and the exit code", async () => {
+        const h = fakeDeps();
+        h.engine.statusRows = [statusRow({ target: "web" })];
+        h.engine.statusFailures = [UNREADABLE];
+        expect(await main(["status", "--json"], h.deps)).toBe(1);
+        expect(JSON.parse(h.out.join("\n"))).toEqual([expect.objectContaining({ target: "web" })]);
+    });
+});
+
 describe("daemon", () => {
     it("preflights, starts, and wires signals", async () => {
         const h = fakeDeps();
@@ -1127,6 +1165,18 @@ describe("check", () => {
             const text = h.out.join("\n");
             expect(text).toContain("backupkit start --config /Users/dan/.backupkit/config.jsonc");
             expect(text).toContain("sudo backupkit service install --config /Users/dan/.backupkit/config.jsonc");
+        });
+
+        // `service start` without it changed the service to the config.jsonc next to it, and this one was never backed up.
+        it.each([
+            ["/etc/backupkit/web.jsonc", " --config /etc/backupkit/web.jsonc"],
+            ["/etc/backupkit/config.json", ""],
+            ["/home/R&D/config.jsonc", " --config '/home/R&D/config.jsonc'"],
+        ])("a config %s", async (configPath, flag) => {
+            const h = fakeDeps({ config: makeConfig({ configPath, stateDir: "/var/lib/backupkit", targets: [makeTarget()] }) });
+            expect(await main(["check"], h.deps)).toBe(0);
+            expect(h.out).toContain(`    in this session:   backupkit start${flag}`);
+            expect(h.out).toContain(`    as a root service: sudo backupkit service install${flag}`);
         });
 
         it("omits --config for a config in /etc/backupkit, which every identity finds", async () => {

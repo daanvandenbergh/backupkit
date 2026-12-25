@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { isBackupkitError } from "../../shared/errors.js";
-import { bareShellArg, quoteShellArg } from "../internal/quote.js";
+import { bareShellArg, pasteable, quoteShellArg } from "../internal/quote.js";
 
 describe("quoteShellArg", () => {
     it.each([
@@ -77,5 +77,16 @@ describe("bareShellArg", () => {
         } catch (error) {
             expect(isBackupkitError(error) && error.code === "ssh").toBe(true);
         }
+    });
+});
+
+describe("pasteable", () => {
+    it.each([
+        ["/home/dan/.ssh/id_ed25519", "/home/dan/.ssh/id_ed25519"],
+        ["/home/R&D/config.jsonc", "'/home/R&D/config.jsonc'"],
+        ["/it's", "'/it'\\''s'"],
+        ["", "''"],
+    ])("%s", (value, expected) => {
+        expect(pasteable(value)).toBe(expected);
     });
 });

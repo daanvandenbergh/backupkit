@@ -6,7 +6,7 @@
  * target-name validation shared by every command taking positional targets.
  */
 
-import { dirname } from "node:path";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 
 import { SYSTEM_CONFIG_DIR } from "../../config/config.js";
@@ -24,6 +24,7 @@ import type {
     TargetUnlockReport,
 } from "../../engine/types.js";
 import { describeError } from "../../shared/errors.js";
+import { pasteable } from "../../ssh/internal/quote.js";
 import type { LoggerOptions } from "../../shared/logger.js";
 import { CLOCK_SLACK_MS, describeLastSuccess, formatBytes, formatDuration } from "../../shared/format.js";
 import type { SnapshotInfo } from "../../snapshots/types.js";
@@ -44,8 +45,8 @@ export interface EngineLike {
     start(): Promise<void>;
     /** Graceful stop: abort in-flight work and end the loop. */
     stop(): Promise<void>;
-    /** One row per target: last snapshot, next due, last result, failures, lock state. */
-    status(options?: { targets?: string[] }): Promise<TargetStatus[]>;
+    /** One row per target: last snapshot, next due, last result, failures, lock state. With `onError`, one that cannot be read has no row. */
+    status(options?: { targets?: string[]; onError?: (error: unknown) => void }): Promise<TargetStatus[]>;
     /** List complete snapshots, oldest first. */
     listSnapshots(options?: { targets?: string[] }): Promise<SnapshotInfo[]>;
     /** Copy one snapshot ("latest" accepted) to a non-existent output path; `dryRun` only reports what it would write. */
@@ -68,20 +69,31 @@ export interface CliContext {
 
 /**
  * The ` --config <path>` that a command printed for somebody to run needs, or
- * nothing for the one directory in which a root service looks by itself.
+ * nothing for the two files that a root service finds by itself. Not for any other
+ * one next to them: `service start` then changed the service to `config.jsonc`.
  */
 export function configFlag(configPath: string): string {
-    return dirname(configPath) === SYSTEM_CONFIG_DIR ? "" : ` --config ${configPath}`;
+    const found = ["config.jsonc", "config.json"].map((name) => join(SYSTEM_CONFIG_DIR, name)).includes(configPath);
+    return found ? "" : ` --config ${pasteable(configPath)}`;
 }
 
 /**
- * `configFlag` for a command that was given a config by `--config` or
- * `$BACKUPKIT_CONFIG`, which sudo does not pass on. Without it the printed
- * command looks for a config of its own, and may install another one.
+ * `configFlag` for a command that got its config from `--config`, from
+ * `$BACKUPKIT_CONFIG`, which sudo does not pass on, or from the home of this
+ * user, where root does not look. Without it the printed command looks for a
+ * config of its own, and may install another one.
  */
-export function givenConfigFlag(configArg: string | undefined, deps: Pick<CliDeps, "env">): string {
+export function givenConfigFlag(configArg: string | undefined, deps: Pick<CliDeps, "env" | "loadContext">): string {
     const given = configArg ?? (deps.env.BACKUPKIT_CONFIG || undefined);
-    return given === undefined ? "" : configFlag(given);
+    if (given !== undefined) {
+        return configFlag(given);
+    }
+    try {
+        return configFlag(deps.loadContext().config.configPath);
+    } catch {
+        // None at all, or one with a mistake in it: the printed command says so itself.
+        return "";
+    }
 }
 
 /** Filesystem seam for the service/init commands (fake-able; tests never touch /etc). */

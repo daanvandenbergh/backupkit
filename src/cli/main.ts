@@ -12,7 +12,7 @@
  * tools through exec/.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, fstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { loadConfig } from "../config/config.js";
@@ -260,9 +260,21 @@ export function neverStopFor(stream: NodeJS.WriteStream): void {
     }
 }
 
+/**
+ * Write both streams through one when they end in the same terminal. Each has a
+ * line of its own to wait in: after a Ctrl-Q the red ones came first, and the
+ * screen ended with the green ones of days before.
+ */
+export function keepInOrder(stdout: NodeJS.WriteStream & { fd: number }, stderr: NodeJS.WriteStream & { fd: number }): void {
+    if (stdout.isTTY && stderr.isTTY && fstatSync(stdout.fd).rdev === fstatSync(stderr.fd).rdev) {
+        stderr.write = stdout.write.bind(stdout);
+    }
+}
+
 // Run only when executed as the bin entry, not when imported by tests.
 if (isEntryPoint(import.meta.url, process.argv[1])) {
     [process.stdout, process.stderr].forEach(neverStopFor);
+    keepInOrder(process.stdout, process.stderr);
     main(process.argv.slice(2)).then(
         (code) => {
             process.exitCode = code;

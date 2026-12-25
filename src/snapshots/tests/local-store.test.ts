@@ -380,15 +380,32 @@ describe("LocalSnapshotStore", () => {
         it("deletes what lies too deep for its whole path to be used", async () => {
             await makeDir(NEW);
             const names = ["a", "b", "c", "d"].map((letter) => letter.repeat(200));
-            for (const [index, half] of ["upper", "lower"].entries()) {
+            for (const half of ["upper", "lower"]) {
                 await mkdir(join(tmp, half, ...names), { recursive: true });
                 await writeFile(join(tmp, half, ...names, "file"), "x");
-                await chmod(join(tmp, half, names[0], names[1]), index === 0 ? 0o755 : 0o555);
             }
             await makeDir(OLD);
             // Put together with moves, because no call can make it at once.
             await rename(join(tmp, "lower"), join(tmp, "upper", ...names, "lower"));
+            // Read-only as well, from the bottom of what can be reached: such a folder cannot be moved as it is.
+            const parts = [...names, "lower"];
+            for (let depth = parts.length; depth > 0; depth -= 1) {
+                await chmod(join(tmp, "upper", ...parts.slice(0, depth)), 0o555);
+            }
             await rename(join(tmp, "upper"), join(root, OLD, "upper"));
+            await store.remove(OLD);
+            expect(await readdir(root)).toEqual([NEW]);
+        });
+
+        // A Mac counts letters: a name has 255 of them, of up to 3 bytes each.
+        it.runIf(process.platform === "darwin")("deletes a very long name in a folder that is not so deep", async () => {
+            await makeDir(NEW);
+            await makeDir(OLD);
+            await mkdir(join(tmp, "last"));
+            await writeFile(join(tmp, "last", "\u5b57".repeat(255)), "x");
+            const deep = join(root, OLD, "a".repeat(200), "b".repeat(200));
+            await mkdir(deep, { recursive: true });
+            await rename(join(tmp, "last"), join(deep, "last"));
             await store.remove(OLD);
             expect(await readdir(root)).toEqual([NEW]);
         });

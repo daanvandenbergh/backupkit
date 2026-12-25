@@ -253,7 +253,7 @@ A target whose last backup has a problem and that fails since gets both blocks: 
 
 A healthy target gets no block.
 
-All of it is derived from the run reports and the due calculation, so it is instant. The reports belong to the user that runs the backups: for the service, that makes it `sudo backupkit status`. A history that is there but cannot be read is an error and exit 1, never an empty table. A single report that cannot be read, such as one left by a `sudo backupkit run`, is named in a warning, and the row goes by the others. `service status` prints the same table with a unit-state header on top.
+All of it is derived from the run reports and the due calculation, so it is instant. The reports belong to the user that runs the backups: for the service, that makes it `sudo backupkit status`. A history that is there but cannot be read is an error and exit 1, never an empty table; the other targets still have their rows. A single report that cannot be read, such as one left by a `sudo backupkit run`, is named in a warning, and the row goes by the others. `service status` prints the same table with a unit-state header on top.
 
 ### target
 
@@ -359,7 +359,7 @@ Exit 1 if any target was left locked or could not be reached.
 
 ### check
 
-The readiness gate you run before trusting a config. It validates the config (stopping at the first error), checks your local `rsync` version against the 3.2.5 floor and confirms `ssh` runs, loads keys, opens a test connection to each remote, records host keys for unknown hosts when run on a terminal - and then connects once more the way a scheduled run does, to see that the key was really saved - and prints the `authorized_keys` line for push targets.
+The readiness gate you run before trusting a config. It validates the config (stopping at the first error), checks your local `rsync` version against the 3.2.5 floor and confirms `ssh` runs, loads keys, opens a test connection to each remote, records host keys for unknown hosts when run on a terminal - and then connects once more the way a scheduled run does, to see that the key was really saved - and prints the `authorized_keys` line for push targets. It also fails for a target whose local destination cannot be used: not there, not writable, or without the free space that its `minFree` asks for, so that every run would be skipped.
 
 That last part is informational: the jail is recommended but optional, `check` cannot tell whether a key is really restricted to it, and a `"jail": false` target gets a note instead. A target that shares its key with a jailed one gets a warning, because [each push target behind the jail needs a key of its own](/push-vs-pull/).
 
@@ -375,7 +375,7 @@ Check passed - backupkit is ready. Schedule it either way:
     as a root service: sudo backupkit service install --config /home/dan/.backupkit/config.jsonc
 ```
 
-Two details there are deliberate. Each command carries `--config` unless the checked config lives in `/etc/backupkit`, because that is the only directory a root service finds on its own - a bare `sudo backupkit service install` after checking a config in your home directory would install a service over root's `/etc` copy, or over nothing at all. And when the key of an enabled target is passphrase-protected, the service line is replaced by `NOT POSSIBLE` naming the key, since [a service can never unlock one](/daemon-setup/#a-service-cannot-hold-an-encrypted-key). That is not a failure - the check still passes and still exits 0; only one of the two ways to schedule is open to it.
+Two details there are deliberate. Each command carries `--config` unless the checked config is `/etc/backupkit/config.jsonc` (or `config.json`), because that is the only one a root service finds on its own - a bare `sudo backupkit service install` after checking a config in your home directory would install a service over root's `/etc` copy, or over nothing at all. And when the key of an enabled target is passphrase-protected, the service line is replaced by `NOT POSSIBLE` naming the key, since [a service can never unlock one](/daemon-setup/#a-service-cannot-hold-an-encrypted-key). That is not a failure - the check still passes and still exits 0; only one of the two ways to schedule is open to it.
 
 If any remote is an `ssh_config` alias, it adds a note alongside that service line: the check resolved that alias against *your* `ssh_config` and *your* agent, and a root service resolves it against root's. The note rides with the service line, so a config that also holds a passphrase-protected key prints the `NOT POSSIBLE` line instead and no alias note.
 
@@ -473,7 +473,7 @@ Three deliberate exceptions:
 | Code | Meaning |
 | --- | --- |
 | `0` | Success - also when a backup was saved with a warning, such as a file that could not be read. And bare `backupkit`, `--help`, and idempotent service no-ops |
-| `1` | Runtime failure - a target that was due is not backed up (it failed, its disk is too full, it is waiting after an earlier failure, or the run was stopped), the run history could not be read, a deletion failed, a check failed, a target was left locked, `start`/`stop`/`restart` ran with no unit installed, no logs were found, `init` found a config already in the way, a root-only verb ran without root, or `jail status` found the script missing or outdated |
+| `1` | Runtime failure - a target that was due is not backed up (it failed, its disk is too full, it is waiting after an earlier failure, or the run was stopped), the run history could not be read, a deletion failed, a check failed, a target was left locked, `start`/`stop`/`restart` ran with no unit installed, no logs were found, `init` found a config already in the way, a root-only verb ran without root, or `jail status` found the script missing, outdated or with a mode that is not right |
 | `2` | Config error |
 | `3` | Lock held - another run is working on a target, so it was skipped. Try again later |
 | `64` | Bad usage - unknown flag, subcommand, or target |

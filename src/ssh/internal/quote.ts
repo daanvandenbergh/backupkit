@@ -32,6 +32,11 @@ export function quoteShellArg(value: string): string {
     return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
+/** `value` in a command that a person is to paste into a shell: as it is when it can be, so that it stays easy to read. */
+export function pasteable(value: string): string {
+    return BARE_SAFE.test(value) ? value : quoteShellArg(value);
+}
+
 /**
  * The quoter for a remote whose shell cannot parse quotes at all: return the
  * element unchanged, but ONLY if it is provably one inert shell word

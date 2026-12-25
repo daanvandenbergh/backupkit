@@ -864,7 +864,7 @@ export function unattestedBelow(
 }
 
 /** What a backup says that has nothing in it. */
-export const NO_FILES = "there were no files in the source";
+export const NO_FILES = "there were no files in the source, or `exclude` leaves them all out";
 
 /** What is known of a snapshot that a run without a source saved, before anybody has looked into it. */
 const NO_SOURCE = "EMPTY or NOT complete - the source was missing or empty when it was saved";
@@ -973,6 +973,9 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
     let lastErrorAt: Date | null = null;
     let lastWarning: string | null = null;
     let lastSuccessAt: Date | null = null;
+    // When the last backup was ready. The run that waited for its lock began later, and `status` said FAILED about a target
+    // that somebody had just backed up by hand. Not a time that is still to come: that hid every failure until then.
+    const ready = Math.max(0, ...reports.filter((report) => completed(report) && !isAhead(new Date(report.finishedAt), now)).map(({ finishedAt }) => validDate(finishedAt)?.getTime() ?? 0));
     for (const report of reports) {
         if (typeof report.lastSuccessAt === "string") {
             lastSuccessAt = latestBackup(lastSuccessAt, validDate(report.lastSuccessAt), now);
@@ -982,7 +985,7 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
         // the failed run itself can be the one that saved it.
         const startedAt = Math.floor(Date.parse(report.startedAt) / 1000) * 1000;
         const settled =
-            backedUp || (lastSuccessAt !== null && !isAhead(lastSuccessAt, now) && startedAt <= lastSuccessAt.getTime());
+            backedUp || Date.parse(report.finishedAt) < ready || (lastSuccessAt !== null && !isAhead(lastSuccessAt, now) && startedAt <= lastSuccessAt.getTime());
         if (settled && report.status !== "success" && report.status !== "warning") {
             continue;
         }

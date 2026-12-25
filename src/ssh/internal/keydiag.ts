@@ -21,7 +21,7 @@ import { isAbsolute, join } from "node:path";
 
 import { exec, type ExecResult } from "../../exec/exec.js";
 import { sanitize } from "../../shared/sanitize.js";
-import { quoteShellArg } from "./quote.js";
+import { pasteable } from "./quote.js";
 
 /** Inputs for one alias-auth diagnosis. */
 export interface AliasAuthDiagnosisOptions {
@@ -175,7 +175,7 @@ async function agentState(options: AliasAuthDiagnosisOptions): Promise<AgentStat
  * belongs in the docs, not stapled to the end of every failure line.
  */
 function withFix(problem: string, keys: readonly string[], first = "", then = ""): string {
-    const words = keys.map((key) => sanitize(key)).map((key) => (/^[\w./@:=+,-]+$/.test(key) ? key : quoteShellArg(key)));
+    const words = keys.map((key) => pasteable(sanitize(key)));
     return `${problem}. Fix: ${first}ssh-add ${words.join(" ")}${then}`;
 }
 

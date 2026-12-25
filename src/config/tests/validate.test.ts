@@ -507,6 +507,25 @@ describe("targets", () => {
         expect(targets[0].target.exclude).toEqual([pattern]);
     });
 
+    // As in a .gitignore. The file was in no backup, and `check` passed.
+    it("warns that an exception with ! is none, and that a lone ! cancels the list", () => {
+        const { warnings, targets } = validate(base({ targets: { t1: { ...TARGET, exclude: ["*.log", "!keep.log", "!"] } } }));
+        expect(warnings).toEqual([
+            'targets.t1.exclude: "!keep.log" takes nothing back from the patterns before it, and only excludes what is called that - to keep "keep.log" in the backup, write "+ keep.log" before the pattern that excludes it',
+            'targets.t1.exclude: "!" cancels every pattern before it',
+        ]);
+        expect(targets[0].target.exclude).toEqual(["*.log", "!keep.log", "!"]);
+    });
+
+    it.each([[["!Archive", "*.log"]], [["+ keep.log", "*.log"]], [["*.log", "a!b"]]])("does not warn about %j", (exclude) => {
+        expect(validate(base({ targets: { t1: { ...TARGET, exclude } } })).warnings).toEqual([]);
+    });
+
+    // "likely a backupkit bug", on every run.
+    it.each(["- ", "+ "])("refuses the exclude %j, which has no pattern", (pattern) => {
+        expectFail(base({ targets: { t1: { ...TARGET, exclude: ["a", pattern] } } }), "targets.t1.exclude[1]", "has no pattern behind it");
+    });
+
     it.each([
         { source: "/var/www", exclude: ["/cache", "cache/", "/var/wwwroot", ".cache", "./", "**/www/cache"] },
         { source: "/", exclude: ["/var/cache", "/proc"] },
@@ -840,6 +859,21 @@ describe("cross-field rules", () => {
         expect(result.targets[0].target.jail).toBe(false);
     });
 
+    // Its shell takes the backslash of rsync for a part of the name: `M&N` was "mirrored" into a new folder `M\\&N`.
+    it.each([..."\\!#$&;|<>(){}`"])("refuses %s in a push destination on a restrictedShell remote, and nowhere else", (sign) => {
+        const config = (restrictedShell: boolean, target: object) =>
+            base({
+                remotes: { box: { alias: "box", restrictedShell } },
+                targets: { t1: { mode: "snapshot", direction: "push", remote: "box", source: "/var/www", destination: `/backups/M${sign}N`, jail: false, ...target } },
+            });
+        expectFail(config(true, {}), "targets.t1.destination", 'remote "box" sets restrictedShell, and rsync would write to another folder there');
+        expect(() => validate(config(false, {}))).not.toThrow();
+        expect(() => validate(config(true, { direction: "pull", jail: undefined }))).not.toThrow();
+        expect(() => validate(config(true, { destination: "/backups/M[1]*" }))).not.toThrow();
+        // With the jail it is that rule, which comes first.
+        expectFail(config(true, { jail: true }), "targets.t1.destination", "the jail lets no path through");
+    });
+
     it("accepts a restrictedShell remote on a pull target, which has no jail", () => {
         const result = validate(
             base({
@@ -1043,6 +1077,11 @@ describe("cross-field rules", () => {
             "targets.web.destination",
             'may not contain a "." or ".." component',
         );
+    });
+
+    // Every path is inside it, and `//` is the start of none.
+    it.each([["/", "/srv/web"], ["/srv/web", "/"]])("a destination %s next to %s", (first, second) => {
+        expectFail(base({ targets: { web: { ...TARGET, destination: first }, db: { ...TARGET, destination: second } } }), "targets.db.destination", "collides with targets.web's write root");
     });
 
     it("normalizes duplicate and trailing slashes before comparing", () => {

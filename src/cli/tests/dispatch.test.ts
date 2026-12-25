@@ -7,17 +7,17 @@
  * stderr format.
  */
 
-import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { exec } from "../../exec/exec.js";
 import { ConfigError, LockHeldError, SshError } from "../../shared/errors.js";
-import { defaultDeps, isEntryPoint, main, neverStopFor } from "../main.js";
+import { defaultDeps, isEntryPoint, keepInOrder, main, neverStopFor } from "../main.js";
 import { fakeDeps } from "./fakes.js";
 
 describe("bare invocation and global flags", () => {
@@ -136,7 +136,7 @@ describe("flag forms and the ls alias", () => {
     it("passes positional targets through and rejects an unknown target with exit 64", async () => {
         const good = fakeDeps();
         expect(await main(["status", "web"], good.deps)).toBe(0);
-        expect(good.engine.calls[0]).toEqual({ method: "status", options: { targets: ["web"] } });
+        expect(good.engine.calls[0]).toMatchObject({ method: "status", options: { targets: ["web"] } });
 
         const bad = fakeDeps();
         expect(await main(["status", "nope"], bad.deps)).toBe(64);
@@ -292,6 +292,35 @@ describe("neverStopFor", () => {
         const { stream } = streamWith(true, false);
         neverStopFor(stream);
         expect(() => stream.emit("error", new Error("EIO"))).not.toThrow();
+    });
+
+    // After a Ctrl-Q the red lines of days came first, and the screen ended with the green ones from before them.
+    describe("keepInOrder", () => {
+        /** A stream that notes what is written to it. */
+        const heard = (isTTY: boolean, fd: number) => {
+            const lines: string[] = [];
+            return { lines, stream: { isTTY, fd, write: (line: string) => lines.push(line) > 0 } as unknown as NodeJS.WriteStream & { fd: number } };
+        };
+        const other = openSync("/dev/null", "r");
+        afterAll(() => closeSync(other));
+
+        it.each([
+            ["one terminal", true, true, 0, ["out", "err"], []],
+            ["two terminals", true, true, other, ["out"], ["err"]],
+            ["errors in a file", true, false, 0, ["out"], ["err"]],
+            ["output in a file", false, true, 0, ["out"], ["err"]],
+        ])("%s", (_label, outTty, errTty, errFd, toOut, toErr) => {
+            const [out, err] = [heard(outTty, 0), heard(errTty, errFd)];
+            keepInOrder(out.stream, err.stream);
+            out.stream.write("out");
+            err.stream.write("err");
+            expect([out.lines, err.lines]).toEqual([toOut, toErr]);
+        });
+
+        // That part runs in no test: it is only for the program itself.
+        it("is what the program does first", () => {
+            expect(readFileSync(new URL("../main.ts", import.meta.url), "utf8")).toMatch(/forEach\(neverStopFor\);\n\s+keepInOrder\(process\.stdout, process\.stderr\);/);
+        });
     });
 
     // Should a later Node take it away, then this says so, and not a scheduler that stands still.

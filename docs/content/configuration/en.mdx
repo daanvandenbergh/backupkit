@@ -215,7 +215,7 @@ Each target is keyed by name. The name is the identifier in the CLI and the logs
 
 What changes for a mirror:
 
-- `retention` and `minFree` are config errors, not silent no-ops - a mirror keeps no history to prune, and it replaces its destination rather than growing it.
+- `retention` and `minFree` are config errors, not silent no-ops - a mirror keeps no history to prune, and it replaces its destination rather than growing it. It does need some free space: rsync writes the new version of a file next to the old one before it replaces that, and a folder that moved can be in both places for a while. When every run fails because the disk is full although the source would fit, delete what changed or moved from the copy yourself, and run it again.
 - `backupkit list` and `backupkit prune` skip it, and `backupkit restore` refuses it - there is no point in time to restore.
 - `backupkit status` still shows it: last result, next due, and consecutive failures all work, and `lastSnapshot` is empty.
 - Its schedule window is fulfilled by its own run reports rather than by an archive listing, so the reports in `stateDir` are what keep it from re-running every tick.
@@ -249,6 +249,8 @@ What you put into the copy yourself is deleted by the next run.
 ### Excludes
 
 `exclude` is a list of rsync patterns, each passed as one `--exclude=<pattern>` argument, verbatim - never through a shell, so spaces, quotes and `$(...)` in a pattern are literal characters and nothing else. A pattern with no `/` matches by name at any depth, so `".Trashes"` catches every `.Trashes` in the tree; end it with `/` to match directories only, and start it with `/` to anchor it at the source root. That `/` is the source itself: to leave `/var/www/cache` out of the source `/var/www`, write `"/cache"` (a pattern with the whole path excludes nothing, and backupkit warns about it).
+
+**An exception starts with `+ ` and comes first**: `["+ keep.log", "*.log"]` leaves out every log except `keep.log`, because the first pattern that matches decides. The `!keep.log` of a `.gitignore` takes nothing back; backupkit warns about that too.
 
 ```jsonc
 "exclude": [".Trashes", "node_modules/", "*.tmp", "/var/cache"],

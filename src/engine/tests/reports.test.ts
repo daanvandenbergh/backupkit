@@ -870,6 +870,34 @@ describe("deriveBackoff - a backup that exists settles the failures before it", 
     });
     const settled = { consecutiveFailures: 0, lastFailedAt: null, lastError: null, lastErrorAt: null, lastWarning: null };
 
+    // A long `backupkit run` by hand, while `start` waited for its lock: "FAILED" until the next day, five minutes after the backup was made.
+    describe("one that was ready after the run that waited for it", () => {
+        const at = (time: string) => `2026-08-10T${time}:00.000Z`;
+        const made = (finished: string) => makeReport({ snapshot: "2026-08-10T120000Z", startedAt: at("12:00"), finishedAt: finished });
+        const waited = makeReport({
+            status: "skipped", reason: "lock-held", error: "another backupkit holds it", snapshot: null,
+            startedAt: at("12:01"), finishedAt: at("12:01"), lastSuccessAt: "2026-08-09T12:00:00.000Z",
+        });
+        const now = new Date(at("13:00"));
+
+        it("settles that one, and a failure in that time", () => {
+            expect(deriveBackoff([waited, made(at("12:05"))], now)).toMatchObject({ ...settled, lastSuccessAt: new Date(at("12:00")) });
+            expect(deriveBackoff([{ ...waited, status: "failed", reason: null }, made(at("12:05"))], now)).toMatchObject(settled);
+        });
+
+        it.each([
+            ["one that was ready before it", at("12:00")],
+            ["one of a clock that jumped ahead", "2027-08-10T12:05:00.000Z"],
+            ["one without a readable time", "soon"],
+        ])("not %s", (_label, finished) => {
+            expect(deriveBackoff([waited, made(finished)], now).lastError).toBe("another backupkit holds it");
+        });
+
+        it("nor one that itself failed", () => {
+            expect(deriveBackoff([waited, { ...made(at("12:05")), status: "failed", error: "x" }], now)).toMatchObject({ lastError: "another backupkit holds it", consecutiveFailures: 1 });
+        });
+    });
+
     // `status` said FAILED for a week over a good backup, because no run of
     // THIS host's had completed since: another one had made it.
     it("a window skip proves this window's backup is there", () => {
@@ -1044,7 +1072,7 @@ describe("snapshotCaveat", () => {
         [{ skippedFiles: ["/a", "/b", "/c"] }, "NOT complete - missing /a and 2 more"],
         [{ contentCollapse: { previousFiles: 40_000, files: 3 } }, "possibly NOT complete - it has 3 files, an earlier one had 40000"],
         [{ contentCollapse: { previousFiles: 40_000, files: null } }, "possibly NOT complete - it has an unknown number of files, an earlier one had 40000"],
-        [{ stats: { filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, deltaBytes: 0 } }, "EMPTY - there were no files in the source"],
+        [{ stats: { filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, deltaBytes: 0 } }, "EMPTY - there were no files in the source, or `exclude` leaves them all out"],
         [{ stats: { filesTransferred: 1, bytesTransferred: 1, totalFiles: 2, deltaBytes: 1 } }, null],
         // The collapse is the bigger news of the two.
         [{ contentCollapse: { previousFiles: 9, files: 1 }, skippedFiles: ["/a"] }, "possibly NOT complete - it has 1 files, an earlier one had 9"],

@@ -54,8 +54,8 @@ const META_GRACE_MS = 30_000;
  */
 const FOREIGN_LOCK_TTL_MS = 24 * 60 * 60 * 1000;
 
-/** A folder with a longer path than this moves up before it is deleted: a name of 255 bytes below it still fits in the 1023 of a Mac. */
-const DEEP_BYTES = 700;
+/** A folder with a longer path than this moves up before it is deleted: any name below it still fits in the 1023 bytes of a Mac, where one has 255 letters of up to 3 bytes. */
+const DEEP_BYTES = 250;
 
 /**
  * Delete a directory and everything in it, also what cannot be deleted as it

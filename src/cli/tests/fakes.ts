@@ -103,8 +103,12 @@ export class FakeEngine implements EngineLike {
         return this.answer("stop", undefined, undefined);
     }
 
+    /** What status() hands to its `onError`, each for one target without a row. */
+    statusFailures: Error[] = [];
+
     /** Fake status. */
-    status(options?: { targets?: string[] }): Promise<TargetStatus[]> {
+    status(options?: { targets?: string[]; onError?: (error: unknown) => void }): Promise<TargetStatus[]> {
+        this.statusFailures.forEach((error) => options?.onError?.(error));
         if (this.statusThrows !== null) {
             this.calls.push({ method: "status", options });
             return Promise.reject(this.statusThrows);

@@ -115,6 +115,7 @@ import {
     keepsNumbers,
 } from "./internal/places.js";
 import { backoffUntil, BackoffTracker, isOverdue, nextDueAt, REMIND_MS, Scheduler } from "./internal/scheduler.js";
+import { evaluateDiskGuard, shortOf } from "./internal/disk-guard.js";
 import { closeTop, deletePlanned, emptyDestination, isElsewhere, isSameFolder, moveAway, planPruning, runMirror, runTarget, type DestinationFolder, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
 import type {
     CheckOptions,
@@ -438,12 +439,12 @@ export class Backupkit {
     private readonly diskLowCheckedAt = new Map<string, { at: number; error: string | null }>();
 
     /**
-     * When each target's current lock-held episode started, or absent when it
-     * is not blocked. Damps the synthetic `lock-held` report to one per
+     * What the lock that a target waits for was called, or absent when it is
+     * not blocked; another holder is another episode. Damps the synthetic `lock-held` report to one per
      * episode: a target stuck behind a leaked lock is re-tried every tick, and
      * one report per tick rotates its own run history off disk in minutes.
      */
-    private readonly lockHeldSince = new Map<string, number>();
+    private readonly lockHeldBy = new Map<string, string | null>();
 
     /** The backoff tracker (rehydrated lazily per target from run reports). */
     private readonly backoff: BackoffTracker;
@@ -1343,8 +1344,8 @@ export class Backupkit {
                         ? // It has the date of the last backup as well, so it counts as a run that was skipped.
                           { ...report, status: "skipped" }
                         : maybeSaved(report) && names.includes(report.snapshot ?? "")
-                          ? // Killed, or cut off, right after its snapshot had got its name: that is the backup.
-                            { ...report, status: "success" }
+                          ? // Killed, or cut off, right after its snapshot had got its name: that is the backup, with what is missing from it.
+                            { ...report, status: snapshotCaveat(report) === null ? "success" : "warning", error: null }
                           : report,
                 ),
                 now,
@@ -1813,7 +1814,7 @@ export class Backupkit {
      * and `status` went on saying `success`.
      */
     private unblocked(target: ResolvedTarget): void {
-        this.lockHeldSince.delete(target.name);
+        this.lockHeldBy.delete(target.name);
         this.diskLowCheckedAt.delete(target.name);
         this.diskLowTargets.delete(target.name);
     }
@@ -1837,7 +1838,6 @@ export class Backupkit {
             return this.syntheticReport(target, "skipped", "disk-low", lastLowCheck.error);
         }
 
-        const wasDiskLow = this.diskLowTargets.has(target.name);
         // A local root costs nothing to look at. For one on the server, the
         // server and its key have to be in order first.
         const gates = [() => this.rootGate(target, options), () => this.remoteGate(target, options.signal)];
@@ -1921,10 +1921,8 @@ export class Backupkit {
                 // went wrong was destroyed by the reporting of it. So did a cron
                 // job, a new process every ten minutes, during one long backup.
                 // Another holder is another episode: `status` named the one of yesterday.
-                const repeat = this.lockHeldSince.has(target.name) || (await this.lastReport(target))?.error === held.error;
-                if (!this.lockHeldSince.has(target.name)) {
-                    this.lockHeldSince.set(target.name, this.deps.now().getTime());
-                }
+                const repeat = this.lockHeldBy.get(target.name) === held.error || (await this.lastReport(target))?.error === held.error;
+                this.lockHeldBy.set(target.name, held.error);
                 if (options.dryRun !== true && !repeat) {
                     await this.persistReport(target, held);
                 }
@@ -1934,7 +1932,7 @@ export class Backupkit {
 
         // The lock cleared: the next block behind one is a new episode, and
         // gets its own report.
-        this.lockHeldSince.delete(target.name);
+        this.lockHeldBy.delete(target.name);
 
         // Disk-low bookkeeping for the damping above.
         if (report.status === "skipped" && report.reason === "disk-low") {
@@ -1945,9 +1943,10 @@ export class Backupkit {
 
         // A repeat disk-low skip is not persisted: one report per episode keeps
         // the condition from erasing the 50-report history that backoff
-        // rehydration and status() derive from. A cron job is a new process
-        // each time, so what is on disk is asked as well.
-        const repeatDiskLow = report.status === "skipped" && report.reason === "disk-low" && (wasDiskLow || (await this.lastReport(target))?.reason === "disk-low");
+        // rehydration and status() derive from. What is on disk decides: a cron
+        // job is a new process each time, and after a `prune` by hand had held the
+        // lock for a moment, `status` named that lock for as long as the disk was full.
+        const repeatDiskLow = report.status === "skipped" && report.reason === "disk-low" && (await this.lastReport(target))?.reason === "disk-low";
         if (options.dryRun !== true && !repeatDiskLow) {
             await this.persistReport(target, report);
         }
@@ -2220,10 +2219,14 @@ export class Backupkit {
         }
     }
 
-    /** One row per target: last snapshot, next due, last result, consecutive failures, lock state. Read-only, always instant. */
-    async status(options: { targets?: string[] } = {}): Promise<TargetStatus[]> {
+    /**
+     * One row per target: last snapshot, next due, last result, consecutive failures, lock state. Read-only, always instant.
+     * A target whose run history cannot be read is an error. With `onError` it only has no row, and the others do.
+     */
+    async status(options: { targets?: string[]; onError?: (error: unknown) => void } = {}): Promise<TargetStatus[]> {
+        const { onError } = options;
         // All at once, for the same reason as in `start`.
-        return Promise.all(this.selectTargets(options.targets).map(async (target): Promise<TargetStatus> => {
+        const rows = this.selectTargets(options.targets).map(async (target): Promise<TargetStatus> => {
             // Once this process has looked at the config it is `start`, which says when the next backup is.
             const derived = await this.historyOf(target, undefined, this.configVersions !== null);
             const now = this.deps.now();
@@ -2265,7 +2268,9 @@ export class Backupkit {
                 lastErrorAt: derived.lastErrorAt === null ? null : derived.lastErrorAt.toISOString(),
                 lastWarning: derived.lastWarning,
             };
-        }));
+        });
+        const found = await Promise.all(onError === undefined ? rows : rows.map((row) => row.catch((error) => void onError(error))));
+        return found.filter((row) => row !== undefined);
     }
 
     /**
@@ -3110,6 +3115,20 @@ export class Backupkit {
     }
 
     /**
+     * What the disk of a local snapshot target is short of before anything is copied, or null: "backupkit is ready",
+     * and every run was skipped.
+     */
+    private async diskProblem(target: ResolvedTarget): Promise<string | null> {
+        if (target.mode === "mirror" || target.minFree === null) {
+            return null;
+        }
+        const store = this.storeFor(target, "unattended");
+        const [freeBytes, freeInodes, totalBytes] = [await store.freeBytes(), await store.freeInodes(), await store.totalBytes()];
+        const short = shortOf(evaluateDiskGuard({ deltaBytes: 0, newFiles: 0, freeBytes, freeInodes, totalBytes, minFree: target.minFree }));
+        return short === null ? null : `not enough free disk space, so every run is skipped: ${short}`;
+    }
+
+    /**
      * The readiness report. `options.onProgress` receives each part the moment
      * it settles - the local probes first, then one event per remote as its
      * row is finalized - so a caller can render a report that fills in rather
@@ -3156,7 +3175,9 @@ export class Backupkit {
         // Only past the gate: this reads directories the config names.
         for (const target of localRoots) {
             // A folder or a run history that this user cannot use is a problem as well.
-            const problem = await this.destinationProblem(target).catch(describeError);
+            const problem = await this.destinationProblem(target)
+                .then(async (found) => found ?? (await this.diskProblem(target)))
+                .catch(describeError);
             if (problem !== null) {
                 complain(target, problem);
             }

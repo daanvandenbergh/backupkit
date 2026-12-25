@@ -10,7 +10,7 @@
  * archive.
  */
 
-import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, chown, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -579,6 +579,8 @@ describe("runMirror pipeline", () => {
             { name: "a run that ends well", fails: false },
             { name: "one that fails", fails: true },
         ])("only its owner may write in the top folder after $name", async ({ fails }) => {
+            // A Mac gives a new folder the group of the one it is in, and 02000 is only for a group of this user.
+            await chown(dir, process.getuid!(), process.getgid!());
             for (const [mode, after] of [[0o775, 0o755], [0o777, 0o755], [0o1777, 0o1755], [0o2770, 0o2750], [0o500, 0o500], [0o700, 0o700]]) {
                 await run(1, 1, {}, {
                     transfer: async () => {

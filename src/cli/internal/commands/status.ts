@@ -6,7 +6,8 @@
 
 import type { TargetStatus } from "../../../engine/types.js";
 import { describeLastSuccess, formatUtc } from "../../../shared/format.js";
-import type { CliDeps } from "../context.js";
+import { describeError } from "../../../shared/errors.js";
+import type { CliDeps, EngineLike } from "../context.js";
 import { alignRows, parseFlags, selectTargets, timeAgo, timeUntil } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
 
@@ -101,6 +102,20 @@ export function formatStatusRows(rows: TargetStatus[], now: Date = new Date()): 
     return [...table, ...failureNotes(rows, now)];
 }
 
+/**
+ * The rows of `status` for the named targets, or all, those as lines to print, and the exit code: 1 when there is one whose run history cannot be
+ * read. That is said on stderr, and the others have their rows: one such folder hid that another target was failing.
+ */
+export async function readStatus(engine: EngineLike, targets: string[] | undefined, deps: CliDeps): Promise<{ rows: TargetStatus[]; lines: string[]; code: number }> {
+    let code = 0;
+    const onError = (error: unknown): void => {
+        code = 1;
+        deps.stderr(`Error: ${describeError(error)}`);
+    };
+    const rows = await engine.status({ ...(targets === undefined ? {} : { targets }), onError });
+    return { rows, lines: code !== 0 && rows.length === 0 ? [] : formatStatusRows(rows), code };
+}
+
 /** The `backupkit status` command entry. */
 export async function statusCommand(argv: string[], deps: CliDeps): Promise<number> {
     const { values, positionals } = parseFlags(
@@ -114,13 +129,11 @@ export async function statusCommand(argv: string[], deps: CliDeps): Promise<numb
     }
     const { config, engine } = deps.loadContext(values.config as string | undefined, { json: values.json === true });
     const targets = selectTargets(positionals, config);
-    const rows = await engine.status(targets === undefined ? undefined : { targets });
+    const { rows, lines, code } = await readStatus(engine, targets, deps);
     if (values.json === true) {
         deps.stdout(JSON.stringify(rows, null, 2));
-        return 0;
+        return code;
     }
-    for (const line of formatStatusRows(rows)) {
-        deps.stdout(line);
-    }
-    return 0;
+    lines.forEach((line) => deps.stdout(line));
+    return code;
 }

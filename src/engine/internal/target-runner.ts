@@ -46,7 +46,7 @@ import { planRetention, type RetentionPlan } from "../../retention/retention.js"
 import type { SnapshotStore } from "../../snapshots/store.js";
 import { splitFutureSnapshots } from "../../snapshots/types.js";
 import type { ArchiveContents } from "./contents.js";
-import { evaluateDiskGuard } from "./disk-guard.js";
+import { evaluateDiskGuard, shortOf } from "./disk-guard.js";
 import {
     COLLAPSE_FRACTION,
     collapseProblem,
@@ -1296,14 +1296,8 @@ export async function runTarget(
                     totalBytes,
                     minFree: target.minFree,
                 });
-                if (!decision.ok) {
-                    const inodeShortfall =
-                        decision.freeInodes !== null &&
-                        decision.requiredInodes !== null &&
-                        decision.freeInodes < decision.requiredInodes;
-                    const short = inodeShortfall
-                        ? `needs ${decision.requiredInodes} free inodes, only ${decision.freeInodes} available`
-                        : `needs ${formatBytes(decision.requiredBytes)} plus a ${formatBytes(decision.floorBytes)} floor, only ${formatBytes(decision.freeBytes)} free`;
+                const short = shortOf(decision);
+                if (short !== null) {
                     if (!deps.diskLowTargets.has(target.name)) {
                         deps.diskLowTargets.add(target.name);
                         // The SENTENCE carries the numbers, in the units a
@@ -1418,9 +1412,20 @@ export async function runTarget(
                 deps.log.warn(changing);
             }
 
+            /** Name them once, in the first run after they came. Backups of this target can be among them, when its reports are gone or could not be written. */
+            const tellOf = ({ length }: readonly string[]): void => {
+                const [it, one] = length === 1 ? ["it", true] : ["them", false];
+                if (length > 0) {
+                    deps.log.warn(
+                        `${length} snapshot${one ? "" : "s"} came since the last run on record, and nothing says that this target made ${it}, so retention leaves ${it} alone - ` +
+                            `if ${one ? "it is a backup" : "they are backups"} of this target, accept ${it} with \`backupkit prune ${target.name} --force\``,
+                    );
+                }
+            };
             const before = await markOf(complete);
+            const appeared = before?.appeared ?? [];
             // Now: the report that follows names them, and then they are no news.
-            const recent = before?.appeared?.length ?? 0;
+            tellOf(appeared);
             historyInsertion = detectHistoryInsertion(complete, before);
             // Also when this process is killed before it has reported anything: whose snapshot is it then, and what did it find?
             await deps.saved(report("failed", null, STOPPED_WHILE_SAVING));
@@ -1492,14 +1497,8 @@ export async function runTarget(
                 historyInsertion = detectHistoryInsertion(listed, mark);
                 // Of a mark about another disk, none is here.
                 others = listed.filter((name) => mark?.others?.includes(name));
-                // Once, by the first run after them. Backups of this target can be among them, when its reports are gone or could not be written.
-                if (recent > 0) {
-                    deps.log.warn(
-                        `${recent} snapshot${recent === 1 ? "" : "s"} came since the last run on record, and nothing says that this target made ` +
-                            `${recent === 1 ? "it" : "them"}, so retention leaves ${recent === 1 ? "it" : "them"} alone - if ${recent === 1 ? "it is a backup" : "they are backups"} ` +
-                            `of this target, accept ${recent === 1 ? "it" : "them"} with \`backupkit prune ${target.name} --force\``,
-                    );
-                }
+                // And those that came during the transfer.
+                tellOf((mark?.appeared ?? []).filter((name) => !appeared.includes(name)));
                 completeCount = listed.filter((name) => name <= snapName).length;
                 completeNow = listed;
             } catch (error) {

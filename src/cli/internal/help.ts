@@ -307,7 +307,7 @@ const PAGES: Record<string, HelpPage> = {
             "Run this ON the archive server, where backupkit is installed but needs no config. It manages the `backupkit-remote` forced-command script that confines a pushing source host to rsync inside its own archive root.",
         commands: [
             { term: "install", text: "Copy this package's script into place - atomic, idempotent, rerun after every npm update (root)" },
-            { term: "status", text: "Report whether the installed copy matches the package; exits 1 when missing or outdated" },
+            { term: "status", text: "Report whether the installed copy matches the package; exits 1 when missing, outdated, or with a mode that is not right" },
         ],
         options: [{ term: "--path <path>", text: "Script location (default: /usr/local/bin/backupkit-remote)" }],
     },

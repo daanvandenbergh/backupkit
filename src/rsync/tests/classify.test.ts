@@ -632,6 +632,43 @@ describe("what rsync said", () => {
         expect(classifyExit(22, sshStderrTail(stderr), stderr).message).toBe(`rsync failed (exit 22) - not retried [rsync said: ${LINE}]`);
     });
 
+    // "disk full or destination unwritable [rsync said: ... Broken pipe]", about one film that is too big for a FAT disk.
+    describe("the line that says why, and not the end that noticed", () => {
+        const WHY = 'rsync: [receiver] write failed on "/copy/film.mkv": File too large (27)';
+        const PIPE = "rsync: [sender] write error: Broken pipe (32)";
+        const said = (code: number, ...lines: string[]): string => /\[rsync said: (.*)\]$/.exec(classifyExit(code, "", `${lines.join("\n")}\n`).message)?.[1] ?? "";
+
+        it.each([PIPE, "rsync: connection unexpectedly closed (100 bytes received so far) [generator]", "rsync: [receiver] waitpid: No child processes (10)"])("before: %s", (after) => {
+            expect(said(11, WHY, END, after)).toBe(WHY);
+            // Alone it is all there is.
+            expect(said(12, END, after)).toBe(after);
+        });
+
+        it.each([
+            'rsync: [sender] send_files failed to open "/s/locked": Permission denied (13)',
+            'rsync: [sender] read errors mapping "/s/log": Input/output error (5)',
+            'rsync: [generator] symlink "/d/l" -> "x" failed: Operation not permitted (1)',
+            'rsync: [generator] failed to set times on "/d/a": Operation not permitted (1)',
+        ])("not one that ends no run: %s", (line) => {
+            expect(said(12, line, PIPE)).toBe(PIPE);
+            expect(said(12, WHY, line, PIPE)).toBe(WHY);
+            expect(said(23, WHY, line)).toBe(line);
+        });
+
+        it("a link that went quiet, and not a file that nobody may read", () => {
+            const quiet = "[generator] io timeout after 300 seconds -- exiting";
+            expect(said(30, 'rsync: [sender] send_files failed to open "/s/locked": Permission denied (13)', quiet, END)).toBe(quiet);
+        });
+    });
+
+    it("both ends of a long line: which file, and why", () => {
+        const line = `rsync: [receiver] write failed on "/copy/${"d".repeat(400)}/film.mkv": File too large (27)`;
+        const { message } = classifyExit(11, "", line);
+        expect(message).toContain(`[rsync said: ${line.slice(0, 150)}...${line.slice(-150)}]`);
+        const exact = `rsync: ${"x".repeat(293)}`;
+        expect(classifyExit(11, "", exact).message).toContain(`[rsync said: ${exact}]`);
+    });
+
     it("without control characters", () => {
         expect(classifyExit(22, "", "rsync: a\u001b[31mb\r\n").message).toContain("[rsync said: rsync: a[31mb]");
     });
@@ -666,6 +703,8 @@ describe("skippedPaths", () => {
         // A pull prints codes for every letter outside English, and a name that is no text keeps them.
         ['rsync: [sender] send_files failed to open "/s/r\\#303\\#251sum\\#303\\#251": Permission denied (13)', "/s/r\u00e9sum\u00e9", "Permission denied"],
         ['rsync: [sender] send_files failed to open "/s/\u00c9t\u00e9": Permission denied (13)', "/s/\u00c9t\u00e9", "Permission denied"],
+        // The icon of a folder on a Mac. An \`Icon\` next to it is another file, and was in the backup.
+        ['rsync: [sender] send_files failed to open "/s/Icon\\#015": Permission denied (13)', "/s/Icon\\#015", "Permission denied"],
         ['rsync: [receiver] mkstemp "/d/.\\#351a.AbCdEf" failed: Illegal byte sequence (92)', "/d/\\#351a", "Illegal byte sequence"],
     ])("%s", (line, path, reason) => {
         expect(skippedPaths(line)).toEqual([{ path, reason, inCopy: path.startsWith("/d/") }]);

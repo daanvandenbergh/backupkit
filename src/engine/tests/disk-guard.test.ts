@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 
 import {
     evaluateDiskGuard,
+    shortOf,
     INODE_FLOOR_BYTES,
     INODE_HEADROOM,
     minFreeFloorBytes,
@@ -35,6 +36,19 @@ describe("minFreeFloorBytes", () => {
 
     it("percent floors degrade to 0 when the total is unknown", () => {
         expect(minFreeFloorBytes({ kind: "percent", percent: 5 }, null)).toBe(0);
+    });
+});
+
+describe("shortOf", () => {
+    const disk = { deltaBytes: 0, newFiles: 0, freeBytes: 1024 ** 3, freeInodes: 5000, totalBytes: 100 * 1024 ** 3, minFree: { kind: "percent", percent: 5 } } as const;
+
+    it.each([
+        ["the setting that keeps it free", {}, "needs 256.0 MiB plus the 5.0 GiB that `minFree` keeps free, only 1.0 GiB free"],
+        ["inodes, whatever the space", { freeInodes: 5 }, `needs ${INODE_HEADROOM} free inodes, only 5 available`],
+        ["nothing", { freeBytes: 6 * 1024 ** 3 }, null],
+        ["nothing on a disk without inodes", { freeBytes: 6 * 1024 ** 3, freeInodes: null }, null],
+    ])("%s", (_label, over, expected) => {
+        expect(shortOf(evaluateDiskGuard({ ...disk, ...over }))).toBe(expected);
     });
 });
 

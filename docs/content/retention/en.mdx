@@ -199,13 +199,13 @@ One that appears while a backup is being copied is no matter of the clock, becau
 
 **Dated in the past**, a plant is invisible to that check - the planter picks the timestamp, and one dated a second after each real snapshot quietly takes every bucket. Counting catches it instead: backupkit only ever creates snapshots named for the current time, so the number of snapshots at or below any past point can shrink as retention removes them, but can never grow. Each run records how much history it saw; if the next run finds more sitting below that mark, names appeared underneath it, and **retention is skipped** and logged at error level exactly like a content collapse. It stays skipped on every later run, until the extra names are gone or you accept them. A run that fails hands the mark on, so a long outage does not lose it.
 
-An operator restoring an old snapshot into the archive by hand trips this too. That is intended - it is indistinguishable from a plant by design, and it costs disk space rather than data. `backupkit prune --force` is how you say it was you.
+An operator restoring an old snapshot into the archive by hand trips this too. That is intended - it is indistinguishable from a plant by design, and it costs disk space rather than data. `backupkit prune <target> --force` is how you say it was you.
 
 `backupkit prune` applies the same check, because it is the one command that would otherwise act on a poisoned list and delete the real snapshots to make room for the planted ones. It **refuses by default** and tells you how many names appeared and where to look. `--dry-run` still prints the full plan, since that is how you see what would have been deleted. Once you have looked and removed anything that is not yours, `--force` prunes anyway and accepts what is left as the new normal, so scheduled retention resumes:
 
 ```bash
-backupkit prune --dry-run     # what would happen, and what looks wrong
-backupkit prune --force       # I have looked; go ahead
+backupkit prune <target> --dry-run     # what would happen, and what looks wrong
+backupkit prune <target> --force       # I have looked; go ahead
 ```
 
 ### Snapshots of another target

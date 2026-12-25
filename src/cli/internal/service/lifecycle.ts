@@ -17,7 +17,7 @@ import { sanitize } from "../../../shared/sanitize.js";
 import type { CliDeps } from "../context.js";
 import { givenConfigFlag, parseFlags, UsageError } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
-import { formatStatusRows } from "../commands/status.js";
+import { readStatus } from "../commands/status.js";
 import {
     hasAliasRemote,
     LAUNCHD_LABEL,
@@ -445,10 +445,9 @@ async function status(deps: CliDeps, configArg?: string): Promise<number> {
         // The table goes by one user's run history, and the service has root's.
         deps.stdout(`This table is from ${config.stateDir}. For what the service did, run: ${commandFor("status", configArg, deps)}`);
     }
-    for (const line of formatStatusRows(await engine.status())) {
-        deps.stdout(line);
-    }
-    return 0;
+    const { lines, code } = await readStatus(engine, undefined, deps);
+    lines.forEach((line) => deps.stdout(line));
+    return code;
 }
 
 /** The `backupkit service <verb>` command entry. */

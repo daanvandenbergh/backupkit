@@ -611,6 +611,17 @@ describe("run history", () => {
             await expect(other.status()).rejects.toThrow(/cannot read the run history of web.*sudo/);
         });
 
+        it("has no row when somebody listens for that, and does not take those of the others along", async () => {
+            const { fixture } = await locked();
+            const kit = again(fixture);
+            const { config } = kit as unknown as { config: { targets: { name: string }[] } };
+            config.targets.push({ ...config.targets[0], name: "db" });
+            const errors: unknown[] = [];
+            const rows = await kit.status({ onError: (error) => errors.push(error) });
+            expect(rows.map(({ target }) => target)).toEqual(["db"]);
+            expect(errors.map(String)).toEqual([expect.stringMatching(/cannot read the run history of web/)]);
+        });
+
         it("fails a snapshot run with that reason, and does not claim there never was a backup", async () => {
             const { fixture, other, lines } = await locked();
             fixture.clock.now = new Date("2026-08-10T12:10:00Z");
@@ -1888,6 +1899,22 @@ describe("run history", () => {
 
         // A second machine with the same files, and between two of its snapshots one of a target with other files. Only the
         // newest is ever looked at, so that one counted as our own, and retention deleted it without a word.
+        // Seen only after the transfer, it was left alone for good, and no line ever said so.
+        it("one that comes during the transfer is named as well, once", async () => {
+            const { log, lines } = captureLogger("warn");
+            const fixture = await kit({ deps: { transfer: savesFile } });
+            await fixture.kit.run();
+            const plants: BackupkitDeps["transfer"] = async (params) => {
+                await mkdir(join(fixture.destination, "2026-08-10T180000Z", "docs"), { recursive: true });
+                return savesFile(params);
+            };
+            for (const [day, transfer] of [[11, plants], [12, savesFile]] as const) {
+                fixture.clock.now = new Date(`2026-08-${day}T12:00:00Z`);
+                expect((await again(fixture, { transfer, logger: log }).run()).targets[0]).toMatchObject({ status: "success", others: ["2026-08-10T180000Z"] });
+            }
+            expect(lines).toEqual([expect.stringContaining("1 snapshot came since the last run on record")]);
+        });
+
         it("a snapshot that nobody has looked at is left alone, until somebody accepts it", async () => {
             const seams = { transfer: savesFile, estimate: async () => makeStats({ filesTransferred: 1 }) };
             const fixture = await kit({ target: { retention: { keepLast: 2 } }, deps: seams });
@@ -2157,7 +2184,10 @@ describe("run history", () => {
             // It never got its name: that is a failure.
             expect(await row()).toMatchObject({ lastSnapshot: "2026-08-10T120000Z", consecutiveFailures: 1, lastError: STOPPED_WHILE_SAVING });
             await mkdir(join(fixture.destination, "2026-08-11T120000Z", "docs"), { recursive: true });
-            expect(await row()).toMatchObject({ lastSnapshot: "2026-08-11T120000Z", consecutiveFailures: 0, lastError: null });
+            expect(await row()).toMatchObject({ lastSnapshot: "2026-08-11T120000Z", consecutiveFailures: 0, lastError: null, lastWarning: null });
+            // What it could not copy is missing from it all the same.
+            await writeTargetReport(fixture.stateDir, { ...killed, skippedFiles: ["docs/secret"], skippedCount: 1 });
+            expect(await row()).toMatchObject({ consecutiveFailures: 0, lastError: null, lastWarning: "NOT complete - missing docs/secret" });
         });
 
         it("a process that saw it in the archive itself does not go on about it either", async () => {
@@ -2586,9 +2616,9 @@ describe("run history", () => {
                 await writeFile(join(lock, "meta"), JSON.stringify(meta));
             }
             const daemon = who === "the daemon" ? fixture.kit.start() : null;
-            const state = fixture.kit as unknown as { lockHeldSince: Map<string, number>; diskLowTargets: Set<string> };
+            const state = fixture.kit as unknown as { lockHeldBy: Map<string, string>; diskLowTargets: Set<string> };
             /** Whether the engine takes the target for blocked. */
-            const blocked = (): boolean => state.lockHeldSince.has("web") || state.diskLowTargets.has("web");
+            const blocked = (): boolean => state.lockHeldBy.has("web") || state.diskLowTargets.has("web");
             /** Wait until `count` reports say that this kept the target from its backup. */
             const recorded = (count: number): Promise<void> =>
                 vi.waitFor(
@@ -2603,9 +2633,9 @@ describe("run history", () => {
 
                 const at = "2026-08-10T12:01:00.000Z";
                 fixture.clock.now = new Date("2026-08-10T12:06:00Z");
-                await writeTargetReport(fixture.stateDir, makeReport({ runId: "2026-08-10T120100Z_web", snapshot: "2026-08-10T120100Z", startedAt: at, finishedAt: at }));
                 await mkdir(join(fixture.destination, "2026-08-10T120100Z"));
                 await writeFile(join(fixture.destination, "2026-08-10T120100Z", "a.txt"), "alpha\n");
+                await writeTargetReport(fixture.stateDir, makeReport({ runId: "2026-08-10T120100Z_web", snapshot: "2026-08-10T120100Z", startedAt: at, finishedAt: at }));
                 if (daemon === null) {
                     expect((await fixture.kit.run()).targets).toEqual([]);
                 }

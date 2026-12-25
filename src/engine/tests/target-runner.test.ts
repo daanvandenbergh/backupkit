@@ -383,6 +383,11 @@ describe("runTarget pipeline", () => {
             expect(heard.lines.filter((line) => line.includes("1 snapshot came since the last run on record"))).toHaveLength(appeared === undefined ? 0 : 1);
         }
         expect(seen).toEqual(Array(2).fill({ newest: "2026-08-03T000000Z", strange: false, ours: ["2026-08-01T000000Z", "2026-08-02T000000Z", "2026-08-03T000000Z"] }));
+        // Also when the reply to the rename got lost: the next run finds them in the report of this one.
+        const lost = Object.assign(new FakeStore(), { names: ["2026-08-01T000000Z", ...others, "2026-08-03T000000Z"], promote: async () => Promise.reject(new SshError("connection lost")) });
+        const last = captureLogger("warn");
+        await runTarget(target, makeDeps(lost, { log: last.log, previousHistory: again }));
+        expect(last.lines.filter((line) => line.includes("1 snapshot came since the last run on record"))).toHaveLength(1);
         // The preview says the same.
         store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z", "2026-08-03T000000Z"];
         const { log, lines } = captureLogger();
@@ -539,7 +544,7 @@ describe("runTarget pipeline", () => {
             const transfer = fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 1, folders: 1, filesTransferred: 0 }) }));
             const { store, deps } = world([EMPTY[0], EMPTY[1]], { transfer });
             const report = await runTarget(makeTarget({ retention: { keepLast: 2 } }), deps);
-            expect(report).toMatchObject({ status: "warning", error: "there were no files in the source" });
+            expect(report).toMatchObject({ status: "warning", error: "there were no files in the source, or `exclude` leaves them all out" });
             expect(report.lookedUpTo).toBeUndefined();
             expect(store.names).toEqual([EMPTY[1], SNAP]);
         });

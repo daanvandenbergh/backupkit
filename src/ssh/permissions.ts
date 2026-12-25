@@ -17,7 +17,7 @@
 
 import { mkdir as fsMkdir, stat as fsStat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { SshError } from "../shared/errors.js";
+import { describeError, SshError } from "../shared/errors.js";
 import type { ResolvedRemote } from "../shared/types.js";
 
 /** The slice of a stat result the permission matrix consumes. */
@@ -32,7 +32,7 @@ export interface FileStatInfo {
 
 /** Filesystem seam for the permission checks - injectable so tests drive the matrix with fabricated stats. */
 export interface PermissionDeps {
-    /** Stat a path; null when it does not exist. */
+    /** Stat a path; null when it does not exist. An error when this user may not know. */
     stat(path: string): Promise<FileStatInfo | null>;
     /** Create a directory (with parents) at the given mode. */
     mkdir(path: string, mode: number): Promise<void>;
@@ -53,8 +53,15 @@ export function defaultPermissionDeps(): PermissionDeps {
                     uid: s.uid,
                     kind: s.isFile() ? "file" : s.isDirectory() ? "directory" : "other",
                 };
-            } catch {
-                return null;
+            } catch (error) {
+                const { code } = error as NodeJS.ErrnoException;
+                if (code === "ENOENT" || code === "ENOTDIR") {
+                    return null;
+                }
+                // Told as "does not exist", a forgotten `sudo` made people create a second key.
+                throw new SshError(
+                    `cannot look at ${path}: ${code === "EACCES" ? "this user may not look in the folder it is in - run this with sudo, or as the user it belongs to" : describeError(error)}`,
+                );
             }
         },
         mkdir: async (path, mode) => {

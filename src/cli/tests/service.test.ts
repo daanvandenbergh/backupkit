@@ -12,6 +12,7 @@ import { dirname, join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { ResolvedConfig } from "../../config/types.js";
+import { ConfigError } from "../../shared/errors.js";
 import { main } from "../main.js";
 import {
     hasAliasRemote,
@@ -527,6 +528,24 @@ describe("macOS lifecycle", () => {
         const h = fakeDeps({ platform: "darwin", euid: 501, env: { BACKUPKIT_CONFIG: path } });
         await main(["service", "install"], h.deps);
         expect(h.err[0]).toMatch(new RegExp(`Run: sudo backupkit service install${flag}$`));
+    });
+
+    // Root does not look in the home of this user: the printed command found no config, or another one.
+    it.each([
+        ["/home/dan/.backupkit/config.jsonc", " --config /home/dan/.backupkit/config.jsonc"],
+        ["/etc/backupkit/config.jsonc", ""],
+    ])("a config that was found by itself, at %s", async (configPath, flag) => {
+        const h = fakeDeps({ platform: "darwin", euid: 501, config: { ...defaultConfig(), configPath } });
+        await main(["service", "install"], h.deps);
+        expect(h.err[0]).toMatch(new RegExp(`Run: sudo backupkit service install${flag}$`));
+        await main(["service", "status"], h.deps);
+        expect(h.out[0]).toBe(`Service: not installed (register it with: sudo backupkit service install${flag})`);
+    });
+
+    it("no config at all, or one with a mistake, does not stop the advice", async () => {
+        const h = fakeDeps({ platform: "darwin", euid: 501, loadFailure: new ConfigError("no config file found") });
+        await main(["service", "install"], h.deps);
+        expect(h.err[0]).toMatch(/Run: sudo backupkit service install$/);
     });
 
     // After an upgrade "start" answered "already running", and the old version went on.

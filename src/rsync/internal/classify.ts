@@ -636,10 +636,11 @@ export function skippedPaths(stderr: string, onlyUnreadable = false): SkippedPat
         // rsync's tail is `...: <reason> (<errno>)`; keep the words, drop the number.
         // Of the end only: the line can be as long as the other machine likes.
         const reason = /:\s*([A-Za-z][^:()]*?)\s*\(\d+\)\s*$/.exec(line.slice(-200))?.[1] ?? null;
-        // Not of a name that is no text: the codes say more of that one.
+        // Not of a name that is no text, or that has a character nobody sees: the
+        // icon of a folder is `Icon\r` on a Mac, and an `Icon` next to it is another file.
         const text = readableName(unescapeName(path));
         found.push({
-            path: sanitize((text.includes("\ufffd") ? path : text).replaceAll("/./", "/")),
+            path: sanitize((text.includes("\ufffd") || sanitize(text) !== text ? path : text).replaceAll("/./", "/")),
             inCopy: inCopy !== null,
             reason:
                 unlisted !== undefined
@@ -759,19 +760,24 @@ function stderrLines(stderr: string): string[] {
     return stderr.split("\n").map((line) => line.trim());
 }
 
-/** The last line of a raw stderr that looks like rsync reporting an error, sanitized, or null. */
+/** Lines that one end writes because the other one ended. Why it did is on a line before them. */
+const AFTERMATH = /write error: Broken pipe|No child processes|connection unexpectedly closed/;
+
+/**
+ * The line of a raw stderr that says what went wrong, sanitized, or null: the
+ * last one in which rsync reports an error, since a retry can come before it.
+ * When that is only the end that noticed (`AFTERMATH`), the last one before it
+ * that can end a run: `write failed on "/copy/film.mkv": File too large`.
+ */
 function rsyncErrorLine(stderr: string): string | null {
-    const lines = stderrLines(stderr);
-    // Last match, not first: rsync prints the specific failure and THEN its
-    // generic `rsync error: ... at main.c(...)` summary, so scanning forward
-    // for the useful line means walking back past the summary.
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-        const line = lines[i];
-        if (/^(rsync:|ERROR:|@ERROR|backupkit-remote:|overflow:)/.test(line)) {
-            return sanitize(line);
-        }
-    }
-    return null;
+    const lines = stderrLines(stderr)
+        .filter((line) => /^(rsync:|ERROR:|@ERROR|backupkit-remote:|overflow:|\[\w+\] io timeout)/.test(line))
+        .reverse();
+    const cause = AFTERMATH.test(lines[0] ?? "")
+        ? lines.find((line) => !AFTERMATH.test(line) && !MISREAD.test(line) && !contentArrived(line) && unreadablePath(line) === null && unstorablePath(line) === null)
+        : undefined;
+    const line = cause ?? lines[0];
+    return line === undefined ? null : sanitize(line);
 }
 
 /** How much of rsync's own stderr line is carried into the message before it is trimmed. */
@@ -784,7 +790,9 @@ const SAID_MAX_CHARS = 300;
 function rsyncStderrParts(stderrTail: string, stderr: string): { meaning: string | null; quoted: string } {
     const meaning = STDERR_MEANING.find(({ needle }) => needle.test(stderrTail))?.meaning ?? null;
     const said = rsyncErrorLine(stderr);
-    const trimmed = said === null || said.length <= SAID_MAX_CHARS ? said : `${said.slice(0, SAID_MAX_CHARS)}...`;
+    // What happened is at the start and why at the end, so a long path loses its middle.
+    const half = SAID_MAX_CHARS / 2;
+    const trimmed = said === null || said.length <= SAID_MAX_CHARS ? said : `${said.slice(0, half)}...${said.slice(-half)}`;
     return { meaning, quoted: trimmed === null ? "" : ` [rsync said: ${trimmed}]` };
 }
 

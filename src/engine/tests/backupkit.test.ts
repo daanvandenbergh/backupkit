@@ -952,7 +952,7 @@ describe("Backupkit", () => {
         // of that backup as well: `status` said that there was none, and its snapshot was nobody's.
         for (let attempt = 0; attempt < 3; attempt += 1) {
             fixture.clock.now = new Date(fixture.clock.now.getTime() + 600_000);
-            (fixture.kit as unknown as { lockHeldSince: Map<string, number> }).lockHeldSince.clear();
+            (fixture.kit as unknown as { lockHeldBy: Map<string, string> }).lockHeldBy.clear();
             const [row] = (await fixture.kit.run({ force: true })).targets;
             expect(row).toMatchObject({ reason: "lock-held" });
         }
@@ -960,7 +960,6 @@ describe("Backupkit", () => {
 
         // Another one holds it the next day: `status` named the one of the day before.
         await writeFile(join(lockDir, "meta"), JSON.stringify({ pid: process.ppid, ...(await startTime(process.ppid)), hostname: hostname(), createdAt: fixture.clock.now.toISOString() }));
-        (fixture.kit as unknown as { lockHeldSince: Map<string, number> }).lockHeldSince.clear();
         fixture.clock.now = new Date("2026-08-11T12:00:00Z");
         await fixture.kit.run({ force: true });
         expect(await readdir(join(fixture.stateDir, "runs", "web"))).toHaveLength(3);
@@ -1265,6 +1264,33 @@ describe("Backupkit", () => {
             const report = await fixture.kit.check();
 
             expect(report.errors.filter((error) => error.includes("one level below"))).toEqual([]);
+        });
+    });
+
+    // "Check passed - backupkit is ready", and every run was skipped.
+    describe("check: a local destination without the free space that minFree asks for", () => {
+        const HUGE = { kind: "bytes", bytes: Number.MAX_SAFE_INTEGER / 2 } as const;
+
+        it("fails, and names the setting", async () => {
+            const fixture = track(await makeKit({ target: { minFree: HUGE } }));
+            const report = await fixture.kit.check();
+            expect(report.ok).toBe(false);
+            expect(report.errors).toEqual([expect.stringMatching(/^target web: not enough free disk space, so every run is skipped: needs 256\.0 MiB plus the .* that `minFree` keeps free, only .* free$/)]);
+        });
+
+        it.each([
+            ["with the guard off", { minFree: null }],
+            ["with enough", { minFree: { kind: "bytes", bytes: 0 } as const }],
+            ["for a disabled target", { minFree: HUGE, enabled: false }],
+            ["for a mirror", { mode: "mirror" as const, retention: null, minFree: HUGE }],
+        ])("not %s", async (_label, target) => {
+            expect((await track(await makeKit({ target })).kit.check()).errors).toEqual([]);
+        });
+
+        it("says one thing at a time", async () => {
+            const fixture = track(await makeKit({ target: { minFree: HUGE } }));
+            await mkdir(join(fixture.destination, "web", "2026-08-01T000000Z"), { recursive: true });
+            expect((await fixture.kit.check()).errors).toEqual([expect.stringContaining("one level below")]);
         });
     });
 
@@ -1875,6 +1901,23 @@ describe("Backupkit", () => {
         expect((await fixture.kit.run()).targets[0].reason).toBe("disk-low");
         expect(estimateCalls).toBe(4);
         expect(await readdir(join(fixture.stateDir, "runs", "web"))).toHaveLength(1);
+
+        // Somebody runs `prune` for that full disk, and it holds the lock while this looks again: `status` named that lock
+        // until the next backup, and not the disk.
+        const lock = join(fixture.destination, ".backupkit.lock");
+        await mkdir(lock);
+        const { startTime } = await import("../../snapshots/internal/lock.js");
+        await writeFile(join(lock, "meta"), JSON.stringify({ pid: process.pid, ...(await startTime(process.pid)), hostname: hostname(), createdAt: fixture.clock.now.toISOString() }));
+        fixture.clock.now = new Date("2026-08-10T12:26:00Z");
+        expect((await fixture.kit.run()).targets[0].reason).toBe("lock-held");
+        expect((await fixture.kit.status())[0].lastError).toMatch(/another backupkit holds/);
+        await rm(lock, { recursive: true });
+        for (const minute of [32, 38]) {
+            fixture.clock.now = new Date(`2026-08-10T12:${minute}:00Z`);
+            expect((await fixture.kit.run()).targets[0].reason).toBe("disk-low");
+            expect((await fixture.kit.status())[0].lastError).toMatch(/^not enough free disk space: needs .*`minFree`/);
+        }
+        expect(await readdir(join(fixture.stateDir, "runs", "web"))).toHaveLength(3);
     });
 
     // The daemon wires SIGTERM/SIGINT to stop() BEFORE preflight, and both

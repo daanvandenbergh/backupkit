@@ -97,6 +97,15 @@ describe("jail status", () => {
         ]);
     });
 
+    // Whoever can change the script that sshd forces on every push has all of the archive.
+    it.each([0o775, 0o777, 0o757, 0o722])("reports a copy that others may change: mode %o", async (fileMode) => {
+        const h = jailDeps({ files: { [DEST]: "#!/bin/sh\nv2\n" }, fileMode });
+        expect(await main(["jail", "status"], h.deps)).toBe(1);
+        expect(h.out).toEqual([
+            `Jail script: ${DEST} is up to date, but other accounts may change it (mode 0${fileMode.toString(8)}), so it is no jail. Repair it with: sudo backupkit jail install`,
+        ]);
+    });
+
     it("reads the mode of the file itself", () => {
         const file = fileURLToPath(import.meta.url);
         expect(defaultDeps().files.mode(file)).toBe(statSync(file).mode & 0o7777);

@@ -1,9 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { SshError } from "../../shared/errors.js";
 import type { ResolvedRemote } from "../../shared/types.js";
 import {
     checkDestinationRoot,
     checkFilePermissions,
     checkRemoteFiles,
+    defaultPermissionDeps,
     type FileStatInfo,
     type PermissionDeps,
     type PermissionPreflightInput,
@@ -127,6 +132,38 @@ const LOG_PATH = "/var/log/backupkit/backupkit.log";
 
 // The main one was checked and an included one was not: whoever could write that
 // one chose `sshBin`, a program that backupkit runs, as root in the service.
+describe("the real stat", () => {
+    let dir: string;
+    beforeEach(async () => {
+        dir = await mkdtemp(join(tmpdir(), "backupkit-stat-"));
+    });
+    afterEach(async () => {
+        await chmod(join(dir, "shut"), 0o700).catch(() => undefined);
+        await rm(dir, { recursive: true, force: true });
+    });
+
+    it("tells what is there, and null for what is not", async () => {
+        const { stat } = defaultPermissionDeps();
+        await writeFile(join(dir, "key"), "x", { mode: 0o600 });
+        expect(await stat(join(dir, "key"))).toMatchObject({ mode: 0o600, kind: "file" });
+        expect(await stat(dir)).toMatchObject({ kind: "directory" });
+        expect(await stat("/dev/null")).toMatchObject({ kind: "other" });
+        expect(await stat(join(dir, "none"))).toBeNull();
+        expect(await stat(join(dir, "key", "below"))).toBeNull();
+    });
+
+    // "private key ... does not exist" about root's own key: a forgotten sudo made people create a second one.
+    it.skipIf(process.getuid?.() === 0)("does not call something missing that this user may not see", async () => {
+        const { stat } = defaultPermissionDeps();
+        await mkdir(join(dir, "shut"), { mode: 0o000 });
+        await expect(stat(join(dir, "shut", "key"))).rejects.toThrow(
+            new SshError(`cannot look at ${dir}/shut/key: this user may not look in the folder it is in - run this with sudo, or as the user it belongs to`),
+        );
+        await symlink("loop", join(dir, "loop"));
+        await expect(stat(join(dir, "loop"))).rejects.toThrow(/^cannot look at .*loop: .*ELOOP/);
+    });
+});
+
 describe("checkFilePermissions - included config files", () => {
     it.each([
         ["the file is writable by others", { "/inc/base.jsonc": file(0o666, 501) }, /config file \/inc\/base\.jsonc is group\/other-writable/],

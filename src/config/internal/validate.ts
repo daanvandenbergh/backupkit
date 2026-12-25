@@ -81,6 +81,9 @@ export interface ValidatedConfig {
  */
 const NAME_REGEX = /^[a-z0-9][a-z0-9._@-]*$/;
 
+/** What rsync puts a backslash before in the path that it asks of the other side. */
+const ESCAPED_BY_RSYNC = /[\\!#$&;|<>(){}`]/;
+
 /** ssh_config alias charset - excludes whitespace, quotes, ':', '@', '/', and a leading '-' by construction. */
 const ALIAS_REGEX = /^[a-z0-9_][a-z0-9._-]*$/i;
 
@@ -556,6 +559,9 @@ class Validator {
             if (/[\0\n\r]/.test(pattern)) {
                 this.fail(item, `${path}[${index}]`, "exclude pattern may not contain NUL or newline characters");
             }
+            if (pattern === "- " || pattern === "+ ") {
+                this.fail(item, `${path}[${index}]`, `"${pattern}" has no pattern behind it, and rsync refuses that`);
+            }
             return pattern;
         });
     }
@@ -625,7 +631,16 @@ class Validator {
         if (excludeNode !== undefined) {
             target.exclude = this.validateExclude(excludeNode, `${path}.exclude`);
             const source = target.source.replace(/\/+$/, "");
-            for (const pattern of target.exclude) {
+            for (const [index, pattern] of target.exclude.entries()) {
+                // As in a .gitignore. rsync takes it for a name, and nobody heard that the file was in no backup.
+                if (pattern.startsWith("!") && index > 0) {
+                    const name = pattern.slice(1);
+                    this.warnings.push(
+                        name === ""
+                            ? `${path}.exclude: "!" cancels every pattern before it`
+                            : `${path}.exclude: "${pattern}" takes nothing back from the patterns before it, and only excludes what is called that - to keep "${name}" in the backup, write "+ ${name}" before the pattern that excludes it`,
+                    );
+                }
                 const inside = source !== "" && pattern.startsWith(`${source}/`) ? pattern.slice(source.length) : /^\.\/./.test(pattern) ? pattern.slice(1) : null;
                 if (inside !== null) {
                     this.warnings.push(`${path}.exclude: "${pattern}" excludes nothing, because a pattern is compared with the path inside the source - write "${inside}"`);
@@ -730,7 +745,7 @@ class Validator {
         }
         // The same trap, and `check` said that all is well here too: rsync puts a backslash before these, and the jail lets
         // none through. An rsync without a jail does not double the last one of a path, and wrote into the folder without it.
-        const signs = (target.jail ?? true) ? /[\\!#$&;|<>(){}`]/ : /\\$/;
+        const signs = (target.jail ?? true) ? ESCAPED_BY_RSYNC : /\\$/;
         if (target.direction === "push" && signs.test(target.destination)) {
             this.fail(
                 obj.entries.get("destination")!,
@@ -821,8 +836,8 @@ class Validator {
                 if (a.scope !== b.scope) {
                     continue;
                 }
-                const nested =
-                    a.root === b.root || a.root.startsWith(`${b.root}/`) || b.root.startsWith(`${a.root}/`);
+                const [inA, inB] = [a, b].map(({ root }) => (root === "/" ? root : `${root}/`));
+                const nested = a.root === b.root || a.root.startsWith(inB) || b.root.startsWith(inA);
                 if (nested) {
                     const node = nodes.get(b.name)!;
                     // An EQUAL pair is the shape an upgraded pre-2.0 config
@@ -861,10 +876,19 @@ class Validator {
             remotes.filter(({ remote }) => remote.restrictedShell === true).map(({ name }) => name),
         );
         for (const { name, target } of targets) {
-            if (target.direction !== "push" || (target.jail ?? true) === false) {
+            if (target.direction !== "push" || !restricted.has(target.remote)) {
                 continue;
             }
-            if (restricted.has(target.remote)) {
+            // Such a shell takes the backslash for a part of the name. With a jail this is refused already.
+            if (ESCAPED_BY_RSYNC.test(target.destination)) {
+                this.fail(
+                    nodes.get(name)!,
+                    `targets.${name}.destination`,
+                    `remote "${target.remote}" sets restrictedShell, and rsync would write to another folder there because of ` +
+                        "a \\ ! # $ & ; | < > ( ) { } or ` in this path - give that folder on the server another name",
+                );
+            }
+            if (target.jail !== false) {
                 this.fail(
                     nodes.get(name)!,
                     `targets.${name}.jail`,

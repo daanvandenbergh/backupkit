@@ -8,7 +8,7 @@
  * deletes anything.
  */
 
-import type { MinFree } from "../../shared/format.js";
+import { formatBytes, type MinFree } from "../../shared/format.js";
 
 /** Safety margin multiplied onto the estimated delta. */
 export const DISK_GUARD_MARGIN = 1.2;
@@ -19,6 +19,16 @@ export const INODE_FLOOR_BYTES = 268_435_456;
 /** The projected bytes a transfer needs: `deltaBytes * 1.2 + 256 MiB`. */
 export function requiredBytes(deltaBytes: number): number {
     return Math.ceil(deltaBytes * DISK_GUARD_MARGIN) + INODE_FLOOR_BYTES;
+}
+
+/** What the disk is short of, in words for a person, or null when a run may go on. */
+export function shortOf(decision: DiskGuardDecision): string | null {
+    if (decision.ok) {
+        return null;
+    }
+    return decision.freeInodes !== null && decision.requiredInodes !== null && decision.freeInodes < decision.requiredInodes
+        ? `needs ${decision.requiredInodes} free inodes, only ${decision.freeInodes} available`
+        : `needs ${formatBytes(decision.requiredBytes)} plus the ${formatBytes(decision.floorBytes)} that \`minFree\` keeps free, only ${formatBytes(decision.freeBytes)} free`;
 }
 
 /**
