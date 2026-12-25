@@ -452,6 +452,37 @@ describe("runTransfer: retry wiring", () => {
             expect(result.order).toEqual(["23", "23"]);
         });
 
+        // A mail that is read gets another name: 9 of 20,000 were in no snapshot of that day, under "Success".
+        it.each([
+            { what: "one", lines: ["file"], says: /^.*a file or folder was gone from the source before rsync got to it, in the last pass too\. If it was renamed/ },
+            { what: "some", lines: ["file", "directory"], says: /^.*2 files or folders were gone from the source before rsync got to them, in the last pass too\. If one was renamed/ },
+        ])("what was gone in the last pass as well can have another name by now: $what", async ({ lines, says }) => {
+            const stderr = lines.map((kind, i) => `${kind} has vanished: "/src/new/${i}"`).join("\n");
+            for (const [exits, told, staging] of [
+                [[24, 24], 1, true],
+                [[24, 0], 0, true],
+                // A mirror has one pass, and most of these are temporary files. The docs tell.
+                [[24], 0, false],
+            ] as const) {
+                const { log, lines: logged } = captureLogger();
+                const { fn } = queuedExec(exits.map((exitCode) => res({ exitCode, stderr: exitCode === 0 ? "" : stderr })));
+                const { ok } = await settle(
+                    runTransfer({
+                        rsyncBin: "/bin/rsync",
+                        spec: localSpec(),
+                        retryAttempts: 5,
+                        log,
+                        execFn: fn,
+                        ...(staging ? { staging: { resumed: false, discard: async () => undefined } } : {}),
+                    }),
+                );
+                expect(ok).toMatchObject({ status: "success", flaws: [] });
+                const found = logged.filter((line) => line.includes("gone from the source"));
+                expect(found).toHaveLength(told);
+                found.forEach((line) => expect(line).toMatch(says));
+            }
+        });
+
         it("an exit 23 can hide vanished files, which get their second pass all the same", async () => {
             const result = await staged(false, [23, 0], false, `${UNREADABLE}\nfile has vanished: "/src/tmp"`);
             expect(result.order).toEqual(["23", "0"]);

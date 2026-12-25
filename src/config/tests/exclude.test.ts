@@ -26,6 +26,16 @@ describe("shutOut", () => {
         [["+ up/", "+ c.db", "up/*"], 0],
         [["+ up/", "+ up/***", "*"], 0],
         [["+ up/", "*.log"], 0],
+        // Files, most likely, or a folder of which something is kept, or whose folders are left out by name.
+        [["+ .zshrc", "+ keep.log", "*"], 0],
+        [["+ .zshrc", "+ keep.log", "*"], 1],
+        [["+ up", "+ up/in/***", "*"], 0],
+        [["+ up", "*.log"], 0],
+        [["+ up/", "+ up/*", "+ up/in/***", "*"], 1],
+        [["+ up/", "- up/*/", "+ up/*", "*"], 2],
+        [["+ up/***", "*"], 0],
+        [["+ up/*", "*.log"], 0],
+        [["+ /*", "up/"], 0],
         // Every folder is let in, for the files that another one keeps.
         [["+ u*/", "*"], 0],
         // Nothing is said about what is not understood.
@@ -39,14 +49,14 @@ describe("shutOut", () => {
         expect(at(list, index)).toBeNull();
     });
 
-    it.each<[string[], number, ShutOut]>([
+    it.each<[string[], number, Omit<ShutOut, "at"> & { at?: string }]>([
         [["*.log", "+ keep.log"], 1, { by: "*.log", folder: null, write: ["+ keep.log"] }],
         [["- *.log", "+ keep.log"], 1, { by: "- *.log", folder: null, write: ["+ keep.log"] }],
         [["keep?log", "+ a/keep.log"], 1, { by: "keep?log", folder: null, write: ["+ a/keep.log"] }],
         [["/keep.log", "+ keep.log"], 1, { by: "/keep.log", folder: null, write: ["+ /keep.log"] }],
         [["cache/", "+ cache/"], 1, { by: "cache/", folder: null, write: ["+ cache/"] }],
-        [["up/***", "+ up/a"], 1, { by: "up/***", folder: "up", write: ["+ up/", "+ up/a", "up/*"] }],
-        [["up/**", "+ up/a"], 1, { by: "up/**", folder: null, write: ["+ up/a"] }],
+        [["up/***", "+ up/a"], 1, { by: "up/***", folder: "up", write: ["+ up/", "+ up/a", "+ up/a/***", "up/*"] }],
+        [["up/**", "+ up/a"], 1, { by: "up/**", folder: null, write: ["+ up/a", "+ up/a/***"] }],
         [["**/in/", "+ in/a"], 1, { by: "**/in/", folder: "in", write: ["+ in/", "+ in/a", "in/*"] }],
         // In front of it as well: rsync never gets there.
         [["+ up/a", "up/"], 0, { by: "up/", folder: "up", write: ["+ up/", "+ up/a", "up/*"] }],
@@ -70,9 +80,32 @@ describe("shutOut", () => {
         // "*/" keeps the files at the top, and what lets every folder in and leaves their files out has to say so of those too.
         [["*/", "+ **/*.pdf"], 1, { by: "*/", folder: "**", write: [] }],
         [["**/up/**", "+ **/up/in/**"], 1, { by: "**/up/**", folder: "**/up/in", write: ["+ **/up/in/", "+ **/up/in/**", "**/up/in/*"] }],
+        // A name without a slash can be that of a folder, and that one was empty in every backup.
+        [["*", "+ up"], 1, { by: "*", folder: null, write: ["+ up", "+ up/***"] }],
+        [["*", "+ .zshrc"], 1, { by: "*", folder: null, write: ["+ .zshrc", "+ .zshrc/***"] }],
+        [["*", "+ a/up"], 1, { by: "*", folder: "a", write: ["+ a/", "+ a/up", "+ a/up/***", "a/*"] }],
+        [["+ up", "+ b", "+ .zshrc", "*"], 0, { by: "*", folder: null, emptied: true, write: ["+ up/***"] }],
+        [["+ /up", "*"], 0, { by: "*", folder: null, emptied: true, write: ["+ /up/***"] }],
+        [["+ a/", "+ a/up", "*"], 1, { by: "*", folder: null, emptied: true, write: ["+ a/up/***"] }],
+        [["+ up", "up/*"], 0, { by: "up/*", folder: null, emptied: true, write: ["+ up/***"] }],
+        // What is directly in a folder: the folders there were empty.
+        [["+ up/*", "*"], 0, { by: "*", folder: "up", write: ["+ up/***"] }],
+        [["+ /up/*", "*"], 0, { by: "*", folder: "up", write: ["+ /up/***"] }],
+        [["+ a/up/*", "*"], 0, { by: "*", folder: "a", write: ["+ a/", "+ a/up/***", "a/*"] }],
+        [["*", "+ u*/*"], 1, { by: "*", folder: "u*", write: ["+ u*/***"] }],
+        [["up/", "+ up/*"], 1, { by: "up/", folder: "up", write: ["+ up/***"] }],
+        [["+ up/", "+ up/*", "*"], 1, { by: "*", folder: null, emptied: true, write: ["+ up/***"] }],
+        [["+ up/", "+ up/*", "/*", "up/*/*"], 1, { by: "up/*/*", folder: null, emptied: true, write: ["+ up/***"] }],
+        // Every folder is let in, and the files in this one are not.
+        [["+ */", "+ up/", "*"], 1, { by: "*", folder: null, emptied: true, write: ["+ up/***"] }],
+        // In front of the first one that leaves any of it out, and not of what leaves out something else.
+        [["*.tmp", "a/b", "a/", "+ a/b/c.db"], 3, { by: "a/", folder: "a", write: ["+ a/", "+ a/b/", "+ a/b/c.db", "a/b/*", "a/*"], at: "a/b" }],
+        [["up/", "+ a/up", "*/"], 1, { by: "*/", folder: "a", write: ["+ a/", "+ a/up", "+ a/up/***", "a/*"], at: "up/" }],
+        [["*/", "+ up", "*"], 1, { by: "*", folder: null, emptied: true, write: ["+ up/***"], at: "*/" }],
+        [["up/cache/", "*", "+ up/"], 2, { by: "*", folder: null, write: ["+ up/***"] }],
         // The first one about it decides, also about the folder.
         [["u*/", "+ up/", "+ up/a"], 2, { by: "u*/", folder: "up", write: ["+ up/", "+ up/a", "up/*"] }],
     ])("says what leaves the exception out, and what to write: %j", (list, index, says) => {
-        expect(at(list, index)).toEqual(says);
+        expect(at(list, index)).toEqual({ at: says.by, ...says });
     });
 });

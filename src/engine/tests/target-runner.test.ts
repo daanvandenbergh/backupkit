@@ -771,7 +771,7 @@ describe("runTarget pipeline", () => {
             expect(report).toMatchObject({
                 status: "skipped",
                 reason: "disk-low",
-                error: expect.stringContaining(`free; the unfinished snapshot ${SNAP}.partial takes space there as well - if this lasts, delete it, and the next run starts over`) as string,
+                error: expect.stringContaining(`free; the unfinished snapshot in /data/archive, whose name ends in .partial, takes space there as well - if this lasts, delete it, and the next run starts over`) as string,
             });
             expect([asked.length, store.partials]).toEqual([1, [`${SNAP}.partial`]]);
         });
@@ -783,12 +783,21 @@ describe("runTarget pipeline", () => {
             expect(store.calls.some((call) => call.startsWith("partialBytes"))).toBe(false);
         });
 
+        // "Done. 1 target checked", of an `exclude` that left everything out.
+        it.each([{ totalFiles: 1, folders: 1 }, { totalFiles: 4, folders: 4 }, { totalFiles: 4, folders: 3 }])("a dry run says that there is nothing to back up: %j", async (counts) => {
+            const deps = makeDeps(new FakeStore(), { estimate: async () => makeStats(counts) });
+            const report = await runTarget(makeTarget(), deps, { dryRun: true });
+            expect(report).toMatchObject({ status: "success", reason: "dry-run", error: counts.totalFiles === counts.folders ? "there were no files in the source, or `exclude` leaves them all out" : null });
+        });
+
         // "skipped, disk-low", and the real run right after it succeeded.
         it("a dry run counts what the unfinished one has, says the same, and changes nothing", async () => {
             const on = await short({ own: 200, free: 700, rest: 300, all: 500 }, { dryRun: true });
             expect([on.report.reason, on.asked]).toEqual(["dry-run", [`${UNFINISHED}.partial`]]);
-            const over = await short({ own: 200, free: 625, rest: 300, all: 300 }, { dryRun: true });
-            expect(over.report).toMatchObject({ status: "success", reason: "dry-run" });
+            expect(on.report.stats?.deltaBytes).toBe(300 * MIB);
+            const over = await short({ own: 200, free: 625, rest: 300, all: 310 }, { dryRun: true });
+            // It would send all of it, so that is what it says.
+            expect(over.report).toMatchObject({ status: "success", reason: "dry-run", stats: { deltaBytes: 310 * MIB } });
             const full = await short({ own: 200, free: 300, rest: 300, all: 500 }, { dryRun: true });
             expect(full.report).toMatchObject({ status: "skipped", reason: "disk-low" });
             for (const { store } of [on, over, full]) {
@@ -1401,7 +1410,7 @@ describe("runTarget pipeline", () => {
             expect(store.calls.filter((call) => call.startsWith("remove:"))).toEqual([]);
             expect(lines.some((line) => line.includes("ERROR") && line.includes("2 older snapshots appeared"))).toBe(true);
             // `backupkit run` mutes the error lines: the report has to say it.
-            expect(report.error).toContain("2 older snapshots appeared that this backupkit did not make - retention skipped");
+            expect(report.error).toContain("2 older snapshots appeared that this backupkit did not make here - retention skipped");
             // Without its name it prunes every other target as well.
             expect(report.error).toContain("`backupkit prune web --dry-run`");
             expect(report.error).toContain("`backupkit prune web --force`");

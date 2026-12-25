@@ -18,7 +18,7 @@ function isAbout(pattern: string, path: string): boolean {
     return new RegExp(`${bare.startsWith("/") ? "^" : "(^|/)"}${text}$`).test(path);
 }
 
-/** Why an exception keeps nothing, and the patterns that do keep it. */
+/** Why an exception keeps nothing, or not what is in the folder, and the patterns that do keep it. */
 export interface ShutOut {
     /** The pattern that leaves it out. */
     by: string;
@@ -26,8 +26,10 @@ export interface ShutOut {
     folder: string | null;
     /** Whether the folder itself is kept, but `by` leaves out what is in it: "+ Documents/" in front of "*" saved an empty folder. */
     emptied?: true;
-    /** What to write at the start of the list instead, or when it is `emptied` in front of `by`. Empty when no short list does it. */
+    /** What to write as well when it is `emptied`, and instead of it otherwise. Empty when no short list does it. */
     write: string[];
+    /** The pattern to write that in front of. Not at the start of the list: other patterns there leave out what they should. */
+    at: string;
 }
 
 /** Something in a folder, with a name that no pattern has but those that take any name. */
@@ -51,25 +53,36 @@ export function shutOut(kept: string, before: readonly string[], all: readonly s
         const first = rules.slice(rules.lastIndexOf("!") + 1).find((rule) => !/[[\\]/.test(rule) && (isFolder || !rule.endsWith("/")) && isAbout(rule, it));
         return first?.startsWith("+ ") ? undefined : first;
     };
-    /** Whether an exception is for something in the folder `path`: then it is there to let rsync in, and is as good as empty on purpose. */
+    /** Whether all that is directly in a folder is kept: a list of folders written like that saved the folders in those empty. */
+    const isContent = /[^/]\/\*$/.test(kept);
+    /** The folder that `kept` is about, if it is one: a name without a slash behind it can be that of a file. */
+    const whole = isContent ? path.slice(0, -2) : path;
+    /** Whether an exception is for something in that folder: then it is there to let rsync in, and is as good as empty on purpose. */
     const isFor = (rule: string, by: string): boolean => {
         const bare = rule.slice(2).replace(/^\//, "");
         const [first, ...rest] = bare.split("/");
         const anywhere = !rule.endsWith("/") && !rule.startsWith("+ /") && (/[*?]/.test(first) || (rest.length === 0 && by.replace(/\/$/, "").includes("/")));
-        return rule.startsWith("+ ") && (anywhere || (bare.startsWith(`${path}/`) && bare !== `${path}/`));
+        return rule.startsWith("+ ") && rule !== `+ ${kept}` && (anywhere || (bare.startsWith(`${whole}/`) && bare !== `${whole}/`));
     };
-    /** The pattern that leaves out what is in the folder `kept`. A `+ *` with a slash is how all folders are let in. */
-    const emptiedBy = kept.endsWith("/") && !/[*?]/.test(kept) ? against(all, `${path}/${ANYTHING}`, true) : undefined;
+    /** Something in there that rsync only gets to when it may look into the folder. */
+    const within = isContent ? `${whole}/${ANYTHING}/${ANYTHING}` : `${whole}/${ANYTHING}`;
+    /** The pattern that leaves that out. A `+ *` with a slash is how all folders are let in, and says nothing of the files. */
+    const emptiedBy = /[*?]/.test(whole) || (isContent && against(all, `${whole}/${ANYTHING}`, true) !== undefined) ? undefined : (against(all, within, false) ?? against(all, within, true));
     const isEmptied = emptiedBy !== undefined && !all.some((rule) => isFor(rule, emptiedBy));
+    const firstOf = (rules: (string | undefined)[]): string => all.find((rule) => rules.includes(rule)) as string;
     const top = folders.findIndex((folder) => against(all, folder, true) !== undefined);
     const by = top === -1 ? against(before, path, kept.endsWith("/")) : against(all, folders[top], true);
     if (by === undefined) {
         const anchor = kept.startsWith("/") || /^(- )?\//.test(emptiedBy ?? "") ? "/" : "";
-        return isEmptied ? { by: emptiedBy, folder: null, emptied: true, write: [`+ ${anchor}${path}/***`] } : null;
+        // "+ .zshrc" and "+ keep.log" are files, most likely: a warning at every command about a list that is right is one too many.
+        const isFolder = kept.endsWith("/") || !parts[parts.length - 1].includes(".");
+        return isEmptied && isFolder ? { by: emptiedBy, folder: null, emptied: true, write: [`+ ${anchor}${whole}/***`], at: firstOf([against(all, path, true), emptiedBy]) } : null;
     }
     const shut = top === -1 ? [] : folders.slice(top);
     // From the top of the source when one of the two is: another folder of that name is not meant.
     const root = kept.startsWith("/") || /^(- )?\//.test(by) ? "/" : "";
+    /** Those that the list has to let rsync into: `/***` does that for the last one. */
+    const above = isContent ? shut.filter((folder) => folder !== whole) : shut;
     return {
         by,
         folder: shut[0] ?? null,
@@ -77,9 +90,12 @@ export function shutOut(kept: string, before: readonly string[], all: readonly s
         write: shut.some((folder) => folder.endsWith("**"))
             ? []
             : [
-                  ...shut.map((folder) => `+ ${root}${folder}/`),
-                  `+ ${root}${kept.replace(/^\//, "")}${isEmptied ? "***" : ""}`,
-                  ...shut.reverse().map((folder) => `${root}${folder}/*`),
+                  ...above.map((folder) => `+ ${root}${folder}/`),
+                  ...(isContent || kept.endsWith("/") ? [] : [`+ ${root}${path}`]),
+                  ...(isContent || isEmptied ? [`+ ${root}${whole}/***`] : kept.endsWith("/") ? [`+ ${root}${path}/`] : []),
+                  ...above.reverse().map((folder) => `${root}${folder}/*`),
               ],
+        // All that leaves one of the folders out, or the thing itself.
+        at: firstOf([...shut.map((folder) => against(all, folder, true)), against(all, path, true), by]),
     };
 }

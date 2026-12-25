@@ -456,7 +456,8 @@ function runLine(target: RunReport["targets"][number]): string {
             ...((target.stats?.deltaBytes ?? 0) > 0 ? [`copy about ${formatBytes(target.stats?.deltaBytes ?? 0)}`] : []),
             ...((target.stats?.deletedFiles ?? 0) > 0 ? [`delete ${target.stats?.deletedFiles} ${target.stats?.deletedFiles === 1 ? "file or folder" : "files and folders"} that the source does not have`] : []),
         ];
-        return `${name}: dry run, nothing was written${does.length === 0 ? "" : ` (a real run would ${does.join(" and ")})`}`;
+        const problem = target.error === null ? "" : `, and there is nothing to back up - ${target.error}`;
+        return `${name}: ${problem === "" ? "" : "Warning: "}dry run, nothing was written${does.length === 0 ? "" : ` (a real run would ${does.join(" and ")})`}${problem}`;
     }
     // Undefined = the run was never recorded, so nothing looked it up.
     const lastSuccess =

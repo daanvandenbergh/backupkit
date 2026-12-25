@@ -227,6 +227,13 @@ describe("explicit remotes", () => {
         expectFail(base({ remotes: { r1: { ...REMOTE, passphrase } } }), "remotes.r1.passphrase", fragment);
     });
 
+    // The docs say that it works, and it was "never the passphrase itself".
+    it("a file: passphrase may be in the home of this user, and of no other", () => {
+        const { remote } = validate(base({ remotes: { r1: { ...REMOTE, passphrase: "file:~/keys/pass" } } })).remotes[0];
+        expect("passphrase" in remote && remote.passphrase).toBe("file:/home/dan/keys/pass");
+        expectFail(base({ remotes: { r1: { ...REMOTE, passphrase: "file:~eve/pass" } } }), "remotes.r1.passphrase", '"~user" is not supported');
+    });
+
     it("normalizes duplicate slashes in a file: passphrase path", () => {
         const result = validate(base({ remotes: { r1: { ...REMOTE, passphrase: "file://etc//keys//pass" } } }));
         const remote = result.remotes[0].remote;
@@ -517,6 +524,12 @@ describe("targets", () => {
         expect(warnings).toEqual([`targets.t1.exclude: "${pattern}" ${says}`]);
     });
 
+    // The first of the two said to write twenty patterns that keep nothing either.
+    it("says only that of an exception with the whole path", () => {
+        const { warnings } = validate(base({ targets: { t1: { ...TARGET, source: "/var/www", exclude: ["*", "+ /var/www/docs/"] } } }));
+        expect(warnings).toEqual([expect.stringContaining('"+ /var/www/docs/" keeps nothing, because a pattern is compared with the path inside the source')]);
+    });
+
     // As in a .gitignore. The file was in no backup, and `check` passed.
     it("warns that an exception with ! is none, and that a lone ! cancels the list", () => {
         const { warnings, targets } = validate(base({ targets: { t1: { ...TARGET, exclude: ["*.log", "!keep.log", "!"] } } }));
@@ -530,12 +543,18 @@ describe("targets", () => {
     // What the warning said to write kept nothing either, and it was gone: rsync never looks into a folder that is left out.
     it("says what does keep a file in a folder that is left out", () => {
         const { warnings } = validate(base({ targets: { t1: { ...TARGET, exclude: ["uploads/", "!uploads/customers.db"] } } }));
-        expect(warnings).toEqual([expect.stringContaining('write "+ uploads/", "+ uploads/customers.db", "uploads/*" at the start of the list instead')]);
+        expect(warnings).toEqual([expect.stringContaining('write "+ uploads/", "+ uploads/customers.db", "uploads/*" right before "uploads/" instead')]);
     });
 
     it.each([
-        [["+ uploads/customers.db", "uploads/"], '"+ uploads/customers.db" keeps nothing, because "uploads/" leaves out the folder "uploads", and nothing in it is looked at - write "+ uploads/", "+ uploads/customers.db", "uploads/*" at the start of the list instead'],
-        [["*.log", "+ keep.log"], '"+ keep.log" keeps nothing, because "*.log" comes before it, and the first pattern that matches decides - write "+ keep.log" at the start of the list instead'],
+        [["+ uploads/customers.db", "uploads/"], '"+ uploads/customers.db" keeps nothing, because "uploads/" leaves out the folder "uploads", and nothing in it is looked at - write "+ uploads/", "+ uploads/customers.db", "uploads/*" right before "uploads/" instead'],
+        [["*.log", "+ keep.log"], '"+ keep.log" keeps nothing, because "*.log" comes before it, and the first pattern that matches decides - write "+ keep.log" right before "*.log" instead'],
+        // What it said to write saved the folders in there empty, and the folders of a list like that of a .gitignore too.
+        [["+ Documents/*", "*"], '"+ Documents/*" keeps nothing, because "*" leaves out the folder "Documents", and nothing in it is looked at - write "+ Documents/***" right before "*" instead'],
+        [["+ Documents/", "+ Documents/*", "*"], '"+ Documents/*" keeps what is directly in the folder, but "*" leaves out what is in the folders there - to keep that as well, add "+ Documents/***" right before "*"'],
+        [["+ Documents/", "*/"], '"+ Documents/" keeps the folder, but "*/" leaves out the folders in it - to keep that as well, add "+ Documents/***" right before "*/"'],
+        [["+ Documents", "+ .zshrc", "*"], '"+ Documents" keeps a file of that name, but a folder only without what is in it, because "*" leaves that out - to keep that as well, add "+ Documents/***" right before "*"'],
+        [["*.tmp", "*", "!Documents"], '"!Documents" takes nothing back from the other patterns, and only excludes what is called that - to keep "Documents" in the backup, write "+ Documents", "+ Documents/***" right before "*" instead (if that is the name, write "- !Documents")'],
         [["*/", "+ **/*.pdf"], '"+ **/*.pdf" keeps nothing, because "*/" leaves out the folder "**", and nothing in it is looked at'],
         [["+ Documents/", "+ /Pictures/***", "*"], '"+ Documents/" keeps the folder, but "*" leaves out what is in it - to keep that as well, add "+ Documents/***" right before "*"'],
         [["*/", "!**/a.pdf"], '"!**/a.pdf" takes nothing back from the other patterns, and only excludes what is called that (if that is the name, write "- !**/a.pdf")'],

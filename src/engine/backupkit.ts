@@ -121,7 +121,7 @@ import {
 } from "./internal/places.js";
 import { backoffUntil, BackoffTracker, isOverdue, nextDueAt, REMIND_MS, Scheduler } from "./internal/scheduler.js";
 import { evaluateDiskGuard, shortOf } from "./internal/disk-guard.js";
-import { closeTop, deletePlanned, emptyDestination, isElsewhere, isSameFolder, moveAway, planPruning, runMirror, runTarget, type DestinationFolder, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
+import { closeTop, deletePlanned, emptyDestination, isElsewhere, isSameFolder, MOVED, moveAway, planPruning, runMirror, runTarget, type DestinationFolder, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
 import type {
     CheckOptions,
     CheckProgress,
@@ -139,9 +139,6 @@ import type {
     TargetStatus,
     TargetUnlockReport,
 } from "./types.js";
-
-/** In the place of a folder in a history mark: the run that left it wrote to another `destination`, and the snapshots were moved here since. */
-const MOVED = "moved";
 
 /** The exec/ spawn function shape (injectable for tests). */
 type ExecFn = (bin: string, args: readonly string[], options?: ExecOptions) => Promise<ExecResult>;
@@ -1099,29 +1096,34 @@ export class Backupkit {
     }
 
     /**
-     * What tells whether a run of this target wrote to another folder than the one that its archive is in now. Also on a disk
-     * that gives its folders other numbers when it is mounted again: all that it costs is that the newest snapshot is
-     * compared with the source. With two such disks in each other's place, each target deleted the backups of the other.
+     * What tells whether a run of this target wrote to another folder than the one that its archive is in now. A disk that gives
+     * its folders other numbers when it is mounted again still knows when each was made. With two such disks in each
+     * other's place each target deleted the backups of the other, and going by the number, an archive of dated files was that
+     * of something else after every mount.
      */
     private async awayFrom(target: ResolvedTarget): Promise<IsAway> {
         const here = target.dst.kind === "local" ? await this.folderOf(target) : null;
-        return (folder) => folder === MOVED || (folder !== undefined && here !== null && !isSameFolder(folder, here.id));
+        const madeAt = (id: string): string => id.split(" ")[0].split(":").at(-1) as string;
+        return (folder) =>
+            folder === MOVED || (folder !== undefined && here !== null && !isSameFolder(folder, here.id) && (here.lasting || madeAt(folder) !== madeAt(here.id)));
     }
 
     /**
      * The reports of the runs to the place that the snapshots of a target came from: its `destination` was changed, and no run
-     * but `current` is on record about where it is now. None when there is one, or when nobody has listed the archive, or for a mirror.
+     * but `current` is on record that knows any of them where they are now. None when there is one, or when nobody has listed
+     * the archive, or for a mirror. A run that came before the archive was there is no such one: after it, an open shrink was forgotten.
      */
     private async movedFrom(target: ResolvedTarget, current?: string): Promise<TargetRunReport[]> {
         const names = this.listed.get(target.name) ?? [];
-        if (target.mode === "mirror" || names.length === 0 || (await this.reportsOf(target)).some(({ runId }) => runId !== current)) {
+        const knows = (report: TargetRunReport): boolean => {
+            const date = validDate(report.lastSuccessAt ?? "");
+            return report.runId !== current && [madeSnapshot(report), date === null ? null : formatSnapshotName(date)].some((name) => name !== null && names.includes(name));
+        };
+        if (target.mode === "mirror" || names.length === 0 || (await this.reportsOf(target)).some(knows)) {
             return [];
         }
         const reports = ofMode(await this.reportsOf(target, true), target.mode).filter(({ runId }) => runId !== current);
-        const last = reports.find((report) => {
-            const date = validDate(report.lastSuccessAt ?? "");
-            return [madeSnapshot(report), date === null ? null : formatSnapshotName(date)].some((name) => name !== null && names.includes(name));
-        });
+        const last = reports.find(knows);
         return last === undefined ? [] : reports.filter(({ archive }) => archive === last.archive);
     }
 
@@ -1215,8 +1217,13 @@ export class Backupkit {
         const seen = parseSnapshotName(genuine ?? "");
         // By nothing but its name it is not known to be one of this target. A run finds out and puts it on record; without that,
         // `status` said for a month that there was no backup, and `run` that there was nothing to do.
-        if (strange || (seen !== null && (await this.byNameAmong(target, [formatSnapshotName(seen)])).length > 0)) {
+        if (strange) {
             return null;
+        }
+        if (seen !== null && (await this.byNameAmong(target, [formatSnapshotName(seen)])).length > 0) {
+            // A run has looked in this window, and a source that did not answer or an open warning kept it by its name: not again at every tick.
+            const last = await this.lastReport(target);
+            return last?.reason === "window" && last.lastSuccessAt === seen.toISOString() ? seen : null;
         }
         if (seen !== null) {
             await this.ensureBackoffState(target);
@@ -1282,17 +1289,23 @@ export class Backupkit {
      * Linux gives a folder on an exFAT or FAT disk, and on some network shares, another
      * number when it is mounted again. So an unknown one says something only on a disk
      * that is known to keep them. A Linux from before 2017, as on many a NAS, does not tell Node when a folder was
-     * made, and Node then gives the time of its last change: the archive was "another folder" at every run.
+     * made, and Node then gives the time of its last change: the archive was "another folder" at every run. So does a
+     * share or an old driver that does not know it, on any system.
      */
-    private async folderOf({ name, src, dst }: ResolvedTarget, signal?: AbortSignal): Promise<DestinationFolder | null> {
+    private async folderOf({ name, mode, src, dst }: ResolvedTarget, signal?: AbortSignal): Promise<DestinationFolder | null> {
         let lasting = false;
         const ask = async (): Promise<string> => {
             if (dst.kind === "local") {
                 const { ino, birthtimeNs, ctimeNs } = await stat(dst.path, { bigint: true });
-                // A new folder has the same two. The one of the reports has changed at every run.
-                const runs = birthtimeNs === ctimeNs ? await stat(reportDir(this.config.stateDir, name), { bigint: true }).catch(() => null) : null;
                 lasting = await keepsNumbers(dst.path);
-                return runs !== null && runs.birthtimeNs === runs.ctimeNs ? "" : `${ino}:${birthtimeNs}`;
+                if (birthtimeNs === ctimeNs) {
+                    // A new folder has the same two. The one of the reports has changed at every run.
+                    const runs = await stat(reportDir(this.config.stateDir, name), { bigint: true }).catch(() => null);
+                    if ((mode === "snapshot" && !lasting) || (runs !== null && runs.birthtimeNs === runs.ctimeNs)) {
+                        return "";
+                    }
+                }
+                return `${ino}:${birthtimeNs}`;
             }
             // Linux, and then a Mac or BSD.
             for (const format of [["-c", "%i:%W"], ["-f", "%i:%B"]]) {
@@ -2047,7 +2060,8 @@ export class Backupkit {
         if (options.dryRun !== true && !repeatDiskLow) {
             await this.persistReport(target, report);
         } else {
-            // Whoever prints it says when the last backup was, on the second run too.
+            // Whoever prints it says when the last backup was, on the second run too, and with --force, which asks nobody whether one is due.
+            await this.loadBackoffState(target);
             this.stampLastSuccess(report);
         }
         return report;
@@ -2896,8 +2910,17 @@ export class Backupkit {
         };
 
         /** Those that nobody knows the maker of (`leftAlone`). They are accepted with `--force`, like everything else. */
-        const unknown = async (complete: string[]): Promise<string[]> =>
-            options.force === true ? [] : leftAlone(complete, await this.reportsOf(target), (await this.madeBy(target)).here, await this.awayFrom(target));
+        const unknown = async (complete: string[]): Promise<string[]> => {
+            if (options.force === true) {
+                return [];
+            }
+            const { here, elsewhere } = await this.madeBy(target);
+            const moved = await this.movedFrom(target);
+            // An archive that was moved here is judged as it was there: it is not another disk in the same place.
+            return moved.length > 0
+                ? leftAlone(complete, moved, new Set([...here, ...elsewhere]), () => false)
+                : leftAlone(complete, await this.reportsOf(target), here, await this.awayFrom(target));
+        };
 
         // --dry-run is READ-ONLY, so it takes no lock: it writes nothing
         // either way, and a listing that goes stale under it can only make

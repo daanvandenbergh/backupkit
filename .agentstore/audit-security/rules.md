@@ -1629,9 +1629,12 @@ the sink, not the file.
     (`snapshotsUnder`) are asked for first, whatever the folder is. And a NAME is no proof of whose a snapshot is: it is a time in
     whole seconds, and two targets that start together make the same ones. With their disks or destinations exchanged,
     each took the archive of the other for its own and deleted it, a snapshot a day, under "Success". A name that is known
-    from a run in another folder or archive (`byName`, `isAway`) counts only until a run has looked at this one. That goes for a disk
-    as well that gives its folders another number when it is plugged in again (exFAT, a share): the look costs one dry run.
-    And a birth time that is really the time of the last change, as on an old Linux, is none (`folderOf` returns null).
+    from a run in another folder or archive (`byName`, `isAway`) counts only until a run has looked at this one. A disk
+    that gives its folders another number when it is plugged in again (exFAT on Linux, a share) is known by when the folder was made
+    alone (`awayFrom`): by the number, the dated dumps of a week were those of somebody else after every mount.
+    And a birth time that is really the time of the last change, as on an old Linux or a share, is none (`folderOf` returns null).
+    A run that failed before the archive was there knows nothing of it: `movedFrom` asks for one that names a snapshot in it. Any run
+    counted once, an open shrink was forgotten, and every full snapshot was deleted.
     ✗ `const folder = await deps.folder(); refuseForeign(...)`   / ✗ `if (newest !== null && inWindow) { return null; }`   / ✗ `if (!ours.includes(newest)) { compare }`
     ✓ `refuseForeign(...); await remember(); await transfer()`   / ✓ `if (ours.includes(newest) && inWindow) { return null; }`   / ✓ `if (!ours.includes(newest) || byName.includes(newest)) { compare }`
     ```hunt

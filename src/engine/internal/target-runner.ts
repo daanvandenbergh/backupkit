@@ -969,6 +969,12 @@ export async function runMirror(
 /** What is said when nothing is deleted because the config is another one by now (`outdated`), by the scheduler or by a run that takes long. */
 const CONFIG_CHANGED = "the config was changed or moved since backupkit read it";
 
+/**
+ * What stands for the folder of a run that was to another place than the archive is in now, or that could not compare the two. No folder
+ * has this name, so what such a run knows is known by name only.
+ */
+export const MOVED = "moved";
+
 /** What a run writes down for a folder that says neither its number nor when it was made, such as a whole exFAT disk. */
 const NAMELESS = "?";
 
@@ -1194,12 +1200,23 @@ export async function runTarget(
             /** Whether nothing but its name said that it is of this target, and it is. */
             let moved = false;
             if (newest !== null && newest <= formatSnapshotName(deps.now()) && (!ours.includes(newest) || byName.includes(newest))) {
-                const { totalFiles, folders, filesTransferred, createdFiles, createdFolders } = await estimate(true, true);
+                const madeAt = parseSnapshotName(newest) as Date;
+                const compared = await estimate(true, true).catch((error: unknown) => {
+                    // The machine with the source is off by now, and the backup of this window has the name of one of ours:
+                    // that was four failures and "NOT BACKED UP" in one night. The next window's run compares.
+                    if (byName.includes(newest) && options.force !== true && isTransientFailure(error) && windowIndex(target.schedule, madeAt) === windowIndex(target.schedule, start)) {
+                        return null;
+                    }
+                    throw error;
+                });
+                if (compared === null) {
+                    deps.log.info(`this window's backup is already in the archive - snapshot ${newest}`);
+                    folder = MOVED;
+                    return { ...report("skipped", "window", null), lastSuccessAt: madeAt.toISOString() };
+                }
+                const { totalFiles, folders, filesTransferred, createdFiles, createdFolders } = compared;
                 const files = totalFiles - folders;
-                // This one has the name of a backup of ours, and the disk may only have been plugged in again (`awayFrom`): then
-                // the names of the files tell enough. A database dump is another file every day.
-                const changed = here?.lasting === false && byName.includes(newest) ? 0 : filesTransferred;
-                strange = files === 0 || Math.max(changed, createdFiles - createdFolders) * 2 > files;
+                strange = files === 0 || Math.max(filesTransferred, createdFiles - createdFolders) * 2 > files;
                 if (strange) {
                     ours = ours.filter((name) => !byName.includes(name));
                     // There is little to link to in that one, and every backup of two targets in turns was a full copy.
@@ -1306,18 +1323,19 @@ export async function runTarget(
                 if (!decision.ok && resumed) {
                     // Half of a big file has to be sent again as a whole, and takes the space for that: after one dropped
                     // link there was never another backup. Not when it makes no difference: what was sent is sent.
-                    const own = await deps.store.partialBytes(partial);
+                    const own = await deps.store.partialBytes(partial, options.signal);
                     const anew = own === null ? null : await estimate(true);
                     if (own === null || anew === null) {
-                        hint = `; the unfinished snapshot ${partial}.partial takes space there as well - if this lasts, delete it, and the next run starts over`;
+                        // Not its name: every run gives it another one.
+                        hint = `; the unfinished snapshot in ${sanitize(target.destination)}, whose name ends in .partial, takes space there as well - if this lasts, delete it, and the next run starts over`;
                     } else if ((await decide(anew, own)).ok) {
+                        estimated = anew;
                         if (options.dryRun === true) {
                             return null;
                         }
                         deps.log.info("not enough free disk space to go on with the unfinished snapshot - deleting it, and starting over");
                         await deps.store.discardPartial(snapName);
                         resumed = false;
-                        estimated = anew;
                         decision = await decide(anew);
                     }
                 }
@@ -1368,6 +1386,8 @@ export async function runTarget(
                 if (low !== null) {
                     return report("skipped", "disk-low", low);
                 }
+                // More than was asked first, when it would start over.
+                stats.deltaBytes = estimated.totalTransferredSize;
                 const mark = await markOf(complete);
                 const insertion = detectHistoryInsertion(complete, mark);
                 const held =
@@ -1386,7 +1406,8 @@ export async function runTarget(
                         count: plan.prune.length,
                     });
                 }
-                return report("success", "dry-run", null);
+                // It is what somebody tries an `exclude` list with.
+                return report("success", "dry-run", hasNoFiles(estimated) ? NO_FILES : null);
             }
 
             // For the disk guard, and for a run that has something to lose: a

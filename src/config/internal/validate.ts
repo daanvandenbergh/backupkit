@@ -117,8 +117,8 @@ const USER_REGEX = /^[a-z_][a-z0-9._-]{0,31}$/i;
 /** "HH:MM" 24-hour anchor. */
 const AT_REGEX = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
 
-/** Passphrase source grammar: "file:/abs/path". */
-const PASSPHRASE_FILE_REGEX = /^file:\/.+/;
+/** Passphrase source grammar: "file:/abs/path", or "file:~/path". */
+const PASSPHRASE_FILE_REGEX = /^file:[/~].+/;
 
 /** The seven weekday short names, Monday first. */
 const WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
@@ -641,31 +641,37 @@ class Validator {
             for (const [index, pattern] of target.exclude.entries()) {
                 // As in a .gitignore. rsync takes it for a name, and nobody heard that the file was in no backup.
                 const name = pattern.slice(1);
+                const [, sign, bare] = /^([+-] )?(.*)$/s.exec(pattern) as RegExpExecArray;
+                const inside = source !== "" && bare.startsWith(`${source}/`) ? bare.slice(source.length) : /^\.\/./.test(bare) ? bare.slice(1) : null;
                 const quoted = (patterns: string[]): string => patterns.map((one) => JSON.stringify(one)).join(", ");
                 if (pattern === "!" && index > 0) {
                     this.warnings.push(`${path}.exclude: "!" cancels every pattern before it`);
                 } else if (pattern.startsWith("!") && name !== "" && target.exclude.length > 1) {
                     const others = target.exclude.filter((one) => one !== pattern);
-                    const write = shutOut(name, others, others)?.write ?? [`+ ${name}`];
+                    const shut = shutOut(name, others, others);
+                    const write = shut?.write ?? [`+ ${name}`];
                     this.warnings.push(
                         `${path}.exclude: "${pattern}" takes nothing back from the other patterns, and only excludes what is called that` +
-                            (write.length === 0 ? "" : ` - to keep "${name}" in the backup, write ${quoted(write)} at the start of the list instead`) +
+                            (write.length === 0 ? "" : ` - to keep "${name}" in the backup, write ${quoted(write)} ${shut === null ? "at the start of the list" : `right before ${quoted([shut.at])}`} instead`) +
                             ` (if that is the name, write ${quoted([`- ${pattern}`])})`,
                     );
-                } else if (pattern.startsWith("+ ")) {
+                } else if (pattern.startsWith("+ ") && inside === null) {
                     const shut = shutOut(name.slice(1), target.exclude.slice(0, index), target.exclude);
                     if (shut !== null) {
+                        const kept = pattern.endsWith("/")
+                            ? `the folder, but "${shut.by}" leaves out ${shut.by.endsWith("/") ? "the folders in it" : "what is in it"}`
+                            : pattern.endsWith("/*")
+                              ? `what is directly in the folder, but "${shut.by}" leaves out what is in the folders there`
+                              : `a file of that name, but a folder only without what is in it, because "${shut.by}" leaves that out`;
                         this.warnings.push(
                             shut.emptied
-                                ? `${path}.exclude: "${pattern}" keeps the folder, but "${shut.by}" leaves out what is in it - to keep that as well, add ${quoted(shut.write)} right before ${quoted([shut.by])}`
+                                ? `${path}.exclude: "${pattern}" keeps ${kept} - to keep that as well, add ${quoted(shut.write)} right before ${quoted([shut.at])}`
                                 : `${path}.exclude: "${pattern}" keeps nothing, because "${shut.by}" ` +
                                   (shut.folder === null ? "comes before it, and the first pattern that matches decides" : `leaves out the folder "${shut.folder}", and nothing in it is looked at`) +
-                                  (shut.write.length === 0 ? "" : ` - write ${quoted(shut.write)} at the start of the list instead`),
+                                  (shut.write.length === 0 ? "" : ` - write ${quoted(shut.write)} right before ${quoted([shut.at])} instead`),
                         );
                     }
                 }
-                const [, sign, bare] = /^([+-] )?(.*)$/s.exec(pattern) as RegExpExecArray;
-                const inside = source !== "" && bare.startsWith(`${source}/`) ? bare.slice(source.length) : /^\.\/./.test(bare) ? bare.slice(1) : null;
                 if (inside !== null) {
                     this.warnings.push(
                         `${path}.exclude: "${pattern}" ${sign === "+ " ? "keeps" : "excludes"} nothing, because a pattern is compared with the path inside the source - write ${quoted([`${sign ?? ""}${inside}`])}`,

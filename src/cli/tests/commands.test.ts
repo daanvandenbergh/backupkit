@@ -47,6 +47,14 @@ describe("run", () => {
         expect(h.out[0]).toBe(`web: dry run, nothing was written${does}`);
     });
 
+    it("a dry run says that there is nothing to back up", async () => {
+        const h = fakeDeps();
+        const stats = { filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, folders: 1, deltaBytes: 0 };
+        h.engine.runReport = { startedAt: "s", finishedAt: "f", targets: [makeRunReport({ status: "success", reason: "dry-run", snapshot: null, stats, error: "no files" })] };
+        expect(await main(["run", "--dry-run"], h.deps)).toBe(0);
+        expect(h.out[0]).toBe("web: Warning: dry run, nothing was written, and there is nothing to back up - no files");
+    });
+
     // A cron wrapper got one exit 1 and then 0 for every pass that sat out the
     // wait after that failure, or a full disk, with nothing backed up.
     it.each([

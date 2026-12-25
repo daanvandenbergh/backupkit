@@ -846,6 +846,15 @@ export async function runTransfer(params: {
                     `${advice}, or add ${them} to this target's exclude list.`,
             );
         }
+        // Most often a temporary file, so no warning in the report. But a mail that is read gets another name, and when that is
+        // gone from under the one and not yet seen under the other, it is in neither: a "Success" without a word.
+        const missed = params.staging === undefined ? 0 : result.stderr.split("\n").filter(sawVanished).length;
+        if (missed > 0) {
+            params.log.warn(
+                `${missed === 1 ? "a file or folder was" : `${missed} files or folders were`} gone from the source before rsync got to ${missed === 1 ? "it" : "them"}, in the last pass too. ` +
+                    `If ${missed === 1 ? "it was" : "one was"} renamed and not deleted, it can be missing from this backup, and the next one has it.`,
+            );
+        }
         const flaws: string[] = [];
         /** Say what is wrong with the copy, also in the report: `status` showed `warning`, and no reason. */
         const flaw = (text: string): void => {

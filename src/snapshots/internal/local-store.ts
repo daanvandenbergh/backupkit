@@ -117,8 +117,8 @@ function assertSnapshotName(name: string): void {
  * it had already copied. Throws when a folder cannot be read or changed: unknown is
  * not the same as safe.
  *
- * It takes them by their link count, one name at a time. So of a file that has all of its names in
- * here, because the source has them, the last one stays.
+ * It takes them by their link count. A file that has all of its names in here (`within`), because the source has them, stays:
+ * it was sent again once per name, and on a fairly full disk no run came to its end.
  *
  * With a million files it takes longer than a service gets to stop, so `signal` ends it, by a throw.
  *
@@ -128,7 +128,7 @@ function assertSnapshotName(name: string): void {
  * is not recursed into. `dir` ITSELF is still followed by this `readdir` - which
  * is exactly why the caller lstats the partial for a symlink BEFORE getting here.
  */
-async function unshare(dir: string, signal?: AbortSignal): Promise<void> {
+async function unshare(dir: string, names: Map<bigint, number>, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     /** As its owner, who may not always write into a folder with the mode of the source. A folder has no second name. */
     const opened = async <T>(work: () => Promise<T>): Promise<T> =>
@@ -142,26 +142,43 @@ async function unshare(dir: string, signal?: AbortSignal): Promise<void> {
     for (const child of await opened(() => readdir(dir, { withFileTypes: true }))) {
         const path = join(dir, child.name);
         if (child.isDirectory()) {
-            await unshare(path, signal);
-        } else if ((await opened(() => lstat(path))).nlink > 1) {
+            await unshare(path, names, signal);
+            continue;
+        }
+        const { ino, nlink } = await opened(() => lstat(path, { bigint: true }));
+        const inside = names.get(ino) ?? 0;
+        if (nlink > 1n && nlink > inside) {
             await opened(() => unlink(path));
+            names.set(ino, inside - 1);
         }
     }
 }
 
-/** The bytes on disk of the files in `dir` that have no other name. A folder that may not be read counts for nothing. */
-async function ownBytes(dir: string): Promise<number> {
-    let bytes = 0;
+/** What `within` counts. */
+interface Within {
+    /** Per file with several names (its inode number) how many of them are in the folder. */
+    names: Map<bigint, number>;
+    /** The bytes on disk of the files that have no name anywhere else: what deleting the folder would free. */
+    bytes: number;
+}
+
+/** Count the names in `dir`, and add them to `found`. It changes nothing: a folder that may not be read counts for nothing. */
+async function within(dir: string, signal?: AbortSignal, found: Within = { names: new Map(), bytes: 0 }): Promise<Within> {
+    signal?.throwIfAborted();
     for (const child of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
         const path = join(dir, child.name);
         if (child.isDirectory()) {
-            bytes += await ownBytes(path);
-        } else {
-            const { nlink, blocks } = await lstat(path).catch(() => ({ nlink: 0, blocks: 0 }));
-            bytes += nlink === 1 ? blocks * 512 : 0;
+            await within(path, signal, found);
+            continue;
         }
+        const { ino, nlink, blocks } = await lstat(path, { bigint: true }).catch(() => ({ ino: 0n, nlink: 0n, blocks: 0n }));
+        const inside = (found.names.get(ino) ?? 0) + 1;
+        if (nlink > 1n) {
+            found.names.set(ino, inside);
+        }
+        found.bytes += BigInt(inside) === nlink ? Number(blocks) * 512 : 0;
     }
-    return bytes;
+    return found;
 }
 
 /** Narrow an unknown error to its errno code, or null. */
@@ -625,7 +642,8 @@ export class LocalSnapshotStore implements SnapshotStore {
             return true;
         }
         try {
-            await unshare(join(this.root, partial), signal);
+            const dir = join(this.root, partial);
+            await unshare(dir, (await within(dir, signal)).names, signal);
             return true;
         } catch (error) {
             // A stop: the next run does the rest.
@@ -654,9 +672,9 @@ export class LocalSnapshotStore implements SnapshotStore {
     }
 
     /** See `SnapshotStore.partialBytes`. */
-    async partialBytes(name: string): Promise<number> {
+    async partialBytes(name: string, signal?: AbortSignal): Promise<number> {
         assertSnapshotName(name);
-        return ownBytes(join(this.root, `${name}.partial`));
+        return (await within(join(this.root, `${name}.partial`), signal)).bytes;
     }
 
     /** Delete this run's `<name>.partial` (see `SnapshotStore.discardPartial`). */

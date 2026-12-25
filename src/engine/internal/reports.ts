@@ -607,7 +607,7 @@ export function insertionProblem({ target, historyInsertion }: Pick<TargetRunRep
               `is "destination" right, and is it the right disk? Give each target its own, ${accept}`,
           ]
         : [
-              `${added} older snapshot${added === 1 ? "" : "s"} appeared that this backupkit did not make - retention skipped`,
+              `${added} older snapshot${added === 1 ? "" : "s"} appeared that this backupkit did not make here - retention skipped`,
               `another target or another machine may have the same "destination", or the source may have planted them. Review with \`backupkit prune ${target} --dry-run\`, delete what is not yours, ${accept}`,
           ];
 }

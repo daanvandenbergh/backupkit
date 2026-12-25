@@ -46,7 +46,7 @@ export interface SnapshotStore {
      */
     separatePartial(name: string, signal?: AbortSignal): Promise<void>;
     /** The bytes that deleting `<name>.partial` would free, or null when this store cannot know (a server). */
-    partialBytes(name: string): Promise<number | null>;
+    partialBytes(name: string, signal?: AbortSignal): Promise<number | null>;
     /** Take `<name>.partial` away, so the transfer that follows starts from nothing. Deleting its contents is best-effort. */
     discardPartial(name: string): Promise<void>;
     /** Atomic rename `<name>.partial` -> `<name>`. */

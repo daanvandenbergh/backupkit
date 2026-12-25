@@ -250,6 +250,8 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
      only, finds its own files in it, and takes all of them for its own.
   2. The top folder of a whole exFAT or FAT disk on a Mac has no number that says which disk it is. When two targets have such a disk
      each, the disks are exchanged, and the names of the snapshots are the same to the second, each takes the other's for its own.
+     So does a disk that gives its folders other numbers at every mount and does not say when they were made: some network
+     shares, and an old FAT driver.
   3. After a shrink that nobody has accepted, with two disks that take turns: `prune` refuses on the disk that has not seen a
      run since, while `status` says nothing of it until there is one.
 - **Why it is not fixed.** A state directory knows a target by its name. A mark in the archive itself would tell, and would be the

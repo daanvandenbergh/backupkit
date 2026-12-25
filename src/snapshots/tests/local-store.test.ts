@@ -94,10 +94,22 @@ describe("LocalSnapshotStore", () => {
             await makeDir(OLD);
             const partial = await unfinished();
             await store.separatePartial(NEW);
-            // Which of the two names stays is up to the order of the folder.
-            expect((await readdir(partial)).filter((name) => !/^(one|two)/.test(name))).toEqual(["file.txt"]);
-            expect(await readdir(partial)).toHaveLength(2);
+            // Of a film with two names one was taken out, and it was sent again: twice the space, and on a full disk no backup.
+            expect((await readdir(partial)).sort()).toEqual(["file.txt", "one.txt", "two.txt"]);
+            expect((await stat(join(partial, "one.txt"))).nlink).toBe(2);
             expect((await stat(join(root, OLD, "file.txt"))).nlink).toBe(1);
+        });
+
+        it("takes out every name of a file that a finished one has as well, in whatever folder", async () => {
+            await makeDir(OLD);
+            const partial = await unfinished();
+            await mkdir(join(partial, "in"));
+            await link(join(root, OLD, "file.txt"), join(partial, "in", "shared.txt"));
+            await link(join(root, OLD, "file.txt"), join(root, OLD, "again.txt"));
+            await store.separatePartial(NEW);
+            expect(await readdir(join(partial, "in"))).toEqual([]);
+            expect((await readdir(partial)).sort()).toEqual(["file.txt", "in", "one.txt", "two.txt"]);
+            expect((await stat(join(root, OLD, "file.txt"))).nlink).toBe(2);
         });
 
         it("leaves everything while there is no finished one, and does nothing when there is no such one", async () => {
@@ -133,6 +145,13 @@ describe("LocalSnapshotStore", () => {
         const own = (await stat(join(partial, "in", "big"))).blocks * 512;
         expect(own).toBeGreaterThanOrEqual(200_000);
         expect(await store.partialBytes(NEW)).toBe(own);
+        // One with two names in the source takes that space once. It counted for nothing, and a first backup was refused for ever.
+        await link(join(partial, "in", "big"), join(partial, "big"));
+        expect(await store.partialBytes(NEW)).toBe(own);
+        // Not when a finished one has it too.
+        await link(join(partial, "big"), join(root, OLD, "big"));
+        expect(await store.partialBytes(NEW)).toBe(0);
+        await expect(store.partialBytes(NEW, AbortSignal.abort())).rejects.toThrow(/abort/i);
         await expect(store.partialBytes("../x")).rejects.toThrow();
         expect((await readdir(root)).sort()).toEqual([OLD, `${NEW}.partial`]);
     });
@@ -368,14 +387,14 @@ describe("LocalSnapshotStore", () => {
         // Links inside the source (rsync -H keeps them) are links within the
         // partial. Taken for links into a snapshot, a first backup of such a
         // source started over after every interruption.
-        it("resumes a partial with hard links of its own, and keeps one name of each next to a snapshot", async () => {
+        it("resumes a partial with hard links of its own, and keeps them next to a snapshot", async () => {
             await makeDir(`${MID}.partial`);
             await link(join(root, `${MID}.partial`, "file.txt"), join(root, `${MID}.partial`, "same.txt"));
             await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: true });
             expect((await readdir(join(root, `${NEW}.partial`))).sort()).toEqual(["file.txt", "same.txt"]);
             await makeDir(OLD);
             await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: true });
-            expect(await readdir(join(root, `${NEW}.partial`))).toHaveLength(1);
+            expect((await readdir(join(root, `${NEW}.partial`))).sort()).toEqual(["file.txt", "same.txt"]);
         });
     });
 
