@@ -1588,7 +1588,11 @@ describe("run history", () => {
             await rm(fixture.destination, { recursive: true });
             await rename(join(fixture.root, "away"), fixture.destination);
             await chmod(fixture.destination, 0o775);
-            expect((await again(fixture, source(10), { mode: "snapshot" }).run()).targets[0]).toMatchObject(refused);
+            const archive = () => again(fixture, { transfer: savesFile }, { mode: "snapshot" });
+            await chmod(fixture.destination, 0o755);
+            expect((await archive().run()).targets[0].status).toBe("success");
+            await chmod(fixture.destination, 0o775);
+            expect((await archive().run({ force: true })).targets[0]).toMatchObject(refused);
             expect(await mode()).toBe(0o775);
         });
 

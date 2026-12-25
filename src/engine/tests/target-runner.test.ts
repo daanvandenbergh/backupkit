@@ -354,6 +354,9 @@ describe("runTarget pipeline", () => {
         await runTarget(target, { ...deps, log }, { dryRun: true });
         expect(lines.some((line) => line.includes("retention would prune 1 snapshot "))).toBe(true);
         expect((await runTarget(target, makeDeps(new FakeStore()))).others).toBeUndefined();
+        // Those of another disk in the same place are not here: they made the count of this one too low, down to below zero.
+        const other = async () => ({ newest: "2026-07-30T000000Z", count: 1, others: ["2026-07-01T000000Z", "2026-07-02T000000Z"] });
+        expect((await runTarget(target, makeDeps(new FakeStore(), { previousHistory: other }))).others).toBeUndefined();
     });
 
     // The new config keeps more of them, or there is a mirror now.
