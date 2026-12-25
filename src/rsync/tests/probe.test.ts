@@ -313,6 +313,10 @@ describe("probeRemoteRsync", () => {
             "rsync --version failed on nas (exit 1) - install rsync >= 3.2.5 on the remote, or, for a pull target, point rsync.remoteRsyncBin at one [the server said: This account is currently not available.]",
         );
         expect(await said({ exitCode: 127, stderr: "" })).toMatch(/not found on nas - install .* at one$/);
+        // `nologin` says it on the other one.
+        expect(await said({ exitCode: 1, stderr: "", stdout: "This account is currently not available.\n" })).toMatch(/ \[the server said: This account is currently not available\.\]$/);
+        expect(await said({ exitCode: 1, stderr: "no", stdout: "This account" })).toMatch(/ \[the server said: no\]$/);
+        expect((await said({ exitCode: 1, stderr: "", stdout: "x".repeat(999) })).endsWith(`: ${"x".repeat(200)}]`)).toBe(true);
     });
 
     it("a remote below the floor is refused, never retried, and not cached", async () => {
@@ -320,6 +324,8 @@ describe("probeRemoteRsync", () => {
         const params = { identity: "old", runRemote: runner.run, remoteRsyncBin: null, log: silentLog };
         const first = await settle(probeRemoteRsync(params));
         expect(String((first.err as Error).message)).toMatch(/2\.6\.9.*3\.2\.5/s);
+        // It has answered the question: nothing else that it said matters.
+        expect(String((first.err as Error).message)).not.toContain("the server said");
         expect(runner.calls).toHaveLength(1);
         // Failure is not cached: a later run re-probes (and may find a fixed host).
         await settle(probeRemoteRsync(params));

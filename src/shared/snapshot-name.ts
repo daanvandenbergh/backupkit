@@ -72,3 +72,6 @@ export function isDeletingName(entry: string): boolean {
     const suffix = ".deleting";
     return entry.endsWith(suffix) && parseSnapshotName(entry.slice(0, -suffix.length)) !== null;
 }
+
+/** The folder that `tryWrite` makes in an archive and deletes again. The jail lets this name through, and the next run deletes one that was left. */
+export const WRITE_TEST = `${formatSnapshotName(new Date(0))}.deleting`;

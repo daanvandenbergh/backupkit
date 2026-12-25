@@ -53,15 +53,6 @@ export async function listCommand(argv: string[], deps: CliDeps): Promise<number
         deps.stderr(`Error: could not list ${names.join(", ")}: ${message}`);
     }
     const code = failed.size === 0 ? 0 : 1;
-    if (values.json === true) {
-        deps.stdout(JSON.stringify(infos, null, 2));
-        return code;
-    }
-    if (targets !== undefined || archives.length === 0) {
-        for (const mirror of chosen.filter((target) => target.mode === "mirror")) {
-            deps.stdout(`${mirror.name}: a mirror has no snapshots, only the one live copy in ${formatEndpoint(mirror.dst)}`);
-        }
-    }
     const unlisted = new Set([...infos.map(({ target }) => target), ...[...failed.values()].flat()]);
     const empty = archives.map(({ name }) => name).filter((name) => !unlisted.has(name));
     // The disk that it is on is away, and "no snapshots yet" was the answer to somebody who looked for a file.
@@ -69,11 +60,20 @@ export async function listCommand(argv: string[], deps: CliDeps): Promise<number
     const warnings = lost.map(
         ({ target, lastSuccessAt }) => `${target}: Warning: the archive is EMPTY, but this target was last backed up ${formatUtc(new Date(lastSuccessAt as string))} - is its disk mounted?`,
     );
-    if (infos.length === 0 && code === 0) {
-        if (empty.length > lost.length) {
+    if (values.json === true) {
+        deps.stdout(JSON.stringify(infos, null, 2));
+        warnings.forEach((line) => deps.stderr(line));
+        return code;
+    }
+    if (targets !== undefined || archives.length === 0) {
+        for (const mirror of chosen.filter((target) => target.mode === "mirror")) {
+            deps.stdout(`${mirror.name}: a mirror has no snapshots, only the one live copy in ${formatEndpoint(mirror.dst)}`);
+        }
+    }
+    if (infos.length === 0 && code === 0 && lost.length === 0) {
+        if (empty.length > 0) {
             deps.stdout("No snapshots yet. Create the first one with: backupkit run");
         }
-        warnings.forEach((line) => deps.stdout(line));
         return code;
     }
     // AGE, not a second copy of the creation time: a snapshot's NAME already IS

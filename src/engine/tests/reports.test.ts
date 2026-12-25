@@ -301,6 +301,21 @@ describe("report persistence", () => {
             expect(markBelow(A, [A], [], none)).toEqual({ newest: A, count: 0, strangers: [A], others: [] });
         });
 
+        // The copy was made a while ago, and another target has written to it since. Those were in no count and in no warning, and
+        // retention deleted them.
+        it("markFor: what came into an older copy of the archive since it was made is nobody's", () => {
+            const isAway = (folder: string | undefined) => folder === "2:2 /src";
+            const elsewhere = [makeReport({ snapshot: D, completeCount: 9, folders: ["2:2 /src"] }), makeReport({ snapshot: A, completeCount: 1, folders: ["2:2 /src"] })];
+            expect(markFor([A, B, C], elsewhere, { newest: C, strange: false, ours: [A, C] }, isAway)).toEqual({ newest: C, count: 2, others: [B], appeared: [B] });
+            // Nothing has: it is compared with what was counted then.
+            expect(markFor([A], elsewhere, { newest: A, strange: false, ours: [A] }, isAway)).toEqual({ newest: A, count: 1, others: [] });
+            // Nor does it matter that the newest is of something else, or that nobody has counted any of these.
+            expect(markFor([A, B, C], elsewhere, { newest: C, strange: true, ours: [A] }, isAway)).toEqual({ newest: C, count: 1, strangers: [B, C], others: [] });
+            expect(markFor([B, C], elsewhere, { newest: C, strange: false, ours: [C] }, isAway)).toEqual({ newest: D, count: 9, folder: "2:2 /src" });
+            // The one of this window is there, so the newest before it is not the one that was counted up to. One too many before that shows as such.
+            expect(markFor([A, B, C, D], [makeReport({ snapshot: D, completeCount: 3, folders: ["2:2 /src"] })], { newest: C, strange: false, ours: [A, B, D] }, isAway)).toEqual({ newest: D, count: 3, folder: "2:2 /src" });
+        });
+
         // Somebody deleted the snapshots of the one target, as both had asked for. Those of the other were fewer than
         // that, so the guard went away, and the next run deleted them.
         describe("those that are known to be of something else", () => {

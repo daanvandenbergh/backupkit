@@ -160,13 +160,13 @@ describe("BackoffTracker transitions", () => {
 
     it("keeps the reason of the last failure until a backup succeeds", () => {
         const tracker = new BackoffTracker(captureLogger().log);
-        expect(tracker.lastErrorFor("web")).toBeNull();
+        expect([tracker.lastErrorFor("web"), tracker.lastErrorAtFor("web")]).toEqual([null, null]);
         tracker.record("web", "failed", finished, finished, "key refused");
-        expect(tracker.lastErrorFor("web")).toBe("key refused");
+        expect([tracker.lastErrorFor("web"), tracker.lastErrorAtFor("web")]).toEqual(["key refused", finished]);
         tracker.record("web", "failed", finished, finished, "disk full");
         expect(tracker.lastErrorFor("web")).toBe("disk full");
         tracker.record("web", "success", finished);
-        expect(tracker.lastErrorFor("web")).toBeNull();
+        expect([tracker.lastErrorFor("web"), tracker.lastErrorAtFor("web")]).toEqual([null, null]);
     });
 
     // Pinned: a failure dated after the tracker's own clock starts no backoff.
@@ -356,7 +356,7 @@ describe("Scheduler loop (fake timers)", () => {
         /** Seeds every target's last success, as the engine does from the reports. */
         lastSuccessAt?: Date;
         /** Seeds every target's inherited failure streak. */
-        failures?: { count: number; at: Date; error: string };
+        failures?: { count: number; at: Date; error: string; errorAt?: Date };
         /** What reading the run reports again puts into the tracker. */
         refresh?: (tracker: BackoffTracker) => unknown;
         /** Reported before the loop started. */
@@ -377,6 +377,7 @@ describe("Scheduler loop (fake timers)", () => {
                 consecutiveFailures: params.failures?.count ?? 0,
                 lastFailedAt: params.failures?.at ?? null,
                 lastError: params.failures?.error ?? null,
+                lastErrorAt: params.failures?.errorAt ?? params.failures?.at ?? null,
             });
         }
         const runs: string[] = [];
@@ -984,6 +985,17 @@ describe("Scheduler loop (fake timers)", () => {
             // The key can be there by now: `start` gave a reason of the day before as that of today.
             expect(errors(lines)[0]).toContain("NOT BACKED UP, next try in 5h 59m - ");
             expect(errors(lines)[0]).toContain('error="at 2026-08-10T11:59:00Z: the ssh-agent is empty"');
+        });
+
+        // A lock or a full disk that has kept it from running since is the reason that is given, with the time of the failure before it.
+        it("the reason of a skip that came after the last failure has the time of that skip", async () => {
+            const { scheduler, lines } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: HOURLY })],
+                lastSuccessAt: LAST,
+                failures: { count: 9, at: new Date("2026-08-10T11:59:00Z"), error: "the disk is full", errorAt: new Date("2026-08-10T11:59:30Z") },
+            });
+            await runFor(scheduler, 60_000);
+            expect(errors(lines)[0]).toContain('error="at 2026-08-10T11:59:30Z: the disk is full"');
         });
 
         it("a target that is up to date is never reported, and needs no network to know it", async () => {

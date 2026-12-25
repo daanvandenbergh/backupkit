@@ -247,8 +247,10 @@ export function probeRemoteRsync(params: {
         // A key for the push jail runs the jail script in the place of rsync, and
         // where that is missing or old, installing rsync changes nothing. One that
         // works and finds no rsync has its name in the message all the same.
+        // An account that may not log in says so with `echo`, and the advice was to install rsync.
+        const said = tail !== "" || result.exitCode === 0 ? tail : sanitize(result.stdout).trim().slice(0, 200);
         const jail = /backupkit-remote/.test(tail) && !/rsync: (command )?not found/.test(tail);
-        const fix = `${jail ? 'run "sudo backupkit jail install" on the server, or copy the script there again' : install}${tail === "" ? "" : ` [the server said: ${tail}]`}`;
+        const fix = `${jail ? 'run "sudo backupkit jail install" on the server, or copy the script there again' : install}${said === "" ? "" : ` [the server said: ${said}]`}`;
         if (jail) {
             refuse(`the push jail on ${params.identity} did not run rsync - ${fix}`);
         }

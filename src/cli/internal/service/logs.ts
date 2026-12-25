@@ -11,7 +11,7 @@
 import type { CliDeps } from "../context.js";
 import { givenConfigFlag, parseFlags, UsageError } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
-import { LAUNCHD_PLIST_PATH, MACOS_LOG_FILES, SYSTEMD_UNIT_PATH } from "./units.js";
+import { LAUNCHD_LABEL, LAUNCHD_PLIST_PATH, MACOS_LOG_FILES, SYSTEMD_UNIT_PATH } from "./units.js";
 
 /** Printed when the service is genuinely not registered yet. */
 const notInstalled = (flag: string): string =>
@@ -20,11 +20,11 @@ const notInstalled = (flag: string): string =>
 /**
  * Printed when the service IS installed but no log file exists yet - a
  * different state from "not installed" that the old message wrongly conflated.
- * The usual cause is a daemon that crash-loops before writing anything (its
- * exit reason is in `service status` / the platform's own log), so point there.
+ * The usual cause is a daemon that crash-loops before writing anything. Only launchd knows
+ * its exit reason: `service status` sends people here for it.
  */
 const INSTALLED_NO_LOGS =
-    "The service is installed but has written no logs yet - if it should be running, it may be failing to start. Check: backupkit service status";
+    `The service is installed but has written no logs yet - if it should be running, it may be failing to start. See "last exit code" in: sudo launchctl print system/${LAUNCHD_LABEL}`;
 
 /** Printed on Linux when journalctl itself is missing (nothing can read the journal). */
 const NO_JOURNALCTL = "Cannot read logs: journalctl is not available on this system.";

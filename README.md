@@ -90,7 +90,7 @@ The one guard that stays is the one a mirror cannot recover from without: before
 | Command | What it does |
 |---|---|
 | `backupkit init` | Write a commented starter `config.jsonc` at the resolved path. |
-| `backupkit check` | Validate config; verify rsync/ssh versions on both ends, probe each host, pin the host keys of new servers (on a TTY), print the recommended push-jail `authorized_keys` lines (informational - whether a key is really restricted to the jail is not checked). |
+| `backupkit check` | Validate config; verify rsync/ssh versions on both ends, probe each host, pin the host keys of new servers (on a TTY), see whether every destination can be written and still has its backups, print the recommended push-jail `authorized_keys` lines (informational - whether a key is really restricted to the jail is not checked). |
 | `backupkit run [TARGET...]` | Back up due targets now (a target you name does not wait after a failure, `--force` ignores the schedule, `--dry-run` transfers nothing). |
 | `backupkit status [TARGET...]` | One row per target: last run, next due, consecutive failures, lock state (`--json`). |
 | `backupkit list [TARGET...]` | Complete snapshots, oldest first (alias `ls`, `--json`). |

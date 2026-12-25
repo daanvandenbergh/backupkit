@@ -141,7 +141,7 @@ Mind the order in that second case: `/etc/backupkit/` is probed **before** `~/.b
 
 | Verb | What it does |
 | --- | --- |
-| `install` | Write the unit (plus enable on systemd) |
+| `install` | Write the unit (plus enable on systemd). On a Linux without systemd, such as Alpine or most containers, it changes nothing and exits 1: let the init system there run `backupkit start`, or [cron](/run-it-yourself/) `backupkit run` |
 | `uninstall` | Stop the unit, disable it on systemd, and remove the unit definition. State directories, log directories, and log files are left alone |
 | `start` | Start the unit. Already up? `Service is already running.` and exit 0 |
 | `stop` | Stop the unit. Already down? `Service is already stopped.` and exit 0 |

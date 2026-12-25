@@ -116,10 +116,12 @@ interface BackoffState {
     seenAt: Date | null;
     /** The explained error behind the newest failure on record at startup, or null. */
     lastError: string | null;
+    /** When that was. Later than `anchor` when a lock or a full disk has kept it from running since. */
+    lastErrorAt: Date | null;
 }
 
 /** The state of a target nothing is known about. */
-const NO_HISTORY: BackoffState = { failures: 0, anchor: null, lastSuccessAt: null, seenAt: null, lastError: null };
+const NO_HISTORY: BackoffState = { failures: 0, anchor: null, lastSuccessAt: null, seenAt: null, lastError: null, lastErrorAt: null };
 
 /**
  * In-memory backoff bookkeeping, rehydrated from run reports at startup and
@@ -169,6 +171,7 @@ export class BackoffTracker {
             lastSuccessAt: latestBackup(unsaved ? current.lastSuccessAt : seenAt, derived.lastSuccessAt, this.now()),
             seenAt,
             lastError: derived.lastError,
+            lastErrorAt: derived.lastErrorAt,
         });
     }
 
@@ -187,7 +190,7 @@ export class BackoffTracker {
         const current = this.state.get(target) ?? NO_HISTORY;
         if (status === "failed") {
             const failures = current.failures + 1;
-            this.state.set(target, { ...current, failures, anchor: finishedAt, lastError: error ?? current.lastError });
+            this.state.set(target, { ...current, failures, anchor: finishedAt, lastError: error ?? current.lastError, lastErrorAt: finishedAt });
             const delayMs = backoffDelayMs(failures);
             const alarm = this.alarming(target);
             this.log.failure(
@@ -272,9 +275,9 @@ export class BackoffTracker {
         return this.state.get(target)?.lastError ?? null;
     }
 
-    /** When the last run of a target failed, or null. */
-    failedAtFor(target: string): Date | null {
-        return this.state.get(target)?.anchor ?? null;
+    /** When that was, or null. */
+    lastErrorAtFor(target: string): Date | null {
+        return this.state.get(target)?.lastErrorAt ?? null;
     }
 
     /** Consecutive failures currently recorded for a target. */
@@ -653,7 +656,7 @@ export class Scheduler {
         const now = this.deps.now();
         this.alertedAt.set(target.name, now.getTime());
         const until = why === undefined ? backoff.untilFor(target.name) : null;
-        const failedAt = why === undefined ? backoff.failedAtFor(target.name) : null;
+        const failedAt = why === undefined ? backoff.lastErrorAtFor(target.name) : null;
         log.error(`NOT BACKED UP${until === null ? "" : `, next try in ${formatDuration(Math.max(0, until.getTime() - now.getTime()))}`} - ${backoff.describeLast(target.name, now)}`, {
             target: target.name,
             // A key that was not loaded then can be by now: the first line of `start` gave the old reason as if it were true.

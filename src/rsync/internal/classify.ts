@@ -131,7 +131,7 @@ const STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
         meaning: "a destination directory could not be created - check the path exists and this user may write it",
     },
     {
-        needle: /opendir "[^"]*\/\." failed/,
+        needle: /(opendir |readdir\()"[^"]*\/\."/,
         meaning: "the SOURCE directory could not be listed - this user may enter it but not read it",
     },
     {
@@ -168,10 +168,11 @@ const METADATA_ONLY =
  * therefore absent. With `--xattrs`, the attribute read is what fails and the
  * file is left out with it. The path is matched up to the LAST quote it can
  * be: a name may contain quotes itself, and cutting `docs/"Draft".pdf` at the
- * first one left the whole of `docs` out of the backup.
+ * first one left the whole of `docs` out of the backup. A folder on a share can
+ * be opened by an account that may not list it: that is `readdir`.
  */
 const UNREADABLE =
-    /^rsync: (?:\[sender\] )?(?:send_files failed to open "(.*)"|opendir "(.*)" failed|readlink_stat\("(.*)"\) failed|readlink "(.*)" failed|get_xattr_names: llistxattr\("(.*)",|get_xattr_data: lgetxattr\("(.*)","[^"]*",)/;
+    /^rsync: (?:\[sender\] )?(?:send_files failed to open "(.*)"|opendir "(.*)" failed|readdir\("(.*)"\): |readlink_stat\("(.*)"\) failed|readlink "(.*)" failed|get_xattr_names: llistxattr\("(.*)",|get_xattr_data: lgetxattr\("(.*)","[^"]*",)/;
 
 /**
  * Lines of an exit 23 about one file that is not in the copy because its disk
@@ -218,7 +219,7 @@ const SIDECAR = {
 };
 
 /** Something at the DESTINATION that the source no longer has and rsync could not delete. */
-const NOT_DELETED = /^rsync: (\[generator\] (opendir "|delete_file: )|delete_file: )/;
+const NOT_DELETED = /^rsync: (\[generator\] (opendir "|readdir\("|delete_file: )|delete_file: )/;
 
 /**
  * A file that is not in the copy because rsync could not delete the old thing
@@ -375,7 +376,7 @@ export function isNotDeleted(line: string): boolean {
 }
 
 /** The source directory itself could not be entered or listed, so nothing below it was seen. */
-const SOURCE_GONE = /^rsync: (\[sender\] )?(change_dir "|opendir ".*\/\." failed)/;
+const SOURCE_GONE = /^rsync: (\[sender\] )?(change_dir "|opendir ".*\/\." failed|readdir\(".*\/\."\): )/;
 
 /** The stderr line saying the source directory itself was not there or not readable, or null. */
 export function sourceGone(stderr: string): string | null {

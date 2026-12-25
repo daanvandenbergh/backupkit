@@ -642,28 +642,37 @@ class Validator {
                 // As in a .gitignore. rsync takes it for a name, and nobody heard that the file was in no backup.
                 const name = pattern.slice(1).trimStart();
                 const [, sign, bare] = /^([+-] )?(.*)$/s.exec(pattern) as RegExpExecArray;
-                const inside = source !== "" && bare.startsWith(`${source}/`) ? bare.slice(source.length) : /^[.~]\/./.test(bare) ? bare.slice(1) : null;
+                /** A path as rsync sees it, inside the source, or null when it is written as one already. */
+                const within = (path: string): string | null =>
+                    source !== "" && path.startsWith(`${source}/`) ? path.slice(source.length) : /^[.~]\/./.test(path) ? path.slice(1) : null;
+                const inside = within(bare);
                 const quoted = (patterns: string[]): string => patterns.map((one) => JSON.stringify(one)).join(", ");
                 if (pattern === "!" && index > 0) {
                     this.warnings.push(`${path}.exclude: "!" cancels every pattern before it`);
                 } else if (pattern.startsWith("!") && name !== "" && target.exclude.length > 1) {
                     // The other ones as what they are meant to be: a folder that is let in for one of them needs nothing more.
                     const others = target.exclude.filter((one) => one !== pattern).map((one) => one.replace(/^!(?=.)/, "+ "));
-                    const shut = shutOut(name, others, others);
-                    const write = shut?.write ?? [`+ ${name}`];
+                    const kept = within(name) ?? name;
+                    const shut = shutOut(kept, others, others);
+                    // A folder without what is in it is not what somebody means who has "*.log" as well.
+                    const write = shut?.write ?? [`+ ${kept}${kept.endsWith("/") ? "***" : ""}`];
                     // Nothing is known of what those leave out: the list that this came with kept nothing either, and was not warned about.
-                    const isOdd = shut === null && /[^/]\/[^/]/.test(name) && [name, ...others].some((one) => /[[\\]/.test(one));
+                    const isOdd = shut === null && /[^/]\/[^/]/.test(kept) && [kept, ...others].some((one) => /[[\\]/.test(one));
                     this.warnings.push(
                         `${path}.exclude: "${pattern}" takes nothing back from the other patterns, and only excludes what is called that` +
                             (isOdd
                                 ? ` - an exception is written with a "+ " and goes before the pattern that leaves it out, and every folder above it has to be let in as well`
-                                : write.length === 0 ? "" : ` - to keep "${name}" in the backup, write ${quoted(write)} ${shut === null ? "at the start of the list" : `right before ${quoted([shut.at])}`} instead`) +
+                                : write.length === 0 ? "" : ` - to keep "${kept}" in the backup, write ${quoted(write)} ${shut === null ? "at the start of the list" : `right before ${quoted([shut.at])}`} instead${name.startsWith("~/") ? " when the source is that home folder" : ""}`) +
                             ` (if that is the name, write ${quoted([`- ${pattern}`])})`,
                     );
                 } else if (/^[+-][^ ]/.test(pattern) && target.exclude.length > 1) {
                     this.warnings.push(
                         `${path}.exclude: "${pattern}" has no space after the "${pattern[0]}", so it only excludes what is called that - write ${quoted([`${pattern[0]} ${name}`])}` +
                             ` (if that is the name, write ${quoted([`- ${pattern}`])})`,
+                    );
+                } else if (/^[+-] \s+\S/.test(pattern)) {
+                    this.warnings.push(
+                        `${path}.exclude: "${pattern}" has more than one space after the "${pattern[0]}", so it is about a name that begins with a space - write ${quoted([`${pattern[0]} ${name}`])}`,
                     );
                 } else if (pattern.startsWith("+ ") && inside === null) {
                     const shut = shutOut(bare, target.exclude.slice(0, index), target.exclude);

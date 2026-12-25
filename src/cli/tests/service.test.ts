@@ -92,6 +92,15 @@ describe("Linux lifecycle", () => {
         expect(h.out.at(-1)).toContain("sudo backupkit service restart");
     });
 
+    // Alpine, or a container. The unit was written, the error was "spawn systemctl ENOENT", and `uninstall` failed with it too.
+    it("install without systemd changes nothing, and says what to use", async () => {
+        const h = fakeDeps();
+        h.deps.execFn = async () => Promise.reject(new Error("spawn systemctl ENOENT"));
+        expect(await main(["service", "install"], h.deps)).toBe(1);
+        expect(h.err).toEqual([expect.stringMatching(/^Error: this machine has no systemd .*Nothing was changed\. .*`backupkit start`.*cron run `backupkit run`\.$/)]);
+        expect([h.fileMap.has(SYSTEMD_UNIT_PATH), h.mkdirs, h.out]).toEqual([false, [], []]);
+    });
+
     it("install writes the unit, reloads, enables, and points at service start", async () => {
         const h = fakeDeps();
         expect(await main(["service", "install"], h.deps)).toBe(0);
@@ -99,11 +108,12 @@ describe("Linux lifecycle", () => {
         expect(unit).toContain("Restart=on-failure");
         expect(unit).toContain('ExecStart="/usr/bin/node" "/opt/backupkit/dist/cli/main.js" "daemon" "--config" "/etc/backupkit/config.jsonc"');
         expect(h.execCalls.map((call) => [call.bin, ...call.args])).toEqual([
+            ["systemctl", "--version"],
             ["systemctl", "daemon-reload"],
             ["systemctl", "enable", "backupkit"],
             ["systemctl", "is-active", "backupkit"],
         ]);
-        expect(h.execCalls[0].options?.stdio).toBe("inherit");
+        expect(h.execCalls[1].options?.stdio).toBe("inherit");
         expect(h.out).toEqual(["Service installed. Start it with: sudo backupkit service start"]);
         expect(h.fileMap.has(NEWSYSLOG_CONF_PATH)).toBe(false);
         // No logging.file in the default fixture: only the stateDir, which is an
@@ -640,6 +650,17 @@ describe("macOS lifecycle", () => {
         expect(await main(["service", "restart"], h.deps)).toBe(0);
         expect(verbs()).toEqual(["bootout", "bootstrap"]);
         expect(h.err).toEqual([]);
+    });
+
+    it("restart says that the service is stopped when launchd does not load it again", async () => {
+        const { h } = launchd();
+        const { execFn } = h.deps;
+        h.deps.execFn = async (bin, args, options) => (args[0] === "bootstrap" ? makeExecResult({ exitCode: 5 }) : execFn(bin, args, options));
+        expect(await main(["service", "restart"], h.deps)).toBe(1);
+        expect([h.out, h.err]).toEqual([
+            [],
+            [expect.stringContaining("bootstrap"), "The service is STOPPED now, so nothing is backed up. Start it with: sudo backupkit service start"],
+        ]);
     });
 
     it.each(["stop", "restart"])("%s: a bootout that is refused fails at once", async (verb) => {

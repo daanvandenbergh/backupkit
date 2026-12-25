@@ -36,7 +36,7 @@ import { RemoteSnapshotStore } from "./internal/remote-store.js";
 export interface SnapshotStore {
     /**
      * Make a folder in the archive and delete it again, and throw when that fails: a run does both before it copies anything. It
-     * makes the archive as well, as a run does. Does nothing on this machine, where one look at the folder says it.
+     * makes the archive as well when that is on a server, as a run does.
      */
     tryWrite(): Promise<void>;
     /** Complete snapshot names, lexically ascending. Ignores anything failing the regex. */

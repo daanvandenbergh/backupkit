@@ -721,7 +721,8 @@ function notConfirmed(where: string, from: string, forced: boolean): LockHeldErr
             ? `the server did not confirm that \`unlock --force\` deleted the lock ${where}, and that delete can still arrive. ` +
               `This machine leaves the lock alone until ${from}. One that is still there after that counts as the lock of a running backup`
             : `no backup is running, but the server did not confirm that the lock ${where} of the last one is gone. ` +
-              `Nothing to do: the next run from ${from} on takes it back by itself, ${formatDuration(LATE_COMMAND_MS)} after the last try to delete it`,
+              // Another process on this machine can be in the middle of it.
+              `If that one has only just ended, try again in a moment. Otherwise there is nothing to do: the next run from ${from} on takes it back by itself, ${formatDuration(LATE_COMMAND_MS)} after the last try to delete it`,
         { pid: null, hostname: null },
     );
 }

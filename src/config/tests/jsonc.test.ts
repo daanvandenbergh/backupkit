@@ -248,6 +248,16 @@ describe("parseJsonc: targeted rejections", () => {
         ["a bare word", "hello", 'unexpected token "hello"'],
         ["a stray character", "@", "unexpected character"],
         ["a lone slash", "/ {}", 'unexpected character "/"'],
+        // As they come out of a web page, a chat or a word processor.
+        ["a key in curly quotes", "{\u201ca\u201d: 1}", "curly quotes are not valid JSON - use straight double quotes"],
+        ["a value in curly quotes", '{"a": \u201dx\u201d}', "curly quotes are not valid JSON - use straight double quotes"],
+        ["a value in single curly quotes", '{"a": \u2018x\u2019}', "curly quotes are not valid JSON"],
+        ["a space that is none", '{\u00a0"a": 1}', "object keys must be double-quoted strings, but found U+00A0, an invisible character - delete it"],
+        ["one before a value", '{"a":\u00a01}', "unexpected character U+00A0, an invisible character - delete it"],
+        ["one before a colon", '{"a"\u200b: 1}', 'expected ":" after key "a" but found U+200B, an invisible character'],
+        ["one before a comma", '{"a": 1\u00a0, "b": 2}', 'expected "," or "}" but found U+00A0, an invisible character'],
+        ["one before a comma in a list", '[1\u00a0, 2]', 'expected "," or "]" but found U+00A0, an invisible character'],
+        ["a key without its value", '{"a"', 'expected ":" after key "a" but found the end of the file'],
     ] as const)("rejects %s", (_label, text, fragment) => {
         expectFail(text, fragment);
     });

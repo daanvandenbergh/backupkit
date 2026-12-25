@@ -7,8 +7,8 @@
  * methods.
  */
 
-import { closeSync, constants as fsConstants, openSync, writeFileSync } from "node:fs";
-import { access, lstat, mkdir, readdir, readFile, realpath, rmdir, stat } from "node:fs/promises";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, writeFileSync } from "node:fs";
+import { access, lstat, mkdir, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, posix, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -104,6 +104,7 @@ import {
     snapshotCaveat,
     maybeSaved,
     unattestedBelow,
+    without,
     writeTargetReport,
 } from "./internal/reports.js";
 import { type ArchiveContents, newestBackup, type SnapshotKind, sortArchive } from "./internal/contents.js";
@@ -185,6 +186,24 @@ export interface BackupkitDeps {
     logStyle?: Pick<LoggerOptions, "human" | "timestamps" | "consoleMute">;
 }
 
+/** Whether the last line of the file `path` has no end. Not when that cannot be read: a line that is glued to another one is better than none. */
+function endsInHalfALine(path: string): boolean {
+    let fd: number | null = null;
+    try {
+        fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+        const last = Buffer.from("\n");
+        const { size } = fstatSync(fd);
+        readSync(fd, last, 0, 1, Math.max(0, size - 1));
+        return last.toString() !== "\n";
+    } catch {
+        return false;
+    } finally {
+        if (fd !== null) {
+            closeSync(fd);
+        }
+    }
+}
+
 /**
  * Build the `logging.file` append sink, made fail-safe: a log line must never
  * be able to kill the process that emits it. The daemon can lose write access
@@ -218,13 +237,15 @@ function fileSinkFor(path: string): (line: string) => void {
         let fd: number | null = null;
         try {
             fd = openSync(path, appendNoFollow, 0o600);
+            // A full disk cut it off, or somebody killed the process that wrote it.
+            const start = endsInHalfALine(path) ? "\n" : "";
             const gap =
                 missing === 0
                     ? ""
                     : `${line.split(" ", 1)[0]} WARN ${missing} log line${missing === 1 ? " is" : "s are"} missing here - this file could not be written\n`;
             // Not `writeSync`: on a full disk that writes half a line and calls
             // it a success.
-            writeFileSync(fd, `${gap}${line}\n`);
+            writeFileSync(fd, `${start}${gap}${line}\n`);
             missing = 0;
         } catch (error) {
             missing += 1;
@@ -865,7 +886,8 @@ export class Backupkit {
      * Why every run of this target would fail on its server, or null.
      *
      * Of an archive there, whether a run may write in it: with a folder that root had made `check` said "ready", and no
-     * backup was ever made. A mirror's is only looked at, because a run writes nothing in it but the copy.
+     * backup was ever made. A mirror's is only looked at, because a run writes nothing in it but the copy. And of both, whether
+     * all that was there is gone, as every run asks first.
      *
      * Of every other one, whether the push jail turns it away. The jail answers `rsync --version` for any key it holds, also one
      * that it holds in the folder of another target, so this asks something about the target's own. Of a pull as well: with the
@@ -885,11 +907,12 @@ export class Backupkit {
                 timeoutMs: 20_000,
             });
         /** Whether the server says yes to a test of `path`. */
-        const is = async (test: "-e" | "-w", path: string): Promise<boolean> => (await ask("test", test, path)).exitCode === 0;
+        const is = async (test: "-d" | "-e" | "-h" | "-O" | "-w", path: string): Promise<boolean> => (await ask("test", test, path)).exitCode === 0;
         try {
             if (target.dst.kind === "remote" && target.mode === "snapshot") {
-                await this.storeFor(target, "unattended").tryWrite();
-                return null;
+                const store = this.storeFor(target, "unattended");
+                await store.tryWrite();
+                return await this.emptied(target, await store.listComplete());
             }
             const { stderr } = await ask("df", "-Pk", "--", place.path);
             if (JAIL_REFUSED.needle.test(stderr)) {
@@ -898,10 +921,22 @@ export class Backupkit {
             if (target.direction === "pull") {
                 return null;
             }
-            // rsync makes the folder itself, but not the one it is in.
-            const folder = (await is("-e", place.path)) ? place.path : posix.dirname(place.path);
             // One that says no to everything, or knows no `test`, says nothing about this folder.
-            return !(await is("-w", folder)) && (await is("-e", "/")) ? `${sanitize(folder)} on the server is not there, or this account may not write in it` : null;
+            if (!(await is("-e", "/"))) {
+                return null;
+            }
+            const isThere = await is("-d", place.path);
+            if (!isThere && ((await is("-e", place.path)) || (await is("-h", place.path)))) {
+                return `${sanitize(place.path)} on the server is not a folder`;
+            }
+            // rsync makes the folder itself, but not the one it is in. The top of a copy has the mode of its source, and when
+            // that forbids to write, rsync allows it to its owner for the time it takes.
+            const folder = isThere ? place.path : posix.dirname(place.path);
+            if (!(await is("-w", folder)) && !(isThere && (await is("-O", folder)))) {
+                return `${sanitize(folder)} on the server is not there, or this account may not write in it`;
+            }
+            const { exitCode, stdout } = await ask("ls", "-A", "--", place.path);
+            return isThere && exitCode !== 0 ? null : await this.emptied(target, isThere ? stdout.split("\n").filter((name) => name !== "") : []);
         } catch (error) {
             return describeError(error);
         }
@@ -1538,7 +1573,9 @@ export class Backupkit {
         const guarded = async (history: DerivedBackoff): Promise<DerivedBackoff> => {
             const { historyInsertion, collapse } = await this.guardsOf(target, names);
             const problems = [collapse === null ? null : collapseProblem({ target: target.name, contentCollapse: collapse }), insertionProblem({ target: target.name, historyInsertion }).join("; ")];
-            return { ...history, lastWarning: alsoSaying(history.lastWarning, problems) };
+            // Not what a run has found of the snapshots that somebody has deleted since, as it had asked for.
+            const lastWarning = names.length === 0 ? history.lastWarning : without(history.lastWarning, reports.flatMap(insertionProblem));
+            return { ...history, lastWarning: alsoSaying(lastWarning, problems) };
         };
         const derived = derive(reports);
         /** Whether the snapshot of `last` was deleted. An archive without a single one is a disk that is not mounted. */
@@ -3324,7 +3361,6 @@ export class Backupkit {
         const own = target.mode === "mirror" && (await stat(target.dst.path)).uid === process.getuid?.();
         await access(target.dst.path, fsConstants.R_OK | fsConstants.X_OK | (own ? 0 : fsConstants.W_OK));
         const there = await readdir(target.dst.path);
-        const reports = await this.reportsOf(target);
         const strange = target.mode === "mirror" ? (await this.snapshotsUnder(target)).strange : 0;
         if (strange > 0) {
             return (
@@ -3341,30 +3377,44 @@ export class Backupkit {
                 `Fix the config, not the disk: set "destination": "${legacy}"`
             );
         }
-        // The same questions as each runner asks.
+        return this.emptied(target, there);
+    }
+
+    /**
+     * What every run says of a destination that was backed up to before and has nothing in it now, or null: its disk is not mounted.
+     * `there` is what is in it. The same questions as each runner asks.
+     */
+    private async emptied(target: ResolvedTarget, there: string[]): Promise<string | null> {
+        const isSnapshot = (name: string): boolean => parseSnapshotName(name) !== null;
         const empty = target.mode === "snapshot" ? !there.some(isSnapshot) : there.every((name) => isDiskFolder(name) || name === ".DS_Store");
         if (!empty) {
             return null;
         }
+        const reports = await this.reportsOf(target);
         const seen = knownFolders(reports);
-        const here = await this.folderOf(target);
+        // The jail knows no `stat`.
+        const here = target.dst.kind === "local" || target.mode === "mirror" ? await this.folderOf(target) : null;
         // A mirror of a source without files is rightly empty, and so is the very folder that was mirrored to last.
         const rightly = target.mode === "mirror" && (hasNoFiles(newestStats(reports, this.deps.now()) ?? { totalFiles: 0 }) || isSameFolder(seen[0], here?.id));
         const last = (await this.historyOf(target)).lastSuccessAt;
         const begun = there.some((name) => name.endsWith(".partial"));
         const wrong = last === null ? !begun && isElsewhere(here, seen) : !rightly;
-        return wrong ? emptyDestination(target.dst.path, last, target) : null;
+        return wrong ? emptyDestination(sanitize(formatEndpoint(target.dst)), last, target) : null;
     }
 
     /**
      * What the disk of a local snapshot target is short of before anything is copied, or null: "backupkit is ready",
-     * and every run was skipped.
+     * and every run was skipped. Without a `minFree` nobody had looked, and nothing fits on one that is full.
      */
     private async diskProblem(target: ResolvedTarget): Promise<string | null> {
-        if (target.mode === "mirror" || target.minFree === null) {
+        if (target.mode === "mirror") {
             return null;
         }
         const store = this.storeFor(target, "unattended");
+        await store.tryWrite();
+        if (target.minFree === null) {
+            return null;
+        }
         const [freeBytes, freeInodes, totalBytes] = [await store.freeBytes(), await store.freeInodes(), await store.totalBytes()];
         const short = shortOf(evaluateDiskGuard({ deltaBytes: 0, newFiles: 0, freeBytes, freeInodes, totalBytes, minFree: target.minFree }));
         return short === null ? null : `not enough free disk space, so every run is skipped: ${short}`;
@@ -3424,6 +3474,15 @@ export class Backupkit {
                 complain(target, problem);
             }
         }
+
+        // Every run would say that it cannot write its history down. What else is wrong with that folder is said elsewhere.
+        const probe = join(this.config.stateDir, `.check-${process.pid}`);
+        await writeFile(probe, Buffer.alloc(4096), { mode: 0o600 }).catch((error: NodeJS.ErrnoException) => {
+            if (["ENOSPC", "EDQUOT", "EROFS"].includes(error.code ?? "")) {
+                errors.push(`the state directory ${this.config.stateDir} cannot be written: ${describeError(error)}`);
+            }
+        });
+        await rm(probe, { force: true }).catch(() => undefined);
 
         // Which of the two ways to schedule this config supports. Reported, not
         // judged: an encrypted key is a valid setup that belongs to

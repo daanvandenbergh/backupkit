@@ -149,6 +149,13 @@ describe("classifyExit: the 255 x stderr cross-table", () => {
 });
 
 describe("describeRsyncStderr", () => {
+    it("says that the source itself cannot be listed, however rsync found out", () => {
+        for (const line of ['rsync: [sender] opendir "/s/." failed: Permission denied (13)', 'rsync: [sender] readdir("/s/."): Permission denied (13)']) {
+            expect(describeRsyncStderr(line)).toContain("the SOURCE directory could not be listed");
+        }
+        expect(describeRsyncStderr('rsync: [sender] readdir("/s/sub"): Permission denied (13)')).not.toContain("the SOURCE directory");
+    });
+
     // The failure most likely to be seen and least self-explanatory: the jail
     // refuses, rsync reports a protocol error, and the operator was told to
     // look for "a backupkit bug" while the server was turning the command away.
@@ -258,6 +265,10 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
     it.each([
         'rsync: [sender] send_files failed to open "/s/a": Permission denied (13)',
         'rsync: [sender] opendir "/s/sub" failed: Permission denied (13)',
+        // A share lets it be opened by an account that may not list it. One such folder stopped every backup.
+        'rsync: [sender] readdir("/s/sub"): Permission denied (13)',
+        'rsync: [sender] readdir("/s/sub"): Input/output error (5)',
+        'rsync: readdir("/s/sub"): Permission denied (13)',
         'rsync: [sender] readlink_stat("/s/sub/x") failed: Permission denied (13)',
         'rsync: [generator] failed to set permissions on "/d/a": Operation not permitted (1)',
         'rsync: [generator] failed to set times on "/d/a": Operation not permitted (1)',
@@ -416,6 +427,7 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
     it.each([
         'rsync: [sender] change_dir "/s" failed: No such file or directory (2)',
         'rsync: [sender] opendir "/s/." failed: Permission denied (13)',
+        'rsync: [sender] readdir("/s/."): Permission denied (13)',
         'rsync: [receiver] mkstemp "/d/.t.NQ1mId" failed: No space left on device (28)',
         'rsync: [receiver] mkstemp "/d/.t.NQ1mId" failed: Operation not permitted (1)',
         'rsync: [generator] recv_generator: mkdir "/d/sub" failed: No space left on device (28)',
@@ -424,6 +436,7 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
         'rsync: [generator] recv_generator: mkdir "/d/xattr-1.0" failed: Disk quota exceeded (69)',
         'rsync: [receiver] mkstemp "/d/xattr/.x.AbCdEf" failed: No space left on device (28)',
         'rsync: [generator] opendir "/d/old" failed: Permission denied (13)',
+        'rsync: [generator] readdir("/d/old"): Permission denied (13)',
         'rsync: [receiver] rename "/d/.top.24TVq8" -> "top": Operation not permitted (1)',
         "rsync: [generator] delete_file: unlink(gone/x) failed: Permission denied (13)",
         "ERROR: db failed verification -- update discarded.",
@@ -466,6 +479,7 @@ describe("a line without end", () => {
     };
     it.each([
         ["", 'opendir "'],
+        ["rsync: [sender] ", 'readdir("'],
         ["rsync: [generator] failed to hard-link ", " with "],
         ["rsync: [generator] failed to hard-link ", ": "],
         ["rsync: [sender] failed to read xattr ", ' for "'],
@@ -498,6 +512,7 @@ describe("isNotDeleted", () => {
     it("tolerates an extra file at the destination only where the caller says so", () => {
         for (const line of [
             'rsync: [generator] opendir "/d/.Trashes" failed: Permission denied (13)',
+            'rsync: [generator] readdir("/d/#recycle"): Permission denied (13)',
             "rsync: [generator] delete_file: unlink(x) failed: Operation not permitted (1)",
             "rsync: delete_file: rmdir(x) failed: Permission denied (13)",
         ]) {
@@ -507,6 +522,7 @@ describe("isNotDeleted", () => {
             expect(spoiledBy(line, false)).toBe(line);
         }
         expect(isNotDeleted('rsync: [sender] opendir "/s/sub" failed: Permission denied (13)')).toBe(false);
+        expect(isNotDeleted('rsync: [sender] readdir("/s/sub"): Permission denied (13)')).toBe(false);
     });
 });
 
@@ -541,6 +557,7 @@ describe("uncopiedPaths", () => {
         ["a name printed as it is", 'rsync: [sender] opendir "/s/café" failed: Permission denied (13)', { unreadable: ["caf\xc3\xa9"] }],
         ["vanished files", `${open}\nfile has vanished: "/s/tmp/x"`, { unreadable: ["a b"], unopened: ["a b"], vanished: ["tmp/x"], hidesNames: true }],
         ["nothing at all", "", {}],
+        ["one that could be opened, but not listed", 'rsync: [sender] readdir("/s/a "b" c"): Permission denied (13)', { unreadable: ['a "b" c'] }],
         ["a directory that could not be read had nothing listed", 'rsync: [sender] opendir "/s/sub" failed: Permission denied (13)', { unreadable: ["sub"] }],
         // The receiver names its temp file, the generator the real one.
         [
@@ -832,6 +849,8 @@ describe("sourceGone", () => {
         expect(sourceGone('x\nrsync: [sender] change_dir "/s" failed: Permission denied (13)')).toContain("change_dir");
         expect(sourceGone('rsync: [sender] opendir "/s/." failed: Permission denied (13)')).toContain("opendir");
         expect(sourceGone('rsync: [sender] opendir "/s/sub" failed: Permission denied (13)')).toBeNull();
+        expect(sourceGone('rsync: [sender] readdir("/s/."): Permission denied (13)')).toContain("readdir");
+        expect(sourceGone('rsync: [sender] readdir("/s/sub"): Permission denied (13)')).toBeNull();
         expect(sourceGone('rsync: [Receiver] change_dir "/d" failed: No such file or directory (2)')).toBeNull();
         expect(sourceGone("")).toBeNull();
     });

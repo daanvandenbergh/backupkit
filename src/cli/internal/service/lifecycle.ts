@@ -248,6 +248,17 @@ async function syncUnits(deps: CliDeps, configArg: string | undefined): Promise<
 /** Write the unit definition (+ enable on systemd). Idempotent: rewrite + reload. */
 async function install(deps: CliDeps, configArg?: string): Promise<number> {
     const { config } = deps.loadContext(configArg);
+    if (deps.platform !== "darwin") {
+        // Before anything is written: the unit stayed, and `uninstall` failed like this did.
+        const missing = await deps.execFn("systemctl", ["--version"]).then(() => false, () => true);
+        if (missing) {
+            deps.stderr(
+                "Error: this machine has no systemd (there is no `systemctl`), so the service cannot be installed here. Nothing was changed. " +
+                    "Let what starts programs on this machine run `backupkit start`, or let cron run `backupkit run`.",
+            );
+            return 1;
+        }
+    }
     writeUnits(deps, config);
     if (deps.platform !== "darwin") {
         for (const args of [["daemon-reload"], ["enable", "backupkit"]]) {
@@ -389,6 +400,8 @@ async function restart(deps: CliDeps, configArg?: string): Promise<number> {
         const code = await action(deps, "launchctl", ["bootstrap", "system", LAUNCHD_PLIST_PATH]);
         if (code === 0) {
             deps.stdout("Service restarted.");
+        } else {
+            deps.stderr(`The service is STOPPED now, so nothing is backed up. Start it with: ${commandFor("start", configArg, deps)}`);
         }
         return code;
     }

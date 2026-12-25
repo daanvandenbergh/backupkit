@@ -579,7 +579,13 @@ describe("list", () => {
         expect(h.out).toEqual([lost]);
         h.out.length = 0;
         expect(await main(["list", "web", "api"], h.deps)).toBe(0);
-        expect(h.out).toEqual(["No snapshots yet. Create the first one with: backupkit run", lost]);
+        // "No snapshots yet" was the first line, as if for both.
+        expect(h.out).toEqual(["api: no snapshots yet", lost]);
+        // `[]` was all that a script got to see of it.
+        h.out.length = 0;
+        expect(await main(["list", "web", "api", "--json"], h.deps)).toBe(0);
+        expect([h.out, h.err]).toEqual([["[]"], [lost]]);
+        h.err.length = 0;
         h.out.length = 0;
         h.engine.snapshots = [{ target: "db", name: "2026-08-10T031500Z", createdAt: new Date("2026-08-10T03:15:00Z"), caveat: null }];
         expect(await main(["list"], h.deps)).toBe(0);
@@ -590,9 +596,8 @@ describe("list", () => {
         h.engine.statusThrows = new Error("EACCES");
         expect(await main(["list"], h.deps)).toBe(0);
         expect(h.out.slice(2)).toEqual(["web: no snapshots yet", "api: no snapshots yet"]);
-        h.engine.calls.length = 0;
         expect(await main(["list", "--json"], h.deps)).toBe(0);
-        expect(h.engine.calls.map(({ method }) => method)).not.toContain("status");
+        expect(h.err).toEqual([]);
     });
 
     it("emits one JSON document with --json", async () => {

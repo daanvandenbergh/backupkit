@@ -19,12 +19,14 @@ import { ConfigError, SshError, TransferError } from "../../shared/errors.js";
 import { loadConfig } from "../../config/config.js";
 import type { ResolvedTarget } from "../../config/types.js";
 import type { ResolvedRemote } from "../../shared/types.js";
+import type { TargetRunReport } from "../types.js";
 import {
     captureLogger,
     makeConfig,
     makeExecResult,
     makeKit,
     makeRemote,
+    makeReport,
     makeStats,
     makeTarget,
     makeTransferResult,
@@ -1287,6 +1289,18 @@ describe("Backupkit", () => {
             expect((await track(await makeKit({ target })).kit.check()).errors).toEqual([]);
         });
 
+        // With `minFree: false` nobody had looked at it.
+        it("a disk on which nothing can be written is one problem, with the guard off as well", async () => {
+            const { LocalSnapshotStore } = await import("../../snapshots/internal/local-store.js");
+            const full = vi.spyOn(LocalSnapshotStore.prototype, "tryWrite").mockRejectedValue(new Error("ENOSPC: no space left on device"));
+            try {
+                expect((await track(await makeKit({ target: { minFree: null } })).kit.check()).errors).toEqual(["target web: ENOSPC: no space left on device"]);
+                expect((await track(await makeKit({ target: { mode: "mirror", retention: null, minFree: null } })).kit.check()).errors).toEqual([]);
+            } finally {
+                full.mockRestore();
+            }
+        });
+
         it("says one thing at a time", async () => {
             const fixture = track(await makeKit({ target: { minFree: HUGE } }));
             await mkdir(join(fixture.destination, "web", "2026-08-01T000000Z"), { recursive: true });
@@ -1701,7 +1715,7 @@ describe("Backupkit", () => {
         const remote: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "srv", alias: "myserver" };
 
         /** What `check` finds wrong for a push to `path` below the fixture, whose `closed` folder nobody may write in. */
-        async function problems(path: string, over: Partial<ResolvedTarget> = {}, closed = "closed", ssh = 'eval "$last"', bad = false): Promise<{ errors: string[]; root: string; asked: string }> {
+        async function problems(path: string, over: Partial<ResolvedTarget> = {}, closed = "closed", ssh = 'eval "$last"', bad = false, last: Partial<TargetRunReport> | null = null): Promise<{ errors: string[]; root: string; asked: string }> {
             const fixture = track(await makeKit());
             const { root } = fixture;
             await mkdir(join(root, "closed", "web"), { recursive: true });
@@ -1718,6 +1732,9 @@ describe("Backupkit", () => {
                     probeRemote: async ({ remoteRsyncBin }) => (remoteRsyncBin === null ? "3.4.4" : Promise.reject(new Error("rsync 2.6.9 is too old"))),
                 },
             );
+            if (last !== null) {
+                await writeTargetReport(fixture.stateDir, makeReport({ target: "web", mode: push.mode, archive: `myserver:${destination}`, status: "success", snapshot: "2026-08-09T120000Z", startedAt: "2026-08-09T12:00:00.000Z", finishedAt: "2026-08-09T12:00:10.000Z", ...last }));
+            }
             const { errors } = await kit.check();
             await chmod(join(root, closed), 0o700);
             return { errors: errors.filter((line) => line.startsWith("target web")), root, asked: await readFile(join(root, "asked"), "utf8") };
@@ -1729,10 +1746,25 @@ describe("Backupkit", () => {
             expect(errors).toEqual([expect.stringMatching(/^target web: .*write test in the archive.*Permission denied/) as string]);
         });
 
+        /** A server where the folder belongs to somebody else. */
+        const OTHERS = `case "$last" in "'test' '-O'"*) exit 1 ;; esac; eval "$last"`;
+
         it("a mirror in one, or in a folder that rsync cannot make", async () => {
-            for (const [path, closed, named] of [["closed/web", "closed/web", "closed/web"], ["closed/new", "closed", "closed"], ["none/new", "closed", "none"]]) {
-                const { errors, root } = await problems(path, mirror, closed);
+            for (const [path, closed, named, ssh] of [["closed/web", "closed/web", "closed/web", OTHERS], ["closed/new", "closed", "closed"], ["none/new", "closed", "none"]]) {
+                const { errors, root } = await problems(path, mirror, closed, ssh);
                 expect(errors).toEqual([`target web: ${join(root, named)} on the server is not there, or this account may not write in it`]);
+            }
+        });
+
+        // The copy of a source that nobody may write in. Every run of it succeeds, and `check` failed for ever.
+        it("not a mirror in one of its own account", async () => {
+            expect((await problems("closed/web", mirror, "closed/web")).errors).toEqual([]);
+        });
+
+        it("a mirror in what is no folder", async () => {
+            for (const make of ["touch", "ln -s nowhere"]) {
+                const { errors, root } = await problems("file", mirror, "closed", `[ -e "$0.made" ] || { : > "$0.made"; ${make} "\${0%/*}/file"; }; eval "$last"`);
+                expect(errors).toEqual([`target web: ${join(root, "file")} on the server is not a folder`]);
             }
         });
 
@@ -1746,6 +1778,30 @@ describe("Backupkit", () => {
             expect((await problems("web", mirror)).errors).toEqual([]);
             const off = await problems("closed/web", { enabled: false }, "closed/web");
             expect([off.errors, off.asked.includes("mkdir")]).toEqual([[], false]);
+        });
+
+        // The server was restarted, and its disk was not mounted. Every run refused, and `check` said "ready".
+        it.each([{}, mirror])("one that is empty although there was a backup in it (%j)", async (over) => {
+            const isMirror = "mode" in over;
+            const report = isMirror ? { snapshot: null } : {};
+            /** What it finds of `path`, with a run on record, on a server that has made the folder `made` in it. */
+            const found = async (path: string, made: string | null, more: Partial<TargetRunReport> = {}): Promise<string[]> =>
+                (await problems(path, over, "closed", `${made === null ? "" : `mkdir -p "\${0%/*}/${path}/${made}"; `}eval "$last"`, false, { ...report, ...more })).errors;
+            const says = (path: string) => [expect.stringMatching(new RegExp(`/${path} is EMPTY, but this target was last backed up 2026-08-09T12:00:00Z - is its disk mounted\\?.*backupkit run web --force`))];
+            expect(await found("disk", "")).toEqual(says("disk"));
+            expect(await found("disk", null)).toEqual(says("disk"));
+            expect(await found("disk", "2026-08-09T120000Z")).toEqual([]);
+            // What a disk has by itself is no backup, and for an archive neither is anything but a snapshot.
+            expect(await found("disk", "lost+found")).toEqual(says("disk"));
+            expect(await found("disk", "docs")).toEqual(isMirror ? [] : says("disk"));
+            // No run has saved anything yet, or the source had no files.
+            expect(await found("disk", "", { status: "failed" })).toEqual([]);
+            expect(await found("disk", "", { stats: { filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, folders: 1, deltaBytes: 0 } })).toEqual(isMirror ? [] : says("disk"));
+        });
+
+        it("a mirror whose folder cannot be listed says nothing about what is in it", async () => {
+            const { errors } = await problems("web", mirror, "closed", 'mkdir -p "${0%/*}/web"; case "$last" in "\'ls\'"*) exit 2 ;; esac; eval "$last"', false, { snapshot: null });
+            expect(errors).toEqual([]);
         });
 
         // A storage box knows a handful of commands.
@@ -2227,6 +2283,30 @@ describe("Backupkit", () => {
         });
     }
 
+    // A full disk or a killed process had cut the last line off, and the next one was glued to it: neither could be read by a program.
+    it("logging.file starts on a line of its own after half a one", async () => {
+        const root = await mkdtemp(join(tmpdir(), "backupkit-logcut-"));
+        const out = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+        const err = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+        try {
+            const logFile = join(root, "backupkit.log");
+            for (const [before, after] of [["2026-08-10T11:00:00.000Z INFO ba", "2026-08-10T11:00:00.000Z INFO ba\n"], ["whole\n", "whole\n"], ["", ""]]) {
+                await writeFile(logFile, before, { mode: 0o600 });
+                await (await logSinkKit({ root, logFile })).preflight();
+                expect(await readFile(logFile, "utf8")).toBe(`${after}2026-08-10T12:00:00.000Z WARN a config warning, logged from the constructor\n`);
+            }
+            // One that may be written and not read gets its lines all the same.
+            await chmod(logFile, 0o200);
+            await (await logSinkKit({ root, logFile })).preflight();
+            await chmod(logFile, 0o600);
+            expect((await readFile(logFile, "utf8")).split("\n")).toHaveLength(3);
+        } finally {
+            out.mockRestore();
+            err.mockRestore();
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
     // The constructor used to wire the sink and then immediately emit
     // config.warnings, so the FIRST thing any verb did as root was
     // openSync(logging.file, O_CREAT, 0600) + a write - before the config-file
@@ -2330,8 +2410,11 @@ describe("Backupkit", () => {
                 await fail();
                 expect(notices()).toHaveLength(episode);
                 await rm(logFile, { recursive: true });
+                // All that a full disk had room for.
+                await writeFile(logFile, "half a li", { mode: 0o600 });
                 await fail();
-                const lines = (await text()).trimEnd().split("\n");
+                const [half, ...lines] = (await text()).trimEnd().split("\n");
+                expect(half).toBe("half a li");
                 expect(lines[0]).toBe(`2026-08-10T12:00:00.000Z WARN ${2 * perRun} log lines are missing here - this file could not be written`);
                 expect(lines).toHaveLength(1 + perRun);
             }

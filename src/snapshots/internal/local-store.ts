@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { describeError, SnapshotStoreError } from "../../shared/errors.js";
 import type { Logger } from "../../shared/logger.js";
 import { sanitize } from "../../shared/sanitize.js";
-import { isDeletingName, isPartialName, newestPartial, parseSnapshotName } from "../../shared/snapshot-name.js";
+import { isDeletingName, isPartialName, newestPartial, parseSnapshotName, WRITE_TEST } from "../../shared/snapshot-name.js";
 import type { SnapshotStore } from "../store.js";
 import { newestUndeletable } from "../types.js";
 import {
@@ -146,7 +146,14 @@ async function unshare(dir: string, names: Map<bigint, number>, signal?: AbortSi
     for (const child of await opened(() => readdir(dir, { withFileTypes: true }))) {
         const path = join(dir, child.name);
         if (child.isDirectory()) {
-            await unshare(path, names, signal).catch((error: unknown) => (errnoCode(error) === "ENAMETOOLONG" ? removeTree(path) : Promise.reject(error)));
+            await unshare(path, names, signal).catch(async (error: unknown) => {
+                if (errnoCode(error) !== "ENAMETOOLONG") {
+                    throw error;
+                }
+                await opened(() => removeTree(path));
+                // Some of the names that were counted are gone, and a file of a finished snapshot passed for one that is only in here.
+                names.clear();
+            });
             continue;
         }
         const { ino, nlink } = await opened(() => lstat(path, { bigint: true }));
@@ -666,8 +673,16 @@ export class LocalSnapshotStore implements SnapshotStore {
         }
     }
 
-    /** See `SnapshotStore.tryWrite`. */
-    async tryWrite(): Promise<void> {}
+    /** See `SnapshotStore.tryWrite`. With a file in it: on a full disk there can be room for a folder. */
+    async tryWrite(): Promise<void> {
+        const probe = join(this.root, WRITE_TEST);
+        await mkdir(probe, { recursive: true });
+        try {
+            await writeFile(join(probe, "test"), Buffer.alloc(4096));
+        } finally {
+            await removeTree(probe);
+        }
+    }
 
     /** See `SnapshotStore.separatePartial`. Nothing to do when there is no such one (yet). */
     async separatePartial(name: string, signal?: AbortSignal): Promise<void> {

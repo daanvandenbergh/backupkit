@@ -194,6 +194,23 @@ class Parser {
         return value;
     }
 
+    /** Refuse a quote that is none in JSON: a web page and a word processor make curly ones of them. */
+    private refuseQuote(ch: string): void {
+        if (/['\u2018-\u201f]/.test(ch)) {
+            this.fail(`${ch === "'" ? "single" : "curly"} quotes are not valid JSON - use ${ch === "'" ? "" : "straight "}double quotes`);
+        }
+    }
+
+    /** What stands here, for a message. With the number of a space that looks like any other one, and is none in JSON. */
+    private found(): string {
+        const ch = this.peek();
+        return ch === undefined
+            ? "the end of the file"
+            : /[\s\p{Cf}]/u.test(ch)
+              ? `U+${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}, an invisible character - delete it`
+              : JSON.stringify(ch);
+    }
+
     /** Parse any value at the given nesting depth. */
     private parseValue(depth: number): JsoncNode {
         this.skipTrivia();
@@ -210,9 +227,7 @@ class Parser {
         if (ch === '"') {
             return this.parseString();
         }
-        if (ch === "'") {
-            this.fail("single quotes are not valid JSON - use double quotes");
-        }
+        this.refuseQuote(ch);
         if (ch === "+") {
             this.fail('numbers may not have a leading "+"');
         }
@@ -222,7 +237,7 @@ class Parser {
         if (/[A-Za-z]/.test(ch)) {
             return this.parseKeyword();
         }
-        this.fail(`unexpected character ${JSON.stringify(ch)}`);
+        this.fail(`unexpected character ${this.found()}`);
     }
 
     /** Parse an object, enforcing the depth cap, unique keys, and one trailing comma. */
@@ -244,11 +259,9 @@ class Parser {
             if (ch === undefined) {
                 this.fail('unexpected end of input - expected a key or "}"');
             }
-            if (ch === "'") {
-                this.fail("single quotes are not valid JSON - use double quotes");
-            }
+            this.refuseQuote(ch);
             if (ch !== '"') {
-                this.fail("object keys must be double-quoted strings");
+                this.fail(`object keys must be double-quoted strings, but found ${this.found()}`);
             }
             const keyLine = this.line;
             const keyCol = this.col();
@@ -259,7 +272,7 @@ class Parser {
             }
             this.skipTrivia();
             if (this.peek() !== ":") {
-                this.fail(`expected ":" after key "${key}"`);
+                this.fail(`expected ":" after key "${key}" but found ${this.found()}`);
             }
             this.next();
             const value = this.parseValue(depth + 1);
@@ -283,7 +296,7 @@ class Parser {
             if (sep === undefined) {
                 this.fail('unexpected end of input - expected "," or "}"');
             }
-            this.fail(`expected "," or "}" but found ${JSON.stringify(sep)}`);
+            this.fail(`expected "," or "}" but found ${this.found()}`);
         }
     }
 
@@ -319,7 +332,7 @@ class Parser {
             if (sep === undefined) {
                 this.fail('unexpected end of input - expected "," or "]"');
             }
-            this.fail(`expected "," or "]" but found ${JSON.stringify(sep)}`);
+            this.fail(`expected "," or "]" but found ${this.found()}`);
         }
     }
 

@@ -78,9 +78,17 @@ describe("LocalSnapshotStore", () => {
         });
     });
 
-    it("tryWrite changes nothing: the folder itself was looked at", async () => {
+    // On a full disk there can be room for a folder, and none for a file.
+    it("tryWrite writes a file, and leaves nothing behind", async () => {
         await makeDir(OLD);
         await store.tryWrite();
+        expect(await readdir(root)).toEqual([OLD]);
+        // What another `check` that was killed has left is no reason to fail.
+        await makeDir("1970-01-01T000000Z.deleting");
+        await store.tryWrite();
+        expect(await readdir(root)).toEqual([OLD]);
+        await makeDir("1970-01-01T000000Z.deleting/test");
+        await expect(store.tryWrite()).rejects.toThrow(/EISDIR/);
         expect(await readdir(root)).toEqual([OLD]);
     });
 
@@ -552,6 +560,59 @@ describe("LocalSnapshotStore", () => {
             expect(await readFile(join(root, OLD, "same"), "utf8")).toBe("same");
             await store.separatePartial(MID);
             expect(await readdir(partial)).toContain("big");
+        });
+
+        /** Such a path in the unfinished snapshot of MID, which is made, and next to every folder on it a further name of the file `same` of OLD. */
+        async function tooDeep(): Promise<string> {
+            const names = ["a", "b", "c", "d"].map((letter) => letter.repeat(200));
+            for (const half of ["upper", "lower"]) {
+                await mkdir(join(tmp, half, ...names), { recursive: true });
+            }
+            await writeFile(join(tmp, "lower", ...names, "file"), "x");
+            await makeDir(OLD);
+            await writeFile(join(root, OLD, "same"), "same");
+            for (let depth = 0; depth <= names.length; depth += 1) {
+                await link(join(root, OLD, "same"), join(tmp, "upper", ...names.slice(0, depth), "further"));
+            }
+            await rename(join(tmp, "lower"), join(tmp, "upper", ...names, "lower"));
+            const partial = join(root, `${MID}.partial`);
+            await mkdir(partial);
+            await rename(join(tmp, "upper"), join(partial, "deep"));
+            return partial;
+        }
+
+        // The counted names went with that folder, and the one that was left passed for all there is: the next pass changed
+        // the mode of the file in the finished snapshot.
+        it("a file that has a name in that folder too is not left shared with a finished snapshot", async () => {
+            const partial = await tooDeep();
+            // In front of the folder and behind it, in whatever order the disk lists them.
+            for (const name of ["a", "b", "m", "x", "zz", "README"]) {
+                await link(join(root, OLD, "same"), join(partial, name));
+            }
+            await writeFile(join(partial, "own"), "x");
+            await store.separatePartial(MID);
+            expect((await stat(join(root, OLD, "same"))).nlink).toBe(1);
+            expect(await readdir(partial)).toEqual(["deep", "own"]);
+        });
+
+        // As in ~/go/pkg/mod. The whole unfinished snapshot went after all.
+        it.skipIf(process.getuid?.() === 0)("a read-only folder around it does not matter", async () => {
+            for (const claims of [false, true]) {
+                const partial = await tooDeep();
+                await writeFile(join(partial, "own"), "x");
+                const [deep, first] = [join(partial, "deep"), join(partial, "deep", "a".repeat(200))];
+                const all = [...["b", "c", "d"].reduce<string[]>((paths, letter) => [...paths, join(paths.at(-1) as string, letter.repeat(200))], [first]), deep];
+                for (const path of all) {
+                    await chmod(path, 0o555);
+                }
+                await (claims ? store.claimPartial(MID) : store.separatePartial(MID));
+                expect(await readdir(partial)).toContain("own");
+                for (const path of [deep, ...all]) {
+                    await chmod(path, 0o700).catch(() => undefined);
+                }
+                await rm(partial, { recursive: true, force: true });
+                await rm(join(root, OLD), { recursive: true, force: true });
+            }
         });
 
         it("a stop in one of its folders deletes nothing of it", async () => {

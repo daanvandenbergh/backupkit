@@ -584,7 +584,7 @@ export async function acceptShrink(stateDir: string, reports: readonly TargetRun
 }
 
 /** The error of a report without `problems`, which somebody has dealt with. */
-function without(error: string | null, problems: readonly (string | null)[]): string | null {
+export function without(error: string | null, problems: readonly (string | null)[]): string | null {
     return error?.split("; ").filter((problem) => !problems.includes(problem)).join("; ") || null;
 }
 
@@ -759,7 +759,8 @@ export interface SeenArchive {
  * What the insertion guard compares an archive with the snapshots `complete` with, in a run that has `seen` it.
  *
  * What was added since the last run is this target's when it has made it. Else it is of something else (`strangers`) when
- * the newest one is, and left alone (`others`) when that one is a backup of the same source.
+ * the newest one is, and left alone (`others`) when that one is a backup of the same source. That also goes for an older copy of
+ * an archive that a run has counted: another target had written to the copy, and its snapshots were deleted without a word.
  *
  * It goes on from run to run, up to the newest snapshot there was, also while the guard is up. For which ones
  * of a longer time this target had made, there are only 50 reports: its own good backups of before that were
@@ -778,8 +779,12 @@ export function markFor(
 ): HistoryMark | null {
     const report = historyReport(reports, complete, isAway);
     const mark = report === undefined ? null : markOn(report);
-    const here = isAbout(report, complete, isAway) ? mark : null;
-    if (newest === undefined || (!strange && here === null)) {
+    if (newest === undefined) {
+        return mark;
+    }
+    const isCopy = !strange && mark !== null && complete.includes(mark.newest) && mark.newest <= newest;
+    const here = isCopy || isAbout(report, complete, isAway) ? mark : null;
+    if (!strange && here === null) {
         return mark;
     }
     const known: HistoryMark = here ?? { newest: "", count: 0 };

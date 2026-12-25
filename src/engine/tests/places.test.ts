@@ -363,7 +363,7 @@ describe("two push destinations on one server", () => {
         });
 
         it("without any jail there is nothing to say", async () => {
-            const { kit, target } = await pair({ mode: "mirror", jail: false, src: { kind: "local", path: "/" } }, 'for last; do :; done; case "$last" in *mkdir*|*rm*) exit 0 ;; esac; exit 1');
+            const { kit, target } = await pair({ mode: "mirror", jail: false, src: { kind: "local", path: "/" } }, 'for last; do :; done; case "$last" in *mkdir*|*rm*|*ls*) exit 0 ;; esac; exit 1');
             target.jail = false;
             const { errors, jailLines } = await kit.check();
             expect({ errors, jailLines }).toEqual({ errors: [], jailLines: [] });

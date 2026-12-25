@@ -18,7 +18,7 @@ import { formatUtc } from "../../shared/format.js";
 import type { Logger } from "../../shared/logger.js";
 import { sanitize } from "../../shared/sanitize.js";
 import { NO_RETRY_POLICY, withTransientRetry, type RetryPolicy } from "../../shared/retry.js";
-import { formatSnapshotName, isDeletingName, isPartialName, newestPartial, parseSnapshotName } from "../../shared/snapshot-name.js";
+import { formatSnapshotName, isDeletingName, isPartialName, newestPartial, parseSnapshotName, WRITE_TEST } from "../../shared/snapshot-name.js";
 import type { SnapshotStore } from "../store.js";
 import { newestUndeletable } from "../types.js";
 import {
@@ -703,9 +703,9 @@ export class RemoteSnapshotStore implements SnapshotStore {
         return parseListing(result.stdout, this.jailed);
     }
 
-    /** See `SnapshotStore.tryWrite`. With a name that the jail lets through, and that the next run deletes when this is cut off. */
+    /** See `SnapshotStore.tryWrite`. */
     async tryWrite(): Promise<void> {
-        const probe = posix.join(this.root, `${formatSnapshotName(new Date(0))}.deleting`);
+        const probe = posix.join(this.root, WRITE_TEST);
         await this.run(["mkdir", "-p", "--", probe], "write test in the archive");
         await this.run(["rm", "-rf", "--", probe], "write test in the archive");
     }

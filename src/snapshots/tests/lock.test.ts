@@ -938,7 +938,7 @@ describe("lock journal: reclaiming a lock this process could not release", () =>
         // One text, the same on every tick, that sends nobody to `--force`: a lock taken after that would be deleted.
         expect(says.size).toBe(1);
         const [text] = says;
-        expect(text).toMatch(/^no backup is running, but the server did not confirm .* the next run from \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ on takes it back by itself, 5m after/);
+        expect(text).toMatch(/^no backup is running, but the server did not confirm .* If that one has only just ended, try again in a moment\. .* the next run from \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ on takes it back by itself, 5m after/);
         expect(text).not.toMatch(/force|another backupkit/);
         const from = Date.parse(/from (\S+) on/.exec(text)?.[1] ?? "");
         expect(Math.abs(from - (Date.now() + 300_000))).toBeLessThan(5000);

@@ -2277,6 +2277,36 @@ describe("run history", () => {
             expect((await again(fixture, { transfer: savesFile, estimate }).run()).targets[0]).toMatchObject({ status: "warning", error: expect.stringContaining("1 older snapshot appeared") as string });
         });
 
+        // It said "3 older snapshots" and "1 older snapshot" in one breath, and went on when none was left.
+        it("status counts the foreign ones that are there now, after somebody has deleted some", async () => {
+            const fixture = await kit();
+            for (const at of ["01", "02"]) {
+                fixture.clock.now = new Date(`2026-08-${at}T12:00:00Z`);
+                await again(fixture, { transfer: savesFile }).run();
+            }
+            const foreign = ["01T130000Z", "01T140000Z", "01T150000Z"].map((name) => join(fixture.destination, `2026-08-${name}`));
+            for (const path of foreign) {
+                await mkdir(join(path, "db"), { recursive: true });
+            }
+            fixture.clock.now = new Date("2026-08-03T12:00:00Z");
+            const other = async () => makeStats({ filesTransferred: 10 });
+            expect((await again(fixture, { transfer: savesFile, estimate: other }).run()).targets[0]).toMatchObject({ status: "warning", error: expect.stringContaining("3 older snapshots") });
+            const warning = async (): Promise<string | null> => (await again(fixture).status())[0].lastWarning;
+            expect((await warning())?.match(/\d older snapshots?/g)).toEqual(["3 older snapshots"]);
+            for (const path of foreign.slice(0, 2)) {
+                await rm(path, { recursive: true });
+            }
+            expect((await warning())?.match(/\d older snapshots?/g)).toEqual(["1 older snapshot"]);
+            // The disk is away: what was wrong then is all there is to say.
+            await rename(fixture.destination, `${fixture.destination}.away`);
+            await mkdir(fixture.destination, { mode: 0o700 });
+            expect((await warning())?.match(/\d older snapshots?/g)).toEqual(["3 older snapshots"]);
+            await rm(fixture.destination, { recursive: true });
+            await rename(`${fixture.destination}.away`, fixture.destination);
+            await rm(foreign[2], { recursive: true });
+            expect(await warning()).toBeNull();
+        });
+
         // A run that failed, and an accepting `prune`, have the folder that they were about on record. After a rename on its disk it
         // still has that number, so an older report was the one about it, and the snapshots of something else were nobody's.
         it.each(["a run that failed", "an accepting prune"])("an archive that was renamed on its disk stays in its warning after %s", async (what) => {

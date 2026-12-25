@@ -117,7 +117,7 @@ describe("macOS (tail)", () => {
         const h = fakeDeps({ platform: "darwin", euid: 0, files: { [LAUNCHD_PLIST_PATH]: "<plist>" } });
         expect(await main(["logs"], h.deps)).toBe(1);
         expect(h.err).toEqual([
-            "The service is installed but has written no logs yet - if it should be running, it may be failing to start. Check: backupkit service status",
+            "The service is installed but has written no logs yet - if it should be running, it may be failing to start. See \"last exit code\" in: sudo launchctl print system/com.daanvandenbergh.backupkit",
         ]);
         expect(h.execCalls).toEqual([]);
     });

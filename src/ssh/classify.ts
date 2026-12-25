@@ -133,8 +133,8 @@ const TRANSIENT_PATTERNS: readonly { cause: TransientSshCause; needle: RegExp }[
         needle: /Could not resolve hostname|Name or service not known|Temporary failure in name resolution|nodename nor servname provided|No address associated with hostname/,
     },
     { cause: "refused", needle: /Connection refused/ },
-    { cause: "unanswered", needle: /Connection timed out|Operation timed out/ },
-    { cause: "dropped", needle: /Connection reset by peer|Connection closed by|Broken pipe|kex_exchange_identification/ },
+    { cause: "unanswered", needle: /Connection timed out|Operation timed out|Host is down/ },
+    { cause: "dropped", needle: /Timeout, server .* not responding|Connection reset by peer|Connection closed by|Broken pipe|kex_exchange_identification/ },
 ];
 
 /**

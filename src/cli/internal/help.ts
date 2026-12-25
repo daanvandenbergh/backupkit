@@ -287,7 +287,7 @@ const PAGES: Record<string, HelpPage> = {
         usage: "backupkit check [options]",
         summary: "Readiness gate: config, binaries, keys, hosts",
         description:
-            "Validate the config, verify the rsync/ssh binaries and their versions, load the keys, probe every remote, pin host keys (on a TTY), and print the push-jail lines for the archive server. Run this before scheduling anything.",
+            "Validate the config, verify the rsync/ssh binaries and their versions, load the keys, probe every remote, pin host keys (on a TTY), look whether each destination can be written (the folder of a push target is made on its server when it is not there), and print the push-jail lines for the archive server. Run this before scheduling anything.",
         options: [CONFIG_OPTION],
     },
     init: {

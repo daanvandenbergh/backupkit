@@ -118,6 +118,8 @@ const TRANSIENT_FIXTURES = [
     { label: "dns no address", stderr: "ssh: Could not resolve hostname backup: No address associated with hostname", cause: "dns" },
     { label: "refused", stderr: "ssh: connect to host 10.0.0.11 port 22: Connection refused", cause: "refused" },
     { label: "linux timeout", stderr: "ssh: connect to host 10.0.0.11 port 22: Connection timed out", cause: "unanswered" },
+    { label: "macos host asleep", stderr: "ssh: connect to host 10.0.0.11 port 22: Host is down", cause: "unanswered" },
+    { label: "keep-alive gave up", stderr: "Timeout, server 10.0.0.11 not responding.", cause: "dropped" },
     { label: "macos timeout", stderr: "ssh: connect to host 10.0.0.11 port 22: Operation timed out", cause: "unanswered" },
     { label: "reset", stderr: "Connection reset by peer", cause: "dropped" },
     { label: "closed by remote", stderr: "Connection closed by remote host", cause: "dropped" },
