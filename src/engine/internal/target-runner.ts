@@ -265,13 +265,18 @@ function collapseAgainst(
  * retention off): deleting a big folder is ordinary, and refusing it would stop
  * the backups of everything else.
  */
-function emptySource(source: Pick<RunStats, "totalFiles" | "folders">, hasFiles: boolean, previous: RunStats | null, unfinished = 0): string | null {
+function emptySource({ exclude }: ResolvedTarget, source: Pick<RunStats, "totalFiles" | "folders">, hasFiles: boolean, previous: RunStats | null, unfinished = 0): string | null {
     const hadFiles = hasFiles || (previous !== null && !hasNoFiles(previous));
     if (!hasNoFiles(source) || !(hadFiles || unfinished > 0)) {
         return null;
     }
     const earlier = hadFiles ? "there are earlier backups of it" : "an unfinished backup of it has files";
-    return `${nothingIn(source)} while ${earlier} - is its disk mounted? Nothing was saved`;
+    return `${nothingIn(source)} while ${earlier} - ${isMounted(exclude)} Nothing was saved`;
+}
+
+/** What to look at when there is nothing in a source, or little: `exclude` can leave out all of it, and the disk was blamed. */
+function isMounted(exclude: readonly string[]): string {
+    return `is its disk mounted${exclude.length === 0 ? "" : ", or does `exclude` leave out too much"}?`;
 }
 
 /** What is said of a source for which `hasNoFiles` holds. Folders can be left when a job has deleted the files, or when a disk is mounted in each. */
@@ -835,7 +840,8 @@ export async function runMirror(
                 "content-collapse",
                 `the source holds ${contentCollapse.files ?? "an unmeasurable number of"} files against ` +
                     `${contentCollapse.previousFiles} at the last run, and mirroring that deletes the rest of the copy - ` +
-                    "is its disk mounted? Nothing was changed; if the files really are gone, run " +
+                    `${isMounted(target.exclude)} ` +
+                    "Nothing was changed; if the files really are gone, run " +
                     `\`backupkit run --force ${target.name}\``,
             );
         }
@@ -844,7 +850,7 @@ export async function runMirror(
         // directory too, so that one goes from 2 to 1.
         if (options.override !== true && hasNoFiles(before)) {
             const empty =
-                `${nothingIn(before).replace(/,$/, "")}, and mirroring that deletes the whole copy - is its disk mounted? Nothing was changed; ` +
+                `${nothingIn(before).replace(/,$/, "")}, and mirroring that deletes the whole copy - ${isMounted(target.exclude)} Nothing was changed; ` +
                 `if it really is empty, run \`backupkit run --force ${target.name}\``;
             logRunFailure(deps, new Error(empty), empty, start);
             return report("failed", "content-collapse", empty);
@@ -859,7 +865,7 @@ export async function runMirror(
         }
         if (options.dryRun === true) {
             stats = { ...before, deletedFiles: deletes };
-            return report("success", "dry-run", null);
+            return report("success", "dry-run", hasNoFiles(before) ? NO_FILES : null);
         }
 
         await remember();
@@ -976,7 +982,7 @@ const CONFIG_CHANGED = "the config was changed or moved since backupkit read it"
 export const MOVED = "moved";
 
 /** What a run writes down for a folder that says neither its number nor when it was made, such as a whole exFAT disk. */
-const NAMELESS = "?";
+export const NAMELESS = "?";
 
 /** Whether two `DestinationFolder.id` are of one folder, whatever the source of the copy in it is. */
 export function isSameFolder(a: string | undefined, b: string | undefined): boolean {
@@ -1204,7 +1210,8 @@ export async function runTarget(
                 const compared = await estimate(true, true).catch((error: unknown) => {
                     // The machine with the source is off by now, and the backup of this window has the name of one of ours:
                     // that was four failures and "NOT BACKED UP" in one night. The next window's run compares.
-                    if (byName.includes(newest) && options.force !== true && isTransientFailure(error) && windowIndex(target.schedule, madeAt) === windowIndex(target.schedule, start)) {
+                    // Not when it was stopped: rsync ends like that too.
+                    if (byName.includes(newest) && options.force !== true && options.signal?.aborted !== true && isTransientFailure(error) && windowIndex(target.schedule, madeAt) === windowIndex(target.schedule, start)) {
                         return null;
                     }
                     throw error;
@@ -1241,8 +1248,10 @@ export async function runTarget(
                     // Just compared, in an archive that has another place now: the rest of it goes with that one, for `prune` too.
                     const mark = moved ? await markOf(complete) : null;
                     const left = complete.filter((name) => mark?.others?.includes(name));
+                    historyInsertion = detectHistoryInsertion(complete, mark);
+                    folder = moved ? here?.id : undefined;
                     const historyMark =
-                        mark === null || newest === null || detectHistoryInsertion(complete, mark) !== null
+                        mark === null || newest === null || historyInsertion !== null
                             ? undefined
                             : { newest, count: complete.length - left.length, ...(left.length === 0 ? {} : { others: left }), ...(here === null ? {} : { folder: here.id }) };
                     return { ...report("skipped", "window", null), lastSuccessAt: newestDate.toISOString(), historyMark };
@@ -1377,7 +1386,7 @@ export async function runTarget(
                     folders: estimated.folders,
                     deltaBytes: estimated.totalTransferredSize,
                 };
-                const empty = emptySource(estimated, contents.hasFiles, await deps.previousStats(), resumed ? estimated.deletedFiles : 0);
+                const empty = emptySource(target, estimated, contents.hasFiles, await deps.previousStats(), resumed ? estimated.deletedFiles : 0);
                 if (empty !== null) {
                     logRunFailure(deps, new Error(empty), empty, start);
                     return report("failed", "content-collapse", empty);
@@ -1415,7 +1424,7 @@ export async function runTarget(
             // run had sent, so after the transfer is too late to look.
             if (target.minFree !== null || resumed) {
                 estimated = await estimate();
-                const empty = emptySource(estimated, contents.hasFiles, await deps.previousStats(), resumed ? estimated.deletedFiles : 0);
+                const empty = emptySource(target, estimated, contents.hasFiles, await deps.previousStats(), resumed ? estimated.deletedFiles : 0);
                 if (empty !== null) {
                     logRunFailure(deps, new Error(empty), empty, start);
                     return report("failed", "content-collapse", empty);
@@ -1466,7 +1475,7 @@ export async function runTarget(
                     logRunFailure(deps, new Error(nothing), nothing, start);
                     return report("failed", null, nothing);
                 }
-                const empty = stats === null ? null : emptySource(stats, contents.hasFiles, await deps.previousStats(), result.stats?.deletedFiles);
+                const empty = stats === null ? null : emptySource(target, stats, contents.hasFiles, await deps.previousStats(), result.stats?.deletedFiles);
                 if (empty !== null) {
                     logRunFailure(deps, new Error(empty), empty, start);
                     return report("failed", "content-collapse", empty);

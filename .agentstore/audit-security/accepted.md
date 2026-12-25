@@ -134,6 +134,8 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
   5. When ONE name of a hard-linked group is replaced in the source while rsync is copying the group,
      `rsync -H` can store the new content under the group's other names as well. If the size is the
      same too, later runs see nothing to correct.
+     In a mirror it also leaves two names as one file when the source has made them two of the same size and time
+     with another mode or owner, and in a first backup that was interrupted between the two. The next snapshot has them right.
 - **Why it is not fixed.** 1 and 2 disappear by never resuming, and on the flaky link this package is
   used on, 73 of 93 completed full snapshots needed a resume or a retry: without it there would have
   been no backup at all. 5 is how rsync's `-H` works, and without `-H` hard links are stored as
@@ -257,7 +259,8 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
 - **Why it is not fixed.** A state directory knows a target by its name. A mark in the archive itself would tell, and would be the
   first thing in there that is no snapshot: a mirror of an archive, a jail and every older version would have to know of it.
 - **Compensating controls.** The first case needs a warning on every run that was left as it is, the second an exchange of
-  disks. A folder on such a disk (`/Volumes/Disk/backups`) does have a number.
+  disks. A folder on such a disk (`/Volumes/Disk/backups`) does have one: on a Mac when it was made, from the first run on that finds a
+  snapshot in it that is an hour younger than the folder.
 - **wrong_if:** a snapshot of another target is deleted that no warning was about, on a disk whose folders have a number.
 
 ## A16. A file with an accent in its name that changes during a backup of several sessions, on HFS+ or exFAT

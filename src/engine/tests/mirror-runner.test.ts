@@ -200,6 +200,9 @@ describe("runMirror pipeline", () => {
         expect(report.status).toBe("failed");
         expect(report.reason).toBe("content-collapse");
         expect(report.contentCollapse).toEqual({ previousFiles: 100, files: 4 });
+        expect(report.error).toContain("the rest of the copy - is its disk mounted? Nothing was changed; if");
+        const excluded = await runMirror({ ...mirrorTarget(), exclude: ["*"] }, makeDeps({ estimate: fakeEstimate(4), previousStats: async () => previous(100) }));
+        expect(excluded.error).toContain("is its disk mounted, or does `exclude` leave out too much? Nothing was changed; if");
         expect(seen).toHaveLength(0);
     });
 
@@ -238,7 +241,14 @@ describe("runMirror pipeline", () => {
         expect((await runMirror(mirrorTarget(), deps, { dryRun, force: true })).status).toBe("failed");
         expect(seen).toHaveLength(0);
         // The operator can say that, by naming the target.
-        expect((await runMirror(mirrorTarget(), deps, { dryRun, force: true, override: true })).status).toBe("success");
+        expect(await runMirror(mirrorTarget(), deps, { dryRun, force: true, override: true })).toMatchObject({
+            status: "success",
+            error: dryRun ? "there were no files in the source, or `exclude` leaves them all out" : null,
+        });
+        // The disk was blamed for a list that ended in "*".
+        expect(report.error).toContain("is its disk mounted? Nothing");
+        const excluded = await runMirror({ ...mirrorTarget(), exclude: ["*"] }, deps, { dryRun });
+        expect(excluded.error).toContain("is its disk mounted, or does `exclude` leave out too much? Nothing");
     });
 
     // The disk of the copy is not mounted: the mount point is an ordinary empty

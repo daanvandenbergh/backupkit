@@ -1571,12 +1571,17 @@ the sink, not the file.
     somebody moved it to a bigger disk and changed `destination`. The first run there knew of no shrink, and deleted every full
     snapshot under "Success". So the file count to compare with, an open shrink and the mark with the `strangers` are read
     by `guardedBy`: those of the place that the snapshots came from (`movedFrom`), until there is a run about this one.
+    The NEWEST snapshot that any run knows says which place that is, and a run at this place counts only when it has made that one, or
+    has looked at it (`settled`). An archive that was moved away and back had old reports here that knew some old snapshot, and
+    what had been found out at the other place was forgotten: a shrink, and snapshots of something else, were deleted under "Success".
+    And whatever folder those reports name is not this one, wherever they name it (`folders`, `historyMark`, `historyAccepted`).
     And NO report is proof of what is in a folder NOW. "The last run was a mirror too" switched off the look at what a mirror
     deletes, and a second disk with the name of the first, a disk mounted over the folder of the first run, and another
     server behind the same address were emptied, with "Success". So every run looks, a retry as well (`foreignFolder`), and
     compares with how much the last run left there. The same for snapshots: the first run of a target deletes none that have
     little in common with its source (`historyInsertion` with a `previousCount` of 0).
     ✗ `newestStats(await readTargetReports(stateDir, target.name, log, now), now)`
+    ✗ `moved.map((report) => ({ ...report, folders: [MOVED] }))`   / ✗ `(await this.reportsOf(target)).some(knows) ? [] : ...`
     ✓ `newestStats(await this.reportsOf(target), now)` for a mirror, and `newestStats(await this.guardedBy(target), now)` for an archive
     ```hunt
     rg -n "readTargetReports\(|reportsOf\(|guardedBy\(|movedFrom\(|writeTargetReport\(|aboutTarget\(|ofMode\(|\barchive: formatEndpoint|\.archive\b" src/engine --glob '!**/tests/**'
@@ -1633,6 +1638,8 @@ the sink, not the file.
     that gives its folders another number when it is plugged in again (exFAT on Linux, a share) is known by when the folder was made
     alone (`awayFrom`): by the number, the dated dumps of a week were those of somebody else after every mount.
     And a birth time that is really the time of the last change, as on an old Linux or a share, is none (`folderOf` returns null).
+    The two are also the same for every folder on an exFAT disk of a Mac, and there it is when it was made: a time before the newest
+    snapshot in it was begun cannot be that of the last change. Taken for none, two such disks in each other's place were emptied.
     A run that failed before the archive was there knows nothing of it: `movedFrom` asks for one that names a snapshot in it. Any run
     counted once, an open shrink was forgotten, and every full snapshot was deleted.
     ✗ `const folder = await deps.folder(); refuseForeign(...)`   / ✗ `if (newest !== null && inWindow) { return null; }`   / ✗ `if (!ours.includes(newest)) { compare }`

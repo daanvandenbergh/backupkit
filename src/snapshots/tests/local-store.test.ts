@@ -387,14 +387,15 @@ describe("LocalSnapshotStore", () => {
         // Links inside the source (rsync -H keeps them) are links within the
         // partial. Taken for links into a snapshot, a first backup of such a
         // source started over after every interruption.
-        it("resumes a partial with hard links of its own, and keeps them next to a snapshot", async () => {
+        it("resumes a partial with hard links of its own, and keeps one name of each next to a snapshot", async () => {
             await makeDir(`${MID}.partial`);
             await link(join(root, `${MID}.partial`, "file.txt"), join(root, `${MID}.partial`, "same.txt"));
             await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: true });
             expect((await readdir(join(root, `${NEW}.partial`))).sort()).toEqual(["file.txt", "same.txt"]);
             await makeDir(OLD);
             await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: true });
-            expect((await readdir(join(root, `${NEW}.partial`))).sort()).toEqual(["file.txt", "same.txt"]);
+            // The source can have taken them apart since: a key that is for its owner alone now was readable for all in that snapshot.
+            expect(await readdir(join(root, `${NEW}.partial`))).toHaveLength(1);
         });
     });
 

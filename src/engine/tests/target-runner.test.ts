@@ -540,6 +540,15 @@ describe("runTarget pipeline", () => {
             expect(store.names).not.toContain(SNAP);
         });
 
+        // The disk was blamed for a list that ended in "*".
+        it("asks about `exclude` as well when there is one", async () => {
+            const { deps } = world([GOOD[0]], { transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 1 }) })) });
+            expect((await runTarget(makeTarget(), deps)).error).toBe("the source is EMPTY while there are earlier backups of it - is its disk mounted? Nothing was saved");
+            expect((await runTarget(makeTarget({ exclude: ["*"] }), deps)).error).toBe(
+                "the source is EMPTY while there are earlier backups of it - is its disk mounted, or does `exclude` leave out too much? Nothing was saved",
+            );
+        });
+
         it("a source that never had files is saved every time, and says so", async () => {
             const transfer = fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 1, folders: 1, filesTransferred: 0 }) }));
             const { store, deps } = world([EMPTY[0], EMPTY[1]], { transfer });

@@ -1509,6 +1509,103 @@ describe("run history", () => {
                     expect(await names(fixture.destination)).toHaveLength(4);
                 });
 
+                // Every old report here knew one of them, and those of the other place did not count then: "Success", and the full ones went.
+                describe("and back again, where the first ones still are", () => {
+                    /** Thirty files here, then a hundred there and a shrink, or a snapshot of something else; and all of it back here. */
+                    async function returned(what: "shrink" | "foreign"): Promise<KitFixture> {
+                        const fixture = await kit({ target: { retention: { keepLast: 5 } } });
+                        files = 30;
+                        for (const day of [1, 2]) {
+                            at(fixture, day);
+                            await engine(fixture).run({ force: true });
+                        }
+                        const { path, there } = await moved(fixture, "disk");
+                        files = what === "shrink" ? 101 : 30;
+                        for (const day of [3, 4]) {
+                            at(fixture, day);
+                            expect((await there().run({ force: true })).targets[0].status).toBe("success");
+                        }
+                        if (what === "shrink") {
+                            files = 21;
+                        } else {
+                            await plant(path, "2026-08-02T000000Z");
+                        }
+                        at(fixture, 5);
+                        expect((await there().run({ force: true })).targets[0]).toMatchObject({ status: "warning", error: what === "shrink" ? says : appeared });
+                        await rm(fixture.destination, { recursive: true });
+                        await rename(path, fixture.destination);
+                        return fixture;
+                    }
+                    const appeared = expect.stringContaining("1 older snapshot appeared") as string;
+                    const refuses = { shrink: says, foreign: expect.stringContaining("1 snapshot(s) appeared at or below") as string };
+                    const warns = { shrink: says, foreign: appeared };
+
+                    it.each(["shrink", "foreign"] as const)("prune refuses before any run here (%s)", async (what) => {
+                        const fixture = await returned(what);
+                        expect((await engine(fixture).prune()).targets[0]).toMatchObject({ executed: false, errors: [refuses[what]] });
+                    });
+
+                    it.each(["shrink", "foreign"] as const)("the next runs warn, and delete nothing (%s)", async (what) => {
+                        const fixture = await returned(what);
+                        const before = await names(fixture.destination);
+                        for (const day of [6, 7, 8]) {
+                            at(fixture, day);
+                            expect((await engine(fixture).run()).targets[0]).toMatchObject({ status: "warning", error: warns[what] });
+                        }
+                        expect((await names(fixture.destination)).slice(0, before.length)).toEqual(before);
+                        expect((await engine(fixture).prune({ force: true })).targets[0]).toMatchObject({ executed: true, errors: [] });
+                        at(fixture, 9);
+                        expect((await engine(fixture).run()).targets[0]).toMatchObject({ status: "success", error: null });
+                    });
+
+                    // It has the backup of this window, or it never got to look.
+                    it.each([
+                        ["shrink", "looked"],
+                        ["foreign", "looked"],
+                        ["shrink", "failed"],
+                        ["foreign", "failed"],
+                        ["shrink", "was killed"],
+                        ["foreign", "was killed"],
+                    ] as const)("nor is it forgotten after a run here that only %s... %s", async (what, how) => {
+                        const fixture = await returned(what);
+                        at(fixture, 5, "18:00:00");
+                        if (how === "looked") {
+                            expect((await engine(fixture).run()).targets[0]).toMatchObject({ status: "skipped", reason: "window" });
+                            expect((await engine(fixture).status())[0]).toMatchObject({ lastWarning: warns[what] });
+                        } else if (how === "failed") {
+                            expect((await engine(fixture, { transfer: badTransfer }).run({ force: true })).targets[0].status).toBe("failed");
+                        } else {
+                            // Right after its snapshot had got its name: this is what it leaves.
+                            expect((await engine(fixture).run({ force: true })).targets[0].status).toBe("warning");
+                            const dir = join(fixture.stateDir, "runs", "web");
+                            const last = join(dir, (await readdir(dir)).sort().at(-1) as string);
+                            const done = JSON.parse(await readFile(last, "utf8")) as TargetRunReport;
+                            const { previousNewest: newest, previousCount: count } = done.historyInsertion ?? {};
+                            const knew = done.contentCollapse ? { baselineFiles: 101, openCollapse: done.contentCollapse } : { baselineFiles: 30, historyMark: { newest, count } };
+                            const killed = { ...done, status: "aborted", reason: "unfinished", maybeSaved: true, contentCollapse: null, historyInsertion: null, completeCount: null, ...knew };
+                            await writeFile(last, JSON.stringify(killed), { mode: 0o600 });
+                        }
+                        expect((await engine(fixture).prune()).targets[0]).toMatchObject({ executed: false, errors: [refuses[what]] });
+                        expect((await engine(fixture).prune({ force: true })).targets[0]).toMatchObject({ errors: [] });
+                        expect((await engine(fixture).prune()).targets[0]).toMatchObject({ errors: [] });
+                        expect((await engine(fixture).status())[0]).toMatchObject({ lastWarning: null });
+                    });
+                });
+
+                // "7 older snapshots appeared", and `--force` accepted those, and deleted every full one of them.
+                it("prune says so as well when the snapshots came after the first run there", async () => {
+                    const fixture = await start();
+                    const path = join(fixture.root, "new");
+                    await mkdir(path, { mode: 0o700 });
+                    const there = engine(fixture, {}, { destination: path, dst: { kind: "local", path } });
+                    at(fixture, 5);
+                    expect((await there.run()).targets[0]).toMatchObject({ status: "success" });
+                    expect((await there.prune({ dryRun: true })).targets[0]).toMatchObject({ errors: [] });
+                    await cp(fixture.destination, path, { recursive: true, preserveTimestamps: true });
+                    await chmod(path, 0o700);
+                    expect((await there.prune({ dryRun: true })).targets[0].errors).toEqual([says, expect.stringContaining("3 snapshot(s) appeared at or below")]);
+                });
+
                 it.each(["disk", "server"])("the first run there compares with the last one before the move (%s)", async (where) => {
                     const fixture = await kit({ target: { retention: { keepLast: 2 } } });
                     await writeFile(join(fixture.root, "ssh"), '#!/bin/sh\nfor last; do :; done; eval "$last"\n', { mode: 0o755 });
@@ -2044,7 +2141,8 @@ describe("run history", () => {
         // Every 30 seconds a dry run, and after half an hour the reports of the last 50 backups were gone.
         it("an archive that was copied while a warning was open is compared once, and stays in its warning", async () => {
             const fixture = await kit({ target: { retention: { keepLast: 5 } } });
-            const day = (at: string, hour = "12"): void => void (fixture.clock.now = new Date(`2026-08-${at}T${hour}:00:00Z`));
+            // A clock has more than whole seconds, and the name of a snapshot has not: it was compared again at every run.
+            const day = (at: string, hour = "12"): void => void (fixture.clock.now = new Date(`2026-08-${at}T${hour}:00:00.123Z`));
             for (const at of ["01", "02"]) {
                 day(at);
                 await again(fixture, { transfer: savesFile }).run();
@@ -2062,9 +2160,44 @@ describe("run history", () => {
             }
             // One to compare, and that is all: nothing was due.
             expect(estimate).toHaveBeenCalledTimes(1);
+            // Said once, by the last backup or by the run that only looked.
+            expect((await again(fixture).status())[0].lastWarning?.match(/1 older snapshot appeared/g)).toHaveLength(1);
             expect((await again(fixture).prune()).targets[0]).toMatchObject({ executed: false, errors: [expect.stringContaining("appeared at or below")] });
             day("04");
             expect((await again(fixture, { transfer: savesFile, estimate }).run()).targets[0]).toMatchObject({ status: "warning", error: expect.stringContaining("1 older snapshot appeared") as string });
+        });
+
+        // A run that failed, and an accepting `prune`, have the folder that they were about on record. After a rename on its disk it
+        // still has that number, so an older report was the one about it, and the snapshots of something else were nobody's.
+        it.each(["a run that failed", "an accepting prune"])("an archive that was renamed on its disk stays in its warning after %s", async (what) => {
+            const fixture = await kit({ target: { retention: { keepLast: 3 } } });
+            const day = (at: string): void => void (fixture.clock.now = new Date(`2026-08-${at}:00Z`));
+            for (const at of ["01T12:00", "02T12:00", "03T12:00"]) {
+                day(at);
+                await again(fixture, { transfer: savesFile }).run();
+            }
+            day("04T05:00");
+            if (what === "a run that failed") {
+                expect((await again(fixture, { transfer: badTransfer }).run({ force: true })).targets[0].status).toBe("failed");
+            } else {
+                expect((await again(fixture).prune({ force: true })).targets[0].errors).toEqual([]);
+            }
+            await mkdir(join(fixture.destination, "2026-08-04T060000Z", "db"), { recursive: true });
+            day("04T12:00");
+            const other = async () => makeStats({ filesTransferred: 10 });
+            const foreign = expect.stringContaining("1 older snapshot that no run of this target is known to have made here") as string;
+            expect((await again(fixture, { transfer: savesFile, estimate: other }).run()).targets[0]).toMatchObject({ status: "warning", error: foreign });
+            const over = await elsewhere(fixture);
+            const path = join(fixture.root, "other");
+            await rm(path, { recursive: true });
+            await rename(fixture.destination, path);
+            const before = await readdir(path);
+            expect((await again(fixture, {}, over).prune()).targets[0]).toMatchObject({ executed: false, errors: [foreign] });
+            for (const at of ["05T12:00", "06T12:00"]) {
+                day(at);
+                expect((await again(fixture, { transfer: savesFile }, over).run()).targets[0]).toMatchObject({ status: "warning", error: foreign });
+            }
+            expect(await readdir(path)).toEqual(expect.arrayContaining(before));
         });
 
         // "NOT BACKED UP", four failures in one night, with the backup of that night in the archive.
@@ -2093,6 +2226,55 @@ describe("run history", () => {
                 status: "warning",
                 error: expect.stringContaining("there is 1 older snapshot that no run of this target is known to have made here") as string,
             });
+        });
+
+        // rsync ends as if the link had dropped, and the target counted as backed up by an archive that nobody had looked at.
+        it("a stop while a moved archive is compared is a stop", async () => {
+            const fixture = await kit({ deps: { transfer: savesFile } });
+            await fixture.kit.run();
+            const over = await elsewhere(fixture);
+            await rm(join(fixture.root, "other"), { recursive: true });
+            await rename(fixture.destination, join(fixture.root, "other"));
+            fixture.clock.now = new Date("2026-08-10T13:00:00Z");
+            const engine = again(fixture, { estimate: async () => estimate() }, over);
+            const estimate = async (): Promise<never> => {
+                void engine.stop();
+                throw new TransferError("rsync was stopped", { exitCode: 20, retriable: true, stderrTail: "" });
+            };
+            expect((await engine.run()).targets[0]).toMatchObject({ status: "aborted" });
+            // So the next one looks.
+            expect((await again(fixture, { transfer: savesFile, estimate: async () => makeStats({ filesTransferred: 10 }) }, over).run()).targets[0]).toMatchObject({ status: "warning" });
+        });
+
+        // The same for a process that has just started: it asks the server for its rsync before anything else.
+        it("nor is a server that does not answer at all a failure in the window that has its backup", async () => {
+            const { log, lines } = captureLogger("info");
+            const fixture = await kit({ deps: { transfer: savesFile } });
+            await fixture.kit.run();
+            const over = await elsewhere(fixture);
+            await rm(join(fixture.root, "other"), { recursive: true });
+            await rename(fixture.destination, join(fixture.root, "other"));
+            let error: Error = new SshError("no route to host", { retriable: true });
+            const src: ResolvedTarget["src"] = { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: "/srv/data" };
+            const probeRemote = vi.fn(async (): Promise<never> => Promise.reject(error));
+            const engine = (more: Partial<ResolvedTarget> = {}): Backupkit => again(fixture, { transfer: savesFile, probeRemote, logger: log }, { ...over, src, ...more });
+            const at = (time: string): void => void (fixture.clock.now = new Date(`2026-08-${time}:00Z`));
+            at("10T13:00");
+            // One that will not go away by itself, and one that somebody asks for.
+            error = new SshError("key refused", { retriable: false });
+            expect((await engine().run()).targets[0]).toMatchObject({ status: "failed" });
+            error = new SshError("no route to host", { retriable: true });
+            at("10T13:10");
+            expect((await engine().run({ force: true })).targets[0]).toMatchObject({ status: "failed" });
+            at("10T20:00");
+            expect((await engine().run()).targets).toMatchObject([{ status: "skipped", reason: "window", lastSuccessAt: "2026-08-10T12:00:00.000Z", folders: ["moved"] }]);
+            expect(lines.filter((line) => line.includes("this window's backup is already in the archive - snapshot 2026-08-10T120000Z"))).toHaveLength(1);
+            const asked = probeRemote.mock.calls.length;
+            at("10T21:00");
+            expect((await engine().run()).targets).toEqual([]);
+            expect(probeRemote).toHaveBeenCalledTimes(asked);
+            at("11T12:00");
+            expect((await engine().run()).targets[0]).toMatchObject({ status: "failed", lastSuccessAt: "2026-08-10T12:00:00.000Z" });
         });
 
         // Of another machine, or put there: nothing says that this target has a backup of today.

@@ -32,8 +32,8 @@ export interface ShutOut {
     at: string;
 }
 
-/** Something in a folder, with a name that no pattern has but those that take any name. */
-const ANYTHING = "\u0001";
+/** Something in a folder, with a name that no pattern has but those that take any name. Long, because "?" is any one sign. */
+const ANYTHING = "\u0001".repeat(40);
 
 /**
  * What keeps `kept` out of the backup, or null when nothing in the list does. `before` are the patterns in front of the
@@ -71,11 +71,11 @@ export function shutOut(kept: string, before: readonly string[], all: readonly s
     const isEmptied = emptiedBy !== undefined && !all.some((rule) => isFor(rule, emptiedBy));
     const firstOf = (rules: (string | undefined)[]): string => all.find((rule) => rules.includes(rule)) as string;
     const top = folders.findIndex((folder) => against(all, folder, true) !== undefined);
-    const by = top === -1 ? against(before, path, kept.endsWith("/")) : against(all, folders[top], true);
+    // "+ .zshrc" and "+ keep.log" are files, most likely: a warning at every command about a list that is right is one too many.
+    const isFolder = kept.endsWith("/") || !parts[parts.length - 1].includes(".");
+    const by = top === -1 ? (against(before, path, false) ?? (isFolder && (kept.endsWith("/") || !/[*?]/.test(parts[parts.length - 1])) ? against(before, path, true) : undefined)) : against(all, folders[top], true);
     if (by === undefined) {
         const anchor = kept.startsWith("/") || /^(- )?\//.test(emptiedBy ?? "") ? "/" : "";
-        // "+ .zshrc" and "+ keep.log" are files, most likely: a warning at every command about a list that is right is one too many.
-        const isFolder = kept.endsWith("/") || !parts[parts.length - 1].includes(".");
         return isEmptied && isFolder ? { by: emptiedBy, folder: null, emptied: true, write: [`+ ${anchor}${whole}/***`], at: firstOf([against(all, path, true), emptiedBy]) } : null;
     }
     const shut = top === -1 ? [] : folders.slice(top);

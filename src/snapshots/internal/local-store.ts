@@ -117,8 +117,9 @@ function assertSnapshotName(name: string): void {
  * it had already copied. Throws when a folder cannot be read or changed: unknown is
  * not the same as safe.
  *
- * It takes them by their link count. A file that has all of its names in here (`within`), because the source has them, stays:
- * it was sent again once per name, and on a fairly full disk no run came to its end.
+ * It takes them by their link count, one name at a time. A file that has all of its names in here (`names`, see `within`),
+ * because the source has them, stays: a pass that links nothing sent it again once per name, and on a fairly full disk no run
+ * came to its end. Without `names` one of its names stays.
  *
  * With a million files it takes longer than a service gets to stop, so `signal` ends it, by a throw.
  *
@@ -626,7 +627,9 @@ export class LocalSnapshotStore implements SnapshotStore {
             await rm(keepPath, { force: true });
             return { resumed: false };
         }
-        if (!(await this.separate(keep, entries, signal))) {
+        // One name of each file: the source can have given two names files of their own since, and rsync leaves one file with
+        // two names as it is. It links the names that still belong together without sending a byte.
+        if (!(await this.separate(keep, entries, true, signal))) {
             return { resumed: false };
         }
         const claimed = `${newName}.partial`;
@@ -636,14 +639,17 @@ export class LocalSnapshotStore implements SnapshotStore {
         return { resumed: true };
     }
 
-    /** `unshare` the unfinished snapshot `partial`, when there is a finished one among `entries`. Discards it, and returns false, when that fails. */
-    private async separate(partial: string, entries: string[], signal?: AbortSignal): Promise<boolean> {
+    /**
+     * `unshare` the unfinished snapshot `partial`, when there is a finished one among `entries`. Discards it, and returns false, when
+     * that fails. `alone`: also take out every name but one of what only this one has.
+     */
+    private async separate(partial: string, entries: string[], alone: boolean, signal?: AbortSignal): Promise<boolean> {
         if (!entries.some((name) => parseSnapshotName(name) !== null)) {
             return true;
         }
         try {
             const dir = join(this.root, partial);
-            await unshare(dir, (await within(dir, signal)).names, signal);
+            await unshare(dir, alone ? new Map() : (await within(dir, signal)).names, signal);
             return true;
         } catch (error) {
             // A stop: the next run does the rest.
@@ -662,7 +668,7 @@ export class LocalSnapshotStore implements SnapshotStore {
         assertSnapshotName(name);
         const entries = await this.entries();
         if (entries.includes(`${name}.partial`)) {
-            await this.separate(`${name}.partial`, entries, signal);
+            await this.separate(`${name}.partial`, entries, false, signal);
         }
     }
 

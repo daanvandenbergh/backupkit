@@ -272,6 +272,11 @@ export class BackoffTracker {
         return this.state.get(target)?.lastError ?? null;
     }
 
+    /** When the last run of a target failed, or null. */
+    failedAtFor(target: string): Date | null {
+        return this.state.get(target)?.anchor ?? null;
+    }
+
     /** Consecutive failures currently recorded for a target. */
     failuresFor(target: string): number {
         return this.state.get(target)?.failures ?? 0;
@@ -647,8 +652,12 @@ export class Scheduler {
         const { backoff, log } = this.deps;
         const now = this.deps.now();
         this.alertedAt.set(target.name, now.getTime());
-        log.error(`NOT BACKED UP - ${backoff.describeLast(target.name, now)}`, {
+        const until = why === undefined ? backoff.untilFor(target.name) : null;
+        const failedAt = why === undefined ? backoff.failedAtFor(target.name) : null;
+        log.error(`NOT BACKED UP${until === null ? "" : `, next try in ${formatDuration(Math.max(0, until.getTime() - now.getTime()))}`} - ${backoff.describeLast(target.name, now)}`, {
             target: target.name,
+            // A key that was not loaded then can be by now: the first line of `start` gave the old reason as if it were true.
+            ...(failedAt === null ? {} : { failedAt: formatUtc(failedAt) }),
             error: why ?? backoff.lastErrorFor(target.name) ?? "waiting after the last failure",
         });
     }

@@ -959,6 +959,30 @@ describe("deriveBackoff - a backup that exists settles the failures before it", 
         expect(deriveBackoff([window, makeReport({ status: "warning", error: null, ...over }), older]).lastWarning).toBe(expected);
     });
 
+    // The archive was moved, or its disk is another one: `prune` refused, and `status` said nothing until the next backup.
+    it("a run that only looked says what it found, once, until somebody accepts it", () => {
+        const insertion = { previousNewest: "2026-08-09T000000Z", previousCount: 3, count: 5 };
+        const text = "2 older snapshots appeared that this backupkit did not make here";
+        const looked = makeReport({ status: "skipped", reason: "window", snapshot: null, historyInsertion: insertion });
+        const failed = makeReport({ status: "failed", snapshot: null, historyInsertion: insertion });
+        const accepted = { historyAccepted: { newest: "2026-08-09T000000Z", count: 5 } };
+        const count = (...reports: TargetRunReport[]): number => (deriveBackoff(reports).lastWarning ?? "").split(text).length - 1;
+        expect([count(looked), count(looked, looked), count(failed, looked), count(looked, makeReport({}))]).toEqual([1, 1, 1, 1]);
+        expect([count(failed), count({ ...looked, ...accepted }), count({ ...failed, ...accepted }, looked), count(makeReport({}), looked)]).toEqual([0, 0, 0, 0]);
+        // The last backup said the same, and something else as well.
+        const said = insertionProblem({ target: "web", historyInsertion: insertion }).join("; ");
+        expect(deriveBackoff([looked, makeReport({ status: "warning", error: `retention failed: EIO; ${said}` })]).lastWarning).toBe(`retention failed: EIO; ${said}`);
+        expect(deriveBackoff([looked, makeReport({ status: "warning", error: "retention failed: EIO" })]).lastWarning).toBe(`retention failed: EIO; ${said}`);
+    });
+
+    it("a shrink that the runs since the last backup hand on is said as well, and one of that backup itself not twice", () => {
+        const collapse = { previousFiles: 101, files: 21 };
+        const handed = makeReport({ status: "skipped", reason: "window", snapshot: null, baselineFiles: 101, openCollapse: collapse });
+        const said = collapseProblem({ target: "web", contentCollapse: collapse });
+        expect(deriveBackoff([handed, makeReport({})]).lastWarning).toBe(said);
+        expect(deriveBackoff([handed, makeReport({ status: "warning", error: said, contentCollapse: collapse })]).lastWarning).toBe(said);
+    });
+
     it("not about a backup that was followed by another one, made from elsewhere", () => {
         const warning = makeReport({ status: "warning", skippedFiles: ["/a"], startedAt: "2026-08-10T12:00:00.600Z" });
         const window = (lastSuccessAt: string) => makeReport({ status: "skipped", reason: "window", snapshot: null, lastSuccessAt });
@@ -1306,11 +1330,22 @@ describe("newestStats - the content-collapse baseline", () => {
             const [files, [accepted]] = await accept([makeReport({ status: "failed", stats: null }), small, withFiles(101)]);
             expect([files, accepted]).toEqual([21, { ...small, collapseAccepted: true }]);
             expect(newestStats([accepted, withFiles(101)])?.totalFiles).toBe(21);
-            // The runs that failed since that backup hand on the old count.
-            const failed = makeReport({ status: "failed", stats: null, baselineFiles: 101 });
-            expect(newestStats([failed, failed, accepted, withFiles(101)])?.totalFiles).toBe(21);
-            expect(newestStats([failed, withFiles(40), accepted])?.totalFiles).toBe(101);
             expect(await acceptShrink(join(stateDir, "nowhere"), [accepted, small])).toBeNull();
+        });
+
+        // The runs that failed since that backup hand on the old count.
+        it("also takes the place of what the runs since that backup hand on", async () => {
+            const at = (day: number, over: Partial<TargetRunReport>): TargetRunReport => ({
+                ...withFiles(21), runId: `2026-08-0${day}T000000Z_web`, finishedAt: `2026-08-0${day}T00:00:01.000Z`, ...over,
+            });
+            const open = { previousFiles: 101, files: 21, since: "2026-08-07T000000Z" };
+            const failed = { status: "failed", snapshot: null, stats: null, baselineFiles: 101, openCollapse: open } as const;
+            const reports = [at(9, failed), at(8, failed), at(7, { contentCollapse: { previousFiles: 101, files: 21 } }), at(6, { stats: withFiles(101).stats })];
+            expect([openCollapse(reports), newestStats(reports)?.totalFiles]).toEqual([open, 101]);
+            const [files, written] = await accept(reports);
+            expect([files, written.map(({ runId }) => runId)]).toEqual([21, [reports[0].runId, reports[2].runId]]);
+            const after = [written[0], reports[1], written[1], reports[3]];
+            expect([openCollapse(after), newestStats(after)?.totalFiles]).toEqual([null, 21]);
         });
 
         // The good one of 101 files, half a disk with 4, and the 41 that are right.
@@ -1334,20 +1369,25 @@ describe("newestStats - the content-collapse baseline", () => {
             expect([openCollapse(after), newestStats(after)?.totalFiles]).toEqual([null, 21]);
         });
 
-        it("the last backup has the last word on it", () => {
+        it("what the runs since the last backup hand on has the last word on it, and else that backup", () => {
             const collapse = { previousFiles: 101, files: 21 };
             const failed = makeReport({ status: "failed", stats: null, baselineFiles: 101, openCollapse: collapse });
-            expect(openCollapse([failed, small])).toEqual({ ...collapse, since: small.snapshot });
+            expect(openCollapse([small])).toEqual({ ...collapse, since: small.snapshot });
+            expect(openCollapse([failed, small])).toEqual(collapse);
+            // It shrank at the place that this archive was moved from, and was moved back.
+            expect(openCollapse([makeReport({ status: "failed", stats: null }), failed, withFiles(101)])).toEqual(collapse);
+            // It ended while the backup that found the shrink was still going on.
+            expect(openCollapse([{ ...failed, openCollapse: undefined }, small])).toEqual({ ...collapse, since: small.snapshot });
+            expect(openCollapse([withFiles(101), failed, small])).toBeNull();
             // The runs before it said the same.
             expect(openCollapse([{ ...small, contentCollapse: { ...collapse, since: "2026-08-01T000000Z" } }])).toEqual({ ...collapse, since: "2026-08-01T000000Z" });
             // Version 2.5.0 did not say so, and the ones before the last were listed as if nothing were wrong with them.
             const on = (day: string, since?: string): TargetRunReport =>
                 ({ ...small, snapshot: `2026-08-${day}T000000Z`, contentCollapse: { ...collapse, ...(since === undefined ? {} : { since }) } });
-            expect(openCollapse([failed, on("09"), on("08"), on("07"), withFiles(101), on("05")])?.since).toBe("2026-08-07T000000Z");
+            expect(openCollapse([on("09"), on("08"), on("07"), withFiles(101), on("05")])?.since).toBe("2026-08-07T000000Z");
             expect(openCollapse([on("09", "2026-08-03T000000Z"), on("08")])?.since).toBe("2026-08-03T000000Z");
             expect(openCollapse([on("09"), on("08", "2026-08-02T000000Z")])?.since).toBe("2026-08-02T000000Z");
-            expect(openCollapse([failed, { ...small, collapseAccepted: true }])).toBeNull();
-            expect(openCollapse([failed, withFiles(101)])).toBeNull();
+            expect(openCollapse([{ ...small, collapseAccepted: true }])).toBeNull();
             expect(openCollapse([makeReport({ status: "failed", stats: null })])).toBeNull();
             expect(openCollapse([])).toBeNull();
         });

@@ -68,7 +68,14 @@ describe("restore", () => {
         await seedSnapshots(fixture);
         await expect(
             fixture.kit.restore({ target: "web", snapshot: "2026-01-01T000000Z", output: join(fixture.root, "out") }),
-        ).rejects.toThrow(new RegExp(`newest complete is ${NEW_SNAP}`));
+        ).rejects.toThrow(new RegExp(`newest complete is ${NEW_SNAP}, and \`backupkit list web\` shows all of them`));
+    });
+
+    // As the shell completes it.
+    it("takes the name of a snapshot with a slash behind it", async () => {
+        fixture = await makeKit();
+        await seedSnapshots(fixture);
+        expect((await fixture.kit.restore({ target: "web", snapshot: `${NEW_SNAP}/`, output: join(fixture.root, "out") })).snapshot).toBe(NEW_SNAP);
     });
 
     it("rejects when no snapshot exists at all", async () => {

@@ -169,7 +169,7 @@ The snapshot itself is still stored - the data has already crossed the wire, and
 
 The baseline it compares against is the newest run that did **not** itself trip the wire. That distinction is the whole guarantee: comparing against the newest run with any stats at all would mean the collapsed run became the new normal, so the next run would compare empty against empty, see nothing wrong, and prune on schedule - the tripwire would buy exactly one interval instead of holding until a human looks.
 
-A sustained collapse therefore keeps retention off run after run, for as long as it takes. A new `destination` does not end it either, when the archive was moved or copied there. It ends when the files are back, or when you accept the smaller source:
+A sustained collapse therefore keeps retention off run after run, for as long as it takes. A new `destination` does not end it either, when the archive was moved or copied there, and neither does moving it back. When there has been a backup at the new place before the old snapshots came, only `backupkit prune <target>` says it. It ends when the files are back, or when you accept the smaller source:
 
 `backupkit prune <target> --force` is how you say that the shrink is real - you did delete half the source, or the application moved its data directory. Without `--force`, `prune` refuses until then: the snapshots that still have everything are the oldest, and the first it would delete. When it succeeds, the smaller count is the new normal: it says so in one line, later runs are compared with it, and scheduled retention works again. One that is refused, or that could not delete a snapshot, accepts nothing, and neither does `--dry-run`. Once it is accepted, `status` and `list` no longer warn about those snapshots. So do not run `prune --force` from a timer: it would accept every shrink before you have seen it. A snapshot with less than half of the files you accept, such as one made while even more was missing, keeps its warning.
 
@@ -201,7 +201,7 @@ One that appears while a backup is being copied is no matter of the clock, becau
 
 An operator restoring an old snapshot into the archive by hand trips this too. That is intended - it is indistinguishable from a plant by design, and it costs disk space rather than data. `backupkit prune <target> --force` is how you say it was you.
 
-`backupkit prune` applies the same check, because it is the one command that would otherwise act on a poisoned list and delete the real snapshots to make room for the planted ones. It **refuses by default** and tells you how many names appeared and where to look. `--dry-run` still prints the full plan, since that is how you see what would have been deleted. Once you have looked and removed anything that is not yours, `--force` prunes anyway and accepts what is left as the new normal, so scheduled retention resumes:
+`backupkit prune` applies the same check, because it is the one command that would otherwise act on a poisoned list and delete the real snapshots to make room for the planted ones. It **refuses by default** and tells you how many names appeared and where to look. `--dry-run` still prints the full plan, since that is how you see what would have been deleted. It goes on refusing when you move or rename the archive. Once you have looked and removed anything that is not yours, `--force` prunes anyway and accepts what is left as the new normal, so scheduled retention resumes:
 
 ```bash
 backupkit prune <target> --dry-run     # what would happen, and what looks wrong

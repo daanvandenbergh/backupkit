@@ -14,7 +14,6 @@ describe("shutOut", () => {
         [["+ up/in/", "up/*"], 0],
         [["+ */", "+ *.js", "*"], 1],
         // For folders only, and this is a file.
-        [["keep/", "+ keep"], 1],
         // Cancelled.
         [["*.log", "!", "+ keep.log"], 2],
         // Not at the top.
@@ -35,6 +34,11 @@ describe("shutOut", () => {
         [["+ up/", "- up/*/", "+ up/*", "*"], 2],
         [["+ up/***", "*"], 0],
         [["+ up/*", "*.log"], 0],
+        // Only names of one or two signs.
+        [["+ up/", "?", "??"], 0],
+        // What is meant can be a file, by a dot in its name, or many things.
+        [["conf.d/", "+ conf.d"], 1],
+        [["up/", "+ u*"], 1],
         [["+ /*", "up/"], 0],
         // Every folder is let in, for the files that another one keeps.
         [["+ u*/", "*"], 0],
@@ -101,7 +105,10 @@ describe("shutOut", () => {
         // In front of the first one that leaves any of it out, and not of what leaves out something else.
         [["*.tmp", "a/b", "a/", "+ a/b/c.db"], 3, { by: "a/", folder: "a", write: ["+ a/", "+ a/b/", "+ a/b/c.db", "a/b/*", "a/*"], at: "a/b" }],
         [["up/", "+ a/up", "*/"], 1, { by: "*/", folder: "a", write: ["+ a/", "+ a/up", "+ a/up/***", "a/*"], at: "up/" }],
-        [["*/", "+ up", "*"], 1, { by: "*", folder: null, emptied: true, write: ["+ up/***"], at: "*/" }],
+        [["*/", "+ up", "*"], 1, { by: "*/", folder: null, write: ["+ up", "+ up/***"] }],
+        // A `.gitignore` with "+ " for each "!": the folder was in no backup, and nothing was said.
+        [["build/", "+ tools/build"], 1, { by: "build/", folder: null, write: ["+ tools/build"] }],
+        [["/cache/", "+ cache"], 1, { by: "/cache/", folder: null, write: ["+ /cache"] }],
         [["up/cache/", "*", "+ up/"], 2, { by: "*", folder: null, write: ["+ up/***"] }],
         // The first one about it decides, also about the folder.
         [["u*/", "+ up/", "+ up/a"], 2, { by: "u*/", folder: "up", write: ["+ up/", "+ up/a", "up/*"] }],

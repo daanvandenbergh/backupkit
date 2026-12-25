@@ -1634,6 +1634,52 @@ describe("Backupkit", () => {
         expect(probed).toEqual([null, "/opt/legacy/bin/rsync"]);
     });
 
+    // "Check FAILED - 1 problem above", under a row that said "reachable"; and in the other order the whole server was
+    // "NOT USABLE", with no word about which target. For a target that is off it failed for ever.
+    it.each([
+        { old: "the first one", bins: ["/old/rsync", null], enabled: [true, true], about: "a", probed: ["/old/rsync", null] },
+        { old: "the second one", bins: [null, "/old/rsync"], enabled: [true, true], about: "b", probed: [null, "/old/rsync"] },
+        { old: "one of a target that is off", bins: ["/old/rsync", null], enabled: [false, true], about: null, probed: [null] },
+        { old: "the only one, of targets that are off", bins: ["/old/rsync", "/old/rsync"], enabled: [false, false], about: "", probed: ["/old/rsync"] },
+    ])("check: two rsyncs on one server, of which $old is too old", async ({ bins, enabled, about, probed }) => {
+        const remote: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "srv", alias: "myserver" };
+        const seen: (string | null)[] = [];
+        const target = (index: number): Partial<ResolvedTarget> => ({
+            name: "ab"[index],
+            enabled: enabled[index],
+            src: { kind: "remote", remote, path: `/srv/${index}` },
+            rsync: { ...makeTarget().rsync, remoteRsyncBin: bins[index] },
+        });
+        const fixture = track(await makeKit());
+        await mkdir(join(fixture.root, "b"), { recursive: true, mode: 0o700 });
+        const targets = [0, 1].map((index) =>
+            makeTarget({ ...target(index), destination: join(fixture.root, "ab"[index]), dst: { kind: "local", path: join(fixture.root, "ab"[index]) } }),
+        );
+        const kit = new Backupkit(makeConfig({ configPath: join(fixture.root, "config.jsonc"), stateDir: fixture.stateDir, targets, remotes: [remote] }), {
+            now: () => fixture.clock.now,
+            runtimeDir: join(fixture.root, "run"),
+            env: {},
+            hasTty: false,
+            logger: captureLogger("error").log,
+            execFn: async () => makeExecResult(),
+            probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }),
+            probeRemote: async ({ remoteRsyncBin }) => {
+                seen.push(remoteRsyncBin);
+                if (remoteRsyncBin !== null) {
+                    throw new Error("rsync 2.6.9 is too old");
+                }
+                return "3.4.4";
+            },
+        });
+        const report = await kit.check();
+        expect(seen).toEqual(probed);
+        const row = report.remotes.find((one) => one.remote === "srv");
+        const error = about === null ? null : `rsync 2.6.9 is too old${about === "" ? "" : ` (this is about the rsync of ${about})`}`;
+        expect(row).toMatchObject({ reachable: about === null, error });
+        // Each is on its row, word for word: what is only counted there is printed nowhere.
+        expect(report.errors.filter((line) => line.includes("too old"))).toEqual(about === null || about === "" ? [] : [`remote srv: ${error}`]);
+    });
+
     it("an un-primeable key fails only that remote's targets: preflight succeeds, siblings run, check reports it", async () => {
         // Regression: one prompt key with no TTY used to reject preflight and
         // crash-loop the daemon, taking every healthy target down with it.

@@ -647,12 +647,18 @@ class Validator {
                 if (pattern === "!" && index > 0) {
                     this.warnings.push(`${path}.exclude: "!" cancels every pattern before it`);
                 } else if (pattern.startsWith("!") && name !== "" && target.exclude.length > 1) {
-                    const others = target.exclude.filter((one) => one !== pattern);
+                    // The other ones as what they are meant to be: a folder that is let in for one of them needs nothing more.
+                    const others = target.exclude.filter((one) => one !== pattern).map((one) => one.replace(/^!(?=.)/, "+ "));
                     const shut = shutOut(name, others, others);
                     const write = shut?.write ?? [`+ ${name}`];
                     this.warnings.push(
                         `${path}.exclude: "${pattern}" takes nothing back from the other patterns, and only excludes what is called that` +
                             (write.length === 0 ? "" : ` - to keep "${name}" in the backup, write ${quoted(write)} ${shut === null ? "at the start of the list" : `right before ${quoted([shut.at])}`} instead`) +
+                            ` (if that is the name, write ${quoted([`- ${pattern}`])})`,
+                    );
+                } else if (/^[+-][^ ]/.test(pattern) && target.exclude.length > 1) {
+                    this.warnings.push(
+                        `${path}.exclude: "${pattern}" has no space after the "${pattern[0]}", so it only excludes what is called that - write ${quoted([`${pattern[0]} ${name}`])}` +
                             ` (if that is the name, write ${quoted([`- ${pattern}`])})`,
                     );
                 } else if (pattern.startsWith("+ ") && inside === null) {
@@ -662,12 +668,14 @@ class Validator {
                             ? `the folder, but "${shut.by}" leaves out ${shut.by.endsWith("/") ? "the folders in it" : "what is in it"}`
                             : pattern.endsWith("/*")
                               ? `what is directly in the folder, but "${shut.by}" leaves out what is in the folders there`
-                              : `a file of that name, but a folder only without what is in it, because "${shut.by}" leaves that out`;
+                              : `a file of that name, but ${shut.by.endsWith("/") ? "of a folder only the files directly in it" : "a folder only without what is in it"}, because "${shut.by}" leaves ${shut.by.endsWith("/") ? "out the folders there" : "that out"}`;
                         this.warnings.push(
                             shut.emptied
                                 ? `${path}.exclude: "${pattern}" keeps ${kept} - to keep that as well, add ${quoted(shut.write)} right before ${quoted([shut.at])}`
-                                : `${path}.exclude: "${pattern}" keeps nothing, because "${shut.by}" ` +
-                                  (shut.folder === null ? "comes before it, and the first pattern that matches decides" : `leaves out the folder "${shut.folder}", and nothing in it is looked at`) +
+                                : `${path}.exclude: "${pattern}" keeps ${shut.folder === "**" ? "nothing that is in a folder" : shut.folder === null && shut.by.endsWith("/") && !pattern.endsWith("/") ? "no folder" : "nothing"}, because "${shut.by}" ` +
+                                  (shut.folder === "**"
+                                      ? "leaves out every folder, and nothing in those is looked at"
+                                      : shut.folder === null ? "comes before it, and the first pattern that matches decides" : `leaves out the folder "${shut.folder}", and nothing in it is looked at`) +
                                   (shut.write.length === 0 ? "" : ` - write ${quoted(shut.write)} right before ${quoted([shut.at])} instead`),
                         );
                     }

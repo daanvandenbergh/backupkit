@@ -484,8 +484,7 @@ export function latestBackup(a: Date | null, b: Date | null, now: Date): Date | 
  * resumed. For an hourly target that is two days: a disk that broke on a Friday
  * evening had cost all 48 good snapshots by Monday, and nothing said so.
  * `backupkit prune --force` is the way out: it makes the smaller count the baseline
- * (`acceptShrink`). The runs that failed since that
- * backup still hand on the old one, so they do not count then.
+ * (`acceptShrink`).
  *
  * Reports dated ahead of `now` are kept apart and never rotate (`writeTargetReport`),
  * so they stop counting once as many others are there as would have pushed them out.
@@ -493,8 +492,7 @@ export function latestBackup(a: Date | null, b: Date | null, now: Date): Date | 
 export function newestStats(reports: readonly TargetRunReport[], now: Date = new Date()): RunStats | null {
     const past = reports.filter((report) => !isAhead(new Date(report.finishedAt), now));
     const known = past.length < REPORTS_KEPT ? reports : past;
-    const accepted = known.findIndex(completed);
-    for (const report of known[accepted]?.collapseAccepted === true ? known.slice(accepted) : known) {
+    for (const report of known) {
         const handed = handedOn(report);
         if (handed !== null) {
             return { filesTransferred: 0, bytesTransferred: 0, ...handed, deltaBytes: 0 };
@@ -522,21 +520,30 @@ export function newestStats(reports: readonly TargetRunReport[], now: Date = new
     return null;
 }
 
+/** The newest report that hands on what the runs before it knew, when that is newer than the last backup on record, or undefined. */
+function newestHanded(reports: readonly TargetRunReport[]): TargetRunReport | undefined {
+    const last = reports.findIndex(completed);
+    return reports.slice(0, last < 0 ? undefined : last).find((report) => typeof report.baselineFiles === "number");
+}
+
 /**
  * The shrink of the last backup that nobody has accepted, or null. The runs after it
  * hand it on: a full disk is what most often follows, and once 50 runs have failed on
- * that, `prune` deleted the last full snapshots as if nothing were wrong with them.
+ * that, `prune` deleted the last full snapshots as if nothing were wrong with them. They know better than the last
+ * backup on record: an archive that was moved, and moved back, can have shrunk in between, at the other place.
  */
 export function openCollapse(reports: readonly TargetRunReport[]): NonNullable<TargetRunReport["contentCollapse"]> | null {
-    const saved = reports.filter(completed);
-    if (saved.length > 0) {
-        const whole = saved.findIndex((report) => !shrunk(report));
-        const small = saved.slice(0, whole < 0 ? undefined : whole);
-        // The oldest that any of them knows of: version 2.5.0 did not say, and neither does a run that was killed.
-        const [since] = small.flatMap((report) => [report.contentCollapse?.since, report.snapshot ?? undefined]).filter((name) => name !== undefined).sort();
-        return small.length === 0 ? null : { ...(small[0].contentCollapse as NonNullable<TargetRunReport["contentCollapse"]>), since };
+    // One that hands on none can have failed on the server while the backup that found it was still going on.
+    const handed = newestHanded(reports)?.openCollapse;
+    if (handed) {
+        return handed;
     }
-    return reports.find((report) => typeof report.baselineFiles === "number")?.openCollapse ?? null;
+    const saved = reports.filter(completed);
+    const whole = saved.findIndex((report) => !shrunk(report));
+    const small = saved.slice(0, whole < 0 ? undefined : whole);
+    // The oldest that any of them knows of: version 2.5.0 did not say, and neither does a run that was killed.
+    const [since] = small.flatMap((report) => [report.contentCollapse?.since, report.snapshot ?? undefined]).filter((name) => name !== undefined).sort();
+    return small.length === 0 ? null : { ...(small[0].contentCollapse as NonNullable<TargetRunReport["contentCollapse"]>), since };
 }
 
 /**
@@ -556,9 +563,9 @@ export async function acceptShrink(stateDir: string, reports: readonly TargetRun
         return null;
     }
     const runs = reports.filter(completed);
-    if (runs.length === 0) {
-        // Its report is gone, so the newest one that hands the old count on takes the new one.
-        const newest = reports.find((report) => typeof report.baselineFiles === "number") as TargetRunReport;
+    const newest = newestHanded(reports);
+    if (newest !== undefined) {
+        // The one that hands the old count on takes the new one.
         await writeTargetReport(stateDir, {
             ...newest,
             // With the source folder, as rsync counts, when it is without the folders.
@@ -1036,11 +1043,20 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
     let lastErrorAt: Date | null = null;
     let lastWarning: string | null = null;
     let lastSuccessAt: Date | null = null;
+    /** What a run has found about snapshots of something else since the last backup here, and whether somebody has accepted them. */
+    let added: string[] = [];
+    let accepted = false;
     for (const report of reports) {
         if (typeof report.lastSuccessAt === "string") {
             lastSuccessAt = latestBackup(lastSuccessAt, validDate(report.lastSuccessAt), now);
         }
-        backedUp ||= report.status === "skipped" && report.reason === "window";
+        const onlyLooked = report.status === "skipped" && report.reason === "window";
+        backedUp ||= onlyLooked;
+        accepted ||= Boolean(report.historyAccepted);
+        if (onlyLooked && !accepted && added.length === 0) {
+            // In an archive that was moved: `prune` refuses, and `status` said nothing.
+            added = insertionProblem(report);
+        }
         // To the second, like the snapshot name a backup's time may come from:
         // the failed run itself can be the one that saved it.
         const startedAt = Math.floor(Date.parse(report.startedAt) / 1000) * 1000;
@@ -1104,11 +1120,10 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
         }
         break;
     }
-    // Its report is gone after 50 runs that failed, and `status` said nothing more about it.
-    const open = reports.some(completed) ? null : openCollapse(reports);
-    if (open !== null) {
-        lastWarning = collapseProblem({ target: reports[0].target, contentCollapse: open });
-    }
+    // Its report is gone after 50 runs that failed, or is at the place that the archive was moved from, and `status` said nothing more about it.
+    const open = openCollapse(reports.filter(completed)) === null ? openCollapse(reports) : null;
+    const problems = [open === null ? null : collapseProblem({ target: reports[0].target, contentCollapse: open }), added.join("; ")];
+    lastWarning = [lastWarning, ...problems.filter((problem) => problem && !lastWarning?.includes(problem))].filter(Boolean).join("; ") || null;
     return {
         consecutiveFailures,
         lastFailedAt,
