@@ -168,7 +168,10 @@ class Validator {
 
     /** Throw the fail-first ConfigError: `<file>:<line>: <dotted.path>: <problem>`. */
     private fail(node: JsoncNode, path: string, problem: string): never {
-        throw new ConfigError(`${node.file}:${node.line}: ${path}: ${problem}`, {
+        // The value looks right, and the message said of a right one what is wrong with it.
+        const stray = node.kind === "string" ? STRAY.exec(node.value)?.[0] : undefined;
+        const why = stray === undefined || problem.includes("invisible character") ? "" : ` - it has ${invisible(stray)}, in it: delete that`;
+        throw new ConfigError(`${node.file}:${node.line}: ${path}: ${problem}${why}`, {
             file: node.file,
             line: node.line,
             path,
@@ -680,7 +683,7 @@ class Validator {
                                 : write.length === 0 ? "" : ` - to keep "${kept}" in the backup, write ${quoted(write)} ${shut === null ? "at the start of the list" : `right before ${quoted([shut.at])}`} instead${name.startsWith("~/") ? " when the source is that home folder" : ""}`) +
                             ` (if that is the name, write ${quoted([`- ${pattern}`])})`,
                     );
-                } else if (/^[+-][^ ]/.test(pattern) && target.exclude.length > 1) {
+                } else if (/^[+-][^ ]/.test(pattern) && (target.exclude.length > 1 || STRAY.test(pattern[1]))) {
                     this.warnings.push(
                         `${path}.exclude: "${pattern}" has ${/[\s\p{Cf}]/u.test(pattern[1]) ? `${invisible(pattern[1])}, and ` : ""}no space after the "${pattern[0]}", so it only excludes what is called that - write ${quoted([`${pattern[0]} ${name}`])}` +
                             ` (if that is the name, write ${quoted([`- ${pattern}`])})`,
@@ -715,6 +718,8 @@ class Validator {
                     );
                 }
             }
+            // Those are done with. A "!" would cancel the ones that backupkit puts in front as well: what it had left out was saved then.
+            target.exclude = target.exclude.slice(target.exclude.lastIndexOf("!") + 1);
         }
         const scheduleNode = obj.entries.get("schedule");
         if (scheduleNode !== undefined) {

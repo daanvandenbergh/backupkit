@@ -106,7 +106,7 @@ describe("of a whole configuration", () => {
             makeConfig({ configPath: join(root, "config.jsonc"), stateDir, targets: [makeTarget({ name: "old", destination: dead.path, dst: dead }), target] }),
             {
                 now: () => clock.now, runtimeDir: join(root, "run"), env: {}, hasTty: false, logger: captureLogger().log,
-                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }), estimate: async () => makeStats(),
+                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }), estimate: async () => makeStats(),
                 transfer: async (params) => {
                     await mkdir(params.spec.dst.path, { recursive: true });
                     return makeTransferResult();

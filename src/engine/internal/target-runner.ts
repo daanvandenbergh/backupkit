@@ -33,6 +33,7 @@ import {
     type Difference,
     type dryRunStats,
     fitToDisk,
+    hasBrokenRecord,
     hasKept,
     pathOf,
     type RsyncStats,
@@ -753,9 +754,9 @@ export async function runMirror(
          * Which folder this is: one of those that this target has mirrored this source to, or certainly another, or nobody can say.
          * `last` is whether it is the one that was written to last. Only then is it no wonder when there is nothing in it: the
          * bare mount point of a disk that is away can have been mirrored to as well, before the disk was there. `elsewhere` is
-         * whether it is certainly not that one.
+         * whether it is certainly not that one, and `differs` whether it does not look like it: not when the server cannot say.
          */
-        const whichFolder = async (): Promise<{ which: "known" | "another" | "unsure"; last: boolean; elsewhere: boolean }> => {
+        const whichFolder = async (): Promise<{ which: "known" | "another" | "unsure"; last: boolean; elsewhere: boolean; differs: boolean }> => {
             const here = await deps.folder();
             const seen = [...folders, ...(await deps.knownFolders())];
             const other = seen.length > 0 && here !== null && (here.lasting || seen.some((id) => isSameFolder(id, here.id)));
@@ -763,6 +764,7 @@ export async function runMirror(
                 which: here !== null && seen.includes(here.id) ? "known" : other ? "another" : "unsure",
                 last: isSameFolder(seen[0], here?.id),
                 elsewhere: isElsewhere(here, seen),
+                differs: here !== null && seen.length > 0 && !isSameFolder(seen[0], here.id),
             };
         };
         /**
@@ -885,7 +887,7 @@ export async function runMirror(
             return report("success", "dry-run", hasNoFiles(before) ? NO_FILES : null);
         }
 
-        startedOver = options.override === true && (bare || !(await whichFolder()).last);
+        startedOver = options.override === true && (bare || (await whichFolder()).differs);
         await remember();
         await begin();
         let deleted = 0;
@@ -1413,10 +1415,25 @@ export async function runTarget(
                 return short;
             };
 
+            /** What the run is going to do. Each one failed at a file of the unfinished snapshot that a crash had left half a record of. */
+            const sizeUp = (): Promise<RsyncStats> =>
+                estimate().catch(async (error: unknown) => {
+                    if (!resumed || !(error instanceof TransferError) || !hasBrokenRecord(error.stderrTail, `${partial}.partial`)) {
+                        throw error;
+                    }
+                    resumed = false;
+                    if (options.dryRun === true) {
+                        return estimate(true);
+                    }
+                    deps.log.warn("the unfinished snapshot was damaged when it was cut off - deleting it, and starting over");
+                    await deps.store.discardPartial(snapName);
+                    return estimate();
+                });
+
             // Dry-run: estimate only - no claim, no transfer, no writes; retention planned, not executed.
             if (options.dryRun === true) {
                 deps.log.info(starting());
-                estimated = await estimate();
+                estimated = await sizeUp();
                 stats = {
                     filesTransferred: 0,
                     bytesTransferred: 0,
@@ -1461,7 +1478,7 @@ export async function runTarget(
             // transfer from an empty source first deletes what an interrupted
             // run had sent, so after the transfer is too late to look.
             if (target.minFree !== null || resumed) {
-                estimated = await estimate();
+                estimated = await sizeUp();
                 const empty = emptySource(target, estimated, contents.hasFiles, await deps.previousStats(), resumed ? estimated.deletedFiles : 0);
                 if (empty !== null) {
                     logRunFailure(deps, new Error(empty), empty, start);

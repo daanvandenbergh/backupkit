@@ -395,6 +395,7 @@ describe("Scheduler loop (fake timers)", () => {
         failures?: { count: number; at: Date; error: string; errorAt?: Date };
         /** What reading the run reports again puts into the tracker. */
         refresh?: (tracker: BackoffTracker) => unknown;
+        startedOver?: () => boolean;
         /** Reported before the loop started. */
         saidAt?: ReadonlyMap<string, number>;
     }): {
@@ -426,6 +427,7 @@ describe("Scheduler loop (fake timers)", () => {
             backoff: tracker,
             reachable: params.reachable,
             refresh: async () => Number(params.refresh?.(tracker) ?? 0),
+            startedOver: async () => params.startedOver?.() ?? false,
             saidAt: params.saidAt,
             // `newest` stays snapshot-NAMED in these fixtures (that is what a
             // snapshot target's store answers with); the engine's own parse to a
@@ -731,13 +733,18 @@ describe("Scheduler loop (fake timers)", () => {
     it("goes on with a new archive that somebody has begun by hand in a window that had its backup", async () => {
         const made = new Date("2026-08-10T11:00:00Z");
         let looks = 0;
+        let asked = 0;
         let begun = false;
         const { scheduler, runs } = makeLoop({
             targets: [makeTarget({ name: "web", schedule: DAILY })],
             lastSuccessAt: made,
             lastFulfilledAt: async () => (begun ? null : made),
-            refresh: (tracker) => {
+            startedOver: () => {
                 looks += 1;
+                return begun;
+            },
+            refresh: (tracker) => {
+                asked += 1;
                 if (begun) {
                     tracker.startOver("web");
                 }
@@ -747,8 +754,8 @@ describe("Scheduler loop (fake timers)", () => {
         const loop = scheduler.start();
         await vi.advanceTimersByTimeAsync(60 * 60_000);
         expect(runs).toEqual([]);
-        // Not at every tick.
-        expect([looks > 6, looks < 14]).toEqual([true, true]);
+        // Not at every tick. And the archive is left alone: next to a dead share each of these took ten seconds.
+        expect([looks > 6, looks < 14, asked]).toEqual([true, true, 0]);
         begun = true;
         await vi.advanceTimersByTimeAsync(5 * 60_000 + 30_000);
         expect(runs).toEqual(["web"]);

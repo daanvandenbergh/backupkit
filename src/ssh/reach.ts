@@ -23,6 +23,7 @@
 
 import { createConnection } from "node:net";
 
+import { UNRESOLVED_HOST } from "../shared/errors.js";
 import { hasNetworkLink } from "../shared/network.js";
 import { sanitize } from "../shared/sanitize.js";
 import type { ResolvedRemote } from "../shared/types.js";
@@ -159,7 +160,7 @@ export async function reachRemote(remote: ResolvedRemote, options: ReachRemoteOp
         return {
             ok: false,
             failure: "dns",
-            detail: `${sanitize(host)} did not resolve (${outcome}) - DNS on this machine or its network, not the backup server`,
+            detail: `${sanitize(host)} (${outcome}): ${UNRESOLVED_HOST}`,
         };
     }
     return {

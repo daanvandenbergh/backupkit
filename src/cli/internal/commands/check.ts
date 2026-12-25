@@ -177,6 +177,12 @@ export async function checkCommand(argv: string[], deps: CliDeps): Promise<numbe
                 `Note: ${count(aliases.length, "remote")} (${aliases.map((r) => r.name).join(", ")}) resolve${aliases.length === 1 ? "s" : ""} through ssh_config. ` +
                     "This check used YOURS; a root service uses root's ssh_config and root's agent, which is a different arrangement - verify it there, or switch to an explicit remote.",
             );
+        } else if (aliases.length > 0 && deps.env.SSH_AUTH_SOCK) {
+            // `sudo` can hand on the agent of whoever runs it. The service has none, and every one of its runs failed.
+            deps.stdout(
+                `Note: this check could use the keys in the ssh-agent of this session for ${count(aliases.length, "remote")} (${aliases.map((r) => r.name).join(", ")}), and a service has no such agent. ` +
+                    "See whether it works without: sudo env -u SSH_AUTH_SOCK backupkit check" + flag,
+            );
         }
     } else {
         // Not an error - a perfectly valid setup that simply belongs to `start`.

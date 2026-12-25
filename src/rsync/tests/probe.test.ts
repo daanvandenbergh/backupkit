@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExecResult } from "../../exec/exec.js";
 import { Logger } from "../../shared/logger.js";
-import { clearRemoteVersionCache, isRemoteMac, probeLocalRsync, probeRemoteRsync, type ExecFn } from "../rsync.js";
+import { clearRemoteVersionCache, execForRsync, isRemoteMac, probeLocalRsync, probeRemoteRsync, type ExecFn } from "../rsync.js";
 
 /** Build one ExecResult with success defaults. */
 function res(overrides?: Partial<ExecResult>): ExecResult {
@@ -41,6 +41,37 @@ function fakeExecByBin(
     };
     return { fn, calls };
 }
+
+// The rsync of Ubuntu 24.04 copied to a folder with a random name in its current directory, or deleted what was in that one.
+describe("execForRsync: a copy on this machine with -M", () => {
+    const args = ["-a", "-M--fake-super", "/my src/", "/a b/2026.partial"];
+
+    it.each(["3.2.5", "3.2.7", "3.2.8", "3.3.0", "3.4.4", "3.10.0", "4.0.0"])("rsync %s", async (version) => {
+        const { fn, calls } = fakeExecByBin({ "/x/rsync": res({}), "/x/ssh": res({}) });
+        const start = execForRsync({ bin: "/x/rsync", version }, fn);
+        await start("/x/rsync", args, { timeoutMs: 1 });
+        await start("/x/rsync", ["-a", "/my src/", "/a b"]);
+        await start("/x/ssh", ["-M", "host", "true"]);
+        expect(calls.map((call) => call.args)).toEqual([
+            version.startsWith("3.2.")
+                ? ["-a", "-M--fake-super", "--whole-file", "-s", "--rsync-path=/x/rsync", "-e", `/bin/sh -c 'shift; exec "$@"' sh`, "/my src/", "localhost:/a b/2026.partial"]
+                : args,
+            ["-a", "/my src/", "/a b"],
+            ["-M", "host", "true"],
+        ]);
+    });
+
+    it("hands on the options and the result", async () => {
+        const seen: unknown[] = [];
+        const fn: ExecFn = async (_bin, _args, options) => {
+            seen.push(options);
+            return res({ stdout: "done" });
+        };
+        const options = { timeoutMs: 7 };
+        expect(await execForRsync({ bin: "rsync", version: "3.2.8" }, fn)("rsync", args, options)).toMatchObject({ stdout: "done" });
+        expect(seen).toEqual([options]);
+    });
+});
 
 describe("probeLocalRsync", () => {
     it("accepts a good override and reports its version", async () => {

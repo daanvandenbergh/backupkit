@@ -506,7 +506,7 @@ export interface TargetStatus {
     lastSuccessAt: string | null;
     /** Consecutive failed runs, derived from the run reports. */
     consecutiveFailures: number;
-    /** True when the destination-root lock is currently held (local stores only; remote locks report false). */
+    /** True when the destination-root lock is currently held (local stores and mirrors only; remote locks report false). */
     lockHeld: boolean;
     /**
      * The explained error from the newest FAILED run report, or null when the

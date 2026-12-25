@@ -5,14 +5,14 @@
  * Skips loudly when no rsync >= 3.2.5 is installed locally.
  */
 
-import { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { exec } from "../../exec/exec.js";
 import { Logger } from "../../shared/logger.js";
-import { dryRunStats, type ExecFn, probeLocalRsync, runTransfer, type TransferSpec, verifyTransfer } from "../rsync.js";
+import { dryRunStats, type ExecFn, execForRsync, probeLocalRsync, runTransfer, type TransferSpec, verifyTransfer } from "../rsync.js";
 
 let rsyncProbe: { bin: string; version: string } | null = null;
 try {
@@ -239,6 +239,42 @@ describe.skipIf(rsyncProbe === null)("rsync integration (real local rsync)", () 
             expect((await run(mirror, { sidecars: true })).filter((line) => line.includes("._") && !line.includes("gone/"))).toEqual([]);
             expect(await extras(mirror)).toEqual(["._a.txt", "sub/._b.txt"]);
         }, 30_000);
+    });
+
+    // That of Ubuntu 24.04 forgets where a copy with -M has to go. It said "success", and the folder that backupkit was started
+    // in had another one in it, or was empty.
+    describe.each(["the version it is", "3.2.8"])("a copy that is not made by root, with rsync %s", (as) => {
+        // A name for each sign that a shell or rsync itself could take for something else.
+        it.each(["archive", "a b's \"c\" $HOME `id` [x]*?", "h:é\\\\n"])("ends in %s, and nowhere else", async (name) => {
+            const found = rsyncProbe as { bin: string; version: string };
+            const bin = join(root, "my bin", "rsync");
+            const cwd = join(root, "cwd");
+            await mkdir(dirname(bin));
+            await symlink(found.bin.includes("/") ? found.bin : `/usr/bin/${found.bin}`, bin);
+            await mkdir(join(cwd, "keep"), { recursive: true });
+            await writeFile(join(cwd, "keep", "me"), "x");
+            const execFn = execForRsync({ bin, version: as === "3.2.8" ? as : found.version }, (command, args, options) => exec(command, args, { ...options, cwd }));
+            await writeFile(join(srcDir, "key"), "secret", { mode: 0o400 });
+            const store = join(root, name);
+            const [first, second] = ["2026-08-10T031500Z", "2026-08-11T031500Z"].map((snapshot) => join(store, snapshot));
+            await mkdir(first, { recursive: true });
+            const how = { retryAttempts: 1, log: silentLog, rsyncBin: bin, execFn };
+            expect(await runTransfer({ ...how, spec: spec(srcDir, first, { fakeSuper: true }) })).toMatchObject({ status: "success", stats: { filesTransferred: 5 } });
+            await writeFile(join(srcDir, "new"), "n");
+            const again = spec(srcDir, second, { fakeSuper: true, linkDestBase: "2026-08-10T031500Z" });
+            await mkdir(second);
+            const result = await runTransfer({ ...how, spec: again });
+            expect(result).toMatchObject({ status: "success", stats: { filesTransferred: 1 } });
+            expect((await stat(join(second, "key"))).ino).toBe((await stat(join(first, "key"))).ino);
+            expect(await verifyTransfer({ ...how, spec: again, transferred: result })).toEqual([]);
+            // The way back, as `restore` does it.
+            const out = join(root, "out");
+            await mkdir(out);
+            const back = await execFn(bin, ["-a", "--fake-super", "-M--no-super", `${second}/`, out]);
+            expect([back.exitCode, back.stderr, (await lstat(join(out, "key"))).mode & 0o777]).toEqual([0, "", 0o400]);
+            expect((await readdir(out)).sort()).toEqual((await readdir(srcDir)).sort());
+            expect([await readdir(cwd), await readdir(join(cwd, "keep"))]).toEqual([["keep"], ["me"]]);
+        });
     });
 
     // The account on a push server is not root: it cannot remove a file from a

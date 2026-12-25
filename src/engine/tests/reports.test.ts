@@ -981,6 +981,29 @@ describe("deriveBackoff - a backup that exists settles the failures before it", 
         expect(deriveBackoff([{ ...skip, lastSuccessAt: undefined }, failed])).toMatchObject(settled);
     });
 
+    // The first copy took from 03:05 until 05:35, and the hourly job of 04:05 said that it was still going on.
+    describe("one that found the archive locked while this window's backup was made", () => {
+        const at = (time: string): string => `2026-08-10T${time}:00.000Z`;
+        const saved = makeReport({ status: "success", startedAt: at("03:05"), finishedAt: at("05:35") });
+        const held = (time: string) => makeReport({ status: "skipped", reason: "lock-held", snapshot: null, error: "another backupkit holds it", startedAt: at(time), finishedAt: at(time) });
+        const now = new Date(at("12:00"));
+
+        it("says nothing any more once that is there", () => {
+            expect(deriveBackoff([held("05:05"), held("04:05"), saved], now)).toMatchObject({ ...settled, lastResult: "success" });
+            expect(deriveBackoff([held("05:35"), { ...saved, status: "warning", error: "one is missing" }], now)).toMatchObject({ lastError: null, lastResult: "warning", lastWarning: "one is missing" });
+        });
+
+        it("counts when it came later, or when that one has not saved anything", () => {
+            const blocked = { lastError: "another backupkit holds it", lastResult: "skipped" };
+            expect(deriveBackoff([held("06:05"), held("05:05"), saved], now)).toMatchObject({ ...blocked, lastErrorAt: new Date(at("06:05")) });
+            expect(deriveBackoff([held("04:05"), { ...saved, status: "failed", error: "link down" }], now)).toMatchObject(blocked);
+            // It ended under a clock that was a year ahead: nobody would hear of a lock for a year.
+            expect(deriveBackoff([held("06:05"), { ...saved, finishedAt: "2027-08-10T05:35:00.000Z" }], now)).toMatchObject(blocked);
+            // A full disk is another matter: that one is still full.
+            expect(deriveBackoff([{ ...held("04:05"), reason: "disk-low", error: "short" }, saved], now)).toMatchObject({ lastError: "not enough free disk space: short" });
+        });
+    });
+
     /** What a run says of a source that has shrunk. */
     const SMALLER = "this snapshot has 3 files where an earlier one had 9 - no old ones are deleted until you accept that with `backupkit prune web --force`";
 

@@ -477,7 +477,10 @@ describe("runMirror pipeline", () => {
                 { name: "an empty folder", created: 9, over: { folder: here("7:19 /src") }, is: true },
                 { name: "the same folder, that somebody has emptied", created: 9, over: { knownFolders: async () => [HERE] }, is: true },
                 { name: "another folder with something in it", created: 1, over: { folder: here("7:19 /src") }, is: true },
-                { name: "a disk that does not tell", created: 1, over: { folder: async () => null }, is: true },
+                // Every extra run by hand to such a server was one, and when it failed `status` said that today's backup was missing.
+                { name: "a disk that does not tell", created: 1, over: { folder: async () => null }, is: false },
+                { name: "a disk that does not tell, with nothing on it", created: 9, over: { folder: async () => null }, is: true },
+                { name: "one of which no run has said where it was", created: 1, over: { knownFolders: async () => [] }, is: false },
                 { name: "the folder of the last run", created: 1, over: { knownFolders: async () => [HERE] }, is: false },
             ])("a person begins a new copy in $name: $is", async ({ created, over, is }) => {
                 const saved: (boolean | undefined)[] = [];

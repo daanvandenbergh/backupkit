@@ -39,6 +39,7 @@ import {
     changedPath,
     classifyExit,
     dryRunStats,
+    execForRsync,
     isDiskFolder,
     isRemoteMac,
     MERGED_NAMES,
@@ -69,6 +70,7 @@ import { HOUR_MS, isDue } from "../shared/time.js";
 import {
     acceptHistory,
     acceptShrink,
+    archiveKey,
     deriveBackoff,
     type DerivedBackoff,
     detectHistoryInsertion,
@@ -450,7 +452,7 @@ export class Backupkit {
     private serviceMode = false;
 
     /** Memoized local rsync probe. */
-    private rsyncProbe: Promise<{ bin: string; version: string }> | null = null;
+    private rsyncProbe: Promise<{ bin: string; version: string; execFn: ExecFn }> | null = null;
 
     /** Memoized remote rsync probes per connection identity + probed binary (failures clear the memo so a fixed host re-probes next run). */
     private readonly remoteProbes = new Map<string, Promise<string>>();
@@ -916,14 +918,16 @@ export class Backupkit {
                 log: this.log,
                 timeoutMs: 20_000,
             });
-        /** What is in a folder there, or null when that takes too long: a very large one, or a disk that has to wake up. That is no error, a run waits for it. */
-        const list = (path: string): Promise<ExecResult | null> =>
-            ask("ls", "-A", "--", path).catch((error: unknown) => {
+        /** The same, or null when it takes too long: a very large folder, or a disk that has to wake up. That is no error, a run waits for it. */
+        const askPatiently = (...argv: string[]): Promise<ExecResult | null> =>
+            ask(...argv).catch((error: unknown) => {
                 if (describeError(error).includes(SSH_TOO_SLOW_MESSAGE)) {
                     return null;
                 }
                 throw error;
             });
+        /** What is in a folder there. */
+        const list = (path: string): Promise<ExecResult | null> => askPatiently("ls", "-A", "--", path);
         /** Whether the server says yes to a test of `path`. */
         const is = async (test: "-d" | "-e" | "-h" | "-O" | "-r" | "-w", path: string): Promise<boolean> => (await ask("test", test, path)).exitCode === 0;
         try {
@@ -934,8 +938,11 @@ export class Backupkit {
                 const hasBegun = names.length === 0 && (await store.newestPartial()) !== null;
                 return await this.emptied(target, names, hasBegun);
             }
-            const { stderr } = await ask("df", "-Pk", "--", place.path);
-            if (JAIL_REFUSED.needle.test(stderr)) {
+            const disk = await askPatiently("df", "-Pk", "--", place.path);
+            if (disk === null) {
+                return null;
+            }
+            if (JAIL_REFUSED.needle.test(disk.stderr)) {
                 return JAIL_REFUSED.meaning;
             }
             const path = sanitize(place.path);
@@ -950,7 +957,7 @@ export class Backupkit {
                 }
                 if (await is("-d", place.path)) {
                     // Also when its mode allows it: a Mac guards some folders against every program that it was not told to let in.
-                    const said = sshStderrTail(listed.stderr);
+                    const said = sshStderrTail(listed.stderr.trim().replace(/\s*\n/g, "; "));
                     return /denied|not permitted/i.test(said) || !(await is("-r", place.path))
                         ? `the source ${path} on the server cannot be read by this account (the server said: ${said})`
                         : null;
@@ -1030,10 +1037,10 @@ export class Backupkit {
         }
     }
 
-    /** The probed local rsync binary + version (memoized; failures clear the memo). */
-    private localRsync(): Promise<{ bin: string; version: string }> {
+    /** The probed local rsync binary + version, and what to start it with (memoized; failures clear the memo). */
+    private localRsync(): Promise<{ bin: string; version: string; execFn: ExecFn }> {
         if (this.rsyncProbe === null) {
-            this.rsyncProbe = this.deps.probeRsync(this.config.rsyncBin, this.deps.execFn);
+            this.rsyncProbe = this.deps.probeRsync(this.config.rsyncBin, this.deps.execFn).then((found) => ({ ...found, execFn: execForRsync(found, this.deps.execFn) }));
             this.rsyncProbe.catch(() => {
                 this.rsyncProbe = null;
             });
@@ -1602,11 +1609,11 @@ export class Backupkit {
                 now,
             );
         const onRecord = derive(reports);
-        // Not while the run that begins it goes on, in another process: a mirror has no lock, and got a second rsync.
-        for (const { by } of onRecord.startedOver === true ? reports : []) {
-            if (typeof by?.pid === "number" && (await isRunning(by))) {
-                onRecord.startedOver = false;
-            }
+        // Not while the run that begins it goes on, in another process. That one wrote the newest report: with an older one that the
+        // scheduler could not finish, on a full disk, no other process said any more that this has no backup.
+        const by = onRecord.startedOver === true ? reports[0].by : undefined;
+        if (typeof by?.pid === "number" && (await isRunning(by))) {
+            onRecord.startedOver = false;
         }
         // A local archive can be asked at once; a remote one is on record from its next due check on.
         if (target.mode === "mirror" || target.dst.kind !== "local" || !(await answers(target.dst.path, undefined, signal))) {
@@ -2127,6 +2134,72 @@ export class Backupkit {
         this.diskLowTargets.delete(target.name);
     }
 
+    /**
+     * What the pipeline of a target threw, passed on, with a held lock on record first. Nothing else gets out of it.
+     */
+    private async keptOut(target: ResolvedTarget, options: TargetRunOptions, error: unknown): Promise<never> {
+        // LockHeldError is the one error the pipeline lets escape. It used
+        // to escape here too, unrecorded: the scheduler logged a warn and
+        // continued, so a target stuck behind a lock nobody releases (a
+        // future-dated remote marker, an operator's forgotten manual run)
+        // kept reporting `lastResult: success` with 0 failures forever.
+        // The report is written first, then the error is rethrown - the
+        // invocation-aborting semantics are unchanged.
+        if (!isBackupkitError(error) || error.code !== "lock-held") {
+            throw error;
+        }
+        const held = this.syntheticReport(target, "skipped", "lock-held", sanitize(error.message));
+        // One report per EPISODE, not one per tick - the same damping
+        // the disk-low path below already does, and for a worse reason.
+        // A target blocked behind a lock nobody releases is re-tried
+        // every 30 s, and reports rotate at REPORTS_KEPT: 25 minutes of
+        // being stuck erased the entire 50-report history that backoff
+        // rehydration and `status` derive from, so the evidence of what
+        // went wrong was destroyed by the reporting of it. So did a cron
+        // job, a new process every ten minutes, during one long backup.
+        // Another holder is another episode: `status` named the one of yesterday.
+        const repeat = this.lockHeldBy.get(target.name) === held.error || (await this.lastReport(target))?.error === held.error;
+        this.lockHeldBy.set(target.name, held.error);
+        if (options.dryRun !== true && !repeat) {
+            await this.persistReport(target, held);
+        }
+        throw error;
+    }
+
+    /**
+     * The lock that keeps two runs from mirroring to one place at a time: an hourly cron job began a second rsync while the
+     * first was still busy with a big file, and its `--delete` removed what that one had of it. In the state directory, by
+     * the place that is mirrored to: in the copy itself `--delete` would remove it. ponytail: two state directories, as of
+     * two users or two machines, do not see each other's.
+     */
+    private mirrorLock(target: ResolvedTarget): string {
+        return join(this.config.stateDir, "mirrors", archiveKey(this.placeOf(target.dst)));
+    }
+
+    /** What takes and clears that lock; it makes the folder that it is in. */
+    private async mirrorLocks(target: ResolvedTarget): Promise<SnapshotStore> {
+        const path = this.mirrorLock(target);
+        await mkdir(path, { recursive: true, mode: 0o700 });
+        return openStore({ name: target.name, dst: { kind: "local", path }, jail: false }, { log: this.log.with({ target: target.name }), now: this.deps.now });
+    }
+
+    /** Mirror while no other run does so to the same place. A state directory that cannot be written has never stopped a backup, so then without the lock. */
+    private async aloneIn(target: ResolvedTarget, mirror: () => Promise<TargetRunReport>): Promise<TargetRunReport> {
+        let begun = false;
+        try {
+            return await (await this.mirrorLocks(target)).withLock(() => {
+                begun = true;
+                return mirror();
+            });
+        } catch (error) {
+            if (begun || (isBackupkitError(error) && error.code === "lock-held")) {
+                throw error;
+            }
+            this.log.debug("cannot lock this mirror against another run", { target: target.name, error: describeError(error) });
+            return mirror();
+        }
+    }
+
     /** Run one target through the pipeline, persist its report, and feed the backoff tracker. */
     private async attempt(
         target: ResolvedTarget,
@@ -2153,7 +2226,7 @@ export class Backupkit {
         let report = (await this.sourceGate(target, options.signal)) ?? (await first()) ?? (await second());
         const macReceiver = target.dst.kind === "remote" && isRemoteMac(remoteIdentity(target.dst.remote), target.rsync.remoteRsyncBin);
         if (report === null && target.mode === "mirror") {
-            const { bin } = await this.localRsync();
+            const { bin, execFn } = await this.localRsync();
             const mirrorDeps: MirrorRunnerDeps = {
                 log: this.log.with({ target: target.name }),
                 now: this.deps.now,
@@ -2163,7 +2236,7 @@ export class Backupkit {
                 env: this.childEnvFor(target),
                 transfer: this.deps.transfer,
                 estimate: this.deps.estimate,
-                execFn: this.deps.execFn,
+                execFn,
                 previousStats: async () =>
                     newestStats(await this.reportsOf(target), this.deps.now()),
                 lastRunAt: async () => (await this.historyOf(target)).lastSuccessAt,
@@ -2180,10 +2253,10 @@ export class Backupkit {
                 outdated: () => this.outdated(target, options.signal),
                 saved: (saved) => this.noteProgress(target, saved),
             };
-            // No lock to contend for, so nothing can throw LockHeldError here.
-            report = await runMirror(target, mirrorDeps, options);
+            const mirror = (): Promise<TargetRunReport> => runMirror(target, mirrorDeps, options);
+            report = options.dryRun === true ? await mirror() : await this.aloneIn(target, mirror).catch((error: unknown) => this.keptOut(target, options, error));
         } else if (report === null) {
-            const { bin } = await this.localRsync();
+            const { bin, execFn } = await this.localRsync();
             const store = this.storeFor(target, "unattended", options.signal);
             const deps: TargetRunnerDeps = {
                 store,
@@ -2195,7 +2268,7 @@ export class Backupkit {
                 env: this.childEnvFor(target),
                 transfer: this.deps.transfer,
                 estimate: this.deps.estimate,
-                execFn: this.deps.execFn,
+                execFn,
                 // A dry run says it for itself: the real one after it was refused without a word.
                 diskLowTargets: options.dryRun === true ? new Set() : this.diskLowTargets,
                 previousStats: async () =>
@@ -2215,36 +2288,7 @@ export class Backupkit {
                 knownFolders: async () => knownFolders(await this.reportsOf(target)),
                 outdated: () => this.outdated(target, options.signal),
             };
-            try {
-                report = await runTarget(target, deps, options);
-            } catch (error) {
-                // LockHeldError is the one error the pipeline lets escape. It used
-                // to escape here too, unrecorded: the scheduler logged a warn and
-                // continued, so a target stuck behind a lock nobody releases (a
-                // future-dated remote marker, an operator's forgotten manual run)
-                // kept reporting `lastResult: success` with 0 failures forever.
-                // The report is written first, then the error is rethrown - the
-                // invocation-aborting semantics are unchanged.
-                if (!isBackupkitError(error) || error.code !== "lock-held") {
-                    throw error;
-                }
-                const held = this.syntheticReport(target, "skipped", "lock-held", sanitize(error.message));
-                // One report per EPISODE, not one per tick - the same damping
-                // the disk-low path below already does, and for a worse reason.
-                // A target blocked behind a lock nobody releases is re-tried
-                // every 30 s, and reports rotate at REPORTS_KEPT: 25 minutes of
-                // being stuck erased the entire 50-report history that backoff
-                // rehydration and `status` derive from, so the evidence of what
-                // went wrong was destroyed by the reporting of it. So did a cron
-                // job, a new process every ten minutes, during one long backup.
-                // Another holder is another episode: `status` named the one of yesterday.
-                const repeat = this.lockHeldBy.get(target.name) === held.error || (await this.lastReport(target))?.error === held.error;
-                this.lockHeldBy.set(target.name, held.error);
-                if (options.dryRun !== true && !repeat) {
-                    await this.persistReport(target, held);
-                }
-                throw error;
-            }
+            report = await runTarget(target, deps, options).catch((error: unknown) => this.keptOut(target, options, error));
         }
 
         // The lock cleared: the next block behind one is a new episode, and
@@ -2511,6 +2555,7 @@ export class Backupkit {
                 }
                 return aheadOf(await this.reportsOf(target).catch(() => []), this.deps.now()).length;
             },
+            startedOver: async (target) => isStartedOver(await this.reportsOf(target).catch(() => [])),
             saidAt: this.saidAt,
             recordOutcome: async (target, status, reason, error) => {
                 await this.recordOutcome(target, status, reason, error);
@@ -2570,11 +2615,12 @@ export class Backupkit {
             // ponytail: lockHeld is knowable instantly only for local stores; a
             // remote lock probe would be an ssh round-trip, so push targets
             // report false here (the run/prune verbs still see the real lock).
-            // A mirror takes no lock at all, so it always reports false.
+            // That of a mirror is in the state directory, wherever it goes to.
             let lockHeld = false;
+            const lockRoot = target.mode === "mirror" ? this.mirrorLock(target) : target.dst.kind === "local" ? target.dst.path : null;
             // On a dead network share the look never came back, and `start` shows this table first.
-            if (target.mode !== "mirror" && target.dst.kind === "local" && (await answers(target.dst.path))) {
-                lockHeld = await lstat(join(target.dst.path, ".backupkit.lock")).then(
+            if (lockRoot !== null && (await answers(lockRoot))) {
+                lockHeld = await lstat(join(lockRoot, ".backupkit.lock")).then(
                     () => true,
                     () => false,
                 );
@@ -2686,16 +2732,12 @@ export class Backupkit {
         await this.prepareArchives(targets.filter((target) => target.mode !== "mirror"));
         const rows: TargetUnlockReport[] = [];
         for (const target of targets) {
-            // A mirror never takes the destination lock, so it can never leak
-            // one. Reported as "none" rather than skipped: an operator who named
-            // it explicitly gets an answer for every target they asked about.
-            if (target.mode === "mirror") {
-                rows.push({ target: target.name, status: "none", detail: "" });
-                continue;
-            }
             try {
-                await this.checkRoot(target);
-                const outcome = await this.storeFor(target, "unattended").unlock(options.force === true);
+                if (target.mode !== "mirror") {
+                    await this.checkRoot(target);
+                }
+                const store = target.mode === "mirror" ? await this.mirrorLocks(target) : this.storeFor(target, "unattended");
+                const outcome = await store.unlock(options.force === true);
                 rows.push({
                     target: target.name,
                     status: outcome.status,
@@ -2906,7 +2948,7 @@ export class Backupkit {
         if (target.rsync.xattrs) {
             recorded.push("--xattrs");
         }
-        const { bin } = await this.localRsync();
+        const { bin, execFn } = await this.localRsync();
         // The copy: never --delete, symlinks copied as symlinks, awaited and exit-checked.
         const preview = [dryRun ? "--dry-run" : "--partial", "--info=stats2"];
         /** The error for a copy that did not work out. A folder that is still empty goes again, so a second try needs nothing. */
@@ -2934,7 +2976,7 @@ export class Backupkit {
         /** One rsync, tried again when only its link has dropped. */
         const overLink = (label: string, args: string[]): Promise<ExecResult> => withTransientRetry(
             async () => {
-                const result = await this.deps.execFn(bin, args, { env, signal, maxCapturedChars: TRANSFER_CAPTURE_CHARS, fewOf: ofEveryRestoredFile });
+                const result = await execFn(bin, args, { env, signal, maxCapturedChars: TRANSFER_CAPTURE_CHARS, fewOf: ofEveryRestoredFile });
                 // Only a dropped link is thrown here, and so retried: it goes on
                 // where it stopped, where a second `restore` has to start over.
                 const cls = classifyExit(result.exitCode, sshStderrTail(result.stderr), result.stderr);
@@ -3565,14 +3607,20 @@ export class Backupkit {
         }
 
         // One of root, after a run with sudo: every run without it was refused, and `check` said "ready".
+        let readable = true;
         for (const target of this.config.targets.filter(({ enabled }) => enabled)) {
-            await this.reportsOf(target).catch((error: unknown) => complain(target, describeError(error)));
+            await this.reportsOf(target).catch((error: unknown) => {
+                readable = false;
+                complain(target, describeError(error));
+            });
         }
 
         // Every run would say that it cannot write its history down. What else is wrong with that folder is said elsewhere.
-        const probe = join(this.config.stateDir, `.check-${process.pid}`);
+        const runs = join(this.config.stateDir, "runs");
+        const probe = join((await stat(runs).catch(() => null)) === null ? this.config.stateDir : runs, `.check-${process.pid}`);
         await writeFile(probe, Buffer.alloc(4096), { mode: 0o600 }).catch((error: NodeJS.ErrnoException) => {
-            if (["ENOSPC", "EDQUOT", "EROFS"].includes(error.code ?? "")) {
+            const closed = readable && ["EACCES", "EPERM"].includes(error.code ?? "");
+            if (closed || ["ENOSPC", "EDQUOT", "EROFS"].includes(error.code ?? "")) {
                 errors.push(`the state directory ${this.config.stateDir} cannot be written: ${describeError(error)}`);
             }
         });
@@ -3590,7 +3638,8 @@ export class Backupkit {
 
         let localRsync: { bin: string; version: string } | null = null;
         try {
-            localRsync = await this.localRsync();
+            const { bin, version } = await this.localRsync();
+            localRsync = { bin, version };
         } catch (error) {
             errors.push(describeError(error));
         }

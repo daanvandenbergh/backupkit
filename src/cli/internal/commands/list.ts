@@ -43,6 +43,9 @@ export async function listCommand(argv: string[], deps: CliDeps): Promise<number
         } catch (error) {
             // There is nobody else to go on to: the error itself decides the exit code.
             if (archives.length === 1) {
+                if (values.json === true) {
+                    deps.stdout("[]");
+                }
                 throw error;
             }
             const message = describeError(error);

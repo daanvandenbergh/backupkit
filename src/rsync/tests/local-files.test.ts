@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, statfs, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, rmdir, stat, statfs, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,7 +20,7 @@ const OK = { exitCode: 0, signal: null, stdout: "", stderr: "", timedOut: false,
 
 vi.mock("node:fs/promises", async (importOriginal) => {
     const real = await importOriginal<typeof import("node:fs/promises")>();
-    return { ...real, lstat: vi.fn(real.lstat), stat: vi.fn(real.stat), statfs: vi.fn(real.statfs) };
+    return { ...real, lstat: vi.fn(real.lstat), rmdir: vi.fn(real.rmdir), stat: vi.fn(real.stat), statfs: vi.fn(real.statfs) };
 });
 const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
 
@@ -60,6 +60,24 @@ describe("sweepProbes", () => {
         await sweepProbes(dir);
         expect((await readdir(dir)).sort()).toEqual([...["2", "3", "4", "5"].map((digit) => `.backupkit-${ID.replace("0", digit)}`), `.backupkit-${ID}.txt`, "empty"].sort());
         await sweepProbes(join(dir, "nowhere"));
+    });
+
+    // macOS 15 on exFAT: no such folder, by the name that it is listed with.
+    it("also by the other way to write the accent", async () => {
+        const listed = `.backupkit-e\u0301-${ID}`;
+        const old = new Date(Date.now() - 11 * 60_000);
+        await mkdir(join(dir, listed));
+        await utimes(join(dir, listed), old, old);
+        const removed: string[] = [];
+        vi.mocked(rmdir).mockImplementation(async (path) => {
+            removed.push(basename(String(path)));
+            if (removed.length === 1) {
+                throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+            }
+        });
+        await sweepProbes(dir);
+        vi.mocked(rmdir).mockImplementation(real.rmdir);
+        expect(removed).toEqual([listed, listed.normalize("NFC")]);
     });
 
     it("before every run that looks at the disk of its copy", async () => {
@@ -244,6 +262,8 @@ describe("mergedNames", () => {
 
         beforeEach(async () => {
             pretend("darwin");
+            // `mount -t hfs`, which only a Mac has: there is no such disk.
+            vi.mocked(exec).mockResolvedValue(OK);
             otherDisk(true);
             for (const name of ["._readme", "._sub", "sub/._file"]) {
                 await writeFile(join(dir, name), "x");
@@ -251,6 +271,7 @@ describe("mergedNames", () => {
         });
 
         afterEach(async () => {
+            vi.mocked(exec).mockImplementation(realExec);
             await rm(join(dirname(dir), `._${basename(dir)}`), { force: true });
         });
 

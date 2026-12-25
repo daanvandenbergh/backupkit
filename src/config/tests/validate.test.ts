@@ -86,8 +86,41 @@ describe("root level", () => {
         expect(validate(base({ targets: { t1: { ...TARGET, ...over } } })).warnings).toEqual([`${says} - delete that, unless the name on the disk has it too`]);
     });
 
+    // A path that is copied out of a window of macOS can have one for the direction of the text around it.
+    it.each(["00ad", "061c", "200e", "200f", "202a", "202e", "2060", "2066", "2069"])("knows U+%s", (code) => {
+        const ch = String.fromCharCode(Number.parseInt(code, 16));
+        const { warnings } = validate(base({ targets: { t1: { ...TARGET, source: `/srv/web${ch}` } } }));
+        expect(warnings).toEqual([expect.stringContaining(`has U+${code.toUpperCase()}, an invisible character, in it - delete that`)]);
+    });
+
+    // `expected one of "snapshot", "mirror"`, of a value that said "snapshot".
+    it("names one in a value that is refused for it, and in no other", () => {
+        expectFail(base({ targets: { t1: { ...TARGET, mode: "snapshot\u200b" } } }), 'expected one of "snapshot", "mirror" - it has U+200B, an invisible character, in it: delete that');
+        expectFail(base({ targets: { t1: { ...TARGET, minFree: "5\u00a0%" } } }), "it has U+00A0, an invisible character, in it: delete that");
+        let message = "";
+        try {
+            validate(base({ targets: { t1: { ...TARGET, mode: "snapshots" } } }));
+        } catch (error) {
+            message = (error as Error).message;
+        }
+        expect(message).toMatch(/expected one of "snapshot", "mirror"$/);
+    });
+
+    // Two patterns gave a warning, and one alone excluded nothing without a word.
+    it("warns about one behind the sign of the only pattern", () => {
+        expect(validate(base({ targets: { t1: { ...TARGET, exclude: ["-\u00a0*.log"] } } })).warnings).toEqual([
+            expect.stringContaining('has U+00A0, an invisible character, and no space after the "-", so it only excludes what is called that - write "- *.log"'),
+        ]);
+        expect(validate(base({ targets: { t1: { ...TARGET, exclude: ["-x"] } } })).warnings).toEqual([]);
+    });
+
+    // The ones that backupkit puts in front were cancelled as well: accented names on an HFS+ disk were "NOT in this backup".
+    it.each([[["a", "!", "b"], ["b"]], [["!", "b", "c"], ["b", "c"]], [["a", "!", "b", "!", "c"], ["c"]], [["a", "- !", "!b"], ["a", "- !", "!b"]]])("a lone ! and what is before it go no further: %j", (exclude, left) => {
+        expect(validate(base({ targets: { t1: { ...TARGET, exclude } } })).targets[0].target.exclude).toEqual(left);
+    });
+
     it("not about a character that belongs in a name, nor twice", () => {
-        const exclude = ["\u{1f468}\u200d\u{1f469}/", "\u0645\u06cc\u200c\u062e", "Screenshot 10.00.00\u202fPM.png"];
+        const exclude = ["\u65e5\u672c\u3000\u8a9e","\u{1f468}\u200d\u{1f469}/", "\u0645\u06cc\u200c\u062e", "Screenshot 10.00.00\u202fPM.png"];
         expect(validate(base({ targets: { t1: { ...TARGET, exclude } } })).warnings).toEqual([]);
         const { warnings } = validate(base({ targets: { t1: { ...TARGET, exclude: ["*.log", "+\u00a0keep.log"] } } }));
         expect(warnings).toEqual([expect.stringContaining("no space after the")]);
@@ -559,7 +592,7 @@ describe("targets", () => {
             'targets.t1.exclude: "!keep.log" takes nothing back from the other patterns, and only excludes what is called that - to keep "keep.log" in the backup, write "+ keep.log" at the start of the list instead (if that is the name, write "- !keep.log")',
             'targets.t1.exclude: "!" cancels every pattern before it',
         ]);
-        expect(targets[0].target.exclude).toEqual(["*.log", "!keep.log", "!"]);
+        expect(targets[0].target.exclude).toEqual([]);
     });
 
     // What the warning said to write kept nothing either, and it was gone: rsync never looks into a folder that is left out.

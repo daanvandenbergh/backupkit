@@ -9,6 +9,7 @@ import {
     deletionsStopped,
     deletionSwitchedOff,
     goesRound,
+    hasBrokenRecord,
     isAttributeRefused,
     isMetadataOnly,
     isNotDeleted,
@@ -145,6 +146,34 @@ describe("classifyExit: the 255 x stderr cross-table", () => {
                 permanent: isPermanentSshStderr(tail),
             });
         }
+    });
+});
+
+describe("a record of --fake-super that was cut short", () => {
+    const PARTIAL = "2026-12-24T010000Z.partial";
+    const line = (path: string, record = "", name = "rsync.%stat"): string => `Corrupt ${name} xattr attached to "${path}": "${record}"`;
+
+    it.each([
+        [line(`/v/a/${PARTIAL}/d1/.f417.sHo5Gg`), true],
+        [`rsync: warning\n${line(`/v/a/${PARTIAL}/x`, "100644 0", "user.rsync.%stat")}\nrsync error: error in file IO (code 11)`, true],
+        // The tail of a stderr is one line.
+        [`before${line(`/v/a/${PARTIAL}/x`)}rsync error`, true],
+        [line("/v/a/2026-12-23T010000Z/x"), false],
+        [line("/v/a/x", `/${PARTIAL}/`), false],
+        [line(`/v/a/${PARTIAL}2/x`), false],
+        [`rsync: [receiver] mkstemp "/v/a/${PARTIAL}/x" failed: No space left on device (28)`, false],
+        ["", false],
+    ])("in the unfinished snapshot: %j is %s", (text, is) => {
+        expect(hasBrokenRecord(text, PARTIAL)).toBe(is);
+    });
+
+    // "disk full or destination unwritable", with a line about something else behind it.
+    it("is named, with the file", () => {
+        const stderr = `rsync: [generator] failed to set times on "/v/a/._x": Operation not permitted (1)\n${line("/v/a/2026-12-23T010000Z/x")}\nrsync error: error in file IO (code 11) at xattrs.c(1257)`;
+        const { message } = classifyExit(11, stderr.replaceAll("\n", ""), stderr);
+        expect(message).toMatch(/^the owner and mode that were recorded for a file in the archive cannot be read/);
+        expect(message).toContain('[rsync said: Corrupt rsync.%stat xattr attached to "/v/a/2026-12-23T010000Z/x": ""]');
+        expect(message).not.toContain("disk full");
     });
 });
 
@@ -485,6 +514,7 @@ describe("a line without end", () => {
         describeRsyncStderr,
         extraPath,
         goesRound: (text) => goesRound(text, "/d"),
+        hasBrokenRecord: (text) => hasBrokenRecord(text, "p.partial"),
         isMetadataOnly,
         noAttributes,
         nonRegularPaths,
@@ -582,7 +612,7 @@ describe("uncopiedPaths", () => {
         [
             "files the destination cannot store",
             'rsync: [receiver] mkstemp "/d/sub/.x.y.AbCdEf" failed: File name too long (63)\nrsync: [generator] symlink "/d/l" -> "x" failed: Operation not supported (45)',
-            { unstorable: ["sub/x.y", "l"], hidesNames: true },
+            { unstorable: ["sub/x.y", "l"], unsaved: 1, hidesNames: true },
         ],
         [
             "links the destination cannot store: each is named",
@@ -608,7 +638,7 @@ describe("uncopiedPaths", () => {
         [
             "and one whose folder is not there, because a file has that name",
             'rsync: [receiver] mkstemp "/d/a/.b.tzdAFW" failed: No such file or directory (2)\nrsync: [generator] recv_generator: mkdir "/d/a/B" failed: No such file or directory (2)\nrsync: [generator] link "/d/A" => a/z failed: No such file or directory (2)',
-            { unmade: 1, unstorable: ["a/b", "a/B", "A"], hidesNames: true, linksRefused: true },
+            { unmade: 1, unsaved: 1, unstorable: ["a/b", "a/B", "A"], hidesNames: true, linksRefused: true },
         ],
         ["one that cannot be placed at the destination still counts", 'rsync: [generator] symlink "/real/d/l" -> "x" failed: Operation not supported (45)', { unstorable: [null] }],
         [
@@ -646,6 +676,7 @@ describe("uncopiedPaths", () => {
             unstorable: [],
             blocked: [],
             unmade: 0,
+            unsaved: 0,
             hidesNames: false,
             linksRefused: false,
             unclear: false,

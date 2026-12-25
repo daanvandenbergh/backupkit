@@ -39,7 +39,7 @@ const ANYTHING = "\u0001".repeat(40);
  * What keeps `kept` out of the backup, or null when nothing in the list does. `before` are the patterns in front of the
  * exception, `all` is the whole list. ponytail: nothing is said about a pattern with `[ ]` or `\` in it, here or there,
  * and `write` is not for a list with a `!` in it, which cancels everything before it. Nor about "/var/cache/" next to
- * "+ cache/keep/": there can be another folder of that name.
+ * "+ cache/keep/": there can be another folder of that name. And no `write` for an exception that begins with a folder of any name.
  */
 export function shutOut(kept: string, before: readonly string[], all: readonly string[]): ShutOut | null {
     if (/[[\\]/.test(kept)) {
@@ -87,7 +87,7 @@ export function shutOut(kept: string, before: readonly string[], all: readonly s
         by,
         folder: shut[0] ?? null,
         // `**` with `/*` behind it is about the files at the top as well, and those had been kept.
-        write: shut.some((folder) => folder.endsWith("**"))
+        write: kept.startsWith("**/") || shut.some((folder) => folder.endsWith("**"))
             ? []
             : [
                   ...above.map((folder) => `+ ${root}${folder}/`),

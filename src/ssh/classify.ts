@@ -14,6 +14,7 @@
  * sentence, never a run.
  */
 
+import { UNRESOLVED_HOST } from "../shared/errors.js";
 import { sanitize } from "../shared/sanitize.js";
 
 /** The three failure classes that make an ssh transport error permanent. */
@@ -114,7 +115,7 @@ export const SSH_TOO_SLOW_MESSAGE = "the host did not finish in time - it is ver
 /** The plain-language meaning of each transient cause. */
 const TRANSIENT_CAUSE_MESSAGE: Record<TransientSshCause, string> = {
     "no-network": "no network route from this machine (dropped Wi-Fi/VPN, or an unplugged link) - not the host",
-    dns: "the hostname could not be resolved - no network or DNS on this machine, a typo in the name, or a name in .local of a host that is off",
+    dns: UNRESOLVED_HOST,
     refused: "the host is UP but refused the ssh port - sshd is not listening, or a firewall rejected it",
     unanswered: SSH_NO_ANSWER_MESSAGE,
     dropped: "the connection dropped - a flaky link, or the host turns this machine away for now (too many connections or failed logins)",

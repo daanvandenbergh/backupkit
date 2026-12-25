@@ -83,7 +83,8 @@ describe("shutOut", () => {
         [["+ up/", "+ .zshrc", "+ /b/c", "*"], 0, { by: "*", folder: null, emptied: true, write: ["+ up/***"] }],
         // "*/" keeps the files at the top, and what lets every folder in and leaves their files out has to say so of those too.
         [["*/", "+ **/*.pdf"], 1, { by: "*/", folder: "**", write: [] }],
-        [["**/up/**", "+ **/up/in/**"], 1, { by: "**/up/**", folder: "**/up/in", write: ["+ **/up/in/", "+ **/up/in/**", "**/up/in/*"] }],
+        // What it said to write lost the very folder in a longer list.
+        [["**/up/**", "+ **/up/in/**"], 1, { by: "**/up/**", folder: "**/up/in", write: [] }],
         // A name without a slash can be that of a folder, and that one was empty in every backup.
         [["*", "+ up"], 1, { by: "*", folder: null, write: ["+ up", "+ up/***"] }],
         [["*", "+ .zshrc"], 1, { by: "*", folder: null, write: ["+ .zshrc", "+ .zshrc/***"] }],

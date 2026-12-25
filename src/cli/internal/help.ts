@@ -208,7 +208,7 @@ const PAGES: Record<string, HelpPage> = {
         usage: "backupkit status [options] [TARGET...]",
         summary: "One row per target: last run, next due, lock state",
         description:
-            "One row per target: its last snapshot, when it is next due, its last result, consecutive failures, and whether a destination lock is held. A target that is failing, or has gone without a backup for too long, also says why and when its last successful backup was. A mirror target has no snapshot to name and takes no lock, so both columns stay empty.",
+            "One row per target: its last snapshot, when it is next due, its last result, consecutive failures, and whether a destination lock is held. A target that is failing, or has gone without a backup for too long, also says why and when its last successful backup was. A mirror target has no snapshot to name, so that column stays empty.",
         args: [targetsArg("Targets to report on (default: all of them)")],
         options: [
             { term: "--json", text: "Print one JSON document on stdout instead of a table" },

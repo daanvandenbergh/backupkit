@@ -443,7 +443,7 @@ export async function makeKit(params: {
             execCalls.push({ bin, args: [...args], options });
             return makeExecResult();
         },
-        probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }),
+        probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }),
         transfer: async (transferParams) => {
             // "Create" the partial directory so the real local store can promote it.
             if (transferParams.spec.dst.kind === "local") {

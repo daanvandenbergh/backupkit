@@ -3,7 +3,8 @@
  * filesystem call is mocked, so this is a file of its own.
  */
 
-import { readdir, rm } from "node:fs/promises";
+import { chmod, mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 import { afterEach, expect, it, vi } from "vitest";
 
@@ -39,7 +40,7 @@ afterEach(async () => {
 });
 
 // Every run saved its backup, and no history of it: "ready", said `check`, and `status` had known nothing for weeks.
-it.each(["ENOSPC", "EDQUOT", "EROFS"])("a state directory that takes no file fails the check (%s)", async (code) => {
+it.each(["ENOSPC", "EDQUOT", "EROFS", "EACCES", "EPERM"])("a state directory that takes no file fails the check (%s)", async (code) => {
     const fixture = await makeKit();
     fixtures.push(fixture);
     refused.code = code;
@@ -47,10 +48,35 @@ it.each(["ENOSPC", "EDQUOT", "EROFS"])("a state directory that takes no file fai
     expect([ok, errors]).toEqual([false, [expect.stringMatching(new RegExp(`^the state directory ${fixture.stateDir} cannot be written: ${code}`))]]);
 });
 
+// The service writes there as root, and what is wrong is said already: this is somebody else's history.
+it.skipIf(process.getuid?.() === 0)("one that cannot be read either is said once", async () => {
+    const fixture = await makeKit();
+    fixtures.push(fixture);
+    const dir = join(fixture.stateDir, "runs", "web");
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await chmod(fixture.stateDir, 0o700);
+    await chmod(dir, 0o000);
+    refused.code = "EACCES";
+    const { errors } = await fixture.kit.check();
+    await chmod(dir, 0o700);
+    expect(errors).toEqual([expect.stringContaining("cannot read the run history of web")]);
+});
+
+// A folder of mode 0500 that has the one for the reports in it already: every run is saved.
+it("the one that the reports go to decides, once it is there", async () => {
+    const fixture = await makeKit();
+    fixtures.push(fixture);
+    await fixture.kit.check();
+    await mkdir(join(fixture.stateDir, "runs"));
+    await fixture.kit.check();
+    const asked = vi.mocked(writeFile).mock.calls.map(([path]) => dirname(String(path))).filter((dir, index, all) => dir.startsWith(fixture.stateDir) && all.indexOf(dir) === index);
+    expect(asked).toEqual([fixture.stateDir, join(fixture.stateDir, "runs")]);
+});
+
 it("another error is not taken for that, and a good one leaves nothing behind", async () => {
     const fixture = await makeKit();
     fixtures.push(fixture);
-    for (const code of ["EACCES", null]) {
+    for (const code of ["ENOENT", null]) {
         refused.code = code;
         expect(await fixture.kit.check()).toMatchObject({ ok: true, errors: [] });
     }

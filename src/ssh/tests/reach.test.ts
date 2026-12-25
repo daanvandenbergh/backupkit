@@ -74,9 +74,8 @@ describe("reachRemote", () => {
         expect(result.ok).toBe(false);
         expect(result.failure).toBe("dns");
         expect(result.detail).toContain("no-such-host.invalid");
-        // Names WHOSE side is broken - the line exists so nobody goes and
-        // reboots a backup server whose network was never the problem.
-        expect(result.detail).toContain("not the backup server");
+        // Not "not the backup server": a typo in its name gives this too, and so does a `.local` one that is off.
+        expect(result.detail).toMatch(/^no-such-host\.invalid \(\w+\): the hostname could not be resolved - no network or DNS on this machine, a typo in the name, or/);
     });
 
     it("fails with the unreachable cause when nothing answers before the timeout", async () => {

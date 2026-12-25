@@ -156,4 +156,15 @@ describe("writing", () => {
         expect(h.fileMap.has("/tmp/bk/config.jsonc")).toBe(false);
         expect(h.out[0]).toBe("Wrote a starter config to /tmp/bk/config.json");
     });
+
+    // It overwrote one of them, and every command after it refused to choose.
+    it.each([[], ["--force"]])("changes nothing when there are both (%j)", async (...flags) => {
+        for (const name of ["config.jsonc", "config.json"]) {
+            const files = { "/tmp/bk/config.json": "one", "/tmp/bk/config.jsonc": "two" };
+            const h = fakeDeps({ files });
+            expect(await main(["init", "--config", `/tmp/bk/${name}`, ...flags.flat()], h.deps)).toBe(1);
+            expect(h.err).toEqual([expect.stringMatching(/^There are two configs, \/tmp\/bk\/config\.jsonc? and \/tmp\/bk\/config\.jsonc?, and every command refuses to choose\. Delete or rename one of them first\.$/)]);
+            expect(Object.fromEntries(h.fileMap)).toMatchObject(files);
+        }
+    });
 });

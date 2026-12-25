@@ -97,6 +97,12 @@ const STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
             "the previous snapshot this run was going to hard-link against is gone - the next run makes a full copy instead",
     },
     {
+        needle: /Corrupt \S*rsync\.%stat xattr attached to/,
+        meaning:
+            "the owner and mode that were recorded for a file in the archive cannot be read, as after a crash while it was written, and rsync stops at such a file - " +
+            "delete its attribute rsync.%stat (user.rsync.%stat on Linux), or that file",
+    },
+    {
         needle: /got a block match with no basis file/,
         meaning:
             "the older version of a file was gone while rsync updated it - another program changed the copy, or the disk of the copy takes two names in the " +
@@ -387,6 +393,15 @@ export function lostItsBasis(stderr: string): boolean {
     return stderrLines(stderr).some((line) => line.startsWith("got a block match with no basis file for "));
 }
 
+/**
+ * Whether rsync stopped at a record of --fake-super that was cut short, in the unfinished snapshot `partial` (the name of its
+ * folder; `text` is a stderr or its tail). A `kill -9` or a crash while a small file is written leaves one on exFAT, where macOS
+ * keeps an attribute in a file of its own.
+ */
+export function hasBrokenRecord(text: string, partial: string): boolean {
+    return /Corrupt \S*rsync\.%stat xattr attached to "([^"]*)/.exec(text)?.[1].includes(`/${partial}/`) === true;
+}
+
 /** Whether an rsync stderr line reports an extra entry left at the destination; nothing is missing from the copy. */
 export function isNotDeleted(line: string): boolean {
     return NOT_DELETED.test(line);
@@ -520,6 +535,8 @@ export interface UncopiedPaths {
     pipes: string[];
     /** How many of `unstorable` are folders. rsync says nothing of what is in those. */
     unmade: number;
+    /** How many of `unstorable` rsync has counted as transferred: they were sent, and the disk would not begin with them. */
+    unsaved: number;
     /**
      * Whether rsync gave up on a file it had begun with. Every other name of
      * that file (a hard link) may then be missing as well, or still have its
@@ -547,6 +564,7 @@ export function uncopiedPaths(stderr: string, sourceRoot: string, destinationRoo
         blocked: [],
         pipes: [],
         unmade: 0,
+        unsaved: 0,
         hidesNames: false,
         linksRefused: false,
         unclear: false,
@@ -569,6 +587,7 @@ export function uncopiedPaths(stderr: string, sourceRoot: string, destinationRoo
         } else if (unstorable !== null) {
             paths.unstorable.push(below(destinationRoot, unstorable));
             paths.unmade += / mkdir "/.test(line) ? 1 : 0;
+            paths.unsaved += /^rsync: (\[receiver\] )?mkstemp "/.test(line) ? 1 : 0;
         } else if (printed !== null || (line.startsWith("rsync: ") && !contentArrived(line) && !MISREAD.test(line))) {
             paths.unclear = true;
         }
@@ -795,7 +814,7 @@ const AFTERMATH = /write error: Broken pipe|No child processes|connection unexpe
  */
 function rsyncErrorLine(stderr: string): string | null {
     const lines = stderrLines(stderr)
-        .filter((line) => /^(rsync:|ERROR:|@ERROR|backupkit-remote:|overflow:|\[\w+\] io timeout)/.test(line))
+        .filter((line) => /^(rsync:|ERROR:|@ERROR|Corrupt |backupkit-remote:|overflow:|\[\w+\] io timeout)/.test(line))
         .reverse();
     const cause = AFTERMATH.test(lines[0] ?? "")
         ? lines.find((line) => !AFTERMATH.test(line) && !NOT_DELETED.test(line) && !MISREAD.test(line) && !contentArrived(line) && unreadablePath(line) === null && unstorablePath(line) === null)

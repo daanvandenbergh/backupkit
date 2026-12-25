@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { exec, type ExecOptions, type ExecResult } from "../../exec/exec.js";
-import { dryRunStats, probeLocalRsync, runTransfer } from "../../rsync/rsync.js";
+import { dryRunStats, execForRsync, probeLocalRsync, runTransfer } from "../../rsync/rsync.js";
 import { LocalSnapshotStore } from "../../snapshots/internal/local-store.js";
 import type { ResolvedTarget } from "../../config/types.js";
 import { runMirror, runTarget, type TargetRunOptions } from "../internal/target-runner.js";
@@ -22,6 +22,8 @@ import type { TargetRunReport } from "../types.js";
 import { allGood, captureLogger, makeTarget } from "./fakes.js";
 
 const rsync = await probeLocalRsync(null).catch(() => null);
+/** What the engine starts that one with. */
+const start = rsync === null ? exec : execForRsync(rsync, exec);
 
 /** What happens around one rsync call: before it starts, and to the result it returns. */
 type Interference = (call: number, run: () => Promise<ExecResult>) => Promise<ExecResult>;
@@ -63,10 +65,10 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
         const execFn = (bin: string, args: readonly string[], options?: ExecOptions): Promise<ExecResult> => {
             // The look a resumed run takes at its source first is not a pass.
             if (args.includes("--dry-run") && !args.includes("--checksum")) {
-                return exec(bin, args, options);
+                return start(bin, args, options);
             }
             calls += 1;
-            return interfere(calls, () => exec(bin, args, options));
+            return interfere(calls, () => start(bin, args, options));
         };
         const target = makeTarget({
             source: src,
@@ -131,10 +133,10 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
                 estimate: dryRunStats,
                 execFn: async (bin, args, execOptions) => {
                     if (args.includes("--dry-run")) {
-                        return exec(bin, args, execOptions);
+                        return start(bin, args, execOptions);
                     }
                     transfers += 1;
-                    return interfere(transfers, () => exec(bin, args, execOptions));
+                    return interfere(transfers, () => start(bin, args, execOptions));
                 },
                 previousStats: async () => null,
                 lastRunAt: async () => null,

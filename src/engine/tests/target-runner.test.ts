@@ -719,6 +719,58 @@ describe("runTarget pipeline", () => {
         expect(await runTarget({ ...target, minFree: null }, deps, { dryRun: true })).toMatchObject({ status: "success", reason: "dry-run" });
     });
 
+    // A `kill -9` on an exFAT disk left half a record of a file's owner, and rsync stops at that: no backup was ever made again.
+    describe("an unfinished snapshot that rsync cannot look through", () => {
+        const UNFINISHED = "2026-08-09T000000Z";
+
+        /** Run over an unfinished snapshot, or none, where the first look ends at a file of `at`. */
+        async function over(at: string | null, options: TargetRunOptions = {}, partials = [`${UNFINISHED}.partial`], said = "Corrupt rsync.%stat xattr attached to") {
+            const store = new FakeStore();
+            store.partials = partials;
+            const asked: string[] = [];
+            const staging: unknown[] = [];
+            const transfer = fakeTransfer(makeTransferResult());
+            const { log, lines } = captureLogger();
+            const deps = makeDeps(store, {
+                log,
+                estimate: async ({ spec }) => {
+                    asked.push(spec.dst.path.split("/").at(-1) ?? "");
+                    if (asked.length === 1 && at !== null) {
+                        throw new TransferError("sizing up the changes failed", { exitCode: 11, retriable: false, stderrTail: `${said} "/data/archive/${at}/d/x": ""rsync error` });
+                    }
+                    return makeStats();
+                },
+                transfer: async (params) => (staging.push(params.staging?.resumed), transfer(params)),
+            });
+            const report = await runTarget(makeTarget({ minFree: { kind: "bytes", bytes: 1 } }), deps, options);
+            return { report, asked, staging, discarded: store.calls.filter((call) => call.startsWith("discardPartial")), told: lines.filter((line) => line.includes("was damaged when it was cut off - deleting it, and starting over")).length };
+        }
+
+        it("starts over", async () => {
+            const { report, ...rest } = await over(`${SNAP}.partial`);
+            expect(report.status).toBe("success");
+            expect(rest).toEqual({ asked: [`${SNAP}.partial`, `${SNAP}.partial`], staging: [false], discarded: [`discardPartial:${SNAP}`], told: 1 });
+        });
+
+        it("a dry run says what that comes to, and deletes nothing", async () => {
+            const { report, asked, discarded, told } = await over(`${UNFINISHED}.partial`, { dryRun: true });
+            expect(report).toMatchObject({ status: "success", reason: "dry-run" });
+            expect(asked[0]).toBe(`${UNFINISHED}.partial`);
+            expect(asked).toHaveLength(2);
+            expect(asked[1]).not.toBe(asked[0]);
+            expect([discarded, told]).toEqual([[], 0]);
+        });
+
+        it.each([
+            { what: "a file of a finished snapshot", at: "2026-08-01T000000Z" },
+            { what: "nothing unfinished", at: `${SNAP}.partial`, partials: [] },
+            { what: "another reason", at: `${SNAP}.partial`, said: "rsync: [receiver] mkstemp" },
+        ])("fails for $what, and deletes nothing", async ({ at, partials, said }) => {
+            const { report, asked, discarded } = await over(at, {}, partials, said);
+            expect([report.status, asked.length, discarded]).toEqual(["failed", 1, []]);
+        });
+    });
+
     // Half of a 300 MB file was there: it counted in full, next to the space that the half took, and every run after one
     // dropped link was refused.
     describe("a disk that is short next to an unfinished snapshot", () => {

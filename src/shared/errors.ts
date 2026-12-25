@@ -192,6 +192,10 @@ export function isTransientFailure(error: unknown): boolean {
     return typeof error === "object" && error !== null && (error as { retriable?: unknown }).retriable === true;
 }
 
+/** What it means that a name could not be looked up. "Not the remote" was wrong: a typo gives this too, and so does a name in .local of a host that is off. */
+export const UNRESOLVED_HOST =
+    "the hostname could not be resolved - no network or DNS on this machine, a typo in the name, or a name in .local of a host that is off";
+
 /**
  * Plain English for the OS error codes this package can actually surface.
  *
@@ -229,7 +233,7 @@ const ERRNO_MEANING: Record<string, string> = {
     ECONNRESET: "the connection was dropped by the peer",
     EHOSTUNREACH: "there is no route to that host",
     ENETUNREACH: "there is no route to that network - this machine's link may be down",
-    ENOTFOUND: "the hostname did not resolve - DNS on this machine or its network, not the remote",
+    ENOTFOUND: UNRESOLVED_HOST,
     EAI_AGAIN: "the hostname could not be resolved right now - a temporary DNS failure",
     EPIPE: "the other end closed the connection before backupkit finished writing",
 };

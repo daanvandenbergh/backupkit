@@ -230,7 +230,7 @@ describe("Backupkit", () => {
                 env: {},
                 hasTty: false,
                 logger: captureLogger("error").log,
-                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }),
+                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }),
             },
         );
         expect((await cold.run()).targets.map((t) => t.reason)).toEqual(["backoff"]);
@@ -245,7 +245,7 @@ describe("Backupkit", () => {
             env: {},
             hasTty: false,
             logger: captureLogger("error").log,
-            probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }),
+            probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }),
             estimate: async () => makeStats(),
             transfer: async (params) => {
                 if (fail) {
@@ -866,7 +866,7 @@ describe("Backupkit", () => {
                 hasTty: false,
                 logger: captureLogger("error").log,
                 execFn: async () => makeExecResult(),
-                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }),
+                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }),
                 probeRemote: async () => "3.2.7",
                 loadKeysFn: async () => ({ sock: null, failures: new Map<string, string>() }),
                 transfer: async () => {
@@ -1118,7 +1118,7 @@ describe("Backupkit", () => {
                 },
                 probeRsync: async (bin) => {
                     probed.push(`${bin ?? "rsync"} --version`);
-                    return { bin: "/fake/rsync", version: "3.2.7" };
+                    return { bin: "/fake/rsync", version: "3.4.4" };
                 },
                 probeRemote: async () => {
                     probed.push("remote probe");
@@ -1186,7 +1186,7 @@ describe("Backupkit", () => {
         const { kit } = track(await makeKit());
         const report = await kit.check();
         expect(report.ok).toBe(true);
-        expect(report.localRsync).toEqual({ bin: "/fake/rsync", version: "3.2.7" });
+        expect(report.localRsync).toEqual({ bin: "/fake/rsync", version: "3.4.4" });
         expect(report.sshOk).toBe(true);
         expect(report.remotes).toEqual([]);
         expect(report.jailLines).toEqual([]);
@@ -1358,7 +1358,7 @@ describe("Backupkit", () => {
                 hasTty: false,
                 logger: captureLogger("error").log,
                 execFn: async () => makeExecResult(),
-                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }),
+                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }),
                 loadKeysFn: async () => ({ sock: null, failures: new Map<string, string>() }),
             },
         );
@@ -1519,7 +1519,7 @@ describe("Backupkit", () => {
                     hasTty,
                     logger: captureLogger("error").log,
                     execFn: async () => makeExecResult(),
-                    probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }),
+                    probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }),
                     // The probe travels through the check()-built runRemote closure,
                     // so the real ssh argv (and its StrictHostKeyChecking) is recorded.
                     probeRemote: async (params) => {
@@ -1899,7 +1899,7 @@ describe("Backupkit", () => {
                 hasTty: false,
                 logger: captureLogger("error").log,
                 execFn: async () => makeExecResult(),
-                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }),
+                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }),
                 probeRemote: async () => {
                     probeCount += 1;
                     return "3.2.7";
@@ -2600,8 +2600,108 @@ describe("Backupkit mirror targets", () => {
         ).rejects.toThrow(/is a mirror/);
     });
 
-    it("unlock reports a mirror as holding nothing (it takes no lock)", async () => {
+    it("unlock reports a mirror that nobody writes to as holding nothing", async () => {
         const { kit } = await mirrorKit();
         expect(await kit.unlock()).toEqual([{ target: "web", status: "none", detail: "" }]);
+        await kit.run({ force: true });
+        expect(await kit.unlock()).toEqual([{ target: "web", status: "none", detail: "" }]);
+    });
+
+    // The hourly cron job, while the first copy of a disk image took all night: each new rsync deleted what the one before had of it,
+    // and that one failed after hours: "the disk of the copy takes this name for another one".
+    describe("while another run mirrors to the same place", () => {
+        /** A mirror in the middle of its transfer; `over` is for the target of the second engine, and `count` how many transfers were begun. */
+        async function busy(over: Partial<ResolvedTarget> = {}) {
+            let finish = (): void => undefined;
+            const going = new Promise<void>((resolve) => (finish = resolve));
+            let count = 0;
+            const transfer: BackupkitDeps["transfer"] = async () => {
+                count += 1;
+                await (count === 1 ? going : undefined);
+                return makeTransferResult();
+            };
+            const fixture = track(await makeKit({ target: { mode: "mirror", retention: null, minFree: null }, deps: { transfer } }));
+            const first = fixture.kit.run({ force: true });
+            await vi.waitFor(() => expect(count).toBe(1));
+            const target = { ...fixture.target, ...over } as ResolvedTarget;
+            const { log, lines } = captureLogger("info");
+            const other = new Backupkit(makeConfig({ configPath: join(fixture.root, "config.jsonc"), stateDir: fixture.stateDir, targets: [target] }), {
+                now: () => fixture.clock.now, runtimeDir: join(fixture.root, "run"), env: {}, hasTty: false, logger: log, transfer,
+                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }), estimate: async () => makeStats(),
+            });
+            return { fixture, first, finish, other, lines, count: () => count };
+        }
+
+        it.each([{}, { force: true }, { force: true, targets: ["web"] }])("no second one is started, and the first is saved: run(%j)", async (options) => {
+            const { fixture, first, finish, other, count } = await busy();
+            fixture.clock.now = new Date("2026-08-10T13:00:00Z");
+            const { targets } = await other.run(options);
+            expect(targets).toMatchObject([{ status: "skipped", reason: "lock-held", error: expect.stringMatching(/^another backupkit holds .*\/mirrors\/[0-9a-f]{8}\/\.backupkit\.lock \(pid \d+ on /) as string }]);
+            expect((await other.status())[0]).toMatchObject({ lockHeld: true, due: true });
+            expect(await other.unlock()).toMatchObject([{ status: "held" }]);
+            // One that writes nothing is in nobody's way.
+            expect((await other.run({ force: true, dryRun: true })).targets).toMatchObject([{ status: "success", reason: "dry-run" }]);
+            finish();
+            expect((await first).targets).toMatchObject([{ status: "success" }]);
+            expect(count()).toBe(1);
+            expect((await other.status())[0]).toMatchObject({ lockHeld: false, due: false });
+            expect((await other.run()).targets).toEqual([]);
+        });
+
+        it("under another name as well, but not to another place", async () => {
+            const { fixture, first, finish, other } = await busy({ name: "www" });
+            expect((await other.run({ force: true })).targets).toMatchObject([{ target: "www", reason: "lock-held" }]);
+            const elsewhere = join(fixture.root, "elsewhere");
+            await mkdir(elsewhere, { mode: 0o700 });
+            const third = new Backupkit(makeConfig({ configPath: join(fixture.root, "config.jsonc"), stateDir: fixture.stateDir, targets: [{ ...fixture.target, destination: elsewhere, dst: { kind: "local", path: elsewhere } }] }), {
+                now: () => fixture.clock.now, runtimeDir: join(fixture.root, "run"), env: {}, hasTty: false, logger: captureLogger("error").log,
+                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }), estimate: async () => makeStats(), transfer: async () => makeTransferResult(),
+            });
+            expect((await third.run({ force: true })).targets).toMatchObject([{ status: "success" }]);
+            finish();
+            await first;
+        });
+
+        it("one that was killed is in nobody's way", async () => {
+            const { fixture, first, finish, other, lines } = await busy();
+            finish();
+            await first;
+            const [place] = await readdir(join(fixture.stateDir, "mirrors"));
+            const lock = join(fixture.stateDir, "mirrors", place, ".backupkit.lock");
+            await mkdir(lock);
+            await writeFile(join(lock, "meta"), JSON.stringify({ pid: 2 ** 30, pidStartTime: "x", hostname: hostname(), createdAt: new Date().toISOString() }));
+            expect((await other.run({ force: true })).targets).toMatchObject([{ status: "success" }]);
+            expect(lines.join("")).toContain("removed the stale lock");
+            expect(existsSync(lock)).toBe(false);
+        });
+
+        // It has never stopped a backup: that is only its history.
+        it.skipIf(process.getuid?.() === 0)("a state directory that cannot be written is no reason to stop", async () => {
+            const { kit, stateDir, destination } = await mirrorKit();
+            await mkdir(stateDir, { recursive: true, mode: 0o700 });
+            await chmod(stateDir, 0o500);
+            const { targets } = await kit.run({ force: true });
+            await chmod(stateDir, 0o700);
+            expect(targets).toMatchObject([{ status: "success" }]);
+            expect(existsSync(join(destination, "a.txt"))).toBe(true);
+        });
+
+        it("what goes wrong in the run itself is not tried again without the lock", async () => {
+            const { kit, target } = await mirrorKit();
+            let asked = 0;
+            const { aloneIn } = kit as unknown as { aloneIn: (target: ResolvedTarget, mirror: () => Promise<never>) => Promise<never> };
+            await expect(aloneIn.call(kit, target, async () => {
+                asked += 1;
+                throw new Error("a bug");
+            })).rejects.toThrow("a bug");
+            expect(asked).toBe(1);
+            asked = 0;
+            vi.spyOn(kit as unknown as { folderOf: () => Promise<null> }, "folderOf").mockImplementation(async () => {
+                asked += 1;
+                throw new Error("EIO");
+            });
+            expect((await kit.run({ force: true })).targets).toMatchObject([{ status: "failed", error: "EIO" }]);
+            expect(asked).toBe(1);
+        });
     });
 });

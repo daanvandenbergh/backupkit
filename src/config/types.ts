@@ -233,6 +233,8 @@ export interface TargetConfig {
 
 /** The root config object an operator writes (config.jsonc). */
 export interface BackupkitConfig {
+    /** Other config files to merge in first: one path, or several. Relative to this file, `~` is expanded. */
+    include?: string | string[];
     /** A label for this config. Nothing shows it yet. Default "backupkit". */
     name?: string;
     /** At least one entry. Key charset same as target names. */

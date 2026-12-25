@@ -357,6 +357,11 @@ export interface SchedulerDeps {
      */
     refresh?: (target: ResolvedTarget) => Promise<number>;
     /**
+     * Whether the run reports on disk say that somebody has begun a new archive with `--force` that has no backup yet. Asked every
+     * few minutes for a target that has its backup, so it may not look at the archive: next to a dead share that took ten seconds.
+     */
+    startedOver?: (target: ResolvedTarget) => Promise<boolean>;
+    /**
      * When each target was last reported as not backed up BEFORE the loop
      * started (epoch ms): the opening pass of `start --force` prints its own
      * rows, and the first tick is not to repeat them.
@@ -486,9 +491,11 @@ export class Scheduler {
         const cached = this.newestCache.get(target.name);
         if (cached !== undefined && !isDue(target.schedule, cached, now) && Math.abs(now.getTime() - (this.lookedAt.get(target.name) ?? 0)) >= RELOOK_MS) {
             this.lookedAt.set(target.name, now.getTime());
-            await this.deps.refresh?.(target);
-            if (backoff.isStartedOver(target.name)) {
-                this.newestCache.delete(target.name);
+            if ((await this.deps.startedOver?.(target)) === true) {
+                await this.deps.refresh?.(target);
+                if (backoff.isStartedOver(target.name)) {
+                    this.newestCache.delete(target.name);
+                }
             }
         }
         // Respect the failure backoff BEFORE any remote work. A backed-off

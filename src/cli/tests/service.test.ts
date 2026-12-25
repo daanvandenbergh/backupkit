@@ -197,7 +197,8 @@ describe("Linux lifecycle", () => {
             execResults: [{ match: (bin, args) => args[0] === "is-active", result: makeExecResult({ stdout: "active\n" }) }],
         });
         expect(await main(["service", "start"], running.deps)).toBe(0);
-        expect(running.out).toEqual(["Service is already running."]);
+        // Also when the unit is the same: what is in the config beside that is not read again either.
+        expect(running.out).toEqual(["Service is already running, as it was started before - to apply a change of the config: sudo backupkit service restart"]);
         expect(running.execCalls.map((call) => call.args[0])).not.toContain("start");
 
         const stopped = fakeDeps({
@@ -285,7 +286,7 @@ describe("Linux lifecycle", () => {
         expect(await main(["service", "start"], h.deps)).toBe(0);
         expect(h.out).toEqual([
             "The service unit was not that of this config and this version - refreshed it.",
-            expect.stringMatching(/^Service is already running, as it was started before - apply this with: sudo .*backupkit.* service restart/),
+            expect.stringMatching(/^Service is already running, as it was started before - to apply a change of the config: sudo .*backupkit.* service restart/),
         ]);
     });
 
@@ -646,7 +647,7 @@ describe("macOS lifecycle", () => {
 
         const warm = fakeDeps({ platform: "darwin", files: installedFiles("darwin"), execResults: [loaded()] });
         expect(await main(["service", "start"], warm.deps)).toBe(0);
-        expect(warm.out).toEqual(["Service is already running."]);
+        expect(warm.out).toEqual(["Service is already running, as it was started before - to apply a change of the config: sudo backupkit service restart"]);
     });
 
     // It ended well, by a `kill` or in Activity Monitor, and launchd does not start one again that does.
@@ -660,7 +661,7 @@ describe("macOS lifecycle", () => {
         for (const says of ["\tstate = running\n", "\tstate = xpcproxy\n\tpid = 12\n"]) {
             const h = fakeDeps({ platform: "darwin", files: installedFiles("darwin"), execResults: [loaded(says)] });
             expect(await main(["service", "start"], h.deps)).toBe(0);
-            expect([h.out, h.execCalls.length]).toEqual([["Service is already running."], 1]);
+            expect([h.out, h.execCalls.length]).toEqual([["Service is already running, as it was started before - to apply a change of the config: sudo backupkit service restart"], 1]);
         }
     });
 

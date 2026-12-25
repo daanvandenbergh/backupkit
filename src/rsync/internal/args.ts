@@ -218,6 +218,24 @@ function withoutTrailingSlash(formatted: string): string {
     return formatted;
 }
 
+/** What takes the place of ssh in `asServerCopy`: a shell that drops the name of the host and becomes the command behind it. */
+const NO_SSH = `/bin/sh -c 'shift; exec "$@"' sh`;
+
+/**
+ * The argv of a copy from one folder of this machine to another, both absolute and last in `args`, as if the second one were
+ * on a server: `bin` is started once more for it, by `NO_SSH`.
+ *
+ * For an rsync before 3.3.0, when there is a `-M` in `args`. In a local copy it reads those options after its own, and that of
+ * Ubuntu 24.04 (popt 1.19) has thrown away the two paths by then. It copied to a folder with a random name in its current
+ * directory or, with `--delete`, made that one like the source, whatever was in it - and exited 0.
+ *
+ * `-s` sends the path over the connection, so no shell reads it. The files go whole, as in any local copy.
+ */
+export function asServerCopy(args: readonly string[], bin: string): string[] {
+    const [src, dst] = args.slice(-2);
+    return [...args.slice(0, -2), "--whole-file", "-s", `--rsync-path=${bin}`, "-e", NO_SSH, src, `localhost:${dst}`];
+}
+
 /**
  * Build the full rsync argv (excluding the binary itself) for one transfer
  * spec in the given mode. The order is fixed by spec section 3's table; a mode

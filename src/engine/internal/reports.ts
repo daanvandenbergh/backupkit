@@ -75,7 +75,12 @@ export function reportDir(stateDir: string, target: string): string {
  * loses its reports has nothing for its guards to compare with.
  */
 function fileSuffix(archive: string | undefined): string {
-    return `${archive === undefined ? "" : `.${createHash("sha256").update(archive).digest("hex").slice(0, 8)}`}.json`;
+    return `${archive === undefined ? "" : `.${archiveKey(archive)}`}.json`;
+}
+
+/** The eight characters that stand for an archive, or for the place that a mirror goes to, in the name of a file. */
+export function archiveKey(archive: string): string {
+    return createHash("sha256").update(archive).digest("hex").slice(0, 8);
 }
 
 /** The file of a report. */
@@ -1037,7 +1042,7 @@ export interface DerivedBackoff {
     /**
      * Why this target is not backing up: the `error` of the newest FAILED
      * report, or of a newer BLOCKING skip (`lock-held`, `disk-low`); null when
-     * there is neither.
+     * there is neither. Not of a skip while a run went on that saved its backup.
      *
      * Null too once a backup made AFTER that failure is on record - by a
      * completed run, by a `window` skip (the run found this window's backup in
@@ -1063,7 +1068,10 @@ export interface DerivedBackoff {
  */
 export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new Date()): DerivedBackoff {
     const past = all.filter((report) => !isAhead(new Date(report.startedAt), now));
-    const reports = past.length > 0 ? past : all;
+    const seen = past.length > 0 ? past : all;
+    // The hourly job that found a long backup going on began later than that one: "FAILED", said `status`, once it had been saved.
+    const done = Math.max(...seen.filter((report) => completed(report) && !isAhead(new Date(report.finishedAt), now)).map(({ finishedAt }) => Date.parse(finishedAt)));
+    const reports = seen.filter(({ reason, startedAt }) => reason !== "lock-held" || !(Date.parse(startedAt) <= done));
     let backedUp = false;
     let consecutiveFailures = 0;
     let lastFailedAt: Date | null = null;

@@ -50,7 +50,12 @@ export async function initCommand(argv: string[], deps: CliDeps): Promise<number
     // is also what --force overwrites: config.json next to a new config.jsonc
     // would trip the "keep one" resolution error in every command.
     const sibling = ["config.jsonc", "config.json"].includes(basename(wanted)) ? wanted.replace(/json(c?)$/, (_, c: string) => (c === "" ? "jsonc" : "json")) : null;
-    const existing = [wanted, sibling].find((path) => path !== null && deps.files.exists(path)) ?? null;
+    const found = [wanted, sibling].filter((path) => path !== null && deps.files.exists(path));
+    if (found.length > 1) {
+        deps.stderr(`There are two configs, ${found.join(" and ")}, and every command refuses to choose. Delete or rename one of them first.`);
+        return 1;
+    }
+    const existing = found[0] ?? null;
     if (existing !== null && values.force !== true) {
         deps.stderr(`A config already exists at ${existing}. Pass --force to overwrite it.`);
         return 1;

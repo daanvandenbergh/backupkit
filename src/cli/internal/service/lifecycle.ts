@@ -258,9 +258,8 @@ async function syncUnits(deps: CliDeps, configArg: string | undefined): Promise<
     }
     return {
         code: deps.platform === "darwin" ? 0 : await action(deps, "systemctl", ["daemon-reload"]),
-        running: changed
-            ? `Service is already running, as it was started before - apply this with: ${commandFor("restart", config.configPath, deps)}`
-            : "Service is already running.",
+        // Also when the unit is the same: most of the config is not in it, and the service goes on with the one that it has read.
+        running: `Service is already running, as it was started before - to apply a change of the config: ${commandFor("restart", config.configPath, deps)}`,
     };
 }
 

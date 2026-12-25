@@ -167,7 +167,7 @@ describe("local store lock (mkdir + meta)", () => {
             expect(meta.hostname).toBe(hostname());
             expect(typeof meta.pidStartTime).toBe("string");
             expect(meta.pidStartTime).not.toBe("");
-            expect(meta).toMatchObject(await startTime(process.pid));
+            expect(meta).toMatchObject(JSON.parse(JSON.stringify(await startTime(process.pid))) as object);
             expect(new Date(meta.createdAt).getTime()).not.toBeNaN();
         });
     });

@@ -61,7 +61,7 @@ describe("run history", () => {
                 env: {},
                 hasTty: false,
                 logger: captureLogger("error").log,
-                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }),
+                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }),
                 estimate: async () => makeStats(),
                 transfer: goodTransfer,
                 ...deps,
@@ -860,8 +860,11 @@ describe("run history", () => {
             /** An archive on this disk, or behind an ssh that runs its command here, with those snapshots and reports. */
             async function upgraded(left: TargetRunReport[], where: "local" | "remote", deps: Partial<BackupkitDeps> = {}): Promise<{ fixture: KitFixture; archive: string }> {
                 const remote: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" };
-                const archive = await mkdtemp(join(tmpdir(), "bk-upgraded-"));
-                archives.push(archive);
+                // Not in the temp folder itself: that one is open to everybody on Linux, and a run refuses such a place.
+                const parent = await mkdtemp(join(tmpdir(), "bk-upgraded-"));
+                archives.push(parent);
+                const archive = join(parent, "archive");
+                await mkdir(archive, { mode: 0o700 });
                 const fixture = await kit({
                     target: {
                         retention: { keepLast: 3 }, destination: archive,
@@ -2108,7 +2111,7 @@ describe("run history", () => {
             const { kit: engine, destination, root } = await kit({});
             const remote = (await makeRemote(root)) as Extract<ResolvedRemote, { kind: "explicit" }>;
             const from = async (port: number) =>
-                (await engine["folderOf"](makeTarget({ dst: { kind: "local", path: destination }, src: { kind: "remote", remote: { ...remote, port }, path: "/data" } })));
+                (await engine["folderOf"](makeTarget({ mode: "mirror", dst: { kind: "local", path: destination }, src: { kind: "remote", remote: { ...remote, port }, path: "/data" } })));
             const [plain, other] = [await from(22), await from(2222)];
             expect(plain?.id).toMatch(/^\d+:\d+ \S+:\/data$/);
             expect(other?.id).toBe(`${plain?.id} (port 2222)`);
@@ -2566,6 +2569,8 @@ describe("run history", () => {
             async function world(where: "local" | "remote") {
                 const fixture = await kit({ ssh: 'for last; do :; done; eval "$last"' });
                 const places = [fixture.destination, join(fixture.root, "db-archive")];
+                // Linux gives what is made within one tick of 4 ms the same birth time, and that is all that tells these two apart.
+                await new Promise((resolve) => setTimeout(resolve, 20));
                 await mkdir(places[1], { mode: 0o700 });
                 const remote = where === "remote" ? await makeRemote(fixture.root) : null;
                 const engine = (index: number): Backupkit => {
@@ -2969,7 +2974,7 @@ describe("run history", () => {
                 const over = { transfer: savesFile, estimate: async () => makeStats({ filesTransferred: 10 }) };
                 const config = makeConfig({ configPath: join(fixture.root, "config.jsonc"), stateDir: join(fixture.root, state), targets: [{ ...fixture.target, name }] });
                 return new Backupkit(config, { ...over, now: () => fixture.clock.now, runtimeDir: join(fixture.root, "run"), env: {}, hasTty: false,
-                    logger: captureLogger("error").log, probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }) });
+                    logger: captureLogger("error").log, probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }) });
             };
             for (const day of ["01", "02"]) {
                 fixture.clock.now = new Date(`2026-08-${day}T12:00:00Z`);
@@ -3550,7 +3555,7 @@ describe("run history", () => {
                 const probeRsync = async (): Promise<{ bin: string; version: string }> => {
                     await rename(fixture.destination, `${fixture.destination}-new`);
                     await rename(`${fixture.destination}-old`, fixture.destination);
-                    return { bin: "/usr/bin/rsync", version: "3.2.7" };
+                    return { bin: "/usr/bin/rsync", version: "3.4.4" };
                 };
                 const { targets } = await kitOf({ probeRsync }).run();
                 expect(targets.map(({ reason, startedOver }) => [reason, startedOver])).toEqual([["window", undefined]]);
@@ -3603,8 +3608,10 @@ describe("run history", () => {
                 expect([await isRefused(), await run()]).toEqual([true, expect.objectContaining(empty)]);
             });
 
-            it("not when that disk is away as well", async () => {
+            it("not when that disk is away as well", async (context) => {
                 const { fixture, run, at, isRefused } = await start();
+                // In a container, or in memory: a folder with another number can be the same one there.
+                context.skip(where === "disk" && !(await keepsNumbers(fixture.destination)));
                 at(1);
                 await run({ transfer: cut }, { targets: ["web"] });
                 await rename(fixture.destination, `${fixture.destination}-new`);
@@ -3656,7 +3663,7 @@ describe("run history", () => {
                 expect((await again(fixture, { estimate }).run()).targets).toEqual([]);
             });
 
-            // A mirror takes no lock: the service began with a second rsync, which deleted the unfinished files of the first.
+            // The service began with a second rsync, which deleted the unfinished files of the first.
             it("not while it goes on, but when it was killed", async () => {
                 let during: unknown[] = [];
                 const { fixture, first } = await start((own) => ({
@@ -3674,6 +3681,12 @@ describe("run history", () => {
                     await writeTargetReport(fixture.stateDir, { ...(during[2] as TargetRunReport), by });
                     expect((await again(fixture).status())[0].due).toBe(true);
                 }
+                // With the state directory full at its end, a run of the scheduler stays like that, and the scheduler goes on. Only the newest one counts.
+                await writeTargetReport(fixture.stateDir, during[2] as TargetRunReport);
+                expect((await again(fixture).status())[0].due).toBe(false);
+                const later = { ...(during[2] as TargetRunReport), runId: "2026-08-10T131500Z_web", startedAt: "2026-08-10T13:15:00.000Z", finishedAt: "2026-08-10T13:16:00.000Z" };
+                await writeTargetReport(fixture.stateDir, { ...later, status: "failed", reason: null, error: "no answer", by: undefined });
+                expect((await again(fixture).status())[0].due).toBe(true);
             });
         });
 

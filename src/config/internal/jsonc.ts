@@ -96,10 +96,11 @@ export type JsoncNode =
 const MAX_DEPTH = 64;
 
 /**
- * A space of a web page or a word processor, or one without any width. Not every character that nobody sees: the ones that
- * join letters or parts of an emoji belong in a name.
+ * A space of a web page or a word processor, or something without any width: a hyphen that only shows at the end of a line, or a
+ * sign for the direction of the text, which macOS puts around a path that is copied out of some windows. Not every character that
+ * nobody sees: the ones that join letters or parts of an emoji belong in a name, and the wide space (U+3000) in a Japanese one.
  */
-export const STRAY = /[\u00a0\u200b\u2060\ufeff]/;
+export const STRAY = /[\u00a0\u00ad\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/;
 
 /** How a message names a character that nobody can see. */
 export function invisible(ch: string): string {

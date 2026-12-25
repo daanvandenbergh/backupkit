@@ -1118,6 +1118,23 @@ describe("runTransfer: retry wiring", () => {
                 expect(ok?.status).toBe("success");
             });
 
+            // A `kill -9` on an exFAT disk left one, and every later run failed at it: "disk full or destination unwritable".
+            it("half a record in the unfinished snapshot: that one is thrown away, and a new one begun", async () => {
+                const broken = (at: string) => res({ exitCode: 11, stderr: `Corrupt rsync.%stat xattr attached to "/store/t/${at}/d/x": ""\nrsync error: error in file IO (code 11)` });
+                const go = async (results: ExecResult[], staged = true) => {
+                    const discard = vi.fn(async () => undefined);
+                    const { fn, calls } = queuedExec(results);
+                    const outcome = await settle(
+                        runTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), retryAttempts: 5, log: captureLogger().log, execFn: fn, staging: staged ? { resumed: true, discard } : undefined }),
+                    );
+                    return { ...outcome, passes: calls.length, discarded: discard.mock.calls.length };
+                };
+                expect(await go([broken("2026-08-10T031500Z.partial"), res()])).toMatchObject({ ok: { status: "success" }, passes: 2, discarded: 1 });
+                // In a finished one it has to be named, and nothing is thrown away. Nor is a mirror.
+                expect(await go([broken("2026-08-09T031500Z"), res()])).toMatchObject({ err: { exitCode: 11 }, passes: 1, discarded: 0 });
+                expect(await go([broken("2026-08-10T031500Z.partial"), res()], false)).toMatchObject({ err: { exitCode: 11 }, passes: 1 });
+            });
+
             it("the same exit code for another reason is not repeated", async () => {
                 expect((await run([res({ exitCode: 2, stderr: "protocol version mismatch" })])).linked).toEqual([true]);
             });
@@ -1742,6 +1759,21 @@ describe("runTransfer: retry wiring", () => {
             expect((await run([res({ stdout: SKIPPED })], "resumed", remote)).excludes).toEqual([[], ["/x", "/run/sock"]]);
         });
 
+        // A folder of sockets on a server was never backed up: "the source had 53 files and has 13 now - was its disk unplugged?"
+        it.each(["mirror", "resumed"] as const)("the pass that leaves them out counts them all the same (%s)", async (kind) => {
+            const names = Array.from({ length: 40 }, (_, index) => `s${index}`);
+            const all = NOTHING_NEW.replace(/^Number of files: [^\n]*/, "Number of files: 53 (reg: 10, dir: 3, special: 40)");
+            const rest = all.replace("53 (reg: 10, dir: 3, special: 40)", "13 (reg: 10, dir: 3)");
+            const remote: Endpoint = { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: dir };
+            const first = res({ stdout: `${names.map((name) => `skipping non-regular file "${name}"\n`).join("")}${all}` });
+            const { ok, excludes } = await run([first, res({ stdout: rest })], kind, remote);
+            expect(excludes.map((left) => left.length)).toEqual([0, 40]);
+            expect(ok).toMatchObject({ status: "success", stats: { totalFiles: 53 } });
+            // A disk that went away meanwhile is noticed as before.
+            const { err } = await run([first, res({ stdout: rest.replace("13 (reg: 10, dir: 3)", "1 (dir: 1)") })], kind, remote);
+            expect((err as Error).message).toMatch(/^the source had 53 files when this backup started and has 1 now/);
+        });
+
         it("a pass that could not delete it is followed by one that does", async () => {
             const undeleted = res({
                 exitCode: 23,
@@ -1839,6 +1871,15 @@ describe("runTransfer: retry wiring", () => {
         );
         expect(await named(`${store(".a.AbCdEf")}\n${store(".b.AbCdEf")}`)).toContain("cannot store them - rename them, use another disk, or add them to");
         expect(await named(`${store(".a.AbCdEf")}\n${read}`)).toContain("Check that they exist and are readable, or add them to");
+    });
+
+    // rsync counts a file that it could not save as sent: "6 files copied", of two names that the disk refused three times.
+    it.each([[2, 0, 0], [12, 10, 4096]])("what the disk refused was not copied: %i sent, %i saved", async (sent, saved, bytes) => {
+        const stderr = [".a.AbCdEf", ".b.AbCdEf"].map((name) => `rsync: [receiver] mkstemp "/d/${name}" failed: Illegal byte sequence (92)`).join("\n");
+        const none = res({ exitCode: 23, stderr, stdout: NOTHING_NEW.replace("transferred: 0", "transferred: 2") });
+        const { fn } = queuedExec([res({ exitCode: 23, stderr, stdout: STATS_OUT.replace("transferred: 12", `transferred: ${sent}`) }), none, none]);
+        const result = await settle(runTransfer({ rsyncBin: "/bin/rsync", spec: localSpec(), retryAttempts: 5, log: captureLogger().log, execFn: fn }));
+        expect(result.ok).toMatchObject({ status: "warning", stats: { filesTransferred: saved, totalTransferredSize: bytes } });
     });
 
     // With --xattrs, rsync gives a new read-only folder its mode too early.

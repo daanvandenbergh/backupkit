@@ -70,10 +70,12 @@ const PROBE_LEFT_MS = 10 * 60_000;
  * a folder that had something else in it. Only what is empty, as all of them are.
  */
 export async function sweepProbes(dir: string): Promise<void> {
-    for (const probe of (await readdir(dir).catch((): string[] => [])).filter((name) => PROBE_NAME.test(name)).map((name) => join(dir, name))) {
+    for (const name of (await readdir(dir).catch((): string[] => [])).filter((entry) => PROBE_NAME.test(entry))) {
+        const probe = join(dir, name);
         const found = await lstat(probe).catch(() => null);
         if (found !== null && Date.now() - found.mtimeMs > PROBE_LEFT_MS && (found.isDirectory() || (found.isFile() && found.size === 0))) {
-            await (found.isDirectory() ? rmdir(probe) : rm(probe)).catch(() => undefined);
+            // macOS 15 does not find a folder of an exFAT disk by the name that it lists it with, when that is to be removed.
+            await (found.isDirectory() ? rmdir(probe).catch(() => rmdir(join(dir, name.normalize("NFC")))) : rm(probe)).catch(() => undefined);
         }
     }
 }

@@ -929,8 +929,8 @@ the sink, not the file.
     ✗ `if (sameAsInspected) await this.remove()`, or a claim one second after the claim that is there
     ✓ `mkdir -- <lock>/9026-...` won, listing equals `[...seen, claim]`, and only then `remove()`
     ```hunt
-    rg -n "takeOver|claimOn|CLAIM_FLOOR|CLAIM_PREFIX" src/snapshots/internal
-    expect: >= 22
+    rg -n "takeOver|claimOn|CLAIM_PREFIX|diskNow|lostLock" src/snapshots/internal
+    expect: >= 32
     witness: src/snapshots/internal/lock.ts
     ```
     *graduated: `src/snapshots/tests/lock-takeover.test.ts` (the orders in which the commands of two
@@ -1749,3 +1749,26 @@ the sink, not the file.
     witness: src/rsync/rsync.ts
     ```
     *graduated: `src/rsync/tests/run-transfer.test.ts` (the order of the patterns in the look after a mirror).*
+111. An `-M` option in a copy on this machine goes through the `execFn` of `localRsync()`. An rsync older than 3.3.0 that was built with
+    popt 1.19 (Ubuntu 24.04) frees the names of the source and the destination while it reads that option: it then copies into a folder
+    with a random name in the current directory, or with `--delete` empties the current directory, and exits 0. `execForRsync` gives
+    such a copy the server form, in which the option is given to the other end as it is. The version decides, as a try can go well by chance.
+    ✗ `const { bin } = await this.localRsync(); await execFn(bin, ["-a", "-M--no-super", from, to])` with the `execFn` of the engine
+    ✓ `const { bin, execFn } = await this.localRsync();`
+    ```hunt
+    rg -n "\"-M|execForRsync|asServerCopy|localRsync\(" src --glob '!**/tests/**'
+    expect: >= 16
+    witness: src/rsync/internal/args.ts
+    ```
+    *graduated: `src/rsync/tests/rsync.integration.test.ts` and `src/rsync/tests/probe.test.ts` (`execForRsync`).*
+112. Two copies that write into one destination at the same time damage it, in a mirror as well: the second `rsync --delete` removes the unfinished files
+    of the first. A mirror cannot keep a lock in its destination, which `--delete` empties, so `aloneIn()` takes one in the state directory, by the place
+    that it writes to and not by the name of the target. Everything that writes into a destination runs inside one of the two locks.
+    ✗ `return runMirrorTarget(target, deps, options)`   / ✗ a lock named after the target
+    ✓ `this.aloneIn(target, () => runMirrorTarget(target, deps, options))`
+    ```hunt
+    rg -n "aloneIn\(|withLock\(|mirrorLocks?\(|keptOut\(|runMirrorTarget\(" src/engine src/snapshots --glob '!**/tests/**'
+    expect: >= 12
+    witness: src/engine/backupkit.ts
+    ```
+    *graduated: `src/engine/tests/backupkit.test.ts` ("while another run mirrors to the same place").*

@@ -94,7 +94,7 @@ sudo ssh-copy-id -i /etc/backupkit/keys/archive_ed25519.pub backup@archive.examp
 
 **Or keep the passphrase and [run the scheduler yourself](/run-it-yourself/)** with `backupkit start` - the same scheduler, the same windows, the same retention, in your own session where it can prompt.
 
-Alias remotes are unaffected either way: `ssh_config` and an agent are in charge of those, not backupkit. Note that a root service resolves an alias against **root's** `ssh_config` and root's agent, which is a different arrangement from the one your `backupkit check` just verified - `check` says so when it sees one.
+Alias remotes are unaffected either way: `ssh_config` and an agent are in charge of those, not backupkit. Note that a root service resolves an alias against **root's** `ssh_config` and root's agent, which is a different arrangement from the one your `backupkit check` just verified - `check` says so when it sees one, and when it could use the agent of your own session.
 
 ## Root service, per-user config
 
@@ -143,7 +143,7 @@ Mind the order in that second case: `/etc/backupkit/` is probed **before** `~/.b
 | --- | --- |
 | `install` | Write the unit (plus enable on systemd). On a Linux that does not run systemd, such as Alpine, most containers or a WSL without it, it changes nothing and exits 1: let the init system there run `backupkit start`, or [cron](/run-it-yourself/) `backupkit run` |
 | `uninstall` | Stop the unit, disable it on systemd, and remove the unit definition. State directories, log directories, and log files are left alone |
-| `start` | Start the unit. Already up? `Service is already running.` and exit 0. On macOS it also starts a job that is loaded without a process, as after somebody ended the process by hand |
+| `start` | Start the unit. Already up? Then it changes nothing, names the `restart` command that applies a change of the config, and exits 0. On macOS it also starts a job that is loaded without a process, as after somebody ended the process by hand |
 | `stop` | Stop the unit. Already down? `Service is already stopped.` and exit 0 |
 | `restart` | Restart the running unit |
 | `status` | The unit-state header line, plus the per-target table |
@@ -207,7 +207,7 @@ After a crash or a reboot the daemon rebuilds its picture of the world from the 
 - re-adds the keys that its enabled targets need to its agent;
 - runs **one** catch-up run no matter how many windows were missed.
 
-The lock records are the one thing not derived from the run reports: they sit in `<stateDir>/locks`, one small file per lock currently held, written when a run takes a lock and deleted when the server has confirmed that it is gone. A file still there after a crash is how the daemon knows a lock is its own: it lists every timestamp that belongs in that lock. A lock that shows any other timestamp is somebody else's by now and is left alone. The daemon retakes its own only once it can also see that the process that held it is gone - same machine, same container, and a pid that is no longer running - so a lock held by a backupkit that is still alive is never touched, however long its backup takes. For other machines, which cannot look up that process, a running backup refreshes its lock every hour. The same goes for a container that was started again, also under the same hostname: a lock that was held when the old container was killed is cleared 24 hours after its last refresh, or by [`backupkit unlock <target> --force`](/cli-reference/#unlock).
+The lock records are the one thing not derived from the run reports: they sit in `<stateDir>/locks`, one small file per lock currently held (the locks of mirrors themselves are in `<stateDir>/mirrors`), written when a run takes a lock and deleted when the server has confirmed that it is gone. A file still there after a crash is how the daemon knows a lock is its own: it lists every timestamp that belongs in that lock. A lock that shows any other timestamp is somebody else's by now and is left alone. The daemon retakes its own only once it can also see that the process that held it is gone - same machine, same container, and a pid that is no longer running - so a lock held by a backupkit that is still alive is never touched, however long its backup takes. For other machines, which cannot look up that process, a running backup refreshes its lock every hour. The same goes for a container that was started again, also under the same hostname: a lock that was held when the old container was killed is cleared 24 hours after its last refresh, or by [`backupkit unlock <target> --force`](/cli-reference/#unlock).
 
 So a host that was down overnight comes back and takes one snapshot per target, not one per missed hour. The same goes for a laptop that was asleep at the scheduled time: a missed window [stays due until the next one begins](/configuration/#schedules), so the backup runs as soon as the machine is awake.
 

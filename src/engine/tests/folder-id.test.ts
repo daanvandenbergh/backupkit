@@ -5,11 +5,13 @@
 
 import type { BigIntStats } from "node:fs";
 import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { BackupkitDeps } from "../backupkit.js";
 import { Backupkit } from "../backupkit.js";
+import { keepsNumbers } from "../internal/places.js";
 import { captureLogger, makeConfig, makeKit, makeStats, makeTransferResult, type KitFixture } from "./fakes.js";
 
 /** Whether this system is such a one, or only the disk of this folder; when a Mac made the archive on an exFAT disk, for which it gives that one time for both; and how often the disk of the archive has been plugged in, where that gives its folders other numbers. */
@@ -62,7 +64,7 @@ describe("the folder of an archive", () => {
                 env: {},
                 hasTty: false,
                 logger: captureLogger("error").log,
-                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }),
+                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }),
                 estimate: async () => makeStats({ filesTransferred: 10, createdFiles: 10 }),
                 transfer,
             });
@@ -95,7 +97,8 @@ describe("the folder of an archive", () => {
     });
 
     // A copy that kept the dates of the folders as well is another one, and so is the disk that it is on.
-    it("is another one with another number, where a disk keeps those", async () => {
+    it("is another one with another number, where a disk keeps those", async (context) => {
+        context.skip(!(await keepsNumbers(tmpdir())));
         const said = await days(3, () => void (old.mounts += 1));
         expect(said.slice(1)).toEqual([expect.stringContaining("no run of this target is known to have made here"), expect.stringContaining("no run of this target is known to have made here")]);
         expect((await readdir((fixture as KitFixture).destination)).filter((name) => name.endsWith("Z"))).toHaveLength(3);
@@ -167,7 +170,8 @@ describe("the folder of an archive", () => {
         expect([await known("2026-08-09T120000Z"), await known("2026-08-10T105900Z"), await known("2026-08-10T110100Z"), await known("2027-01-01T000000Z")]).toEqual([false, false, true, false]);
     });
 
-    it("a new folder has the same two times, and is known all the same while no run is on record", async () => {
+    it("a new folder has the same two times, and is known all the same while no run is on record", async (context) => {
+        context.skip(!(await keepsNumbers(tmpdir())));
         const made = await makeKit({});
         fixture = made;
         await chmod(made.destination, 0o700);

@@ -643,6 +643,18 @@ describe("list", () => {
             expect(JSON.parse(h.out.join("\n"))).toMatchObject([{ target: "web" }]);
         });
 
+        // A script that reads it got nothing at all, which is no JSON.
+        it("also when there is only one target, and that one cannot be listed", async () => {
+            const h = withTargets({ name: "usb" });
+            h.engine.listFailures = { usb: gone };
+            expect(await main(["list", "--json"], h.deps)).toBe(1);
+            expect([h.out, h.err]).toEqual([["[]"], ["Error: destination root /mnt/usb does not exist"]]);
+            const table = withTargets({ name: "usb" });
+            table.engine.listFailures = { usb: gone };
+            expect(await main(["list"], table.deps)).toBe(1);
+            expect(table.out).toEqual([]);
+        });
+
         it("says one cause once, and never 'No snapshots yet' for what it could not look at", async () => {
             const h = withTargets({ name: "usb" }, { name: "usb2" });
             h.engine.listFailures = { usb: gone, usb2: gone };
@@ -1313,6 +1325,24 @@ describe("check", () => {
             expect(await textFor({ remoteName: "box" }, 0)).not.toContain("ssh_config");
             expect(await textFor({ remoteName: "other" }, 501)).not.toContain("ssh_config");
             expect(await textFor({ remoteName: "box", enabled: false }, 501)).not.toContain("ssh_config");
+        });
+
+        // sudo handed on the agent of whoever ran it: "Check passed", and the service, which has none, failed every night.
+        it("says that a root service has no such agent when this check had one", async () => {
+            const box = { kind: "alias" as const, restrictedShell: false, name: "box", alias: "box" };
+            const textFor = async (over: Partial<ResolvedTarget>, env: Record<string, string>, euid = 0): Promise<string> => {
+                const base = makeConfig({ configPath: "/srv/backupkit.jsonc", stateDir: "/var/lib/backupkit", targets: [makeTarget({ remoteName: "box", ...over })] });
+                const h = fakeDeps({ config: { ...base, remotes: { box } }, euid, env });
+                expect(await main(["check"], h.deps)).toBe(0);
+                return h.out.join("\n");
+            };
+            const agent = { SSH_AUTH_SOCK: "/tmp/ssh-x/agent.1" };
+            expect(await textFor({}, agent)).toContain(
+                "Note: this check could use the keys in the ssh-agent of this session for 1 remote (box), and a service has no such agent. See whether it works without: sudo env -u SSH_AUTH_SOCK backupkit check --config /srv/backupkit.jsonc",
+            );
+            for (const [over, env, euid] of [[{}, {}, 0], [{ remoteName: "other" }, agent, 0], [{ enabled: false }, agent, 0], [{}, agent, 501]] as const) {
+                expect(await textFor(over, env, euid)).not.toContain("no such agent");
+            }
         });
 
         it("says nothing about aliases for an all-explicit config", async () => {

@@ -336,7 +336,7 @@ describe("restore", () => {
                 env: {},
                 hasTty: false,
                 logger: captureLogger("error").log,
-                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }),
+                probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }),
                 probeRemote: async () => undefined as never,
                 execFn: async (_bin, args) => {
                     calls.push([...args]);
@@ -956,9 +956,9 @@ const rsync = await probeLocalRsync(null).catch(() => null);
 describe.skipIf(rsync === null || process.getuid?.() === 0)("restore of an archive written without root (real rsync)", () => {
     // On Linux the symlink came back as a small file holding its target, and
     // everywhere a private key came back with other permissions than it had.
-    it("gives back the real modes and symlinks, not what the archive holds for them", async (context) => {
-        const bin = (rsync as { bin: string }).bin;
-        const fixture = await makeKit({ deps: { execFn: exec, probeRsync: async () => ({ bin, version: "3.2.7" }) } });
+    it.for(["this version", "3.2.8"])("gives back the real modes and symlinks, not what the archive holds for them (%s)", async (as, context) => {
+        const { bin, version } = rsync as { bin: string; version: string };
+        const fixture = await makeKit({ deps: { execFn: exec, probeRsync: async () => ({ bin, version: as === "3.2.8" ? as : version }) } });
         try {
             const { source, destination, root } = fixture;
             await writeFile(join(source, "key"), "secret");

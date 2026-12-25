@@ -11,7 +11,7 @@
  * must have exactly one owner.
  */
 
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 
 import { exec, type ExecOptions, type ExecResult } from "../exec/exec.js";
 import { SshError, TransferError } from "../shared/errors.js";
@@ -19,7 +19,7 @@ import type { Logger } from "../shared/logger.js";
 import { CONTROL_RETRY_POLICY, transferRetryPolicy, withTransientRetry } from "../shared/retry.js";
 import { sanitize } from "../shared/sanitize.js";
 import { describeTransientSshStderr, sshStderrTail } from "../ssh/classify.js";
-import { buildArgs, DISK_FOLDERS, REWRITTEN, REWRITTEN_PATTERNS, type TransferSpec } from "./internal/args.js";
+import { asServerCopy, buildArgs, DISK_FOLDERS, REWRITTEN, REWRITTEN_PATTERNS, type TransferSpec } from "./internal/args.js";
 import {
     changedPath,
     classifyExit,
@@ -37,6 +37,7 @@ import {
     isAttributeRefused,
     isMetadataOnly,
     isNotDeleted,
+    hasBrokenRecord,
     lostItsBasis,
     lostItsPlace,
     noAttributes,
@@ -74,7 +75,7 @@ import {
 } from "./internal/local-files.js";
 import { parseStats2, type RsyncStats } from "./internal/stats.js";
 
-export { buildArgs, onlyContent, rsyncOperand, type BuildMode, type TransferOptions, type TransferSpec } from "./internal/args.js";
+export { asServerCopy, buildArgs, onlyContent, rsyncOperand, type BuildMode, type TransferOptions, type TransferSpec } from "./internal/args.js";
 export {
     changedPath,
     classifyExit,
@@ -91,6 +92,7 @@ export {
     nonRegularPaths,
     uncopiedPaths,
 } from "./internal/classify.js";
+export { hasBrokenRecord } from "./internal/classify.js";
 export { hasKept, isDiskFolder, isUnreadable, lacksHardLinks, mergedNames, withoutSidecars } from "./internal/local-files.js";
 export { parseStats2, type RsyncStats } from "./internal/stats.js";
 
@@ -149,6 +151,19 @@ function judgeVersionBanner(binLabel: string, output: string, fix: string): stri
         refuse(`${binLabel} is rsync ${version}, below the required floor ${RSYNC_VERSION_FLOOR} - ${fix}`);
     }
     return version;
+}
+
+/**
+ * `execFn` for the rsync that `probeLocalRsync` found. The one place that knows of the versions that cannot be given `-M` in a
+ * copy on this machine (`asServerCopy`); the version says it, as a try can go well by chance. rsync 3.3.0 has it repaired.
+ */
+export function execForRsync({ bin, version }: { bin: string; version: string }, execFn: ExecFn): ExecFn {
+    const [major, minor] = version.split(".").map(Number);
+    if (major > 3 || (major === 3 && minor >= 3)) {
+        return execFn;
+    }
+    return (command, args, options) =>
+        execFn(command, command === bin && args.some((arg) => arg.startsWith("-M")) ? asServerCopy(args, bin) : args, options);
 }
 
 /**
@@ -583,6 +598,9 @@ export async function runTransfer(params: {
             replaced = null;
             // It would do the same again, unless every name is a file of its own.
             merges ||= goesRound(result.stderr, params.spec.dst.path) || lostItsBasis(result.stderr);
+            if (params.staging !== undefined && hasBrokenRecord(result.stderr, basename(params.spec.dst.path))) {
+                return startOver();
+            }
             const again = links !== "apart" && (merges || lostItsPlace(result.stderr));
             links = again || merges || !relink ? "apart" : "kept";
             if (again) {
@@ -615,16 +633,22 @@ export async function runTransfer(params: {
         if (stats !== null) {
             // The mount point of an unplugged disk is an ordinary empty
             // directory: this pass would end clean and save next to nothing.
-            if (stats.totalFiles < (mostFiles - leftOut.size) / 2) {
+            const hidden = replaced?.length ?? 0;
+            if (stats.totalFiles < (mostFiles - leftOut.size - hidden) / 2) {
                 refuse(
                     `the source had ${mostFiles} files when this backup started and has ${stats.totalFiles} now - was its disk unplugged? Nothing was saved`,
                 );
             }
+            // This pass was told to leave these out. They are in the source all the same: a folder of sockets had "shrunk".
+            stats.totalFiles += hidden;
             mostFiles = Math.max(mostFiles, stats.totalFiles);
             if (params.spec.src.kind === "local") {
                 stats.filesTransferred = Math.max(0, stats.filesTransferred - unopened);
                 stats.totalTransferredSize = Math.max(0, stats.totalTransferredSize - (await sizeOf(params.spec.src.path, uncopied.unopened)));
             }
+            // "6 files copied" was said on a day when the only new thing was that the disk refused the same two names three times.
+            stats.filesTransferred = Math.max(0, stats.filesTransferred - uncopied.unsaved);
+            stats.totalTransferredSize = stats.filesTransferred === 0 ? 0 : stats.totalTransferredSize;
             unlinked ||= links === "apart" && stats.filesTransferred > 0;
             stats.filesTransferred += copied.files;
             stats.totalTransferredSize += copied.bytes;
