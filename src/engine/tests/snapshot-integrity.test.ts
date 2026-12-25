@@ -8,9 +8,9 @@
  */
 
 import { existsSync } from "node:fs";
-import { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { exec, type ExecOptions, type ExecResult } from "../../exec/exec.js";
@@ -723,9 +723,59 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
         await rm(join(src, "mail", "link"));
         await chmod(dumps[1], 0o600);
         expect(await backup()).toMatchObject({ status: "warning", stored: 5 });
-        // Only folders, and nothing missing: that is all there is.
+        // Only folders, and nothing missing: whoever deleted the files left them.
         await Promise.all(dumps.map((dump) => rm(dump)));
+        expect(await backup()).toMatchObject({ status: "failed", error: expect.stringContaining("the source has NO FILES, only empty folders, while there are earlier backups of it") });
+    });
+
+    // The first pass links every unchanged file to the snapshot before it, and the next one gave the file its new mode there too.
+    it.each(["a dropped link", "the second copy of verify"])("what changes at the source between two passes changes nothing in an older snapshot (%s)", async (what) => {
+        await utimes(join(src, "a"), new Date("2025-01-01T00:00:00Z"), new Date("2025-01-01T00:00:00Z"));
         expect((await backup()).status).toBe("success");
+        const [first] = await complete();
+        const attributes = async (): Promise<unknown[]> => {
+            const { mode, mtimeMs } = await stat(join(archive, first, "a"));
+            return [mode & 0o777, mtimeMs, await readFile(join(archive, first, "a"), "utf8")];
+        };
+        const before = await attributes();
+        await writeFile(join(src, "new"), "new");
+        const report = await backup(
+            async (call, run) => {
+                const result = await run();
+                if (call === 1) {
+                    await chmod(join(src, "a"), 0o600);
+                    await utimes(join(src, "a"), new Date(), new Date());
+                    await writeFile(join(src, "new"), "newer");
+                }
+                return call === 1 && what === "a dropped link" ? { ...result, exitCode: 12 } : result;
+            },
+            { verify: what !== "a dropped link" },
+            {},
+            2,
+        );
+        expect(report.status).toBe("success");
+        expect(await attributes()).toEqual(before);
+        const last = (await complete()).at(-1) ?? "";
+        expect((await stat(join(archive, last, "a"))).mode & 0o777).toBe(0o600);
+    });
+
+    // A folder for each machine with its disk image in it. The images went, and the mirror deleted its copies under
+    // "Success"; the archive had nothing left either once retention had taken the last snapshot with files.
+    it.each([true, false])("folders without a file are an EMPTY source, for a snapshot and a mirror (looked at before the copy: %s)", async (before) => {
+        await rm(src, { recursive: true });
+        const images = ["web", "db", "mail", "git", "nas"].map((name) => join(src, name, "disk.img"));
+        for (const image of images) {
+            await mkdir(dirname(image), { recursive: true });
+            await writeFile(image, "image");
+        }
+        expect((await backup()).status).toBe("success");
+        const [good] = await complete();
+        await Promise.all(images.map((image) => rm(image)));
+        const refused = { status: "failed", reason: "content-collapse", error: expect.stringContaining("the source has NO FILES, only empty folders,") as string };
+        expect(await backup(undefined, {}, before ? { dryRun: true } : {})).toMatchObject(refused);
+        expect(await complete()).toEqual([good]);
+        expect(await mirror()).toMatchObject({ ...refused, error: expect.stringContaining("the source has NO FILES, only empty folders, and mirroring that deletes the whole copy") });
+        expect(await complete()).toEqual([good]);
     });
 
     it("a folder that nobody may look into is not all of it", async () => {

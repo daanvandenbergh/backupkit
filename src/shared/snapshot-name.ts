@@ -59,6 +59,11 @@ export function isPartialName(entry: string): boolean {
     return entry.endsWith(suffix) && parseSnapshotName(entry.slice(0, -suffix.length)) !== null;
 }
 
+/** The name of the newest in-progress snapshot among directory `entries`, without its ".partial", or null when there is none. */
+export function newestPartial(entries: readonly string[]): string | null {
+    return entries.filter(isPartialName).sort().at(-1)?.slice(0, -".partial".length) ?? null;
+}
+
 /**
  * True when a directory entry is a snapshot mid two-phase delete: a valid
  * snapshot name followed by exactly ".deleting".

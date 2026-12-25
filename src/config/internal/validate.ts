@@ -641,22 +641,26 @@ class Validator {
             for (const [index, pattern] of target.exclude.entries()) {
                 // As in a .gitignore. rsync takes it for a name, and nobody heard that the file was in no backup.
                 const name = pattern.slice(1);
-                const quoted = (patterns: string[]): string => patterns.map((one) => `"${one}"`).join(", ");
+                const quoted = (patterns: string[]): string => patterns.map((one) => JSON.stringify(one)).join(", ");
                 if (pattern === "!" && index > 0) {
                     this.warnings.push(`${path}.exclude: "!" cancels every pattern before it`);
                 } else if (pattern.startsWith("!") && name !== "" && target.exclude.length > 1) {
                     const others = target.exclude.filter((one) => one !== pattern);
+                    const write = shutOut(name, others, others)?.write ?? [`+ ${name}`];
                     this.warnings.push(
-                        `${path}.exclude: "${pattern}" takes nothing back from the other patterns, and only excludes what is called that - to keep "${name}" in the backup, ` +
-                            `write ${quoted(shutOut(name, others, others)?.write ?? [`+ ${name}`])} at the start of the list instead (if that is the name, write "- ${pattern}")`,
+                        `${path}.exclude: "${pattern}" takes nothing back from the other patterns, and only excludes what is called that` +
+                            (write.length === 0 ? "" : ` - to keep "${name}" in the backup, write ${quoted(write)} at the start of the list instead`) +
+                            ` (if that is the name, write ${quoted([`- ${pattern}`])})`,
                     );
                 } else if (pattern.startsWith("+ ")) {
                     const shut = shutOut(name.slice(1), target.exclude.slice(0, index), target.exclude);
                     if (shut !== null) {
                         this.warnings.push(
-                            `${path}.exclude: "${pattern}" keeps nothing, because "${shut.by}" ` +
-                                (shut.folder === null ? "comes before it, and the first pattern that matches decides" : `leaves out the folder "${shut.folder}", and nothing in it is looked at`) +
-                                ` - write ${quoted(shut.write)} at the start of the list instead`,
+                            shut.emptied
+                                ? `${path}.exclude: "${pattern}" keeps the folder, but "${shut.by}" leaves out what is in it - to keep that as well, add ${quoted(shut.write)} right before ${quoted([shut.by])}`
+                                : `${path}.exclude: "${pattern}" keeps nothing, because "${shut.by}" ` +
+                                  (shut.folder === null ? "comes before it, and the first pattern that matches decides" : `leaves out the folder "${shut.folder}", and nothing in it is looked at`) +
+                                  (shut.write.length === 0 ? "" : ` - write ${quoted(shut.write)} at the start of the list instead`),
                         );
                     }
                 }
@@ -664,7 +668,7 @@ class Validator {
                 const inside = source !== "" && bare.startsWith(`${source}/`) ? bare.slice(source.length) : /^\.\/./.test(bare) ? bare.slice(1) : null;
                 if (inside !== null) {
                     this.warnings.push(
-                        `${path}.exclude: "${pattern}" ${sign === "+ " ? "keeps" : "excludes"} nothing, because a pattern is compared with the path inside the source - write "${sign ?? ""}${inside}"`,
+                        `${path}.exclude: "${pattern}" ${sign === "+ " ? "keeps" : "excludes"} nothing, because a pattern is compared with the path inside the source - write ${quoted([`${sign ?? ""}${inside}`])}`,
                     );
                 }
             }

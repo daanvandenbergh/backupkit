@@ -394,6 +394,8 @@ export async function runTransfer(params: {
         files?: number;
         /** Empty the directory. */
         discard: () => Promise<void>;
+        /** Called before every pass but the first of the run: takes out what a finished snapshot has as well (`SnapshotStore.separatePartial`). */
+        separate?: () => Promise<void>;
     };
     /**
      * Mirror runs only: called before every pass but the first, and after a last
@@ -501,6 +503,7 @@ export async function runTransfer(params: {
         }
         if (attempts.length > 0) {
             await params.recheck?.();
+            await params.staging?.separate?.();
         }
         // An exclude, because `--delete-excluded` then also REMOVES what an
         // earlier pass left of it. Only a mirror keeps its older version.

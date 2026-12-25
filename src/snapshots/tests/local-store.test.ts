@@ -78,6 +78,65 @@ describe("LocalSnapshotStore", () => {
         });
     });
 
+    // A second pass over them changed the mode, the owner and the date of the file in every older snapshot too.
+    describe("separatePartial", () => {
+        /** An unfinished snapshot with a file that `OLD` has as well, one with two names in it, and one of its own. */
+        async function unfinished(): Promise<string> {
+            const partial = join(root, `${NEW}.partial`);
+            await makeDir(`${NEW}.partial`);
+            await link(join(root, OLD, "file.txt"), join(partial, "shared.txt"));
+            await writeFile(join(partial, "one.txt"), "x");
+            await link(join(partial, "one.txt"), join(partial, "two.txt"));
+            return partial;
+        }
+
+        it("takes out what a finished snapshot has as well, and leaves the rest", async () => {
+            await makeDir(OLD);
+            const partial = await unfinished();
+            await store.separatePartial(NEW);
+            // Which of the two names stays is up to the order of the folder.
+            expect((await readdir(partial)).filter((name) => !/^(one|two)/.test(name))).toEqual(["file.txt"]);
+            expect(await readdir(partial)).toHaveLength(2);
+            expect((await stat(join(root, OLD, "file.txt"))).nlink).toBe(1);
+        });
+
+        it("leaves everything while there is no finished one, and does nothing when there is no such one", async () => {
+            await makeDir(`${NEW}.partial`);
+            await link(join(root, `${NEW}.partial`, "file.txt"), join(root, `${NEW}.partial`, "again.txt"));
+            await store.separatePartial(NEW);
+            expect((await readdir(join(root, `${NEW}.partial`))).sort()).toEqual(["again.txt", "file.txt"]);
+            await makeDir(OLD);
+            await store.separatePartial(MID);
+            expect((await readdir(join(root, `${NEW}.partial`))).sort()).toEqual(["again.txt", "file.txt"]);
+            await expect(store.separatePartial("../x")).rejects.toThrow();
+        });
+
+        it("discards all of it when a file cannot be taken out", async () => {
+            await makeDir(OLD);
+            await unfinished();
+            vi.mocked(unlink).mockRejectedValueOnce(Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" }));
+            await store.separatePartial(NEW);
+            expect(await readdir(root)).toEqual([OLD]);
+        });
+    });
+
+    it("newestPartial and partialBytes: which unfinished one there is, and what deleting it would free", async () => {
+        expect(await store.newestPartial()).toBeNull();
+        await makeDir(OLD);
+        expect(await store.newestPartial()).toBeNull();
+        const partial = join(root, `${NEW}.partial`);
+        await mkdir(join(partial, "in"), { recursive: true });
+        expect([await store.newestPartial(), await store.partialBytes(NEW), await store.partialBytes(MID)]).toEqual([NEW, 0, 0]);
+        await writeFile(join(partial, "in", "big"), Buffer.alloc(200_000, 1));
+        await link(join(root, OLD, "file.txt"), join(partial, "shared.txt"));
+        // On the disk, so in whole blocks. Not what a snapshot has as well.
+        const own = (await stat(join(partial, "in", "big"))).blocks * 512;
+        expect(own).toBeGreaterThanOrEqual(200_000);
+        expect(await store.partialBytes(NEW)).toBe(own);
+        await expect(store.partialBytes("../x")).rejects.toThrow();
+        expect((await readdir(root)).sort()).toEqual([OLD, `${NEW}.partial`]);
+    });
+
     describe("claimPartial", () => {
         // Its disk was ejected: a directory made in that place is one on the
         // system disk, and every later run would fill that up instead.
@@ -127,6 +186,16 @@ describe("LocalSnapshotStore", () => {
             await makeDir(MID);
             await store.claimPartial(NEW);
             expect((await readdir(root)).sort()).toEqual([MID]);
+        });
+
+        // Minutes with a million files in it, and Ctrl-C had to wait for all of them.
+        it("a stop ends the work on an unfinished one, and what is in it stays", async () => {
+            await makeDir(`${MID}.partial`);
+            await makeDir(OLD);
+            await link(join(root, OLD, "file.txt"), join(root, `${MID}.partial`, "shared.txt"));
+            await expect(store.claimPartial(NEW, AbortSignal.abort(new Error("stopped")))).rejects.toThrow("stopped");
+            const [left] = (await readdir(root)).filter((name) => name.endsWith(".partial"));
+            expect((await readdir(join(root, left))).sort()).toEqual(["file.txt", "shared.txt"]);
         });
 
         it("a leftover that cannot be deleted does not stop the run", async () => {
@@ -245,6 +314,15 @@ describe("LocalSnapshotStore", () => {
             await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: false });
             expect(await readdir(root)).toEqual([OLD]);
             expect((await stat(join(root, OLD, "file.txt"))).nlink).toBe(1);
+        });
+
+        // With a million files it takes longer than a service gets to stop.
+        it("a stop ends it, and nothing is discarded for that", async () => {
+            await makeDir(OLD);
+            await makeDir(`${MID}.partial`);
+            await expect(store.claimPartial(NEW, AbortSignal.abort())).rejects.toThrow(/abort/i);
+            await expect(store.separatePartial(MID, AbortSignal.abort())).rejects.toThrow(/abort/i);
+            expect((await readdir(root)).sort()).toEqual([OLD, `${MID}.partial`]);
         });
 
         it("still resumes a link-free partial (the first-ever transfer, where a resume actually pays)", async () => {

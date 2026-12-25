@@ -1143,8 +1143,10 @@ describe("check", () => {
         { what: "nobody knows the account of an alias", over: {}, euid: 0, user: null, says: false },
         { what: "somebody pushes their own files", over: {}, euid: 501, user: "backup", says: false },
         { what: "owners are not asked for", over: { preserveOwnership: false }, euid: 0, user: "backup", says: false },
+        // The account of an alias was taken for that of a push: "Pull instead", of a pull.
+        { what: "it is a pull", over: {}, direction: "pull" as const, euid: 0, user: "backup", says: false },
         { what: "the target is switched off", over: {}, enabled: false, euid: 0, user: "backup", says: false },
-    ])("says whose the files on the server are: $what", async ({ over, enabled = true, euid, user, says }) => {
+    ])("says whose the files on the server are: $what", async ({ over, enabled = true, direction = "push" as const, euid, user, says }) => {
         for (const kind of ["alias", "explicit"] as const) {
             if (kind === "explicit" && user === null) {
                 continue;
@@ -1152,7 +1154,7 @@ describe("check", () => {
             const remote = (
                 kind === "alias" ? { kind, restrictedShell: false, name: "srv", alias: "myserver" } : { kind, restrictedShell: false, name: "srv", host: "h", user, port: 22 }
             ) as ResolvedRemote;
-            const base = makeTarget({ name: "www", direction: "push", remoteName: "srv", dst: { kind: "remote", remote, path: "/srv/b" }, destination: "/srv/b" });
+            const base = makeTarget({ name: "www", direction, remoteName: "srv", dst: { kind: "remote", remote, path: "/srv/b" }, destination: "/srv/b" });
             const targets = [{ ...base, enabled, rsync: { ...base.rsync, ...over } }];
             const h = fakeDeps({ euid, config: { ...makeConfig({ configPath: "/etc/backupkit/config.jsonc", stateDir: "/var/lib/backupkit", targets }), remotes: { srv: remote } } });
             const resolved = kind === "alias" && user !== null ? { hostname: "h", user, port: "22", proxied: false } : null;

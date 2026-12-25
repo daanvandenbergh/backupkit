@@ -698,6 +698,106 @@ describe("runTarget pipeline", () => {
         expect(await runTarget({ ...target, minFree: null }, deps, { dryRun: true })).toMatchObject({ status: "success", reason: "dry-run" });
     });
 
+    // Half of a 300 MB file was there: it counted in full, next to the space that the half took, and every run after one
+    // dropped link was refused.
+    describe("a disk that is short next to an unfinished snapshot", () => {
+        const MIB = 1024 * 1024;
+        const UNFINISHED = "2026-08-09T000000Z";
+
+        /** Run over an unfinished snapshot of `own` MiB, with `free` MiB free; going on asks for `rest` MiB, and starting over for `all`. */
+        async function short(sizes: { own: number | null; free: number; rest: number; all: number; freed?: boolean; none?: boolean }, options: TargetRunOptions = {}) {
+            const store = new FakeStore();
+            store.names = ["2026-08-01T000000Z"];
+            store.partials = sizes.none === true ? [] : [`${UNFINISHED}.partial`];
+            store.free = sizes.free * MIB;
+            store.ownBytes = sizes.own === null ? null : sizes.own * MIB;
+            const discard = store.discardPartial.bind(store);
+            store.discardPartial = async (name) => {
+                store.free += sizes.freed === false ? 0 : (sizes.own ?? 0) * MIB;
+                return discard(name);
+            };
+            const asked: string[] = [];
+            const staging: unknown[] = [];
+            const transfer = fakeTransfer(makeTransferResult());
+            const { log, lines } = captureLogger();
+            const deps = makeDeps(store, {
+                log,
+                estimate: async ({ spec }) => {
+                    asked.push(spec.dst.path.split("/").at(-1) ?? "");
+                    return makeStats({ totalTransferredSize: (asked.length === 1 ? sizes.rest : sizes.all) * MIB, deletedFiles: 0 });
+                },
+                transfer: async (params) => (staging.push(params.staging?.resumed), transfer(params)),
+            });
+            const report = await runTarget(makeTarget({ minFree: { kind: "bytes", bytes: 41 * MIB } }), deps, options);
+            return { report, store, asked, staging, lines };
+        }
+
+        it("starts over when that makes the room", async () => {
+            const { report, store, asked, staging, lines } = await short({ own: 200, free: 625, rest: 300, all: 310 });
+            // Of all of it, not of the rest.
+            expect(report).toMatchObject({ status: "success", stats: { deltaBytes: 310 * MIB } });
+            // The second time as if there were no unfinished one.
+            expect(asked).toHaveLength(2);
+            expect(asked[0]).toBe(`${SNAP}.partial`);
+            expect(asked[1]).not.toBe(asked[0]);
+            expect(store.calls.filter((call) => /^(partialBytes|discardPartial)/.test(call))).toEqual([`partialBytes:${SNAP}`, `discardPartial:${SNAP}`]);
+            expect(staging).toEqual([false]);
+            expect(lines.filter((line) => line.includes("starting over"))).toHaveLength(1);
+            expect(lines.filter((line) => line.includes("resuming the unfinished run"))).toEqual([]);
+        });
+
+        // Days of a slow link, for the space that something else took.
+        it("keeps what was sent when that makes no difference, and says what is missing", async () => {
+            const { report, store, asked } = await short({ own: 200, free: 300, rest: 300, all: 500 });
+            expect(report).toMatchObject({ status: "skipped", reason: "disk-low", error: expect.stringMatching(/^not enough.*free$|^needs .* only 300\.0 MiB free$/) as string });
+            expect(asked).toHaveLength(2);
+            expect(store.partials).toEqual([`${SNAP}.partial`]);
+        });
+
+        it("does not ask for it while there is room to go on", async () => {
+            const { report, store, asked, staging } = await short({ own: 200, free: 700, rest: 300, all: 500 });
+            expect([report.status, asked, staging]).toEqual(["success", [`${SNAP}.partial`], [true]]);
+            expect(store.calls.some((call) => call.startsWith("partialBytes"))).toBe(false);
+        });
+
+        it("waits for the next run when the disk does not say yet that the space is free", async () => {
+            const { report, store } = await short({ own: 200, free: 625, rest: 300, all: 300, freed: false });
+            expect(report).toMatchObject({ status: "skipped", reason: "disk-low" });
+            expect(store.partials).toEqual([]);
+        });
+
+        it("on a server, where nobody can tell, it says what takes the space as well", async () => {
+            const { report, store, asked } = await short({ own: null, free: 625, rest: 300, all: 300 });
+            expect(report).toMatchObject({
+                status: "skipped",
+                reason: "disk-low",
+                error: expect.stringContaining(`free; the unfinished snapshot ${SNAP}.partial takes space there as well - if this lasts, delete it, and the next run starts over`) as string,
+            });
+            expect([asked.length, store.partials]).toEqual([1, [`${SNAP}.partial`]]);
+        });
+
+        it("says nothing of an unfinished one when there is none", async () => {
+            const { report, store, asked } = await short({ own: null, free: 300, rest: 300, all: 300, none: true });
+            expect(report).toMatchObject({ status: "skipped", reason: "disk-low", error: expect.not.stringContaining("unfinished") as string });
+            expect(asked).toHaveLength(1);
+            expect(store.calls.some((call) => call.startsWith("partialBytes"))).toBe(false);
+        });
+
+        // "skipped, disk-low", and the real run right after it succeeded.
+        it("a dry run counts what the unfinished one has, says the same, and changes nothing", async () => {
+            const on = await short({ own: 200, free: 700, rest: 300, all: 500 }, { dryRun: true });
+            expect([on.report.reason, on.asked]).toEqual(["dry-run", [`${UNFINISHED}.partial`]]);
+            const over = await short({ own: 200, free: 625, rest: 300, all: 300 }, { dryRun: true });
+            expect(over.report).toMatchObject({ status: "success", reason: "dry-run" });
+            const full = await short({ own: 200, free: 300, rest: 300, all: 500 }, { dryRun: true });
+            expect(full.report).toMatchObject({ status: "skipped", reason: "disk-low" });
+            for (const { store } of [on, over, full]) {
+                expect(store.partials).toEqual([`${UNFINISHED}.partial`]);
+                expect(store.calls.some((call) => /^(claim|discard|separate)/.test(call))).toBe(false);
+            }
+        });
+    });
+
     // "needs 256.0 MiB plus a 35.0 MiB floor, only 699.4 MiB free", of a disk that was short of inodes.
     it("says of what there is not enough", async () => {
         const store = new FakeStore();
@@ -755,7 +855,7 @@ describe("runTarget pipeline", () => {
                 transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ totalTransferredSize: 999 }) })),
             }),
         );
-        expect(report.stats).toEqual({ filesTransferred: 3, bytesTransferred: 999, totalFiles: 10, deltaBytes: 4242 });
+        expect(report.stats).toEqual({ filesTransferred: 3, bytesTransferred: 999, totalFiles: 10, folders: 0, deltaBytes: 4242 });
     });
 
     // One of two files cannot be read and the other one is deleted in time: only the top folder is left. Or only folders are.
@@ -764,7 +864,8 @@ describe("runTarget pipeline", () => {
         async (stored, storedFiles, status) => {
             const store = new FakeStore();
             const transfer = fakeTransfer(makeTransferResult({ status: "warning", skippedFiles: ["/s/a"], stored, storedFiles }));
-            expect((await runTarget(makeTarget(), makeDeps(store, { transfer }))).status).toBe(status);
+            const report = await runTarget(makeTarget(), makeDeps(store, { transfer }));
+            expect([report.status, report.storedFiles]).toEqual([status, storedFiles ?? undefined]);
             expect(store.names).toEqual(status === "failed" ? [] : [SNAP]);
             // Nothing is missing, so that is all there is.
             const whole = fakeTransfer(makeTransferResult({ stored, storedFiles }));

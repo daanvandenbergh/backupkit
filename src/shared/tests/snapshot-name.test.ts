@@ -4,6 +4,7 @@ import {
     formatSnapshotName,
     isDeletingName,
     isPartialName,
+    newestPartial,
     parseSnapshotName,
 } from "../snapshot-name.js";
 
@@ -82,6 +83,16 @@ describe("lexical sort = chronological sort", () => {
     it("names are fixed width", () => {
         const names = [new Date(0), new Date(Date.UTC(2099, 11, 31, 23, 59, 59))].map(formatSnapshotName);
         expect(new Set(names.map((name) => name.length)).size).toBe(1);
+    });
+});
+
+describe("newestPartial", () => {
+    it("the last by its date, without the suffix, and nothing else", () => {
+        const [a, b] = ["2026-08-09T031502Z", "2026-08-10T031502Z"];
+        expect(newestPartial([`${b}.partial`, `${a}.partial`, "2026-08-11T031502Z", "2026-08-12T031502Z.deleting", "zz.partial"])).toBe(b);
+        expect(newestPartial([`${a}.partial`, `${b}.partial`, "2026-08-08T031502Z.partial"])).toBe(b);
+        expect(newestPartial([a, "notes.partial"])).toBeNull();
+        expect(newestPartial([])).toBeNull();
     });
 });
 

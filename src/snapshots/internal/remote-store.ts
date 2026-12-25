@@ -18,7 +18,7 @@ import { formatUtc } from "../../shared/format.js";
 import type { Logger } from "../../shared/logger.js";
 import { sanitize } from "../../shared/sanitize.js";
 import { NO_RETRY_POLICY, withTransientRetry, type RetryPolicy } from "../../shared/retry.js";
-import { formatSnapshotName, isDeletingName, isPartialName, parseSnapshotName } from "../../shared/snapshot-name.js";
+import { formatSnapshotName, isDeletingName, isPartialName, newestPartial, parseSnapshotName } from "../../shared/snapshot-name.js";
 import type { SnapshotStore } from "../store.js";
 import { newestUndeletable } from "../types.js";
 import {
@@ -738,6 +738,19 @@ export class RemoteSnapshotStore implements SnapshotStore {
             );
         }
         return { resumed: true };
+    }
+
+    /** See `SnapshotStore.newestPartial`. */
+    async newestPartial(): Promise<string | null> {
+        return newestPartial(await this.listEntries());
+    }
+
+    /** Does nothing: the push jail has no command for it (an accepted risk, for the mode, owner and date of a file only). */
+    async separatePartial(): Promise<void> {}
+
+    /** Not known: the push jail has no command that counts the bytes of a folder. */
+    async partialBytes(): Promise<null> {
+        return null;
     }
 
     /**

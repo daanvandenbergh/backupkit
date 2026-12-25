@@ -336,6 +336,23 @@ export function handOnFolders(own: readonly string[], earlier: readonly string[]
     return [...own, ...earlier.filter((id) => !written.has(id.split(" ")[0]))].slice(0, FOLDERS_KEPT);
 }
 
+/** The two counts of `RunStats` that say how many files a source or a snapshot has. */
+type FileCount = Pick<RunStats, "totalFiles" | "folders">;
+
+/** How many files that is, without the folders when somebody has counted those. */
+export function countFiles({ totalFiles, folders }: FileCount): number {
+    return totalFiles - (folders ?? 0);
+}
+
+/**
+ * Whether there is not one file in it. rsync counts folders as well, the source folder itself among
+ * them: a source with nothing left but a folder for every database "had 6 files", and a mirror deleted
+ * its whole copy under "Success".
+ */
+export function hasNoFiles(count: FileCount): boolean {
+    return count.totalFiles <= 1 || countFiles(count) <= 0;
+}
+
 /** Whether the snapshot of a run has far fewer files than an earlier one, and nobody has said since that this is right. */
 function shrunk(report: TargetRunReport): boolean {
     return (report.contentCollapse ?? null) !== null && report.collapseAccepted !== true;
@@ -356,13 +373,28 @@ export function mayBeEmpty(report: TargetRunReport): boolean {
 }
 
 /**
- * How many files and folders a run put in its snapshot: those it found in the
+ * `stats` with how many files and folders a run put in its snapshot: those it found in the
  * source, without the ones it could not copy. A source whose files nobody may
  * read any more lists as many as ever, and retention went on until the last
  * snapshot with files was gone.
  */
-export function savedFiles(stats: RunStats, missing: Pick<TargetRunReport, "skippedFiles" | "skippedCount" | "mergedNames" | "stored">): number {
-    return missing.stored ?? stats.totalFiles - (missing.skippedCount ?? missing.skippedFiles.length) - (missing.mergedNames ?? 0);
+export function savedStats(stats: RunStats, missing: Pick<TargetRunReport, "skippedFiles" | "skippedCount" | "mergedNames" | "stored" | "storedFiles">): RunStats {
+    const totalFiles = missing.stored ?? stats.totalFiles - (missing.skippedCount ?? missing.skippedFiles.length) - (missing.mergedNames ?? 0);
+    const folders = missing.storedFiles === undefined ? stats.folders : Math.max(0, totalFiles - missing.storedFiles);
+    return { ...stats, totalFiles, ...(stats.folders === undefined ? {} : { folders }) };
+}
+
+/** What the runs that failed since hand on of the last good one, for the guards that compare with it; null when this report has nothing of the kind. */
+function handedOn(report: TargetRunReport): FileCount | null {
+    if (typeof report.baselineFiles === "number") {
+        return { totalFiles: report.baselineFiles, folders: report.baselineFolders };
+    }
+    // Version 2.5.0 compared with a count that can be too high (see `newestStats`).
+    if (!shrunk(report) || report.archive === undefined || typeof report.contentCollapse?.previousFiles !== "number") {
+        return null;
+    }
+    const { previousFiles, previousFolders } = report.contentCollapse;
+    return { totalFiles: previousFiles + (previousFolders ?? 0), folders: previousFolders };
 }
 
 /** Whether a report shows by itself that there have been files in the archive. */
@@ -370,8 +402,8 @@ function provesFiles(report: TargetRunReport): boolean {
     return (
         typeof report.lookedUpTo === "string" ||
         (report.contentCollapse ?? null) !== null ||
-        (report.baselineFiles ?? 0) > 1 ||
-        (completed(report) && report.snapshot !== null && (report.stats?.totalFiles ?? 0) > 1)
+        (typeof report.baselineFiles === "number" && !hasNoFiles({ totalFiles: report.baselineFiles, folders: report.baselineFolders })) ||
+        (completed(report) && report.snapshot !== null && !hasNoFiles(report.stats ?? { totalFiles: 0 }))
     );
 }
 
@@ -430,7 +462,7 @@ export function latestBackup(a: Date | null, b: Date | null, now: Date): Date | 
 }
 
 /**
- * Stats of the newest TRUSTED run (of a snapshot, what is in it: `savedFiles`) -
+ * Stats of the newest TRUSTED run (of a snapshot, what is in it: `savedStats`) -
  * the newest report that completed a transfer
  * AND did not itself trip the content-collapse tripwire (reports newest first,
  * as `readTargetReports` returns them), or null when no such run is on record.
@@ -463,10 +495,9 @@ export function newestStats(reports: readonly TargetRunReport[], now: Date = new
     const known = past.length < REPORTS_KEPT ? reports : past;
     const accepted = known.findIndex(completed);
     for (const report of known[accepted]?.collapseAccepted === true ? known.slice(accepted) : known) {
-        // Version 2.5.0 compared with a count that can be too high (see below).
-        const handed = report.baselineFiles ?? (shrunk(report) && report.archive !== undefined ? report.contentCollapse?.previousFiles : undefined);
-        if (typeof handed === "number") {
-            return { filesTransferred: 0, bytesTransferred: 0, totalFiles: handed, deltaBytes: 0 };
+        const handed = handedOn(report);
+        if (handed !== null) {
+            return { filesTransferred: 0, bytesTransferred: 0, ...handed, deltaBytes: 0 };
         }
         if (shrunk(report)) {
             continue;
@@ -485,7 +516,7 @@ export function newestStats(reports: readonly TargetRunReport[], now: Date = new
             continue;
         }
         if (report.stats !== null && report.stats !== undefined) {
-            return report.snapshot === null ? report.stats : { ...report.stats, totalFiles: savedFiles(report.stats, report) };
+            return report.snapshot === null ? report.stats : savedStats(report.stats, report);
         }
     }
     return null;
@@ -519,7 +550,8 @@ export function openCollapse(reports: readonly TargetRunReport[]): NonNullable<T
  * accept: no shrink, or a count that is not known.
  */
 export async function acceptShrink(stateDir: string, reports: readonly TargetRunReport[]): Promise<number | null> {
-    const files = openCollapse(reports)?.files ?? null;
+    const open = openCollapse(reports);
+    const files = open?.files ?? null;
     if (files === null) {
         return null;
     }
@@ -527,7 +559,12 @@ export async function acceptShrink(stateDir: string, reports: readonly TargetRun
     if (runs.length === 0) {
         // Its report is gone, so the newest one that hands the old count on takes the new one.
         const newest = reports.find((report) => typeof report.baselineFiles === "number") as TargetRunReport;
-        await writeTargetReport(stateDir, { ...newest, baselineFiles: files, openCollapse: undefined });
+        await writeTargetReport(stateDir, {
+            ...newest,
+            // With the source folder, as rsync counts, when it is without the folders.
+            ...(open?.previousFolders === undefined ? { baselineFiles: files, baselineFolders: undefined } : { baselineFiles: files + 1, baselineFolders: 1 }),
+            openCollapse: undefined,
+        });
     }
     const whole = runs.findIndex((report) => !shrunk(report));
     for (const report of runs.slice(0, whole < 0 ? undefined : whole)) {
@@ -924,8 +961,7 @@ export function snapshotCaveat(report: TargetRunReport): string | null {
     if (merged > 0) {
         return `NOT complete - missing ${merged} file${merged === 1 ? "" : "s"} or folders whose names differ from another one only in upper and lower case or in how an accent is written`;
     }
-    // rsync counts the source directory itself.
-    if (typeof report.stats?.totalFiles === "number" && report.stats.totalFiles <= 1) {
+    if (typeof report.stats?.totalFiles === "number" && hasNoFiles(report.stats)) {
         return `EMPTY - ${NO_FILES}`;
     }
     return null;

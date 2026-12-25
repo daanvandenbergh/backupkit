@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { LockHeldError } from "../../shared/errors.js";
+import { newestPartial } from "../../shared/snapshot-name.js";
 import { Logger } from "../../shared/logger.js";
 import type { ResolvedConfig, ResolvedTarget } from "../../config/types.js";
 import type { ExecOptions, ExecResult } from "../../exec/exec.js";
@@ -105,6 +106,25 @@ export class FakeStore implements SnapshotStore {
         const keep = sorted.at(-1);
         this.partials = keep === undefined ? [] : [`${newName}.partial`];
         return { resumed: keep !== undefined };
+    }
+
+    /** The newest partial, without its suffix. */
+    async newestPartial(): Promise<string | null> {
+        return newestPartial(this.partials);
+    }
+
+    /** Recorded, and nothing else. */
+    async separatePartial(name: string): Promise<void> {
+        this.calls.push(`separatePartial:${name}`);
+    }
+
+    /** What `partialBytes` answers: null, as a server does. */
+    ownBytes: number | null = null;
+
+    /** The configured size of the partial. */
+    async partialBytes(name: string): Promise<number | null> {
+        this.calls.push(`partialBytes:${name}`);
+        return this.ownBytes;
     }
 
     /** Drop this run's partial. */

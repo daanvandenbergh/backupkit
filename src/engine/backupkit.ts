@@ -77,6 +77,7 @@ import {
     aheadOf,
     forgetAhead,
     forgetReport,
+    hasNoFiles,
     insertionProblem,
     KIND_CAVEAT,
     latestBackup,
@@ -96,6 +97,7 @@ import {
     openCollapse,
     readTargetReports,
     recordEmpty,
+    reportDir,
     runIdFor,
     snapshotCaveat,
     maybeSaved,
@@ -137,6 +139,9 @@ import type {
     TargetStatus,
     TargetUnlockReport,
 } from "./types.js";
+
+/** In the place of a folder in a history mark: the run that left it wrote to another `destination`, and the snapshots were moved here since. */
+const MOVED = "moved";
 
 /** The exec/ spawn function shape (injectable for tests). */
 type ExecFn = (bin: string, args: readonly string[], options?: ExecOptions) => Promise<ExecResult>;
@@ -434,6 +439,9 @@ export class Backupkit {
 
     /** Why a remote cannot be used - one of its files, or its key: remote name -> actionable message. Its targets fail individually. */
     private keyFailures = new Map<string, string>();
+
+    /** The snapshots that were in the archive of each target when this process last looked. */
+    private readonly listed = new Map<string, readonly string[]>();
 
     /** Sticky disk-low state per target (one error log per transition). */
     private readonly diskLowTargets = new Set<string>();
@@ -1037,7 +1045,7 @@ export class Backupkit {
             );
         }
         const log = this.log.with({ target: target.name });
-        return openStore(
+        const store = openStore(
             { name: target.name, dst: target.dst, jail: target.jail },
             {
                 log,
@@ -1054,6 +1062,13 @@ export class Backupkit {
                         : undefined,
             },
         );
+        const list = store.listComplete.bind(store);
+        store.listComplete = async () => {
+            const names = await list();
+            this.listed.set(target.name, names);
+            return names;
+        };
+        return store;
     }
 
     /**
@@ -1083,10 +1098,42 @@ export class Backupkit {
         return { here, elsewhere: last === null ? elsewhere : elsewhere.add(formatSnapshotName(last)) };
     }
 
-    /** What tells whether a run of this target wrote to another folder than the one that its archive is in now. */
+    /**
+     * What tells whether a run of this target wrote to another folder than the one that its archive is in now. Also on a disk
+     * that gives its folders other numbers when it is mounted again: all that it costs is that the newest snapshot is
+     * compared with the source. With two such disks in each other's place, each target deleted the backups of the other.
+     */
     private async awayFrom(target: ResolvedTarget): Promise<IsAway> {
         const here = target.dst.kind === "local" ? await this.folderOf(target) : null;
-        return (folder) => folder !== undefined && isElsewhere(here, [folder]);
+        return (folder) => folder === MOVED || (folder !== undefined && here !== null && !isSameFolder(folder, here.id));
+    }
+
+    /**
+     * The reports of the runs to the place that the snapshots of a target came from: its `destination` was changed, and no run
+     * but `current` is on record about where it is now. None when there is one, or when nobody has listed the archive, or for a mirror.
+     */
+    private async movedFrom(target: ResolvedTarget, current?: string): Promise<TargetRunReport[]> {
+        const names = this.listed.get(target.name) ?? [];
+        if (target.mode === "mirror" || names.length === 0 || (await this.reportsOf(target)).some(({ runId }) => runId !== current)) {
+            return [];
+        }
+        const reports = ofMode(await this.reportsOf(target, true), target.mode).filter(({ runId }) => runId !== current);
+        const last = reports.find((report) => {
+            const date = validDate(report.lastSuccessAt ?? "");
+            return [madeSnapshot(report), date === null ? null : formatSnapshotName(date)].some((name) => name !== null && names.includes(name));
+        });
+        return last === undefined ? [] : reports.filter(({ archive }) => archive === last.archive);
+    }
+
+    /**
+     * The reports that say what keeps retention from deleting: how many files there were, a shrink that nobody has accepted,
+     * and snapshots of something else. Those of the place that the archive came from until there is a run here, as if about
+     * another disk: somebody moved an archive that only grew, because of a shrink, to a bigger disk, and the first run there
+     * deleted every full snapshot. `current` is the run that asks, when that may have written something down already.
+     */
+    private async guardedBy(target: ResolvedTarget, current?: string): Promise<TargetRunReport[]> {
+        const moved = await this.movedFrom(target, current);
+        return moved.length === 0 ? this.reportsOf(target) : moved.map((report) => ({ ...report, folders: [MOVED] }));
     }
 
     /** Those of the snapshots `names` in the archive that are backups of this target (`ownAmong`). */
@@ -1098,7 +1145,11 @@ export class Backupkit {
     /** Those of them that nothing but their name says it of (`TargetRunnerDeps.byName`). */
     private async byNameAmong(target: ResolvedTarget, names: string[]): Promise<string[]> {
         const { here, elsewhere } = await this.madeBy(target);
-        return isJudged(names, await this.reportsOf(target), await this.awayFrom(target)) ? [] : names.filter((name) => elsewhere.has(name) && !here.has(name));
+        const [reports, isAway] = [await this.reportsOf(target), await this.awayFrom(target)];
+        // Two disks that take turns, and are made equal then: what is new here was made on the other one.
+        const mark = isJudged(names, reports, isAway) ? newestHistoryMark(reports, names, isAway) : null;
+        const isNew = (name: string): boolean => name > (mark?.newest ?? "") && !mark?.strangers?.includes(name) && !mark?.others?.includes(name);
+        return names.filter((name) => elsewhere.has(name) && !here.has(name) && isNew(name));
     }
 
     /** The newest backup among `some` of the snapshots `all` in the archive of a target. One without files is none while there are files in another. */
@@ -1162,14 +1213,15 @@ export class Backupkit {
         }
         const now = this.deps.now();
         const seen = parseSnapshotName(genuine ?? "");
-        if (strange) {
+        // By nothing but its name it is not known to be one of this target. A run finds out and puts it on record; without that,
+        // `status` said for a month that there was no backup, and `run` that there was nothing to do.
+        if (strange || (seen !== null && (await this.byNameAmong(target, [formatSnapshotName(seen)])).length > 0)) {
             return null;
         }
         if (seen !== null) {
             await this.ensureBackoffState(target);
             const settled = this.backoff.sawBackup(target.name, seen, !isDue(target.schedule, seen, now));
-            // By nothing but its name it is not known to be one of this target: only a run can tell, and this would tell the run.
-            if (settled && record && (await this.byNameAmong(target, [formatSnapshotName(seen)])).length === 0) {
+            if (settled && record) {
                 // `status` reads nothing but reports, and would go on showing
                 // the failure this backup has settled, or no backup at all.
                 this.log.info(`this window's backup is already in the archive - snapshot ${formatSnapshotName(seen)}`, {
@@ -1229,15 +1281,18 @@ export class Backupkit {
      *
      * Linux gives a folder on an exFAT or FAT disk, and on some network shares, another
      * number when it is mounted again. So an unknown one says something only on a disk
-     * that is known to keep them.
+     * that is known to keep them. A Linux from before 2017, as on many a NAS, does not tell Node when a folder was
+     * made, and Node then gives the time of its last change: the archive was "another folder" at every run.
      */
-    private async folderOf({ src, dst }: ResolvedTarget, signal?: AbortSignal): Promise<DestinationFolder | null> {
+    private async folderOf({ name, src, dst }: ResolvedTarget, signal?: AbortSignal): Promise<DestinationFolder | null> {
         let lasting = false;
         const ask = async (): Promise<string> => {
             if (dst.kind === "local") {
-                const { ino, birthtimeNs } = await stat(dst.path, { bigint: true });
+                const { ino, birthtimeNs, ctimeNs } = await stat(dst.path, { bigint: true });
+                // A new folder has the same two. The one of the reports has changed at every run.
+                const runs = birthtimeNs === ctimeNs ? await stat(reportDir(this.config.stateDir, name), { bigint: true }).catch(() => null) : null;
                 lasting = await keepsNumbers(dst.path);
-                return `${ino}:${birthtimeNs}`;
+                return runs !== null && runs.birthtimeNs === runs.ctimeNs ? "" : `${ino}:${birthtimeNs}`;
             }
             // Linux, and then a Mac or BSD.
             for (const format of [["-c", "%i:%W"], ["-f", "%i:%B"]]) {
@@ -1327,7 +1382,8 @@ export class Backupkit {
     /** Change the run history of a target as it is on disk. What was done to the archive is done, so a state directory that takes nothing is a warning. */
     private async correctHistory(target: ResolvedTarget, change: (reports: TargetRunReport[]) => Promise<void>): Promise<void> {
         try {
-            await change(await this.recorded(target));
+            const moved = await this.movedFrom(target);
+            await change(moved.length === 0 ? await this.recorded(target) : moved);
         } catch (error) {
             this.log.warn("could not correct the run history, so `backupkit status` can be out of date", {
                 target: target.name,
@@ -1479,7 +1535,9 @@ export class Backupkit {
                 );
             }
         } catch (error) {
-            const made = madeSnapshot(report);
+            // Of a run that found this window's backup there, that one: it looked again every 30 seconds otherwise.
+            const found = report.reason === "window" ? validDate(report.lastSuccessAt ?? "") : null;
+            const made = found === null ? madeSnapshot(report) : formatSnapshotName(found);
             if (made !== null) {
                 // Retention left them alone for good: as far as it knew, nobody had made them.
                 this.unwritten.set(target.name, (this.unwritten.get(target.name) ?? new Set()).add(made));
@@ -1513,19 +1571,21 @@ export class Backupkit {
         this.stampLastSuccess(report);
         Object.assign(report, this.aboutTarget(target));
         // Without what this run has written down of itself already.
-        const earlier = (await this.reportsOf(target)).filter(({ runId }) => runId !== report.runId);
+        const earlier = (await this.guardedBy(target, report.runId)).filter(({ runId }) => runId !== report.runId);
         if (report.contentCollapse && report.snapshot !== null) {
             report.contentCollapse.since = openCollapse(earlier)?.since ?? report.snapshot;
         }
         if (report.lastSuccessAt !== undefined) {
-            report.baselineFiles = newestStats(earlier, this.deps.now())?.totalFiles;
+            const baseline = newestStats(earlier, this.deps.now());
+            report.baselineFiles = baseline?.totalFiles;
+            report.baselineFolders = baseline?.folders;
             report.openCollapse = openCollapse(earlier) ?? undefined;
         }
-        const folders = handOnFolders(report.folders ?? [], knownFolders(earlier));
+        const folders = handOnFolders(report.folders ?? [], knownFolders(earlier).filter((id) => id !== MOVED));
         if (folders.length > 0) {
             report.folders = folders;
         }
-        if (typeof report.completeCount !== "number") {
+        if (typeof report.completeCount !== "number" && report.historyMark === undefined) {
             report.historyMark = newestHistoryMark(earlier) ?? undefined;
         }
         await writeTargetReport(this.config.stateDir, report);
@@ -1539,8 +1599,9 @@ export class Backupkit {
     private stampLastSuccess(report: TargetRunReport): void {
         const last = this.backoff.lastSuccessFor(report.target);
         if (report.status !== "success" && report.status !== "warning" && (last !== null || this.rehydrated.has(report.target))) {
-            // What this run has found in the archive counts too: after a change of `stateDir` no report knows of it yet.
-            report.lastSuccessAt = last?.toISOString() ?? report.lastSuccessAt ?? null;
+            // What this run has found in the archive counts too: after a change of `stateDir` no report knows of it yet, and
+            // another machine can have made a later one.
+            report.lastSuccessAt = latestBackup(last, validDate(report.lastSuccessAt ?? ""), this.deps.now())?.toISOString() ?? null;
         }
     }
 
@@ -1915,11 +1976,12 @@ export class Backupkit {
                 transfer: this.deps.transfer,
                 estimate: this.deps.estimate,
                 execFn: this.deps.execFn,
-                diskLowTargets: this.diskLowTargets,
+                // A dry run says it for itself: the real one after it was refused without a word.
+                diskLowTargets: options.dryRun === true ? new Set() : this.diskLowTargets,
                 previousStats: async () =>
-                    newestStats(await this.reportsOf(target), this.deps.now()),
+                    newestStats(await this.guardedBy(target), this.deps.now()),
                 previousHistory: async (complete, seen) =>
-                    markFor(complete, await this.reportsOf(target), { ...seen, ours: [...seen.ours, ...(await this.madeBy(target)).here] }, await this.awayFrom(target)),
+                    markFor(complete, await this.guardedBy(target), { ...seen, ours: [...seen.ours, ...(await this.madeBy(target)).here] }, await this.awayFrom(target)),
                 ours: (names) => this.oursAmong(target, names),
                 byName: (names) => this.byNameAmong(target, names),
                 sort: (names) => this.sortFor(target, store, names),
@@ -1969,9 +2031,10 @@ export class Backupkit {
         this.lockHeldBy.delete(target.name);
 
         // Disk-low bookkeeping for the damping above.
-        if (report.status === "skipped" && report.reason === "disk-low") {
+        const isLow = report.status === "skipped" && report.reason === "disk-low";
+        if (isLow && options.dryRun !== true) {
             this.diskLowCheckedAt.set(target.name, { at: this.deps.now().getTime(), error: report.error });
-        } else {
+        } else if (!isLow) {
             this.unblocked(target);
         }
 
@@ -1980,7 +2043,7 @@ export class Backupkit {
         // rehydration and status() derive from. What is on disk decides: a cron
         // job is a new process each time, and after a `prune` by hand had held the
         // lock for a moment, `status` named that lock for as long as the disk was full.
-        const repeatDiskLow = report.status === "skipped" && report.reason === "disk-low" && (await this.lastReport(target))?.reason === "disk-low";
+        const repeatDiskLow = isLow && (await this.lastReport(target))?.reason === "disk-low";
         if (options.dryRun !== true && !repeatDiskLow) {
             await this.persistReport(target, report);
         } else {
@@ -2356,7 +2419,7 @@ export class Backupkit {
         });
         // Those of a source that has shrunk, also when their own reports are gone: `restore latest` put back
         // a fifth of the files without a word, two weeks after the first of them.
-        const open = openCollapse(await this.reportsOf(target).catch(() => []));
+        const open = openCollapse(await this.guardedBy(target).catch(() => []));
         for (const name of open?.since === undefined ? [] : names.filter((name) => name >= (open.since as string))) {
             caveats.set(name, `possibly NOT complete - it has far fewer files than an earlier one, which had ${open?.previousFiles}`);
         }
@@ -2827,8 +2890,9 @@ export class Backupkit {
                 return stuck === null ? [] : [stuck];
             }
             // The snapshots of an archive that was moved here have their reports at the old place.
-            const mark = newestHistoryMark(await this.reportsOf(target), complete, await this.awayFrom(target));
-            return this.pruneRefusals(target, complete, contents, mark, await this.reportsOf(target), await this.reportsOf(target, true));
+            const reports = await this.guardedBy(target);
+            const mark = newestHistoryMark(reports, complete, await this.awayFrom(target));
+            return this.pruneRefusals(target, complete, contents, mark, reports, await this.reportsOf(target, true));
         };
 
         /** Those that nobody knows the maker of (`leftAlone`). They are accepted with `--force`, like everything else. */
@@ -3152,7 +3216,7 @@ export class Backupkit {
         const seen = knownFolders(reports);
         const here = await this.folderOf(target);
         // A mirror of a source without files is rightly empty, and so is the very folder that was mirrored to last.
-        const rightly = target.mode === "mirror" && ((newestStats(reports, this.deps.now())?.totalFiles ?? 0) <= 1 || isSameFolder(seen[0], here?.id));
+        const rightly = target.mode === "mirror" && (hasNoFiles(newestStats(reports, this.deps.now()) ?? { totalFiles: 0 }) || isSameFolder(seen[0], here?.id));
         const last = (await this.historyOf(target)).lastSuccessAt;
         const begun = there.some((name) => name.endsWith(".partial"));
         const wrong = last === null ? !begun && isElsewhere(here, seen) : !rightly;

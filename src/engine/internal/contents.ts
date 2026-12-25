@@ -9,8 +9,8 @@
 
 import { SshError } from "../../shared/errors.js";
 import type { SnapshotStore } from "../../snapshots/store.js";
-import type { TargetRunReport } from "../types.js";
-import { foundNoSource } from "./reports.js";
+import type { RunStats, TargetRunReport } from "../types.js";
+import { foundNoSource, hasNoFiles } from "./reports.js";
 
 /** What is in one snapshot: "leftover" is what an earlier, killed run had copied, saved by a run that found no source. */
 export type SnapshotKind = "files" | "empty" | "leftover";
@@ -47,11 +47,13 @@ export async function sortArchive(
         const kind = await kindOf(name);
         contents[kind === "files" ? "good" : kind].push(name);
     }
-    contents.hasFiles = contents.good.length + contents.leftover.length > 0;
+    // One of a source that had nothing but folders is a backup of that. But there are no files in it, so the next one like it is no loss.
+    const bare = new Set(reports.filter(({ stats }) => (stats?.totalFiles ?? 0) > 1 && hasNoFiles(stats as RunStats)).map((report) => report.snapshot));
+    contents.hasFiles = [...contents.good, ...contents.leftover].some((name) => !bare.has(name));
     if (!contents.hasFiles) {
         const sourceless = new Set(reports.filter(foundNoSource).map((report) => report.snapshot));
-        contents.good = contents.empty.filter((name) => !sourceless.has(name));
-        contents.empty = contents.empty.filter((name) => sourceless.has(name));
+        contents.good = names.filter((name) => !sourceless.has(name));
+        contents.empty = names.filter((name) => sourceless.has(name));
     }
     return contents;
 }

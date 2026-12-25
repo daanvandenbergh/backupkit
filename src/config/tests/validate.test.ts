@@ -536,6 +536,12 @@ describe("targets", () => {
     it.each([
         [["+ uploads/customers.db", "uploads/"], '"+ uploads/customers.db" keeps nothing, because "uploads/" leaves out the folder "uploads", and nothing in it is looked at - write "+ uploads/", "+ uploads/customers.db", "uploads/*" at the start of the list instead'],
         [["*.log", "+ keep.log"], '"+ keep.log" keeps nothing, because "*.log" comes before it, and the first pattern that matches decides - write "+ keep.log" at the start of the list instead'],
+        [["*/", "+ **/*.pdf"], '"+ **/*.pdf" keeps nothing, because "*/" leaves out the folder "**", and nothing in it is looked at'],
+        [["+ Documents/", "+ /Pictures/***", "*"], '"+ Documents/" keeps the folder, but "*" leaves out what is in it - to keep that as well, add "+ Documents/***" right before "*"'],
+        [["*/", "!**/a.pdf"], '"!**/a.pdf" takes nothing back from the other patterns, and only excludes what is called that (if that is the name, write "- !**/a.pdf")'],
+        // It has to be a string of the config.
+        [["*.txt", '!my "new" a\\ b.txt'], '"!my "new" a\\ b.txt" takes nothing back from the other patterns, and only excludes what is called that - to keep "my "new" a\\ b.txt" in the backup, ' +
+            'write "+ my \\"new\\" a\\\\ b.txt" at the start of the list instead (if that is the name, write "- !my \\"new\\" a\\\\ b.txt")'],
     ])("warns about an exception that keeps nothing: %j", (exclude, says) => {
         expect(validate(base({ targets: { t1: { ...TARGET, exclude } } })).warnings).toEqual([`targets.t1.exclude: ${says}`]);
     });

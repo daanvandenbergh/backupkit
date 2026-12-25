@@ -49,6 +49,14 @@ describe("sortArchive", () => {
         expect(await sortArchive([A, B, C, D], reports, store, new Map())).toEqual({ good: [B, C], empty: [D], leftover: [A], hasFiles: true });
     });
 
+    // Folders only: the next run of a new target would have been refused, and every one after it.
+    it("a snapshot of a source with nothing but folders is a backup, without files", async () => {
+        const bare = (name: string) => saved(name, 4, { stats: { filesTransferred: 0, bytesTransferred: 0, totalFiles: 4, folders: 4, deltaBytes: 0 } });
+        expect(await sortArchive([A, B, C], [bare(C), bare(B), saved(A, 1)], storeWith(B, C), new Map())).toEqual({ good: [A, B, C], empty: [], leftover: [], hasFiles: false });
+        expect(await sortArchive([A, B], [bare(B), saved(A, 0)], storeWith(B), new Map())).toEqual({ good: [B], empty: [A], leftover: [], hasFiles: false });
+        expect(await sortArchive([A, B, C], [saved(C, 5), bare(B), saved(A, 1)], storeWith(B, C), new Map())).toEqual({ good: [B, C], empty: [A], leftover: [], hasFiles: true });
+    });
+
     // Every file of the source unreadable: 2.5.0 saved the empty folder, and its report says 5 files.
     it("does not take a report's word when files could not be copied", async () => {
         const reports = [saved(B, 5, { skippedFiles: ["a.txt"] }), saved(A, 5, { skippedFiles: ["a.txt"] })];

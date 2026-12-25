@@ -147,6 +147,7 @@ describe("runMirror pipeline", () => {
             filesTransferred: 3,
             bytesTransferred: 1000,
             totalFiles: 10,
+            folders: 0,
             deltaBytes: 1000,
             deletedFiles: 0,
         });
@@ -1000,6 +1001,15 @@ describe("runMirror pipeline", () => {
             makeDeps({ execFn: async () => makeExecResult({ stdout: ".f...p..... data/a\n" }) }),
         );
         expect(report.status).toBe("success");
+    });
+
+    // `backupkit stop` waited for a dry run of the whole source.
+    it("a stop reaches every look at the source", async () => {
+        const { signal } = new AbortController();
+        const seen: unknown[] = [];
+        await runMirror(mirrorTarget(), makeDeps({ estimate: async (params) => (seen.push(params.signal), makeStats({ totalFiles: 9999 })) }), { signal });
+        expect(seen.length).toBeGreaterThan(0);
+        expect(seen.every((one) => one === signal)).toBe(true);
     });
 
     it("an aborted run reports aborted, never failed", async () => {

@@ -120,9 +120,9 @@ export async function checkCommand(argv: string[], deps: CliDeps): Promise<numbe
             );
         }
         // Only root can give a file away. Every file of a server that was backed up like that came back as one of the account "backup", and nothing had said so.
-        const remote = target.direction === "push" ? config.remotes[target.remoteName] : undefined;
+        const remote = config.remotes[target.remoteName];
         const account = remote?.kind === "explicit" ? remote.user : report.remotes.find((row) => row.remote === target.remoteName)?.resolved?.user;
-        if (deps.euid === 0 && target.enabled && target.rsync.preserveOwnership && account !== undefined && account !== "root") {
+        if (deps.euid === 0 && target.direction === "push" && target.enabled && target.rsync.preserveOwnership && account !== undefined && account !== "root") {
             deps.stdout(
                 `Note: push target ${target.name} logs in as "${account}", so the server cannot keep whose file each one is: all of them belong to that account there, ` +
                     "and after a restore too. Pull instead if you need the owners back.",

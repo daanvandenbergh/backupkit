@@ -127,7 +127,7 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
   2. Resuming a `.partial` that already holds hard links into older snapshots can change the MODE or
      OWNER of a file those snapshots share. Never its content: rsync replaces files, it does not
      write into them. The second copy of `rsync.verify` goes by content, and can change the DATE like that.
-     That is for an archive on a server only: in a local one the shared files are taken out first (`unshare`).
+     That is for an archive on a server only: in a local one the shared files are taken out before every pass (`unshare`).
   3. A `kill -9` of backupkit can orphan its rsync, which keeps writing while the next run resumes.
   4. Nothing is fsynced before the rename, so a power cut on the archive host can lose the newest
      snapshot's data after it got its name.
@@ -240,3 +240,29 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
 - **Why it is not fixed.** rsync has no count of it. It takes a line of output for every file, on every run.
 - **Compensating controls.** Documented. The next run counts the space that is really free.
 - **wrong_if:** a disk that is full makes a run save an incomplete snapshot.
+
+## A15. Whose snapshots these are, where nothing but the newest one can tell
+
+- **Rule in play:** invariants 100 and 103 (what a run report is about, and what makes a place "ours").
+- **What is accepted.**
+  1. A target that gets another NAME has no run on record. When there are snapshots of another target in its archive, and
+     somebody has ignored the warning about them until then, the first run under the new name looks at the newest snapshot
+     only, finds its own files in it, and takes all of them for its own.
+  2. The top folder of a whole exFAT or FAT disk on a Mac has no number that says which disk it is. When two targets have such a disk
+     each, the disks are exchanged, and the names of the snapshots are the same to the second, each takes the other's for its own.
+  3. After a shrink that nobody has accepted, with two disks that take turns: `prune` refuses on the disk that has not seen a
+     run since, while `status` says nothing of it until there is one.
+- **Why it is not fixed.** A state directory knows a target by its name. A mark in the archive itself would tell, and would be the
+  first thing in there that is no snapshot: a mirror of an archive, a jail and every older version would have to know of it.
+- **Compensating controls.** The first case needs a warning on every run that was left as it is, the second an exchange of
+  disks. A folder on such a disk (`/Volumes/Disk/backups`) does have a number.
+- **wrong_if:** a snapshot of another target is deleted that no warning was about, on a disk whose folders have a number.
+
+## A16. A file with an accent in its name that changes during a backup of several sessions, on HFS+ or exFAT
+
+- **What is accepted.** A Mac lists such a name in another way than it was given, so rsync cannot delete half a file of it, and
+  backupkit takes every one that is newer than the unfinished snapshot for such a half. One that changed at the source
+  after the first session is sent again in every session.
+- **Why it is not fixed.** The date of half a file and that of a whole one of that time look the same, and half a file that is saved as a good one is
+  worse than one that is sent twice.
+- **wrong_if:** a file that did not change since the first session is sent again.

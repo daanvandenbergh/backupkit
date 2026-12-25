@@ -22,6 +22,9 @@ import {
     markFor,
     ownAmong,
     acceptShrink,
+    countFiles,
+    hasNoFiles,
+    savedStats,
     collapseProblem,
     deriveBackoff,
     disownEmpty,
@@ -41,7 +44,7 @@ import {
     snapshotCaveat,
     writeTargetReport,
 } from "../internal/reports.js";
-import type { RunStatus, TargetRunReport } from "../types.js";
+import type { RunStats, RunStatus, TargetRunReport } from "../types.js";
 import { captureLogger, makeReport } from "./fakes.js";
 
 /** A report list entry for the derivation tables (newest first). */
@@ -572,6 +575,22 @@ describe("report persistence", () => {
         // A second time there is nothing left to write.
         await recordEmpty(join(stateDir, "nowhere"), after, "2026-08-08T000000Z");
         expect(await readdir(stateDir)).toEqual(["runs"]);
+    });
+
+    // The first run of a new target saved nothing but the source folder: that is a backup until there are files in another one.
+    it("a snapshot with only folders does not make an empty one before it a failure", async () => {
+        const at = (day: number, over: Partial<TargetRunReport>) => makeReport({ archive: "/a", snapshot: `2026-08-0${day}T000000Z`, runId: `run-${day}`, startedAt: `2026-08-0${day}T00:00:00.000Z`, ...over });
+        const stats = { filesTransferred: 0, bytesTransferred: 0, totalFiles: 1, folders: 1, deltaBytes: 0 };
+        const statuses = async (newest: Partial<TargetRunReport>) => {
+            await rm(stateDir, { recursive: true, force: true });
+            await writeTargetReport(stateDir, at(1, { stats }));
+            await writeTargetReport(stateDir, at(2, newest));
+            return (await readTargetReports(stateDir, "web", log)).map(({ status }) => status);
+        };
+        expect(await statuses({ stats: { ...stats, totalFiles: 4, folders: 4 } })).toEqual(["success", "success"]);
+        expect(await statuses({ status: "failed", snapshot: null, stats: null, baselineFiles: 4, baselineFolders: 4 })).toEqual(["failed", "success"]);
+        expect(await statuses({ stats: { ...stats, totalFiles: 5, folders: 4 } })).toEqual(["success", "failed"]);
+        expect(await statuses({ status: "failed", snapshot: null, stats: null, baselineFiles: 5, baselineFolders: 4 })).toEqual(["failed", "failed"]);
     });
 
     it("disownEmpty goes by the report, and by what somebody has seen", () => {
@@ -1105,6 +1124,35 @@ describe("snapshotCaveat", () => {
     });
 });
 
+describe("files and folders, which rsync counts together", () => {
+    /** The stats of a source with so many files and folders, the source folder among them. */
+    const stats = (files: number, folders: number) => ({ filesTransferred: 0, bytesTransferred: 0, totalFiles: files + folders, folders, deltaBytes: 0 });
+
+    it("hasNoFiles and countFiles: folders are no files, where somebody counted them apart", () => {
+        expect([stats(0, 1), stats(0, 6), stats(1, 6), { totalFiles: 6 }, { totalFiles: 1 }, { totalFiles: 0 }].map(hasNoFiles)).toEqual([true, true, false, false, true, true]);
+        expect([stats(5, 6), { totalFiles: 11 }].map(countFiles)).toEqual([5, 11]);
+    });
+
+    it("savedStats: what could not be copied is in neither count", () => {
+        const missing = { skippedFiles: ["/a", "/b"] };
+        expect(savedStats(stats(10, 4), missing)).toEqual({ ...stats(8, 4) });
+        expect(savedStats(stats(10, 4), { ...missing, stored: 9, storedFiles: 6 })).toEqual(stats(6, 3));
+        // `storedFiles` is at most that many, so it can be more than there is in all.
+        expect(savedStats(stats(10, 4), { ...missing, stored: 3, storedFiles: 5 })).toMatchObject({ totalFiles: 3, folders: 0 });
+        // Nobody counted the folders: then neither does this.
+        expect(savedStats({ ...stats(10, 4), folders: undefined }, { ...missing, stored: 9, storedFiles: 6 }).folders).toBeUndefined();
+    });
+
+    it("both counts are handed on by the runs that failed since, and by a shrink", () => {
+        const failed = makeReport({ status: "failed", stats: null, baselineFiles: 11, baselineFolders: 6 });
+        expect(newestStats([failed])).toMatchObject({ totalFiles: 11, folders: 6 });
+        const small = makeReport({ status: "warning", archive: "/a", stats: stats(1, 6), contentCollapse: { previousFiles: 5, previousFolders: 6, files: 1 } });
+        expect(newestStats([small])).toMatchObject({ totalFiles: 11, folders: 6 });
+        // From before that: a count with the folders in it.
+        expect(newestStats([{ ...small, contentCollapse: { previousFiles: 11, files: 4 } }])).toMatchObject({ totalFiles: 11, folders: undefined });
+    });
+});
+
 describe("newestStats - the content-collapse baseline", () => {
     // 10 files, 4 of them unreadable: a run that went on with an unfinished one
     // left those out from the start, and they were subtracted a second time.
@@ -1244,6 +1292,15 @@ describe("newestStats - the content-collapse baseline", () => {
             return [files, await readTargetReports(stateDir, "web", captureLogger().log)];
         }
         const small = withFiles(21, { contentCollapse: { previousFiles: 101, files: 21 } });
+
+        it("when the report of its run is gone, it is counted in the same way: without the folders, or with them", async () => {
+            const openCollapse = { previousFiles: 50, previousFolders: 6, files: 5, since: "2026-08-04T120000Z" };
+            const failed = makeReport({ status: "failed", stats: null, baselineFiles: 56, baselineFolders: 6, openCollapse });
+            const [files, [taken]] = await accept([failed]);
+            expect([files, countFiles(newestStats([taken]) as RunStats)]).toEqual([5, 5]);
+            const [, [old]] = await accept([{ ...failed, openCollapse: { ...openCollapse, previousFolders: undefined } }]);
+            expect(newestStats([old])).toMatchObject({ totalFiles: 5, folders: undefined });
+        });
 
         it("is the baseline from then on, and is handed on", async () => {
             const [files, [accepted]] = await accept([makeReport({ status: "failed", stats: null }), small, withFiles(101)]);

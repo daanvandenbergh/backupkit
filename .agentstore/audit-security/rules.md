@@ -734,14 +734,14 @@ the sink, not the file.
     source of ONE file went from 2 entries to 1, which is not "less than half"; fifty failed runs
     rotated the last good count away, and run 51 compared an unmounted disk with nothing; and a
     source removed mid-run (exit 24, "files vanished") emptied the copy folder by folder and was
-    reported as a success. So: no `--partial`, `totalFiles <= 1` is refused without `--force`
+    reported as a success. So: no `--partial`, a source without files (`hasNoFiles`) is refused without `--force`
     whatever the baseline, `baselineFiles` is handed on by every report that saved nothing, and
     `--max-delete` is set from the look before each pass. The limit shows as exit 25 only when
     nothing vanished - `deletionsStopped` reads the line.
     ✗ `args.push("--delete", "--partial")` for every spec   / ✗ `collapsed(now, previous) ? refuse : go`
     ✓ `spec.mirror = { maxDelete: deletionLimit(estimated) }` in `look()`, renewed by `recheck`
     ```hunt
-    rg -n "maxDelete|deletionLimit|deletionsStopped|DELETIONS_STOPPED|baselineFiles|baselineToCarry|recheck|totalFiles <= 1" src/rsync src/engine --glob '!**/tests/**'
+    rg -n "maxDelete|deletionLimit|deletionsStopped|DELETIONS_STOPPED|baselineFiles|baselineToCarry|recheck|hasNoFiles\(" src/rsync src/engine --glob '!**/tests/**'
     expect: >= 20
     witness: src/engine/internal/target-runner.ts
     ```
@@ -1187,8 +1187,8 @@ the sink, not the file.
     guard had refused to empty a mirror, `status` said "retry now with --force", and that run emptied
     the only copy. `override` is `--force` AND the target's name, and no text advises that pair
     except the message of the guard itself.
-    ✗ `if (options.force !== true && before.totalFiles <= 1) { refuse(); }`
-    ✓ `if (options.override !== true && before.totalFiles <= 1) { refuse(); }`
+    ✗ `if (options.force !== true && hasNoFiles(before)) { refuse(); }`
+    ✓ `if (options.override !== true && hasNoFiles(before)) { refuse(); }`
     ```hunt
     rg -n "options\.(force|override)|run --force" src/engine src/cli --glob '!**/tests/**'
     expect: >= 14
@@ -1567,19 +1567,23 @@ the sink, not the file.
     up", and then failed for ever because its archive was EMPTY. So the report has the mode as well
     (`aboutTarget`), and `ofMode` ends the history where the other mode last wrote.
     A report of 2.5.0 names no archive. It is about that of the first run after it, and nothing more.
+    One thing does come along: what keeps retention from deleting. An archive only grows after a shrink that nobody has accepted, so
+    somebody moved it to a bigger disk and changed `destination`. The first run there knew of no shrink, and deleted every full
+    snapshot under "Success". So the file count to compare with, an open shrink and the mark with the `strangers` are read
+    by `guardedBy`: those of the place that the snapshots came from (`movedFrom`), until there is a run about this one.
     And NO report is proof of what is in a folder NOW. "The last run was a mirror too" switched off the look at what a mirror
     deletes, and a second disk with the name of the first, a disk mounted over the folder of the first run, and another
     server behind the same address were emptied, with "Success". So every run looks, a retry as well (`foreignFolder`), and
     compares with how much the last run left there. The same for snapshots: the first run of a target deletes none that have
     little in common with its source (`historyInsertion` with a `previousCount` of 0).
     ✗ `newestStats(await readTargetReports(stateDir, target.name, log, now), now)`
-    ✓ `newestStats(await this.reportsOf(target), now)`
+    ✓ `newestStats(await this.reportsOf(target), now)` for a mirror, and `newestStats(await this.guardedBy(target), now)` for an archive
     ```hunt
-    rg -n "readTargetReports\(|reportsOf\(|writeTargetReport\(|aboutTarget\(|ofMode\(|\barchive: formatEndpoint|\.archive\b" src/engine --glob '!**/tests/**'
+    rg -n "readTargetReports\(|reportsOf\(|guardedBy\(|movedFrom\(|writeTargetReport\(|aboutTarget\(|ofMode\(|\barchive: formatEndpoint|\.archive\b" src/engine --glob '!**/tests/**'
     expect: >= 37
     witness: src/engine/backupkit.ts
     ```
-    *graduated: `src/engine/tests/run-history.test.ts` ("a report about another archive"),
+    *graduated: `src/engine/tests/run-history.test.ts` ("a report about another archive", "and the archive is moved to another `destination`"),
     `src/engine/tests/reports.test.ts` ("of another archive") and `src/engine/tests/mirror-runner.test.ts`
     ("is looked at by every run").*
 101. What the other machine printed is read with patterns that take time in proportion to its length. The
@@ -1625,7 +1629,9 @@ the sink, not the file.
     (`snapshotsUnder`) are asked for first, whatever the folder is. And a NAME is no proof of whose a snapshot is: it is a time in
     whole seconds, and two targets that start together make the same ones. With their disks or destinations exchanged,
     each took the archive of the other for its own and deleted it, a snapshot a day, under "Success". A name that is known
-    from a run in another folder or archive (`byName`, `isAway`) counts only until a run has looked at this one.
+    from a run in another folder or archive (`byName`, `isAway`) counts only until a run has looked at this one. That goes for a disk
+    as well that gives its folders another number when it is plugged in again (exFAT, a share): the look costs one dry run.
+    And a birth time that is really the time of the last change, as on an old Linux, is none (`folderOf` returns null).
     ✗ `const folder = await deps.folder(); refuseForeign(...)`   / ✗ `if (newest !== null && inWindow) { return null; }`   / ✗ `if (!ours.includes(newest)) { compare }`
     ✓ `refuseForeign(...); await remember(); await transfer()`   / ✓ `if (ours.includes(newest) && inWindow) { return null; }`   / ✓ `if (!ours.includes(newest) || byName.includes(newest)) { compare }`
     ```hunt
@@ -1678,3 +1684,30 @@ the sink, not the file.
     witness: src/rsync/internal/args.ts
     ```
     *graduated: `src/rsync/tests/args.test.ts` ("rsyncOperand: the signs that the shell of a server expands").*
+107. rsync's "Number of files" counts folders, the source folder among them. A guard that asked `totalFiles <= 1`, or whether
+    `totalFiles` had halved, took a source for full while only its folders were left: a mirror deleted its whole copy, and an
+    archive aged out to no files at all, every run "Success". Files and folders are kept apart from the stats on (`folders`, `storedFiles`,
+    `baselineFolders`, `previousFolders`), and a guard asks `hasNoFiles` or `countFiles`. A report of version 2.5.0 has only the sum,
+    and is compared with the sum.
+    ✗ `if (estimated.totalFiles <= 1) { refuse(); }`   / ✗ `if (current.totalFiles < previous.totalFiles / 2) { stop(); }`
+    ✓ `if (hasNoFiles(estimated)) { refuse(); }`   / ✓ `if (countFiles(current) < countFiles(previous) / 2) { stop(); }`
+    ```hunt
+    rg -n "totalFiles|hasNoFiles\(|countFiles\(" src/engine --glob '!**/tests/**'
+    expect: >= 40
+    witness: src/engine/internal/target-runner.ts
+    ```
+    *graduated: `src/engine/tests/snapshot-integrity.test.ts` ("folders without a file are an EMPTY source") and
+    `src/engine/tests/run-history.test.ts` ("what has shrunk is told by the files, not by the folders").*
+108. Whatever goes over an unfinished snapshot again can change the finished ones. `--link-dest` puts the unchanged files of the last
+    snapshot into the new one as further names, and rsync gives a file that it finds there the mode, the owner and the date of
+    the source: in every snapshot that has it. Not only a run that resumes does that, but every pass after the first, such as
+    the retry after a dropped link and the second copy of `verify`. So those names are taken out before each of them.
+    ✗ `await copyAgain(spec)`   / ✗ `if (resumed) { await unshare(partial); }` and no more than that
+    ✓ `if (attempts.length > 0) { await params.staging?.separate?.(); }` in `pass()`, the one place that starts an rsync that writes
+    ```hunt
+    rg -n "unshare\(|separatePartial\(|staging\?\.separate|separate: |claimPartial\(" src/rsync src/engine src/snapshots --glob '!**/tests/**'
+    expect: >= 10
+    witness: src/snapshots/internal/local-store.ts
+    ```
+    *graduated: `src/engine/tests/snapshot-integrity.test.ts` ("what changes at the source between two passes changes nothing in an older
+    snapshot") and `src/rsync/tests/run-transfer.test.ts` ("before every pass but the first of the run").*

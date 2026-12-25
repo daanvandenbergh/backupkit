@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { describeError, SnapshotStoreError } from "../../shared/errors.js";
 import type { Logger } from "../../shared/logger.js";
 import { sanitize } from "../../shared/sanitize.js";
-import { isDeletingName, isPartialName, parseSnapshotName } from "../../shared/snapshot-name.js";
+import { isDeletingName, isPartialName, newestPartial, parseSnapshotName } from "../../shared/snapshot-name.js";
 import type { SnapshotStore } from "../store.js";
 import { newestUndeletable } from "../types.js";
 import {
@@ -120,13 +120,16 @@ function assertSnapshotName(name: string): void {
  * It takes them by their link count, one name at a time. So of a file that has all of its names in
  * here, because the source has them, the last one stays.
  *
+ * With a million files it takes longer than a service gets to stop, so `signal` ends it, by a throw.
+ *
  * Every stat here is an `lstat` and every type test comes from `readdir`'s own
  * dirent, so nothing inside the tree is ever followed: a symlink is counted as
  * the link, not as whatever it points at, and a symlinked subdirectory
  * is not recursed into. `dir` ITSELF is still followed by this `readdir` - which
  * is exactly why the caller lstats the partial for a symlink BEFORE getting here.
  */
-async function unshare(dir: string): Promise<void> {
+async function unshare(dir: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     /** As its owner, who may not always write into a folder with the mode of the source. A folder has no second name. */
     const opened = async <T>(work: () => Promise<T>): Promise<T> =>
         work().catch(async (error: unknown) => {
@@ -139,11 +142,26 @@ async function unshare(dir: string): Promise<void> {
     for (const child of await opened(() => readdir(dir, { withFileTypes: true }))) {
         const path = join(dir, child.name);
         if (child.isDirectory()) {
-            await unshare(path);
+            await unshare(path, signal);
         } else if ((await opened(() => lstat(path))).nlink > 1) {
             await opened(() => unlink(path));
         }
     }
+}
+
+/** The bytes on disk of the files in `dir` that have no other name. A folder that may not be read counts for nothing. */
+async function ownBytes(dir: string): Promise<number> {
+    let bytes = 0;
+    for (const child of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+        const path = join(dir, child.name);
+        if (child.isDirectory()) {
+            bytes += await ownBytes(path);
+        } else {
+            const { nlink, blocks } = await lstat(path).catch(() => ({ nlink: 0, blocks: 0 }));
+            bytes += nlink === 1 ? blocks * 512 : 0;
+        }
+    }
+    return bytes;
 }
 
 /** Narrow an unknown error to its errno code, or null. */
@@ -550,7 +568,7 @@ export class LocalSnapshotStore implements SnapshotStore {
      * While the archive holds no complete snapshot there is nothing to mutate, and
      * a link in it is one of the SOURCE's own.
      */
-    async claimPartial(newName: string): Promise<{ resumed: boolean }> {
+    async claimPartial(newName: string, signal?: AbortSignal): Promise<{ resumed: boolean }> {
         assertSnapshotName(newName);
         const entries = await this.entries();
         const partials = entries.filter(isPartialName).sort();
@@ -591,14 +609,7 @@ export class LocalSnapshotStore implements SnapshotStore {
             await rm(keepPath, { force: true });
             return { resumed: false };
         }
-        const history = entries.some((name) => parseSnapshotName(name) !== null);
-        const failure = history ? await unshare(keepPath).then(() => null, describeError) : null;
-        if (failure !== null) {
-            this.log.warn(
-                `discarding the unfinished snapshot ${sanitize(keep)} - it shares files with a completed one, and resuming it could corrupt that backup; starting fresh`,
-                { unfinished: keep, error: failure },
-            );
-            await this.setAside(keep);
+        if (!(await this.separate(keep, entries, signal))) {
             return { resumed: false };
         }
         const claimed = `${newName}.partial`;
@@ -606,6 +617,46 @@ export class LocalSnapshotStore implements SnapshotStore {
             await rename(join(this.root, keep), join(this.root, claimed));
         }
         return { resumed: true };
+    }
+
+    /** `unshare` the unfinished snapshot `partial`, when there is a finished one among `entries`. Discards it, and returns false, when that fails. */
+    private async separate(partial: string, entries: string[], signal?: AbortSignal): Promise<boolean> {
+        if (!entries.some((name) => parseSnapshotName(name) !== null)) {
+            return true;
+        }
+        try {
+            await unshare(join(this.root, partial), signal);
+            return true;
+        } catch (error) {
+            // A stop: the next run does the rest.
+            signal?.throwIfAborted();
+            this.log.warn(
+                `discarding the unfinished snapshot ${sanitize(partial)} - it shares files with a completed one, and resuming it could corrupt that backup; starting fresh`,
+                { unfinished: partial, error: describeError(error) },
+            );
+            await this.setAside(partial);
+            return false;
+        }
+    }
+
+    /** See `SnapshotStore.separatePartial`. Nothing to do when there is no such one (yet). */
+    async separatePartial(name: string, signal?: AbortSignal): Promise<void> {
+        assertSnapshotName(name);
+        const entries = await this.entries();
+        if (entries.includes(`${name}.partial`)) {
+            await this.separate(`${name}.partial`, entries, signal);
+        }
+    }
+
+    /** See `SnapshotStore.newestPartial`. */
+    async newestPartial(): Promise<string | null> {
+        return newestPartial(await this.entries());
+    }
+
+    /** See `SnapshotStore.partialBytes`. */
+    async partialBytes(name: string): Promise<number> {
+        assertSnapshotName(name);
+        return ownBytes(join(this.root, `${name}.partial`));
     }
 
     /** Delete this run's `<name>.partial` (see `SnapshotStore.discardPartial`). */

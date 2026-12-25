@@ -20,8 +20,10 @@ export interface RunStats {
     filesTransferred: number;
     /** Bytes of file content transferred (the real delta moved). */
     bytesTransferred: number;
-    /** Total files in the transfer file list (both sides). */
+    /** Total files in the transfer file list (both sides), with the folders, and the source folder itself. */
     totalFiles: number;
+    /** How many of those are folders. Absent in reports of version 2.5.0. */
+    folders?: number;
     /** The disk guard's projected delta in bytes, or the transferred bytes when no estimate ran. */
     deltaBytes: number;
     /** Only of a mirror: how many files and folders it deleted from the copy because the source does not have them, or would delete on a dry run. */
@@ -85,6 +87,8 @@ export interface TargetRunReport {
      * Absent when rsync did not say, and in reports of version 2.5.0.
      */
     stored?: number;
+    /** How many of those are more than a folder, at most. Absent like `stored`. */
+    storedFiles?: number;
     /**
      * What tells the folder of the destination from every other one, for this run
      * first and then for the runs before it that went to another disk: its number and
@@ -108,6 +112,8 @@ export interface TargetRunReport {
      * report. Absent when there is none.
      */
     baselineFiles?: number;
+    /** How many of those are folders, when that is known (`RunStats.folders`). */
+    baselineFolders?: number;
     /**
      * On the same reports: the `contentCollapse` of the last backup while nobody has
      * accepted it, so that `prune` still knows of it when that run's report is gone.
@@ -132,6 +138,8 @@ export interface TargetRunReport {
     contentCollapse?: {
         /** File count of the newest previous run that completed a transfer WITHOUT tripping this wire. */
         previousFiles: number;
+        /** How many folders there were besides. Absent when either of the two runs did not count them apart: then they are in `previousFiles` and `files`. */
+        previousFolders?: number;
         /**
          * File count of this run, or null when it could not be measured at all
          * (rsync's stats block did not parse). Unmeasurable is treated as a trip,

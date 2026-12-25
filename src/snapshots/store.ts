@@ -37,7 +37,16 @@ export interface SnapshotStore {
     /** Complete snapshot names, lexically ascending. Ignores anything failing the regex. */
     listComplete(): Promise<string[]>;
     /** Rename the single existing `.partial` (if any) to `<newName>.partial`; delete stray partials/`.deleting` entries. */
-    claimPartial(newName: string): Promise<{ resumed: boolean }>;
+    claimPartial(newName: string, signal?: AbortSignal): Promise<{ resumed: boolean }>;
+    /** The name that the newest `.partial` would have as a snapshot, or null when there is none. Changes nothing. */
+    newestPartial(): Promise<string | null>;
+    /**
+     * Take the files out of `<name>.partial` that a finished snapshot has as well, before another pass over it: that would
+     * change their mode, owner or date in there too. They are linked again. Does nothing on a server.
+     */
+    separatePartial(name: string, signal?: AbortSignal): Promise<void>;
+    /** The bytes that deleting `<name>.partial` would free, or null when this store cannot know (a server). */
+    partialBytes(name: string): Promise<number | null>;
     /** Take `<name>.partial` away, so the transfer that follows starts from nothing. Deleting its contents is best-effort. */
     discardPartial(name: string): Promise<void>;
     /** Atomic rename `<name>.partial` -> `<name>`. */

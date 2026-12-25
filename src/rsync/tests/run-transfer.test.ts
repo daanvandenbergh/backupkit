@@ -352,6 +352,33 @@ describe("runTransfer: retry wiring", () => {
         /** Names the destination's temp file: it never got its real name, so there is no half of it either. */
         const TOO_LONG = 'rsync: [receiver] mkstemp "/d/.x.AbCdEf" failed: File name too long (63)';
 
+        // The first pass has linked every unchanged file to the snapshots before it, and the next one gave those another mode.
+        it("takes out what a finished snapshot has as well before every pass but the first of the run", async () => {
+            const order: string[] = [];
+            const run = async (exits: number[], attemptLog?: TransferAttempt[]) => {
+                order.length = 0;
+                const { fn } = queuedExec(exits.map((exitCode) => res({ exitCode, stdout: NOTHING_NEW })));
+                const { ok } = await settle(
+                    runTransfer({
+                        rsyncBin: "/bin/rsync",
+                        spec: localSpec(),
+                        retryAttempts: 5,
+                        log: captureLogger().log,
+                        attemptLog,
+                        execFn: async (...call) => (order.push("rsync"), fn(...call)),
+                        staging: { resumed: false, discard: async () => undefined, separate: async () => void order.push("separate") },
+                    }),
+                );
+                expect(ok?.status).toBe("success");
+                return [...order];
+            };
+            expect(await run([0])).toEqual(["rsync"]);
+            expect(await run([12, 24, 0])).toEqual(["rsync", "separate", "rsync", "separate", "rsync"]);
+            // The second copy that `verify` asks for.
+            const earlier: TransferAttempt = { exitCode: 0, class: "ok", durationMs: 1, stderrTail: "" };
+            expect(await run([0], [earlier])).toEqual(["separate", "rsync"]);
+        });
+
         /** Run a staged transfer over scripted exit codes; reports every pass and discard in order. */
         async function staged(resumed: boolean, exits: number[], discardFails = false, stderr23 = UNREADABLE) {
             const { fn } = queuedExec(exits.map((exitCode) => res({ exitCode, stdout: NOTHING_NEW, stderr: exitCode === 23 ? stderr23 : "" })));

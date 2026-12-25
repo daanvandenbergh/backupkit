@@ -204,6 +204,18 @@ describe("RemoteSnapshotStore", () => {
         });
     });
 
+    // The jail knows no command for the other two.
+    it("newestPartial reads the listing; separatePartial and partialBytes ask the server nothing", async () => {
+        const { runner, calls } = fakeRunner(rootListing([`${OLD}.partial`, `${MID}.partial`, NEW]));
+        const store = new RemoteSnapshotStore(ROOT, runner, log);
+        expect(await store.newestPartial()).toBe(MID);
+        const asked = calls.length;
+        await store.separatePartial();
+        expect(await store.partialBytes()).toBeNull();
+        expect(calls).toHaveLength(asked);
+        expect(calls.map(([command]) => command)).toEqual(["mkdir", "find"]);
+    });
+
     describe("claimPartial", () => {
         it("sweeps .deleting entries, deletes extra partials, and mv-renames the newest partial", async () => {
             const { runner, calls } = fakeRunner(
