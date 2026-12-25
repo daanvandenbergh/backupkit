@@ -334,7 +334,7 @@ describe("report persistence", () => {
 
             it("have come since the last run, and the newest is a backup of the same source", () => {
                 const mark = markFor([A, B, C], counted, { newest: C, strange: false, ours: [A, C] });
-                expect(mark).toEqual({ newest: A, count: 1, others: [B] });
+                expect(mark).toEqual({ newest: C, count: 2, others: [B] });
                 expect(detectHistoryInsertion([A, B, C], mark)).toBeNull();
                 expect(markFor([A], counted, { newest: A, strange: false, ours: [] })).toEqual({ newest: A, count: 1, others: [] });
                 // Nothing in the archive, or no run on record, is nothing to go by.
@@ -348,9 +348,42 @@ describe("report persistence", () => {
                 expect(newestHistoryMark(after, [A, B, C])).toEqual({ newest: C, count: 2, others: [B] });
                 expect(detectHistoryInsertion([A, B, C], newestHistoryMark(after, [A, B, C]))).toBeNull();
                 expect(ownAmong([A, B, C], after, none)).toEqual([A, C]);
-                expect(markFor([A, B, C, D], after, { newest: D, strange: false, ours: [A, C, D] })).toEqual({ newest: C, count: 2, others: [B] });
+                expect(markFor([A, B, C, D], after, { newest: D, strange: false, ours: [A, C, D] })).toEqual({ newest: D, count: 3, others: [B] });
                 // Once it was deleted, it is forgotten.
                 expect(markFor([A, C], after, { newest: C, strange: false, ours: [A, C] })).toEqual({ newest: C, count: 2, others: [] });
+            });
+
+            // A plain `prune` had left the newest one alone and taken it for the end of what it counted. It was of another source,
+            // and no run said so again.
+            it("are judged again when they are the newest, or turn out to be this target's own", () => {
+                const pruned = [makeReport({ snapshot: A, completeCount: 1, historyAccepted: { newest: C, count: 1, others: [B, C] } })];
+                const strange = markFor([A, B, C], pruned, { newest: C, strange: true, ours: [A] });
+                expect(strange).toEqual({ newest: C, count: 1, strangers: [C], others: [B] });
+                expect(detectHistoryInsertion([A, B, C], strange)).toMatchObject({ strangers: [C] });
+                expect(markFor([A, B, C], pruned, { newest: C, strange: false, ours: [A, C] })).toEqual({ newest: C, count: 2, others: [B] });
+                expect(markFor([A, B, C], pruned, { newest: C, strange: false, ours: [A, B, C] })).toEqual({ newest: C, count: 3, others: [] });
+                expect(leftAlone([A, B, C], pruned, new Set([B]))).toEqual([C]);
+            });
+
+            // After 50 runs nobody knew any more that this target had made them, and they stayed for good once the guard was down.
+            it("do not grow while the guard is up: what is known goes on from run to run", () => {
+                const planted = "2026-08-01T120000Z";
+                const names = [A, planted, B];
+                let mark = newestHistoryMark([makeReport({ snapshot: B, completeCount: 2 })], names);
+                for (let day = 3; day <= 9; day += 1) {
+                    const newest = names.at(-1) as string;
+                    const historyInsertion = detectHistoryInsertion(names, mark);
+                    expect(historyInsertion).toMatchObject({ previousCount: names.length - 1, count: names.length });
+                    const made = `2026-08-0${day}T000000Z`;
+                    // Only the last run is on record.
+                    const last = [makeReport({ snapshot: newest, completeCount: names.length, historyInsertion })];
+                    mark = markFor([...names], last, { newest, strange: false, ours: [newest] });
+                    names.push(made);
+                    mark = markFor([...names], [makeReport({ snapshot: made, completeCount: names.length, historyInsertion: detectHistoryInsertion(names, mark) })], { newest: made, strange: false, ours: [made] });
+                }
+                const left = names.filter((name) => name !== planted);
+                expect(mark).toEqual({ newest: "2026-08-09T000000Z", count: left.length, others: [] });
+                expect(detectHistoryInsertion(left, mark)).toBeNull();
             });
 
             it("do not hide one that was put among the others, and are named with it", () => {

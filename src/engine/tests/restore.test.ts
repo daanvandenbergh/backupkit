@@ -304,7 +304,7 @@ describe("restore", () => {
         const target = makeTarget({
             direction: "push",
             jail: false,
-            dst: { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: "/srv/backups" },
+            dst: { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: "/srv/back[1]" },
             rsync: { ...makeTarget().rsync, xattrs: true },
         });
         const calls: string[][] = [];
@@ -329,6 +329,7 @@ describe("restore", () => {
         expect(passes).toHaveLength(2);
         for (const args of passes) {
             expect(args).toContain("--xattrs");
+            expect(args.at(-2)).toBe(`srv:/srv/back\\[1\\]/${NEW_SNAP}/`);
             expect(args.some((arg) => arg === "--fake-super" || arg.startsWith("-M"))).toBe(false);
         }
     });

@@ -1150,6 +1150,7 @@ export async function runTarget(
             // the same files, or the run reports are gone. What would have to be copied tells. Asked before the
             // transfer, and as if there were no unfinished one: a link that drops halfway leaves counts that say nothing.
             let strange = false;
+            const latestOwn = ours.at(-1) ?? "";
             if (newest !== null && newest <= formatSnapshotName(deps.now()) && !ours.includes(newest)) {
                 const dst = partialEndpoint(target, formatSnapshotName(new Date(start.getTime() + 1000)));
                 const { totalFiles, folders, filesTransferred, createdFiles, createdFolders } = await deps.estimate({
@@ -1234,10 +1235,20 @@ export async function runTarget(
                     logRunFailure(deps, new Error(empty), empty, start);
                     return report("failed", "content-collapse", empty);
                 }
-                if (target.retention !== null) {
+                const mark = await markOf(complete);
+                const insertion = detectHistoryInsertion(complete, mark);
+                const held =
+                    insertion !== null
+                        ? insertionProblem({ target: target.name, historyInsertion: insertion })[0]
+                        : collapseAgainst(await deps.previousStats(), stats) !== null
+                          ? "the source has far fewer files than an earlier backup"
+                          : null;
+                if (target.retention !== null && held !== null) {
+                    deps.log.info(`dry run: retention would delete nothing: ${held}`);
+                } else if (target.retention !== null) {
                     // With the snapshot that a real run would make.
                     const planned = { ...contents, good: [...complete, snapName] };
-                    const plan = planPruning([...listed, snapName], planned, target.retention, start, (await markOf(complete))?.others);
+                    const plan = planPruning([...listed, snapName], planned, target.retention, start, mark?.others);
                     deps.log.info(`dry run: retention would prune ${plan.prune.length} snapshot${plan.prune.length === 1 ? "" : "s"}`, {
                         count: plan.prune.length,
                     });
@@ -1473,6 +1484,15 @@ export async function runTarget(
                 historyInsertion = detectHistoryInsertion(listed, mark);
                 // Of a mark about another disk, none is here.
                 others = listed.filter((name) => mark?.others?.includes(name));
+                // Once, by the first run after them. Backups of this target can be among them, when its reports are gone or could not be written.
+                const recent = others.filter((name) => name > latestOwn).length;
+                if (recent > 0) {
+                    deps.log.warn(
+                        `${recent} snapshot${recent === 1 ? "" : "s"} came since the last run on record, and nothing says that this target made ` +
+                            `${recent === 1 ? "it" : "them"}, so retention leaves ${recent === 1 ? "it" : "them"} alone - if ${recent === 1 ? "it is a backup" : "they are backups"} ` +
+                            `of this target, accept ${recent === 1 ? "it" : "them"} with \`backupkit prune ${target.name} --force\``,
+                    );
+                }
                 completeCount = listed.filter((name) => name <= snapName).length;
                 completeNow = listed;
             } catch (error) {

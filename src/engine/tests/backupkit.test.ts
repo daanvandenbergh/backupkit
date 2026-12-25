@@ -562,7 +562,7 @@ describe("Backupkit", () => {
                 fixture.clock.now = new Date(`2026-08-10T12:0${minute}:00Z`);
                 const run = (await fixture.kit.run({ force: true })).targets[0];
                 expect(run.status).toBe("warning");
-                expect(run.historyInsertion).toMatchObject({ previousCount: 3, count: 5 });
+                expect(run.historyInsertion).toMatchObject({ previousCount: 2 + minute, count: 4 + minute });
                 expect((await fixture.kit.prune()).targets[0].errors).toHaveLength(1);
             }
             expect(await names()).toHaveLength(REAL_PLUS_PLANTS.length + 3);
@@ -947,6 +947,16 @@ describe("Backupkit", () => {
         expect(after).toHaveLength(2);
         // The successful run is still on record.
         expect(after).toContain(before[0]);
+
+        // A cron job is a new process each time. Fifty of them during one long backup pushed out everything, the report
+        // of that backup as well: `status` said that there was none, and its snapshot was nobody's.
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            fixture.clock.now = new Date(fixture.clock.now.getTime() + 600_000);
+            (fixture.kit as unknown as { lockHeldSince: Map<string, number> }).lockHeldSince.clear();
+            const [row] = (await fixture.kit.run({ force: true })).targets;
+            expect(row).toMatchObject({ reason: "lock-held" });
+        }
+        expect(await readdir(join(fixture.stateDir, "runs", "web"))).toEqual(after);
     });
 
     // ...and a lock on ONE target must not take the rest of the pass down with

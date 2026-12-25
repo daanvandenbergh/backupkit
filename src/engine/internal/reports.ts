@@ -684,9 +684,11 @@ export interface SeenArchive {
  * What was added since the last run is this target's when it has made it. Else it is of something else (`strangers`) when
  * the newest one is, and left alone (`others`) when that one is a backup of the same source.
  *
- * While there are strangers this goes on from run to run, up to the newest snapshot there was. For which ones
+ * It goes on from run to run, up to the newest snapshot there was, also while the guard is up. For which ones
  * of a longer time this target had made, there are only 50 reports: its own good backups of before that were
- * called foreign, in a warning that asks to delete them, and retention stayed off after the foreign ones had gone.
+ * called foreign, in a warning that asks to delete them, or were nobody's, and stayed for good after the guard had come down.
+ *
+ * One of the `others` that this target turns out to have made, or that is the newest now, is judged again.
  *
  * Both targets that write to one archive see it, also the one that was there first. Its own retention took the
  * snapshots of the other one for its newest ones, and deleted its own.
@@ -699,18 +701,16 @@ export function markFor(complete: readonly string[], reports: readonly TargetRun
         return mark;
     }
     const known: HistoryMark = here ?? { newest: "", count: 0 };
-    const strangers = complete.filter((name) => known.strangers?.includes(name));
-    const others = complete.filter((name) => known.others?.includes(name));
-    const since = complete.filter((name) => name > known.newest && name <= newest);
+    const left = complete.filter((name) => known.others?.includes(name));
+    const others = left.filter((name) => name !== newest && !ours.includes(name));
+    const since = complete.filter((name) => (name > known.newest && name <= newest) || (left.includes(name) && !others.includes(name)));
     const unknown = since.filter((name) => !ours.includes(name));
-    if (!strange && strangers.length === 0) {
-        return { newest: known.newest, count: known.count, others: [...others, ...unknown] };
-    }
+    const strangers = [...complete.filter((name) => known.strangers?.includes(name)), ...(strange ? unknown : [])];
     const counted = complete.filter((name) => name <= known.newest && !isForeign(name, known)).length;
     return {
         newest,
         count: Math.min(known.count, counted) + since.length - unknown.length,
-        strangers: strange ? [...strangers, ...unknown] : strangers,
+        ...(strangers.length === 0 ? {} : { strangers }),
         others: strange ? others : [...others, ...unknown],
     };
 }
@@ -725,7 +725,7 @@ export function leftAlone(complete: readonly string[], reports: readonly TargetR
     const report = historyReport(reports, complete);
     const mark = report === undefined ? null : markOn(report);
     const known = isAbout(report, complete);
-    return mark === null ? [] : complete.filter((name) => mark.others?.includes(name) || ((name > mark.newest || !known) && !made.has(name)));
+    return mark === null ? [] : complete.filter((name) => !made.has(name) && (mark.others?.includes(name) || name > mark.newest || !known));
 }
 
 /**

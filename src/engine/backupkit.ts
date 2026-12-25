@@ -1913,9 +1913,10 @@ export class Backupkit {
                 // every 30 s, and reports rotate at REPORTS_KEPT: 25 minutes of
                 // being stuck erased the entire 50-report history that backoff
                 // rehydration and `status` derive from, so the evidence of what
-                // went wrong was destroyed by the reporting of it.
-                const repeat = this.lockHeldSince.has(target.name);
-                if (!repeat) {
+                // went wrong was destroyed by the reporting of it. So did a cron
+                // job, a new process every ten minutes, during one long backup.
+                const repeat = this.lockHeldSince.has(target.name) || (await this.reportsOf(target).catch(() => []))[0]?.reason === "lock-held";
+                if (!this.lockHeldSince.has(target.name)) {
                     this.lockHeldSince.set(target.name, this.deps.now().getTime());
                 }
                 if (options.dryRun !== true && !repeat) {

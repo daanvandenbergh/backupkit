@@ -530,24 +530,53 @@ describe("run history", () => {
 
         // Those that a run had made and not written down were nobody's afterwards, and stayed for good.
         it("retention goes on with what this process has made, also after there is room again", async () => {
-            const fixture = await kit({ target: { retention: { keepLast: 2 } }, deps: { transfer: savesFile } });
+            const fixture = await kit({ target: { retention: { keepLast: 3 } }, deps: { transfer: savesFile } });
             const at = async (minute: number): Promise<string[]> => {
                 fixture.clock.now = new Date(Date.UTC(2026, 7, 10, 12, minute));
                 expect((await fixture.kit.run({ force: true })).targets[0].status).toBe("success");
                 return (await readdir(fixture.destination)).filter((name) => name.startsWith("2026")).sort();
+            };
+            /** Those of these minutes. */
+            const of = (...minutes: number[]): string[] => minutes.map((minute) => `2026-08-10T120${minute}00Z`);
+            await at(0);
+            await at(1);
+            await at(2);
+            await freeze(fixture);
+            await at(3);
+            await at(4);
+            expect(await at(5)).toEqual(of(3, 4, 5));
+            await chmod(join(fixture.stateDir, "runs", "web"), 0o700);
+            expect(await at(6)).toEqual(of(4, 5, 6));
+            // From then on it is on record for everybody.
+            fixture.clock.now = new Date(Date.UTC(2026, 7, 10, 12, 7));
+            expect((await again(fixture, { transfer: savesFile }).run({ force: true })).targets[0].others).toBeUndefined();
+            expect((await readdir(fixture.destination)).filter((name) => name.startsWith("2026")).sort()).toEqual(of(5, 6, 7));
+        });
+
+        // Each run is a process of its own there, and none knows what the others have made.
+        it("without that, retention leaves them alone, says so once, and `prune --force` takes them back", async () => {
+            const { log, lines } = captureLogger("warn");
+            const fixture = await kit({ target: { retention: { keepLast: 3 } } });
+            const at = async (minute: number): Promise<TargetRunReport> => {
+                fixture.clock.now = new Date(Date.UTC(2026, 7, 10, 12, minute));
+                lines.length = 0;
+                return (await again(fixture, { transfer: savesFile, logger: log }).run({ force: true })).targets[0];
             };
             await at(0);
             await at(1);
             await freeze(fixture);
             await at(2);
             await at(3);
-            expect(await at(4)).toEqual(["2026-08-10T120300Z", "2026-08-10T120400Z"]);
+            await at(4);
             await chmod(join(fixture.stateDir, "runs", "web"), 0o700);
-            expect(await at(5)).toEqual(["2026-08-10T120400Z", "2026-08-10T120500Z"]);
-            // From then on it is on record for everybody.
-            fixture.clock.now = new Date(Date.UTC(2026, 7, 10, 12, 6));
-            expect((await again(fixture, { transfer: savesFile }).run({ force: true })).targets[0].others).toBeUndefined();
-            expect((await readdir(fixture.destination)).filter((name) => name.startsWith("2026")).sort()).toEqual(["2026-08-10T120500Z", "2026-08-10T120600Z"]);
+            const left = ["2026-08-10T120200Z", "2026-08-10T120300Z"];
+            expect(await at(5)).toMatchObject({ status: "success", others: left });
+            expect(lines).toEqual([expect.stringContaining("2 snapshots came since the last run on record, and nothing says that this target made them, so retention leaves them alone - if they are backups of this target, accept them with `backupkit prune web --force`")]);
+            expect(await at(6)).toMatchObject({ status: "success", others: left });
+            expect(lines).toEqual([]);
+            await again(fixture).prune({ force: true });
+            expect((await at(7)).others).toBeUndefined();
+            expect((await readdir(fixture.destination)).filter((name) => name.startsWith("2026")).sort()).toEqual(["2026-08-10T120500Z", "2026-08-10T120600Z", "2026-08-10T120700Z"]);
         });
 
         it("still spaces out the retries of a failing target", async () => {
@@ -1244,9 +1273,11 @@ describe("run history", () => {
                 await add();
             }
             expect((await again(fixture).prune()).targets[0].errors).toEqual([expect.stringContaining("2 snapshot(s) appeared at or below 2026-08-11T120000Z")]);
-            for (const day of [14, 15]) {
+            for (const [index, day] of [14, 15].entries()) {
                 at(fixture, day);
-                expect((await again(fixture).run({ force: true })).targets[0]).toMatchObject({ status: "warning", historyInsertion: { previousCount: 2, count: 4 } });
+                // Those of the runs since are known to be its own.
+                const previousCount = (when === "before" ? 3 : 2) + index;
+                expect((await again(fixture).run({ force: true })).targets[0]).toMatchObject({ status: "warning", historyInsertion: { previousCount, count: previousCount + 2 } });
             }
             expect(await names(fixture.destination)).toEqual(expect.arrayContaining(real));
             // And it can be accepted during such an outage as well.

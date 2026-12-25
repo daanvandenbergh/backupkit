@@ -319,6 +319,8 @@ Apply retention now. `--dry-run` prints the plan - what is kept and why, then wh
 
 `prune` refuses if snapshots have appeared in the archive that no run created (see [the planted-snapshot guard](/retention/#the-planted-snapshot-guard)), because retention picks by name and a list with extra names in it would have it delete the real snapshots. Review with `--dry-run`, remove anything that is not yours, then `--force` to prune anyway and accept what is there.
 
+Snapshots of which [nobody knows whose they are](/retention/#snapshots-of-another-target) are left alone, and `prune` says how many. If they are backups of this target, `--force` accepts them, and from then on they are pruned like any other.
+
 It also refuses while a snapshot with files in it is dated in the future, whoever made it: to a clock that is behind, every good snapshot newer than that clock looks like this. Check the clock first. If it is behind, set it right and there is nothing to delete. Only if it is right, `backupkit prune <target> --force` deletes them.
 
 And it refuses after a source [has shrunk to under half](/retention/#the-content-collapse-tripwire). Nothing was deleted since, so the snapshots that still have everything are the oldest, and the first that would go. Look at the source first: a folder or a disk may be missing there. If it really is that much smaller, `backupkit prune <target> --force` prunes and accepts it: it says so in one line, and from then on later runs are compared with the smaller count. A dry run, a refusal, or a snapshot that could not be deleted accepts nothing.

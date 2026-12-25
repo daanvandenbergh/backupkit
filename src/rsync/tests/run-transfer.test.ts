@@ -1638,6 +1638,9 @@ describe("runTransfer: retry wiring", () => {
                 return calls.map(({ args }) => args.find((arg) => arg.startsWith("--max-delete")));
             };
             expect(await limits({})).toEqual(["--max-delete=10", "--max-delete=15"]);
+            rmSync(join(dir, "x"), { recursive: true });
+            writeFileSync(join(dir, "x"), "");
+            expect(await limits({})).toEqual(["--max-delete=10", "--max-delete=11"]);
             // There nobody can count them, but there are two names.
             const remote: Endpoint = { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: dir };
             expect(await limits({ dst: remote })).toEqual(["--max-delete=10", "--max-delete=12"]);

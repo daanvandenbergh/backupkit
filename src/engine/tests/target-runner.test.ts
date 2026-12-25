@@ -353,6 +353,18 @@ describe("runTarget pipeline", () => {
         const { log, lines } = captureLogger();
         await runTarget(target, { ...deps, log }, { dryRun: true });
         expect(lines.some((line) => line.includes("retention would prune 1 snapshot "))).toBe(true);
+        // It announced 22 deletions, and the run right after it deleted nothing.
+        for (const [over, why] of [
+            [{ previousHistory: async () => ({ newest: "2026-08-03T000000Z", count: 2 }) }, "1 older snapshot appeared that this backupkit did not make"],
+            [{ previousStats: async () => ({ filesTransferred: 0, bytesTransferred: 0, totalFiles: 1000, deltaBytes: 0 }) }, "the source has far fewer files than an earlier backup"],
+        ] as const) {
+            lines.length = 0;
+            await runTarget(target, { ...deps, log, ...over }, { dryRun: true });
+            expect(lines.filter((line) => line.includes("retention would"))).toEqual([expect.stringContaining(`dry run: retention would delete nothing: ${why}`)]);
+        }
+        lines.length = 0;
+        await runTarget(makeTarget({ retention: null }), { ...deps, log }, { dryRun: true });
+        expect(lines.filter((line) => line.includes("retention would"))).toEqual([]);
         expect((await runTarget(target, makeDeps(new FakeStore()))).others).toBeUndefined();
         // Those of another disk in the same place are not here: they made the count of this one too low, down to below zero.
         const other = async () => ({ newest: "2026-07-30T000000Z", count: 1, others: ["2026-07-01T000000Z", "2026-07-02T000000Z"] });
