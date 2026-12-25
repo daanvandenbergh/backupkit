@@ -574,7 +574,7 @@ describe("list", () => {
     it("says when the last backup was of an archive that is empty now", async () => {
         const h = withTargets({ name: "web" }, { name: "api" }, { name: "db" });
         h.engine.statusRows = [statusRow({ target: "web", lastSuccessAt: "2026-08-09T03:15:00.000Z" })];
-        const lost = "web: Warning: the archive is EMPTY, but this target was last backed up 2026-08-09T03:15:00Z - is its disk mounted?";
+        const lost = "web: Warning: the archive is EMPTY, but this target was last backed up 2026-08-09T03:15:00Z - is its disk mounted, or was a new archive begun there that has no backup yet?";
         expect(await main(["list", "web"], h.deps)).toBe(0);
         expect(h.out).toEqual([lost]);
         h.out.length = 0;
@@ -1301,12 +1301,18 @@ describe("check", () => {
         });
 
         it("warns that a root service resolves ssh_config aliases against ROOT's ssh_config", async () => {
-            const base = makeConfig({ configPath: "/etc/backupkit/config.jsonc", stateDir: "/var/lib/backupkit", targets: [makeTarget()] });
-            const h = fakeDeps({
-                config: { ...base, remotes: { box: { kind: "alias", restrictedShell: false, name: "box", alias: "box" } } },
-            });
-            expect(await main(["check"], h.deps)).toBe(0);
-            expect(h.out.join("\n")).toContain("root's ssh_config");
+            const box = { kind: "alias" as const, restrictedShell: false, name: "box", alias: "box" };
+            const textFor = async (over: Partial<ResolvedTarget>, euid?: number): Promise<string> => {
+                const base = makeConfig({ configPath: "/etc/backupkit/config.jsonc", stateDir: "/var/lib/backupkit", targets: [makeTarget(over)] });
+                const h = fakeDeps({ config: { ...base, remotes: { box } }, ...(euid === undefined ? {} : { euid }) });
+                expect(await main(["check"], h.deps)).toBe(0);
+                return h.out.join("\n");
+            };
+            expect(await textFor({ remoteName: "box" }, 501)).toContain("Note: 1 remote (box) resolves through ssh_config. This check used YOURS; a root service uses root's ssh_config");
+            // With sudo it was root's that was used, and it said this again. Nor of a remote that nothing uses.
+            expect(await textFor({ remoteName: "box" }, 0)).not.toContain("ssh_config");
+            expect(await textFor({ remoteName: "other" }, 501)).not.toContain("ssh_config");
+            expect(await textFor({ remoteName: "box", enabled: false }, 501)).not.toContain("ssh_config");
         });
 
         it("says nothing about aliases for an all-explicit config", async () => {

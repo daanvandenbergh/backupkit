@@ -92,6 +92,7 @@ function makeDeps(overrides: Partial<MirrorRunnerDeps> = {}): MirrorRunnerDeps {
         execFn: async () => makeExecResult(),
         previousStats: async () => null,
         lastRunAt: async () => null,
+        startedOver: async () => false,
         mirroredBefore: async () => "no",
         snapshotsThere: async () => NONE,
         serverTop: async () => [],
@@ -174,6 +175,11 @@ describe("runMirror pipeline", () => {
             makeDeps({ lastRunAt: async () => new Date("2026-08-10T11:59:00.000Z") }),
         );
         expect(report.status).toBe("success");
+    });
+
+    it("runs in the window of the last run when that was to another disk, and the copy on this one was cut off", async () => {
+        const deps = { lastRunAt: async () => new Date("2026-08-10T12:30:00.000Z"), startedOver: async () => true };
+        expect((await runMirror(mirrorTarget(), makeDeps(deps))).status).toBe("success");
     });
 
     it("force bypasses the window dedup", async () => {
@@ -466,6 +472,22 @@ describe("runMirror pipeline", () => {
                 expect((await run(9, 0, {}, over)).report.error).toContain("is EMPTY, but this target was last backed up");
             });
 
+            // The last backup is on the disk that was here before, so this one is due until it has one.
+            it.each([
+                { name: "an empty folder", created: 9, over: { folder: here("7:19 /src") }, is: true },
+                { name: "the same folder, that somebody has emptied", created: 9, over: { knownFolders: async () => [HERE] }, is: true },
+                { name: "another folder with something in it", created: 1, over: { folder: here("7:19 /src") }, is: true },
+                { name: "a disk that does not tell", created: 1, over: { folder: async () => null }, is: true },
+                { name: "the folder of the last run", created: 1, over: { knownFolders: async () => [HERE] }, is: false },
+            ])("a person begins a new copy in $name: $is", async ({ created, over, is }) => {
+                const saved: (boolean | undefined)[] = [];
+                const deps = on({ ...over, saved: async (early) => void saved.push(early.startedOver) });
+                const said = is ? true : undefined;
+                expect([(await run(created, created === 9 ? 0 : 1, { override: true, force: true }, deps)).report.startedOver, saved]).toEqual([said, [said]]);
+                expect((await run(created, 0, { force: true }, { ...deps, folder: here("5:17 /src", false) })).report.startedOver).toBeUndefined();
+                expect((await run(created, 1, { override: true, dryRun: true }, deps)).report.startedOver).toBeUndefined();
+            });
+
             it.each([{ override: true }, { override: true, force: true }])("is on record after a person let it go: %j", async (options) => {
                 const { report } = await run(9, 40, options, on({ knownFolders: async () => [] }));
                 expect([report.status, report.folders]).toEqual(["success", [HERE]]);
@@ -496,10 +518,13 @@ describe("runMirror pipeline", () => {
 
             it("a server that went away during the copy is not asked again", async () => {
                 let asked = 0;
-                const folder = async () => ({ id: `${(asked += 1)}:1 /src`, lasting: false });
+                const folder = async () => ({ id: `1:${(asked += 1)} /src`, lasting: false });
                 const target = mirrorTarget({ dst: { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: "/d" }, direction: "push" });
-                const report = await runMirror(target, makeDeps({ folder, transfer: async () => Promise.reject(new Error("connection lost")) }));
+                const report = await runMirror(target, makeDeps({ folder, transfer: async () => Promise.reject(new TransferError("connection lost", { exitCode: 12, retriable: true, stderrTail: "" })) }));
                 expect([report.folders, asked]).toEqual([["1:1 /src"], 1]);
+                // One with a full disk is: with nothing copied yet, a new copy was "EMPTY" to every run after it.
+                const full = await runMirror(target, makeDeps({ folder, transfer: async () => Promise.reject(new TransferError("FULL", { exitCode: 11, retriable: false, stderrTail: "" })) }));
+                expect(full.folders).toEqual(["1:3 /src", "1:2 /src"]);
             });
 
             // rsync deletes the dump of yesterday before that of today is there, and then the link drops.

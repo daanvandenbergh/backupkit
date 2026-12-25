@@ -1181,6 +1181,11 @@ export async function isPidRecycled(pid: number, recorded: StartTime): Promise<b
     return !(apart <= 26 * 60 * 60_000 && apart % (15 * 60_000) === 0);
 }
 
+/** Whether the process that wrote down its pid is certainly still running, on this machine and in this container. */
+export async function isRunning(recorded: { pid: number } & StartTime): Promise<boolean> {
+    return isPidAlive(recorded.pid) && !(await isElsewhere(recorded)) && !(await isPidRecycled(recorded.pid, recorded));
+}
+
 /**
  * Whether a local pid is alive: signal 0 probe; ESRCH = dead, EPERM = alive
  * but owned by another user, anything else = alive.

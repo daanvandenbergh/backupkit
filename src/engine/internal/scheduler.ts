@@ -118,10 +118,15 @@ interface BackoffState {
     lastError: string | null;
     /** When that was. Later than `anchor` when a lock or a full disk has kept it from running since. */
     lastErrorAt: Date | null;
+    /** Whether the last backup is in an archive that was given up for a new one (`DerivedBackoff.startedOver`). */
+    startedOver: boolean;
 }
 
 /** The state of a target nothing is known about. */
-const NO_HISTORY: BackoffState = { failures: 0, anchor: null, lastSuccessAt: null, seenAt: null, lastError: null, lastErrorAt: null };
+const NO_HISTORY: BackoffState = { failures: 0, anchor: null, lastSuccessAt: null, seenAt: null, lastError: null, lastErrorAt: null, startedOver: false };
+
+/** How often a target that has its backup is looked at, in case somebody began a new archive by hand and that was cut off. */
+const RELOOK_MS = 5 * 60_000;
 
 /**
  * In-memory backoff bookkeeping, rehydrated from run reports at startup and
@@ -172,7 +177,13 @@ export class BackoffTracker {
             seenAt,
             lastError: derived.lastError,
             lastErrorAt: derived.lastErrorAt,
+            startedOver: derived.startedOver === true,
         });
+    }
+
+    /** Note that a run has begun a new archive, or goes on with one: the last backup is in the old one. */
+    startOver(target: string): void {
+        this.state.set(target, { ...(this.state.get(target) ?? NO_HISTORY), startedOver: true });
     }
 
     /**
@@ -184,9 +195,10 @@ export class BackoffTracker {
      * The level says who has to act. One or two failures with a recent backup
      * behind them are a WARNING: the retry is already scheduled. From
      * ALARM_FAILURES on - or when there is no successful backup at all - it is
-     * an ERROR, because the retries are plainly not working.
+     * an ERROR, because the retries are plainly not working. An `extra` run
+     * by hand, in a window that has its backup, is not tried again.
      */
-    record(target: string, status: RunStatus, finishedAt: Date, startedAt: Date = finishedAt, error: string | null = null): void {
+    record(target: string, status: RunStatus, finishedAt: Date, startedAt: Date = finishedAt, error: string | null = null, extra = false): void {
         const current = this.state.get(target) ?? NO_HISTORY;
         if (status === "failed") {
             const failures = current.failures + 1;
@@ -196,12 +208,12 @@ export class BackoffTracker {
             this.log.failure(
                 alarm ? "error" : "warn",
                 `${alarm ? "NOT BACKED UP" : "not backed up this time"}` +
-                    `${failures === 1 ? "" : `, failed ${failures} times in a row`}, next try in ${formatDuration(delayMs)}` +
+                    `${failures === 1 ? "" : `, failed ${failures} times in a row`}${extra ? ", but this schedule window has its backup" : `, next try in ${formatDuration(delayMs)}`}` +
                     ` - ${this.describeLast(target, finishedAt)}`,
                 {
                     target,
                     failures,
-                    nextAttemptAt: formatUtc(new Date(finishedAt.getTime() + delayMs)),
+                    ...(extra ? {} : { nextAttemptAt: formatUtc(new Date(finishedAt.getTime() + delayMs)) }),
                     lastSuccessAt: current.lastSuccessAt === null ? (this.unread.has(target) ? "unknown" : "never") : formatUtc(current.lastSuccessAt),
                 },
             );
@@ -230,7 +242,7 @@ export class BackoffTracker {
         const lastSuccessAt = latestBackup(current.lastSuccessAt, at, this.now());
         this.state.set(target, { ...(fulfils ? NO_HISTORY : current), lastSuccessAt, seenAt: latestBackup(current.seenAt, at, this.now()) });
         const unknown = lastSuccessAt?.getTime() !== current.lastSuccessAt?.getTime();
-        return fulfils && (unknown || current.failures > 0 || current.lastError !== null);
+        return fulfils && (unknown || current.failures > 0 || current.lastError !== null || current.startedOver);
     }
 
     /** Forget the backup that was seen in the archive when it is `gone` from there. The next `rehydrate` goes by the reports then. */
@@ -268,6 +280,16 @@ export class BackoffTracker {
     /** When a target last completed a backup, or null when none is on record. */
     lastSuccessFor(target: string): Date | null {
         return this.state.get(target)?.lastSuccessAt ?? null;
+    }
+
+    /** The same, as far as it says whether a schedule window has its backup: null as well when that is in an archive that was given up. */
+    fulfilledFor(target: string): Date | null {
+        return this.isStartedOver(target) ? null : this.lastSuccessFor(target);
+    }
+
+    /** Whether somebody has begun a new archive for a target, and there is no backup in it yet. */
+    isStartedOver(target: string): boolean {
+        return this.state.get(target)?.startedOver === true;
     }
 
     /** Why the last run of a target failed, or null. */
@@ -367,6 +389,9 @@ export class Scheduler {
     /** Targets whose last backup is dated in the future, as the clock was ahead when it was made, and what was known when the archive was last asked: the window, and how many such runs the reports have. */
     private readonly dated = new Map<string, string>();
 
+    /** When the reports of a target that has its backup were last looked at (epoch ms). */
+    private readonly lookedAt = new Map<string, number>();
+
     /** True once stop() was called; the loop exits at the next check. */
     private stopping = false;
 
@@ -456,6 +481,16 @@ export class Scheduler {
                 this.newestCache.delete(target.name);
             }
         }
+        // `run <target> --force` begins a new archive, in another process: when that is cut off, this one goes on with it. It did
+        // nothing before the next window, a month later on a monthly schedule.
+        const cached = this.newestCache.get(target.name);
+        if (cached !== undefined && !isDue(target.schedule, cached, now) && Math.abs(now.getTime() - (this.lookedAt.get(target.name) ?? 0)) >= RELOOK_MS) {
+            this.lookedAt.set(target.name, now.getTime());
+            await this.deps.refresh?.(target);
+            if (backoff.isStartedOver(target.name)) {
+                this.newestCache.delete(target.name);
+            }
+        }
         // Respect the failure backoff BEFORE any remote work. A backed-off
         // target must not be LISTED or run: the due-check listing is an ssh
         // round-trip for push targets, so gating backoff only before
@@ -463,7 +498,7 @@ export class Scheduler {
         // listing on every 30 s tick - spamming a failure and driving the
         // count to the 6 h ceiling instead of actually spacing retries out.
         let until = backoff.untilFor(target.name);
-        if (until !== null && now.getTime() < until.getTime() && isDue(target.schedule, backoff.lastSuccessFor(target.name), now)) {
+        if (until !== null && now.getTime() < until.getTime() && isDue(target.schedule, backoff.fulfilledFor(target.name), now)) {
             // Somebody may have repaired it and made the backup by hand. That
             // ends the wait, or the windows after it go by without one.
             await this.deps.refresh?.(target);
@@ -473,7 +508,7 @@ export class Scheduler {
             // Said at once by a freshly started process, which would otherwise
             // sit out an inherited backoff of up to 6 h in silence. Not when an
             // extra run by hand is what failed: this window has its backup.
-            if (isDue(target.schedule, backoff.lastSuccessFor(target.name), now)) {
+            if (isDue(target.schedule, backoff.fulfilledFor(target.name), now)) {
                 await this.behind(target);
             }
             return;
@@ -492,7 +527,7 @@ export class Scheduler {
             // Somebody may have made this window's backup by hand meanwhile, and
             // put the disk away again: running it now would only fail.
             await this.deps.refresh?.(target);
-            const made = backoff.lastSuccessFor(target.name);
+            const made = backoff.fulfilledFor(target.name);
             if (made !== null && !isDue(target.schedule, made, now)) {
                 newest = made;
                 this.newestCache.set(target.name, made);
@@ -673,7 +708,7 @@ export class Scheduler {
      */
     private async stillBehind(target: ResolvedTarget): Promise<boolean> {
         /** What the tracker knows right now. */
-        const due = (): boolean => isDue(target.schedule, this.deps.backoff.lastSuccessFor(target.name), this.deps.now());
+        const due = (): boolean => isDue(target.schedule, this.deps.backoff.fulfilledFor(target.name), this.deps.now());
         if (due()) {
             await this.deps.refresh?.(target);
         }

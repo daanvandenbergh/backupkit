@@ -208,19 +208,30 @@ describe("run history", () => {
             const [api] = withApi(fixture.root);
             await again(fixture, {}, api).run({ force: true });
             fixture.clock.now = new Date("2026-08-10T12:01:00Z");
-            const fresh = new Backupkit((fixture.kit as unknown as { config: ReturnType<typeof makeConfig> }).config, {
-                now: () => fixture.clock.now,
-                runtimeDir: join(fixture.root, "run"),
-                env: {},
-                hasTty: false,
-                logger: captureLogger("error").log,
-                probeRsync: async () => {
-                    void fresh.stop();
-                    throw new Error("aborted");
-                },
-            });
-            expect((await fresh.run()).targets.map((t) => t.target)).toEqual(["web"]);
-            expect((await fresh.run({ force: true })).targets.map((t) => t.target)).toEqual(["web", "api"]);
+            /** What a new process, stopped at its first target, has a row for. */
+            const names = async (options: object = {}): Promise<string[]> => {
+                const fresh = new Backupkit((fixture.kit as unknown as { config: ReturnType<typeof makeConfig> }).config, {
+                    now: () => fixture.clock.now,
+                    runtimeDir: join(fixture.root, "run"),
+                    env: {},
+                    hasTty: false,
+                    logger: captureLogger("error").log,
+                    probeRsync: async () => {
+                        void fresh.stop();
+                        throw new Error("aborted");
+                    },
+                });
+                return (await fresh.run(options)).targets.map((t) => t.target);
+            };
+            expect(await names()).toEqual(["web"]);
+            expect(await names({ force: true })).toEqual(["web", "api"]);
+            // Its backup is on the disk that was there before.
+            await rm(api.destination, { recursive: true });
+            await mkdir(api.destination, { mode: 0o700 });
+            expect(await names()).toEqual(["web"]);
+            const own = { target: "api", archive: api.destination, mode: "snapshot" as const, snapshot: null, lastSuccessAt: "2026-08-10T12:00:00.000Z" };
+            await writeTargetReport(fixture.stateDir, makeReport({ ...own, runId: "2026-08-10T120030Z_api", status: "aborted", reason: "aborted", startedAt: "2026-08-10T12:00:30.000Z", startedOver: true }));
+            expect(await names()).toEqual(["web", "api"]);
         });
 
         // One `ssh-add` that timed out while the machine started kept a target
@@ -3443,11 +3454,11 @@ describe("run history", () => {
             const seams = { transfer: savesFile, probeRemote: async () => "3.2.7", loadKeysFn: async () => ({ sock: null, failures: new Map() }) };
 
             /** An archive that was backed up to and is empty now, and the engine for it. */
-            async function start() {
-                const fixture = await kit();
+            async function start(target: Partial<ResolvedTarget> = {}) {
+                const fixture = await kit({ target });
                 await writeFile(join(fixture.root, "ssh"), '#!/bin/sh\nfor last; do :; done; eval "$last"\n', { mode: 0o755 });
                 const remote = await makeRemote(fixture.root);
-                const over = where === "server" ? { dst: { kind: "remote" as const, remote, path: fixture.destination }, direction: "push" as const, jail: false as const } : {};
+                const over = { ...target, ...(where === "server" ? { dst: { kind: "remote" as const, remote, path: fixture.destination }, direction: "push" as const, jail: false as const } : {}) };
                 const { log, lines } = captureLogger("warn");
                 const kitOf = (deps: Partial<BackupkitDeps> = {}) => again(fixture, { ...seams, logger: log, ...deps }, over);
                 const at = (hour: number): void => void (fixture.clock.now = new Date(Date.UTC(2026, 7, 11, hour)));
@@ -3462,7 +3473,7 @@ describe("run history", () => {
                     Object.assign((kit as unknown as { config: { remotes: Record<string, ResolvedRemote> } }).config.remotes, where === "server" ? { [remote.name]: remote } : {});
                     return (await kit.check()).errors.some((line) => line.includes("is EMPTY, but this target was last backed up"));
                 };
-                return { fixture, run, at, lines, isRefused };
+                return { fixture, run, at, lines, isRefused, kitOf };
             }
             const empty = { status: "failed", error: expect.stringContaining("is EMPTY, but this target was last backed up") as string };
 
@@ -3478,10 +3489,108 @@ describe("run history", () => {
                 expect(await run()).toMatchObject({ status: "success", startedOver: true });
                 expect((await readdir(fixture.destination)).filter((name) => !name.startsWith("."))).toEqual(["2026-08-11T040000Z"]);
                 // And that was the end of it: with this one gone as well, somebody has to look again.
-                await rm(join(fixture.destination, "2026-08-11T040000Z"), { recursive: true });
-                await mkdir(join(fixture.destination, "2026-08-11T040000Z.partial"));
                 at(5);
+                expect((await run({ transfer: cut }, { targets: ["web"] })).startedOver).toBeUndefined();
+                await rm(join(fixture.destination, "2026-08-11T040000Z"), { recursive: true });
+                at(6);
                 expect([await isRefused(), await run()]).toEqual([true, expect.objectContaining(empty)]);
+            });
+
+            // The backup of this week was on the disk that died, and for the rest of the week: "Nothing to do", "ready", and
+            // "this schedule window has its backup".
+            it("also in a schedule window that had its backup in the old one", async () => {
+                const { fixture, run, kitOf, lines } = await start();
+                fixture.clock.now = new Date("2026-08-10T13:00:00Z");
+                expect(await run({ transfer: cut }, { targets: ["web"] })).toMatchObject({ status: "failed", startedOver: true });
+                expect(lines.at(-1)).toMatch(/not backed up this time, next try in 15m .*nextAttemptAt=2026-08-10T13:15:00Z/);
+                fixture.clock.now = new Date("2026-08-10T13:05:00Z");
+                const [row] = await kitOf().status();
+                expect(row).toMatchObject({ due: true, overdue: true, lastSuccessAt: "2026-08-10T12:00:00.000Z", nextDueAt: "2026-08-10T13:15:00.000Z" });
+                // As after any other failure it waits first, and says so.
+                expect((await kitOf().run()).targets).toMatchObject([{ status: "skipped", reason: "backoff" }]);
+                fixture.clock.now = new Date("2026-08-10T13:20:00Z");
+                expect((await kitOf().run()).targets).toMatchObject([{ status: "success", snapshot: "2026-08-10T132000Z" }]);
+                expect((await kitOf().run()).targets).toEqual([]);
+                expect((await kitOf().status())[0]).toMatchObject({ due: false, overdue: false });
+                // Nothing tries this one again before the next window.
+                fixture.clock.now = new Date("2026-08-10T13:30:00Z");
+                expect(await run({ transfer: cut })).toMatchObject({ status: "failed" });
+                expect(lines.at(-1)).toContain("not backed up this time, but this schedule window has its backup - last successful backup was");
+                expect(lines.at(-1)).not.toContain("nextAttemptAt");
+            });
+
+            it("a stopped one is gone on with at once, unless the old archive is back", async () => {
+                const { fixture, run, kitOf } = await start();
+                const stopped: BackupkitDeps["transfer"] = async (params) => {
+                    void engine.stop();
+                    return cut(params);
+                };
+                const engine = kitOf({ transfer: stopped });
+                fixture.clock.now = new Date("2026-08-10T13:00:00Z");
+                expect((await engine.run({ force: true, targets: ["web"] })).targets).toMatchObject([{ status: "aborted", startedOver: true }]);
+                await rename(fixture.destination, `${fixture.destination}-new`);
+                await rename(`${fixture.destination}-old`, fixture.destination);
+                expect((await kitOf().run()).targets).toEqual([]);
+                expect((await kitOf().status())[0]).toMatchObject({ due: false });
+                // The new disk is known by its folder. On a server the backups are where they were seen last, and it has to be asked for again.
+                await rename(fixture.destination, `${fixture.destination}-old`);
+                await rename(`${fixture.destination}-new`, fixture.destination);
+                fixture.clock.now = new Date("2026-08-10T14:00:00Z");
+                expect((await kitOf().run()).targets).toMatchObject(where === "disk" ? [{ status: "success", startedOver: true }] : []);
+                fixture.clock.now = new Date("2026-08-11T13:00:00Z");
+                expect(await run()).toMatchObject(where === "disk" ? { status: "success" } : empty);
+            });
+
+            it("a run that finds the backup of this window in the old archive says no more that there is a new one", async () => {
+                const { fixture, run, kitOf } = await start();
+                fixture.clock.now = new Date("2026-08-10T13:00:00Z");
+                await run({ transfer: cut }, { targets: ["web"] });
+                fixture.clock.now = new Date("2026-08-10T13:20:00Z");
+                // It is mounted while the run starts.
+                const probeRsync = async (): Promise<{ bin: string; version: string }> => {
+                    await rename(fixture.destination, `${fixture.destination}-new`);
+                    await rename(`${fixture.destination}-old`, fixture.destination);
+                    return { bin: "/usr/bin/rsync", version: "3.2.7" };
+                };
+                const { targets } = await kitOf({ probeRsync }).run();
+                expect(targets.map(({ reason, startedOver }) => [reason, startedOver])).toEqual([["window", undefined]]);
+            });
+
+            // The server refused the key for a month, and after that the archive was "EMPTY" until another --force.
+            it("also after more failures than reports are kept", async () => {
+                const { fixture, run, isRefused } = await start();
+                fixture.clock.now = new Date("2026-08-10T13:00:00Z");
+                await run({ transfer: cut }, { targets: ["web"] });
+                const refused = async (): Promise<never> => Promise.reject(new SshError("key refused", { retriable: false }));
+                for (let at = 0; at < REPORTS_KEPT + 1; at += 1) {
+                    fixture.clock.now = new Date(fixture.clock.now.getTime() + 60_000);
+                    const { status, error } = await run(where === "server" ? { probeRemote: refused } : { probeRsync: refused });
+                    expect([status, error]).toEqual(["failed", expect.stringContaining("key refused")]);
+                }
+                fixture.clock.now = new Date("2026-08-11T13:00:00Z");
+                expect([await isRefused(), await run()]).toEqual([false, expect.objectContaining({ status: "success" })]);
+            });
+
+            // The disk before it was full as well, and one report says that for as long as it lasts.
+            it("also when there was no room on the old one, nor on this one", async () => {
+                const { fixture, kitOf } = await start({ minFree: { kind: "bytes", bytes: 1000 } });
+                /** With this much room. */
+                const pass = async (free: number, options = {}) => {
+                    const spies = [LocalSnapshotStore, RemoteSnapshotStore].map((store) => vi.spyOn(store.prototype, "freeBytes").mockResolvedValue(free));
+                    fixture.clock.now = new Date(fixture.clock.now.getTime() + 3_600_000);
+                    const [report] = (await kitOf().run({ force: true, ...options })).targets;
+                    spies.forEach((spy) => spy.mockRestore());
+                    return report;
+                };
+                await writeTargetReport(fixture.stateDir, { ...(await reports(fixture))[0], runId: "2026-08-10T120500Z_web", startedAt: "2026-08-10T12:05:00.000Z", finishedAt: "2026-08-10T12:05:00.000Z", snapshot: null, status: "skipped", reason: "disk-low", lastSuccessAt: "2026-08-10T12:00:00.000Z" });
+                // With nothing copied yet, a server has to be asked for again.
+                const options = where === "server" ? { targets: ["web"] } : {};
+                for (const how of [{ targets: ["web"] }, options, options]) {
+                    expect(await pass(1, how)).toMatchObject({ status: "skipped", reason: "disk-low", startedOver: true });
+                }
+                expect(await pass(1e9, options)).toMatchObject({ status: "success" });
+                // The one before it, that of the new one, and nothing for the repeats.
+                expect((await reports(fixture)).filter(({ reason }) => reason === "disk-low")).toHaveLength(2);
             });
 
             it("an unfinished snapshot alone does not say that somebody did", async () => {
@@ -3506,12 +3615,65 @@ describe("run history", () => {
             });
 
             it("before anything was copied it is known by its folder, and a server has to be asked for again", async () => {
-                const { run, at, isRefused } = await start();
+                const { run, at, isRefused } = await start({ minFree: { kind: "bytes", bytes: 1 } });
                 at(1);
                 const away = { estimate: async (): Promise<never> => Promise.reject(new TransferError("no route to host", { exitCode: 255, retriable: true, stderrTail: "" })) };
-                expect(await run({ transfer: async () => Promise.reject(new TransferError("no route", { exitCode: 255, retriable: true, stderrTail: "" })), ...away }, { targets: ["web"] })).toMatchObject({ status: "failed", startedOver: true });
+                expect(await run(away, { targets: ["web"] })).toMatchObject({ status: "failed", startedOver: true });
                 at(2);
                 expect([await isRefused(), await run()]).toEqual(where === "disk" ? [false, expect.objectContaining({ status: "success" })] : [true, expect.objectContaining(empty)]);
+            });
+        });
+
+        describe("and somebody begins a new copy of a mirror with --force", () => {
+            const mirror = { mode: "mirror" as const, retention: null, minFree: null };
+            const estimate: BackupkitDeps["estimate"] = async ({ spec }) => makeStats({ entries: 10, createdFiles: (await readdir(spec.dst.path)).length === 0 ? 9 : 0 });
+
+            /** A mirror whose disk was exchanged for an empty one in the window of its last run; `over` is for the run that begins with it. */
+            async function start(over: (fixture: KitFixture) => Partial<BackupkitDeps>) {
+                const fixture = await kit({ target: mirror });
+                await writeFile(join(fixture.destination, "file"), "x");
+                expect((await again(fixture, { estimate }).run()).targets).toMatchObject([{ status: "success" }]);
+                await rename(fixture.destination, `${fixture.destination}-old`);
+                await mkdir(fixture.destination, { mode: 0o700 });
+                fixture.clock.now = new Date("2026-08-10T13:00:00Z");
+                expect((await again(fixture, { estimate }).run()).targets).toEqual([]);
+                const { targets } = await again(fixture, { estimate, ...over(fixture) }).run({ force: true, targets: ["web"] });
+                fixture.clock.now = new Date("2026-08-10T13:20:00Z");
+                return { fixture, first: targets[0] };
+            }
+
+            it("one that was cut off is due at once", async () => {
+                const { fixture, first } = await start(() => ({
+                    transfer: async ({ spec }) => {
+                        await writeFile(join(spec.dst.path, "file"), "x");
+                        throw new TransferError("link down (exit 10)", { exitCode: 10, retriable: true, stderrTail: "" });
+                    },
+                }));
+                expect(first).toMatchObject({ status: "failed", startedOver: true });
+                expect((await again(fixture).status())[0]).toMatchObject({ due: true, overdue: true });
+                const { targets } = await again(fixture, { estimate }).run();
+                expect(targets.map(({ status, startedOver }) => [status, startedOver])).toEqual([["success", undefined]]);
+                expect((await again(fixture, { estimate }).run()).targets).toEqual([]);
+            });
+
+            // A mirror takes no lock: the service began with a second rsync, which deleted the unfinished files of the first.
+            it("not while it goes on, but when it was killed", async () => {
+                let during: unknown[] = [];
+                const { fixture, first } = await start((own) => ({
+                    transfer: async () => {
+                        during = [(await again(own, { estimate }).run()).targets, (await again(own).status())[0].due, (await reports(own)).at(-1)];
+                        return makeTransferResult();
+                    },
+                }));
+                expect(during).toEqual([[], false, expect.objectContaining({ reason: "unfinished", startedOver: true, by: expect.objectContaining({ pid: process.pid }) as unknown })]);
+                expect(first).toMatchObject({ status: "success" });
+                expect(first.by).toBeUndefined();
+                // As it was then, of a process that is gone: its number is that of another one by now.
+                const old = "Mon Jan  1 00:00:00 2001";
+                for (const by of [{ pid: process.pid, pidStartTime: old, pidStartTimeUtc: old }, undefined]) {
+                    await writeTargetReport(fixture.stateDir, { ...(during[2] as TargetRunReport), by });
+                    expect((await again(fixture).status())[0].due).toBe(true);
+                }
             });
         });
 

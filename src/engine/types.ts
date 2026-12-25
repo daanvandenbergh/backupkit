@@ -7,6 +7,7 @@
 
 import type { TransferAttempt } from "../rsync/rsync.js";
 import type { RetentionPlan } from "../retention/retention.js";
+import type { StartTime } from "../snapshots/store.js";
 import type { EncryptedKey } from "../ssh/agent.js";
 
 export type { TransferAttempt } from "../rsync/rsync.js";
@@ -233,9 +234,12 @@ export interface TargetRunReport {
     } | null;
     /**
      * Set on a run that began a new archive with `--force` where there was nothing left of the old one, or went on
-     * with that. Until a backup is saved there, the next run goes on with what was copied, without another `--force`.
+     * with that. Until a backup is saved there, the next run goes on with what was copied, without another `--force`, and is
+     * due at once: the backup of this schedule window is in the old one. Handed on by the runs after it that got nowhere.
      */
     startedOver?: true;
+    /** The process that writes a report while its run goes on (reason `unfinished`): one that is gone was killed. */
+    by?: { pid: number } & StartTime;
 }
 
 /** The summary `run()` returns: one invocation over its due (or forced) targets. */

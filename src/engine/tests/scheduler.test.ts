@@ -169,6 +169,42 @@ describe("BackoffTracker transitions", () => {
         expect([tracker.lastErrorFor("web"), tracker.lastErrorAtFor("web")]).toEqual([null, null]);
     });
 
+    // "next try in 15m", and nobody tried anything before the next day.
+    it("says of a failed extra run that the window has its backup, and not when it is tried again", () => {
+        const { log, lines } = captureLogger();
+        const tracker = new BackoffTracker(log);
+        tracker.record("web", "success", new Date("2026-08-10T03:00:00Z"));
+        tracker.record("web", "failed", finished, finished, "link down", true);
+        expect(lines[0]).toContain("not backed up this time, but this schedule window has its backup - last successful backup was 9h ago");
+        expect(lines[0]).not.toContain("next");
+    });
+
+    it("the last backup fulfils no window when it is in an archive that was given up", () => {
+        const tracker = new BackoffTracker(captureLogger().log);
+        const at = new Date("2026-08-10T03:00:00Z");
+        const now = (): unknown[] => [tracker.isStartedOver("web"), tracker.lastSuccessFor("web"), tracker.fulfilledFor("web")];
+        expect(now()).toEqual([false, null, null]);
+        tracker.rehydrate("web", { ...deriveBackoff([]), lastSuccessAt: at });
+        expect(now()).toEqual([false, at, at]);
+        tracker.startOver("web");
+        expect(now()).toEqual([true, at, null]);
+        tracker.record("web", "failed", finished, finished, "x");
+        expect(now()).toEqual([true, at, null]);
+        tracker.rehydrate("web", { ...deriveBackoff([]), lastSuccessAt: at, startedOver: true });
+        expect(now()).toEqual([true, at, null]);
+        // The old one is back, with the backup of this window. That is news, also when nothing had failed.
+        expect(tracker.sawBackup("web", at, false)).toBe(false);
+        expect(now()).toEqual([true, at, null]);
+        expect(tracker.sawBackup("web", at, true)).toBe(true);
+        expect(now()).toEqual([false, at, at]);
+        expect(tracker.sawBackup("web", at, true)).toBe(false);
+        tracker.startOver("web");
+        tracker.record("web", "success", finished);
+        expect(now()).toEqual([false, finished, finished]);
+        tracker.startOver("api");
+        expect([tracker.isStartedOver("api"), tracker.lastSuccessFor("api")]).toEqual([true, null]);
+    });
+
     // Pinned: a failure dated after the tracker's own clock starts no backoff.
     beforeEach(() => {
         vi.useFakeTimers({ now: new Date("2026-08-10T13:00:00Z") });
@@ -688,6 +724,99 @@ describe("Scheduler loop (fake timers)", () => {
         expect(runs).toEqual(["web"]);
         expect(listCalls).toBe(2);
         scheduler.stop();
+        await loop;
+    });
+
+    // `run web --force` onto a new disk, next to a running `start`, and its link dropped: a month without a backup on a monthly schedule.
+    it("goes on with a new archive that somebody has begun by hand in a window that had its backup", async () => {
+        const made = new Date("2026-08-10T11:00:00Z");
+        let looks = 0;
+        let begun = false;
+        const { scheduler, runs } = makeLoop({
+            targets: [makeTarget({ name: "web", schedule: DAILY })],
+            lastSuccessAt: made,
+            lastFulfilledAt: async () => (begun ? null : made),
+            refresh: (tracker) => {
+                looks += 1;
+                if (begun) {
+                    tracker.startOver("web");
+                }
+            },
+            outcome: () => ((begun = false), report("web", "success", null)),
+        });
+        const loop = scheduler.start();
+        await vi.advanceTimersByTimeAsync(60 * 60_000);
+        expect(runs).toEqual([]);
+        // Not at every tick.
+        expect([looks > 6, looks < 14]).toEqual([true, true]);
+        begun = true;
+        await vi.advanceTimersByTimeAsync(5 * 60_000 + 30_000);
+        expect(runs).toEqual(["web"]);
+        await vi.advanceTimersByTimeAsync(60 * 60_000);
+        expect(runs).toEqual(["web"]);
+        scheduler.stop();
+        await vi.advanceTimersByTimeAsync(0);
+        await loop;
+    });
+
+    it("nor is it silent about such a target when the server is away", async () => {
+        const { scheduler, runs, tracker, lines } = makeLoop({
+            targets: [makeTarget({ name: "web", schedule: DAILY })],
+            lastSuccessAt: new Date("2026-08-10T11:00:00Z"),
+            lastFulfilledAt: async () => null,
+            reachable: async () => ({ ok: false, failure: "unreachable", detail: "no answer" }),
+        });
+        tracker.startOver("web");
+        const loop = scheduler.start();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(lines.filter((line) => line.includes("not reachable"))).toHaveLength(1);
+        expect(runs).toEqual([]);
+        scheduler.stop();
+        await vi.advanceTimersByTimeAsync(0);
+        await loop;
+    });
+
+    it("such a run that failed is waited out like any other, and says so in a process that has just started", async () => {
+        let looks = 0;
+        const { scheduler, runs, tracker, lines } = makeLoop({
+            targets: [makeTarget({ name: "web", schedule: DAILY })],
+            lastSuccessAt: new Date("2026-08-10T11:00:00Z"),
+            failures: { count: 1, at: new Date(Date.now() - 5 * 60_000), error: "link down" },
+            lastFulfilledAt: async () => null,
+            refresh: () => void (looks += 1),
+        });
+        tracker.startOver("web");
+        const loop = scheduler.start();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(lines.join("")).toContain("NOT BACKED UP, next try in 10m - last successful backup was");
+        // Somebody can make the backup by hand meanwhile, so it looks at every tick.
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(runs).toEqual([]);
+        expect(looks).toBeGreaterThanOrEqual(10);
+        await vi.advanceTimersByTimeAsync(5 * 60_000 + 30_000);
+        expect(runs).toEqual(["web"]);
+        scheduler.stop();
+        await vi.advanceTimersByTimeAsync(0);
+        await loop;
+    });
+
+    it.each([false, true])("a backup that somebody made by hand is that of the window, unless it is in an archive that was given up since (%s)", async (startedOver) => {
+        const { scheduler, runs } = makeLoop({
+            targets: [makeTarget({ name: "web", schedule: HOURLY })],
+            lastFulfilledAt: async () => new Date(),
+            refresh: (tracker) => {
+                tracker.rehydrate("web", { ...deriveBackoff([]), lastSuccessAt: new Date(), startedOver });
+            },
+        });
+        const loop = scheduler.start();
+        await vi.advanceTimersByTimeAsync(0);
+        const { newestCache } = scheduler as unknown as { newestCache: Map<string, Date> };
+        // The window after it, before anybody has looked again.
+        newestCache.set("web", new Date(Date.now() - 2 * 3_600_000));
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(runs).toEqual(startedOver ? ["web"] : []);
+        scheduler.stop();
+        await vi.advanceTimersByTimeAsync(0);
         await loop;
     });
 

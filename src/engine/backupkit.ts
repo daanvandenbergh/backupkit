@@ -24,7 +24,7 @@ import { sanitize } from "../shared/sanitize.js";
 import { formatSnapshotName, parseSnapshotName } from "../shared/snapshot-name.js";
 import type { Endpoint, ResolvedRemote } from "../shared/types.js";
 import { findEncryptedKeys, loadKeys, type LoadKeysResult } from "../ssh/agent.js";
-import { JAIL_REFUSED, sshStderrTail } from "../ssh/classify.js";
+import { JAIL_REFUSED, SSH_TOO_SLOW_MESSAGE, sshStderrTail } from "../ssh/classify.js";
 import { quoteShellArg } from "../ssh/internal/quote.js";
 import {
     checkDestinationRoot,
@@ -34,7 +34,7 @@ import {
     type PermissionDeps,
 } from "../ssh/permissions.js";
 import { reachRemote, remoteEndpoint, type ReachResult, type RemoteEndpoint } from "../ssh/reach.js";
-import { resolveAlias, runRemote, runRemotePinning, sshArgs, type SshContext } from "../ssh/ssh.js";
+import { isBareWord, resolveAlias, runRemote, runRemotePinning, sshArgs, type SshContext } from "../ssh/ssh.js";
 import {
     changedPath,
     classifyExit,
@@ -58,11 +58,12 @@ import {
     onlyContent,
     rsyncOperand,
     TRANSFER_CAPTURE_CHARS,
+    nonRegularPaths,
     uncopiedPaths,
     withoutSidecars,
 } from "../rsync/rsync.js";
 import type { RetentionPlan } from "../retention/retention.js";
-import { LockJournal, openStore, RestoreNotes, type SnapshotStore } from "../snapshots/store.js";
+import { isRunning, LockJournal, openStore, RestoreNotes, startTime, type SnapshotStore } from "../snapshots/store.js";
 import { newestUndeletable, splitFutureSnapshots, type SnapshotInfo } from "../snapshots/types.js";
 import { HOUR_MS, isDue } from "../shared/time.js";
 import {
@@ -78,6 +79,7 @@ import {
     disownEmpty,
     aheadOf,
     forgetAhead,
+    fulfilledAt,
     forgetReport,
     hasNoFiles,
     insertionProblem,
@@ -902,6 +904,10 @@ export class Backupkit {
         if (place.kind !== "remote") {
             return null;
         }
+        // Such a server is sent bare words only. rsync gets this path there all the same, and every `check` failed.
+        if (target.direction === "pull" && place.remote.restrictedShell && !isBareWord(place.path)) {
+            return null;
+        }
         const ask = (...argv: string[]): Promise<ExecResult> =>
             runRemote(place.remote, argv, {
                 sshBin: this.sshBin(),
@@ -909,6 +915,14 @@ export class Backupkit {
                 authSock: this.authSockFor(place.remote),
                 log: this.log,
                 timeoutMs: 20_000,
+            });
+        /** What is in a folder there, or null when that takes too long: a very large one, or a disk that has to wake up. That is no error, a run waits for it. */
+        const list = (path: string): Promise<ExecResult | null> =>
+            ask("ls", "-A", "--", path).catch((error: unknown) => {
+                if (describeError(error).includes(SSH_TOO_SLOW_MESSAGE)) {
+                    return null;
+                }
+                throw error;
             });
         /** Whether the server says yes to a test of `path`. */
         const is = async (test: "-d" | "-e" | "-h" | "-O" | "-r" | "-w", path: string): Promise<boolean> => (await ask("test", test, path)).exitCode === 0;
@@ -926,16 +940,20 @@ export class Backupkit {
             }
             const path = sanitize(place.path);
             if (target.direction === "pull") {
-                const { exitCode, stdout } = await ask("ls", "-A", "--", `${place.path}/`);
-                if (exitCode === 0) {
-                    return stdout.trim() === "" ? await this.emptySource(target) : null;
+                const listed = await list(`${place.path}/`);
+                if (listed?.exitCode === 0) {
+                    return listed.stdout.trim() === "" ? await this.emptySource(target) : null;
                 }
-                // A program in the place of rsync, as one for sudo, can read more than the login itself.
-                if (target.rsync.remoteRsyncBin !== null || !(await is("-e", "/"))) {
+                // A program in the place of rsync, as one for sudo, can read more than the login itself. And 127 is a server without `ls`.
+                if (listed === null || listed.exitCode === 127 || target.rsync.remoteRsyncBin !== null || !(await is("-e", "/"))) {
                     return null;
                 }
                 if (await is("-d", place.path)) {
-                    return (await is("-r", place.path)) ? null : `the source ${path} on the server cannot be read by this account`;
+                    // Also when its mode allows it: a Mac guards some folders against every program that it was not told to let in.
+                    const said = sshStderrTail(listed.stderr);
+                    return /denied|not permitted/i.test(said) || !(await is("-r", place.path))
+                        ? `the source ${path} on the server cannot be read by this account (the server said: ${said})`
+                        : null;
                 }
                 return (await is("-e", place.path))
                     ? `the source ${path} on the server is a file - name the folder that it is in`
@@ -955,8 +973,8 @@ export class Backupkit {
             if (!(await is("-w", folder)) && !(isThere && (await is("-O", folder)))) {
                 return `${sanitize(folder)} on the server is not there, or this account may not write in it`;
             }
-            const { exitCode, stdout } = await ask("ls", "-A", "--", place.path);
-            return isThere && exitCode !== 0 ? null : await this.emptied(target, isThere ? stdout.split("\n").filter((name) => name !== "") : []);
+            const there = isThere ? await list(place.path) : null;
+            return isThere && there?.exitCode !== 0 ? null : await this.emptied(target, there?.stdout.split("\n").filter((name) => name !== "") ?? []);
         } catch (error) {
             return describeError(error);
         }
@@ -1298,11 +1316,11 @@ export class Backupkit {
      */
     private async lastFulfilledAt(target: ResolvedTarget, signal: AbortSignal, record = true): Promise<Date | null> {
         if (target.mode === "mirror") {
-            return (await this.historyOf(target)).lastSuccessAt;
+            return fulfilledAt(await this.historyOf(target));
         }
         /** The backup of this window that this host has on record, or null. */
         const onRecord = async (): Promise<Date | null> => {
-            const { lastSuccessAt } = await this.historyOf(target);
+            const lastSuccessAt = fulfilledAt(await this.historyOf(target));
             return isDue(target.schedule, lastSuccessAt, this.deps.now()) ? null : lastSuccessAt;
         };
         // One that no report tells of can be of another target: the run itself
@@ -1569,7 +1587,7 @@ export class Backupkit {
         const settled = toRun && reports.some(({ reason }) => reason === "config-changed") && !(await this.outdated(target, signal));
         let names: string[] = [];
         // Not what the run that goes on has written down of itself, in case it is killed: a failed one counted for two.
-        const others = ({ runId }: TargetRunReport): boolean => !toRun || runId !== this.going.get(target.name);
+        const others = ({ runId }: TargetRunReport): boolean => runId !== this.going.get(target.name);
         const derive = (all: TargetRunReport[]): DerivedBackoff =>
             deriveBackoff(
                 all.filter(others).map((report) =>
@@ -1584,6 +1602,12 @@ export class Backupkit {
                 now,
             );
         const onRecord = derive(reports);
+        // Not while the run that begins it goes on, in another process: a mirror has no lock, and got a second rsync.
+        for (const { by } of onRecord.startedOver === true ? reports : []) {
+            if (typeof by?.pid === "number" && (await isRunning(by))) {
+                onRecord.startedOver = false;
+            }
+        }
         // A local archive can be asked at once; a remote one is on record from its next due check on.
         if (target.mode === "mirror" || target.dst.kind !== "local" || !(await answers(target.dst.path, undefined, signal))) {
             return onRecord;
@@ -1601,7 +1625,9 @@ export class Backupkit {
             const lastWarning = names.length === 0 ? history.lastWarning : without(history.lastWarning, reports.flatMap(insertionProblem));
             return { ...history, lastWarning: alsoSaying(lastWarning, problems) };
         };
-        const derived = derive(reports);
+        // With a snapshot in it, it is not the new one, or that has its first.
+        const startedOver = onRecord.startedOver === true && names.length === 0;
+        const derived = { ...derive(reports), startedOver };
         /** Whether the snapshot of `last` was deleted. An archive without a single one is a disk that is not mounted. */
         const gone = (last: Date | null): boolean => last !== null && names.length > 0 && !names.includes(formatSnapshotName(last));
         this.backoff.unsee(target.name, gone);
@@ -1623,7 +1649,7 @@ export class Backupkit {
         const lastWarning = lastSuccessAt?.getTime() === corrected.lastSuccessAt?.getTime() ? corrected.lastWarning : null;
         // Nobody has looked yet whose they are: the state directory is a new one, or the target is.
         const unclaimed = lastSuccessAt === null ? await newestAmong(names) : null;
-        return { ...(await guarded({ ...corrected, lastSuccessAt, lastWarning })), ...(unclaimed === null ? {} : { unclaimed }) };
+        return { ...(await guarded({ ...corrected, lastSuccessAt, startedOver, lastWarning })), ...(unclaimed === null ? {} : { unclaimed }) };
     }
 
     /** Resolve target names to targets in CONFIG order; unknown names are a ConfigError listing the valid ones. */
@@ -1708,7 +1734,11 @@ export class Backupkit {
                 });
             }
         }
-        this.backoff.record(target.name, report.status, new Date(report.finishedAt), new Date(report.startedAt), report.error);
+        if (report.startedOver === true) {
+            this.backoff.startOver(target.name);
+        }
+        const extra = !isDue(target.schedule, this.backoff.fulfilledFor(target.name), this.deps.now());
+        this.backoff.record(target.name, report.status, new Date(report.finishedAt), new Date(report.startedAt), report.error, extra);
     }
 
     /**
@@ -1719,7 +1749,7 @@ export class Backupkit {
         if (!this.unsaved.has(target.name)) {
             await this.loadBackoffState(target);
         }
-        await this.writeDown(target, { ...report }).catch(() => undefined);
+        await this.writeDown(target, { ...report, by: { pid: process.pid, ...(await startTime(process.pid)) } }).catch(() => undefined);
     }
 
     /** Write a report to disk, with what it has to hand on of the ones before it: those go after 50 more. */
@@ -1737,6 +1767,10 @@ export class Backupkit {
             report.baselineFiles = baseline?.totalFiles;
             report.baselineFolders = baseline?.folders;
             report.openCollapse = openCollapse(earlier) ?? undefined;
+        }
+        // Fifty runs that failed before they got there, and nobody knew any more that a new archive had been begun.
+        if (report.lastSuccessAt !== undefined && report.reason !== "window" && isStartedOver((await this.reportsOf(target)).filter(({ runId }) => runId !== report.runId))) {
+            report.startedOver = true;
         }
         const settled = this.settled(report) !== null;
         const folders = handOnFolders(report.folders ?? [], knownFolders(earlier).filter((id) => id !== MOVED));
@@ -2133,6 +2167,7 @@ export class Backupkit {
                 previousStats: async () =>
                     newestStats(await this.reportsOf(target), this.deps.now()),
                 lastRunAt: async () => (await this.historyOf(target)).lastSuccessAt,
+                startedOver: async () => isStartedOver(await this.reportsOf(target)),
                 mirroredBefore: async () => lastWroteMirror(await this.reportsOf(target)),
                 snapshotsThere: () => this.snapshotsUnder(target, options.signal),
                 serverTop: async () => {
@@ -2229,7 +2264,9 @@ export class Backupkit {
         // rehydration and status() derive from. What is on disk decides: a cron
         // job is a new process each time, and after a `prune` by hand had held the
         // lock for a moment, `status` named that lock for as long as the disk was full.
-        const repeatDiskLow = isLow && (await this.lastReport(target))?.reason === "disk-low";
+        // One that began a new archive is news: without its word every run after it said that the archive is empty.
+        const last = isLow ? await this.lastReport(target) : undefined;
+        const repeatDiskLow = last?.reason === "disk-low" && (last.startedOver === true || report.startedOver !== true);
         if (options.dryRun !== true && !repeatDiskLow) {
             await this.persistReport(target, report);
         } else {
@@ -2315,7 +2352,7 @@ export class Backupkit {
             // one the pass ended on "every target is already backed up".
             if (signal.aborted) {
                 await this.ensureBackoffState(target);
-                if (options.force === true || isDue(target.schedule, this.backoff.lastSuccessFor(target.name), this.deps.now())) {
+                if (options.force === true || isDue(target.schedule, this.backoff.fulfilledFor(target.name), this.deps.now())) {
                     reports.push(this.unrecorded(target, "skipped", "aborted", null));
                 }
                 continue;
@@ -2329,7 +2366,7 @@ export class Backupkit {
                 const until = options.targets === undefined ? this.backoff.untilFor(target.name) : null;
                 const now = this.deps.now();
                 if (until !== null && now.getTime() < until.getTime()) {
-                    if (!isDue(target.schedule, this.backoff.lastSuccessFor(target.name), now)) {
+                    if (!isDue(target.schedule, this.backoff.fulfilledFor(target.name), now)) {
                         // An extra run by hand failed; this window has its backup.
                         continue;
                     }
@@ -2524,6 +2561,7 @@ export class Backupkit {
             // so a snapshot another writer added shows up here only after this
             // host's next run - the same trade this row has always made.
             const last = derived.lastSuccessAt;
+            const fulfilled = fulfilledAt(derived);
             const newest = last ?? derived.unclaimed ?? null;
             // Named after the last backup rather than taken from the last report
             // that created one: another host may have made it, or a run that lost
@@ -2544,9 +2582,9 @@ export class Backupkit {
             return {
                 target: target.name,
                 lastSnapshot,
-                nextDueAt: target.enabled ? nextDueAt(target.schedule, last, until, now).toISOString() : null,
-                due: target.enabled && isDue(target.schedule, last, now),
-                overdue: target.enabled && isOverdue(target.schedule, last, now),
+                nextDueAt: target.enabled ? nextDueAt(target.schedule, fulfilled, until, now).toISOString() : null,
+                due: target.enabled && isDue(target.schedule, fulfilled, now),
+                overdue: target.enabled && isOverdue(target.schedule, fulfilled, now),
                 lastResult: derived.lastResult,
                 lastSuccessAt: last === null ? null : last.toISOString(),
                 consecutiveFailures: derived.consecutiveFailures,
@@ -2814,7 +2852,7 @@ export class Backupkit {
         const report = await this.restores.during(target.name, snapshot, this.log, copyOut);
         // The run that saved it may be too long ago to have a caveat on record.
         if (caveat === undefined && (await readdir(output).catch(() => null))?.length === 0) {
-            this.log.warn(`snapshot ${snapshot} is EMPTY, so nothing was restored`, { target: target.name });
+            this.log.warn(`there are no files in snapshot ${snapshot}, so ${output} is EMPTY`, { target: target.name });
         }
         return report;
     }
@@ -2946,7 +2984,8 @@ export class Backupkit {
                 target: target.name,
             });
         }
-        const { pipes } = uncopiedPaths(copy.stderr, "", output);
+        // Of a device that this account may not make, rsync says so on stdout, and exits 0.
+        const pipes = [...uncopiedPaths(copy.stderr, "", output).pipes, ...(target.rsync.preserveDevices ? nonRegularPaths(copy.stdout) : [])];
         if (pipes.length > 0) {
             this.log.warn(
                 `every file was restored to ${output}, but ${pipes.length} ${pipes.length === 1 ? "socket, pipe or device" : "sockets, pipes or devices"} could not be made there: ` +

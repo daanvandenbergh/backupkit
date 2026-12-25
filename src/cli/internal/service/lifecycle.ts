@@ -246,15 +246,22 @@ function writeUnits(deps: CliDeps, config: ResolvedConfig): boolean {
  * Re-derive the installed unit from the current config before starting the
  * daemon, so a config change since `install` cannot leave the daemon running
  * under a unit that denies it its own archive roots or log file. Returns the
- * platform reload's exit code. systemd is told every time: when it was not, or
- * that failed, after an earlier change, the file is right and systemd still has the old unit.
+ * platform reload's exit code, and what to say of a service that already runs: nothing of this reaches it.
+ * systemd is told every time: when it was not, or that failed, after an earlier change, the file is right and systemd
+ * still has the old unit.
  */
-async function syncUnits(deps: CliDeps, configArg: string | undefined): Promise<number> {
+async function syncUnits(deps: CliDeps, configArg: string | undefined): Promise<{ code: number; running: string }> {
     const { config } = deps.loadContext(configArg);
-    if (writeUnits(deps, config)) {
-        deps.stdout("Config changed since install - refreshed the service unit.");
+    const changed = writeUnits(deps, config);
+    if (changed) {
+        deps.stdout("The service unit was not that of this config and this version - refreshed it.");
     }
-    return deps.platform === "darwin" ? 0 : action(deps, "systemctl", ["daemon-reload"]);
+    return {
+        code: deps.platform === "darwin" ? 0 : await action(deps, "systemctl", ["daemon-reload"]),
+        running: changed
+            ? `Service is already running, as it was started before - apply this with: ${commandFor("restart", config.configPath, deps)}`
+            : "Service is already running.",
+    };
 }
 
 /** Write the unit definition (+ enable on systemd). Idempotent: rewrite + reload. */
@@ -333,13 +340,13 @@ async function start(deps: CliDeps, configArg?: string): Promise<number> {
         return refuseWithoutSystemd(deps, "started");
     }
     const synced = await syncUnits(deps, configArg);
-    if (synced !== 0) {
-        return synced;
+    if (synced.code !== 0) {
+        return synced.code;
     }
     if (deps.platform === "darwin") {
         const job = await deps.execFn("launchctl", ["print", `system/${LAUNCHD_LABEL}`]);
         if (/^\s*(pid = [0-9]|state = running)/m.test(job.stdout)) {
-            deps.stdout("Service is already running.");
+            deps.stdout(synced.running);
             return 0;
         }
         const out = job.exitCode === 0 ? await bootout(deps) : 0;
@@ -353,7 +360,7 @@ async function start(deps: CliDeps, configArg?: string): Promise<number> {
         return code;
     }
     if ((await systemdState(deps)) === "active") {
-        deps.stdout("Service is already running.");
+        deps.stdout(synced.running);
         return 0;
     }
     const code = await action(deps, "systemctl", ["start", "backupkit"]);
@@ -407,8 +414,8 @@ async function restart(deps: CliDeps, configArg?: string): Promise<number> {
         return refuseWithoutSystemd(deps, "started");
     }
     const synced = await syncUnits(deps, configArg);
-    if (synced !== 0) {
-        return synced;
+    if (synced.code !== 0) {
+        return synced.code;
     }
     if (deps.platform === "darwin") {
         if (!(await launchdLoaded(deps))) {

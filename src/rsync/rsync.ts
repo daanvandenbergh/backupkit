@@ -33,6 +33,7 @@ import {
     extraPath,
     goesRound,
     IN_THE_WAY,
+    NO_DEVICE,
     isAttributeRefused,
     isMetadataOnly,
     isNotDeleted,
@@ -69,6 +70,7 @@ import {
     sidecarsAmong,
     type Sweep,
     withExcludeFile,
+    sweepProbes,
 } from "./internal/local-files.js";
 import { parseStats2, type RsyncStats } from "./internal/stats.js";
 
@@ -86,6 +88,7 @@ export {
     pathOf,
     readableName,
     refusedByDisk,
+    nonRegularPaths,
     uncopiedPaths,
 } from "./internal/classify.js";
 export { hasKept, isDiskFolder, isUnreadable, lacksHardLinks, mergedNames, withoutSidecars } from "./internal/local-files.js";
@@ -492,6 +495,8 @@ export async function runTransfer(params: {
     const damaged = new Set<string>();
     /** Unreadable paths reported by a pass before this one, which no longer mentions them. */
     const unread: SkippedPath[] = [];
+    /** Devices that the account which writes the copy may not make, by path. */
+    const devices = new Set<string>();
     /** What the completed passes before this one copied: the last pass alone would report "nothing changed". */
     const copied = { files: 0, bytes: 0, created: 0, folders: 0 };
     /** The most files a pass has found in the source. */
@@ -658,6 +663,10 @@ export async function runTransfer(params: {
         if (interrupted && uncopied.blocked.length > 0) {
             return startOver();
         }
+        if (params.spec.options.preserveDevices) {
+            // The next pass can have them in its excludes, and then says nothing of them.
+            nonRegularPaths(result.stdout).forEach((path) => devices.add(path));
+        }
         const known: string[] | null = replaced;
         if (known === null && (params.staging === undefined || leftovers === "anywhere")) {
             const skipped = nonRegularPaths(result.stdout);
@@ -706,10 +715,13 @@ export async function runTransfer(params: {
         const mirrored = counts && params.staging === undefined;
         // A mirror still has its older version of what was not copied.
         const older = mirrored ? (await existing(dst.path, [...uncopied.vanished, ...uncopied.unopened, ...uncopied.pipes])).length : 0;
-        /** What another run would still do, with these patterns left out as well, or null when that could not be found out. */
+        /**
+         * What another run would still do, with these patterns left out as well, or null when that could not be found out. They come first:
+         * behind an exception like `+ *.jpg` they left nothing out, and names were missing that were there.
+         */
         const lookAgain = (exclude: readonly string[], all = false): Promise<RsyncStats | null> => {
             const other = { ignoreErrors: true, linkDestBase: null, ...(all ? { rewritesNames: false, sidecars: false } : {}) };
-            const spec = { ...params.spec, ...how, ...other, exclude: [...params.spec.exclude, ...exclude] };
+            const spec = { ...params.spec, ...how, ...other, exclude: [...exclude, ...params.spec.exclude] };
             return dryRunStats({ ...params, spec }).catch((error: unknown) => {
                 // A stop: nobody may take this run for one that was finished.
                 if (params.signal?.aborted === true) {
@@ -818,6 +830,7 @@ export async function runTransfer(params: {
             const copy = `${sanitize(params.spec.dst.path)}/`;
             return entry.inCopy && entry.path.startsWith(copy) ? { ...entry, path: entry.path.slice(copy.length) } : entry;
         });
+        devices.forEach((path) => skipped.push({ path: sanitize(readableName(path)), inCopy: true, reason: NO_DEVICE }));
         const notIntact = [...damaged].map((path) => sanitize(readableName(path)));
         if (damaged.size > 0) {
             const paths = notIntact;
@@ -837,6 +850,8 @@ export async function runTransfer(params: {
             const them = one ? "it" : "them";
             const advice = skipped.every((entry) => entry.reason === IN_THE_WAY)
                 ? `Delete what has ${one ? "that name" : "those names"} from the copy yourself`
+                : skipped.every((entry) => entry.reason === NO_DEVICE)
+                ? "Write the copy as root, set `preserveDevices` to false"
                 : skipped.every((entry) => entry.inCopy)
                 ? `The disk of the copy cannot store ${them} - rename ${them}, use another disk`
                 : `Check that ${one ? "it exists and is readable" : "they exist and are readable"}`;
@@ -936,7 +951,7 @@ export async function runTransfer(params: {
                 stats === null || stats.entries === 0
                     ? null
                     : stats.entries - stats.folders - unopened - (uncopied.unstorable.length - uncopied.unmade),
-            leftOut: [...leftOut, ...uncopied.unreadable, ...uncopied.vanished, ...uncopied.unstorable.filter((path) => path !== null), ...uncopied.blocked, ...uncopied.pipes],
+            leftOut: [...leftOut, ...uncopied.unreadable, ...uncopied.vanished, ...uncopied.unstorable.filter((path) => path !== null), ...uncopied.blocked, ...uncopied.pipes, ...devices],
             // In a snapshot these are whole files: `leftovers` has seen to the others.
             extrasLeft: notAllDeleted || (params.staging === undefined && (undeleted !== undefined || params.spec.rewritesNames === true)),
             how,
@@ -969,6 +984,7 @@ export async function fitToDisk(spec: TransferSpec): Promise<TransferSpec> {
         return spec;
     }
     const root = spec.mirror === undefined ? dirname(spec.dst.path) : spec.dst.path;
+    await sweepProbes(root);
     const noOwners = spec.mirror === undefined && spec.options.preserveOwnership && (await ignoresOwners(root));
     return {
         ...spec,

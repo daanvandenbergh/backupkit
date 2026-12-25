@@ -13,7 +13,7 @@ keywords:
     - service
     - start
 image: "/assets/docs/cli-reference/hero.en.jpg"
-updated: "2026-12-24"
+updated: "2026-12-25"
 ---
 
 The `backupkit` binary is a thin layer over the engine. An unknown flag, subcommand, or target name is a hard error that lists the valid names, so a typo never turns into a surprise. This page covers every command, its flags, and the exit codes.
@@ -188,7 +188,7 @@ Every verb is idempotent. All of them except `status` need root, and so does the
 
 Tail the daemon's logs - `journalctl -u backupkit` on Linux, a `tail` of the launchd log files on macOS.
 
-`-n`/`--lines` defaults to 100; `-f`/`--follow` streams until Ctrl-C. stdio is inherited and the child's exit code passes through. There is no `--json` - journald already has `-o json`. Three states exit 1 with a different instruction each: no unit installed points at `sudo backupkit service install`; a unit that has written nothing yet points at `backupkit service status`; and on macOS a non-root operator is told to re-run under `sudo`, because the log files are root-owned.
+`-n`/`--lines` defaults to 100; `-f`/`--follow` streams until Ctrl-C. stdio is inherited and the child's exit code passes through. There is no `--json` - journald already has `-o json`. Three states exit 1 with a different instruction each: no unit installed points at `sudo backupkit service install`; a unit that has written nothing yet points at `sudo launchctl print system/com.daanvandenbergh.backupkit` (on macOS; on Linux you see what `journalctl` says, and get its exit code); and on macOS a non-root operator is told to re-run under `sudo`, because the log files are root-owned.
 
 It reads the **service's** logs and nothing else. A scheduler you run yourself logs to its own terminal, plus `logging.file` if you set one.
 
@@ -381,7 +381,7 @@ If any remote is an `ssh_config` alias, it adds a note alongside that service li
 
 ### init
 
-Write the commented starter `config.jsonc` at the resolved path - `--config <path>` or `$BACKUPKIT_CONFIG` when either is set, else `/etc/backupkit` for root and `~/.backupkit` otherwise. It refuses to overwrite without `--force`, naming the config already in the way, and refuses just as firmly when the sibling spelling `config.json` sits in the same directory, since a directory holding both fails to load at all. Its output is three lines: where the file is, and the next two commands, with `--config` when backupkit would not find that file by itself. `--config ""` is refused, and so is a path that ends in `/`.
+Write the commented starter `config.jsonc` at the resolved path - `--config <path>` or `$BACKUPKIT_CONFIG` when either is set, else `/etc/backupkit` for root and `~/.backupkit` otherwise. It refuses to overwrite without `--force`, naming the config already in the way, and refuses just as firmly when the other spelling (`config.json` or `config.jsonc`) sits in the same directory, since a directory holding both fails to load at all. Its output is three lines: where the file is, and the next two commands, with `--config` when backupkit would not find that file by itself. `--config ""` is refused, and so is a path that ends in `/`.
 
 ### jail
 

@@ -13,7 +13,7 @@ keywords:
     - remotes
     - passphrase
 image: "/assets/docs/configuration/hero.en.jpg"
-updated: "2026-12-24"
+updated: "2026-12-25"
 ---
 
 Backupkit reads one `config.jsonc` describing your remotes, targets, schedules, and retention. This page lists every field and its default.
@@ -262,7 +262,7 @@ In snapshot mode this can never reach your history: each run writes a fresh `<sn
 
 **A broad exclude can trip the collapse guard on its first run.** The guard compares the file count against the last successful run, so excluding something that was more than half the tree looks exactly like a source that has gone missing: a mirror refuses the transfer and reports `content-collapse`, and a snapshot target saves the snapshot with a warning but prunes nothing. That is the guard doing its job - confirm the shrink is the exclude you just added. For a mirror, run `backupkit run --force <target>` once; from the following run the new count is the baseline. For a snapshot target, run `backupkit prune <target> --force` once: it applies retention, and makes the new count [the baseline](/retention/#the-content-collapse-tripwire).
 
-Only `NUL` and newline are refused in a pattern; everything else rsync's filter syntax accepts is passed through untouched.
+Only `NUL`, newline and carriage return are refused in a pattern (write `Icon?` for the file with the icon of a Mac folder); everything else rsync's filter syntax accepts is passed through untouched.
 
 ### Upgrading a 1.x config
 
@@ -366,7 +366,7 @@ The optional `rsync` object tunes the transfer for one target. Every field is op
 | `ioTimeoutSec` | integer | `600` | `--timeout` seconds, 1-86400. Not used while `verify` compares files by content, during which rsync is silent for as long as it takes to read a file |
 | `xattrs` | boolean | `false` | `--xattrs`, on `restore` as well. Not copied to a Mac: `com.apple.provenance`, which macOS gives every file itself. When the source is an exFAT or FAT disk of a Mac, add `"._*"` to [`exclude`](#excludes): macOS keeps attributes there in files of that name, and nobody may read theirs. A **mirror of an archive** needs this: without root, an archive has the owners and modes of its files in attributes, and they are lost without it. A **snapshot of an archive** does not keep that record of backupkit's (`rsync.%stat`): it has its own in that place. In a snapshot, an attribute of a symlink can be missing when only the date or the owner of that link has changed |
 | `preserveOwnership` | boolean | `true` | Receive owner and group; `false` adds `--no-owner --no-group`. A server keeps them only when a push logs in there as root: see [what a push does not keep](/push-vs-pull/#what-a-push-does-not-keep) |
-| `preserveDevices` | boolean | `false` | Allow device and special files (rsync `-D`). When backupkit runs as a service on Linux, `sudo backupkit service restart` after a change of this, as for [every change that the unit follows](/daemon-setup/#the-unit-follows-your-config): it keeps device files away from the service otherwise |
+| `preserveDevices` | boolean | `false` | Allow device and special files (rsync `-D`). Only root can make a device: with another account on the side that gets the copy, each one is missing, and the warning names it. Except in the snapshots of a pull, which record it as an ordinary file with attributes. When backupkit runs as a service on Linux, `sudo backupkit service restart` after a change of this, as for [every change that the unit follows](/daemon-setup/#the-unit-follows-your-config): it keeps device files away from the service otherwise |
 | `remoteRsyncBin` | string | the remote's default | `--rsync-path`. Pull targets only |
 | `verify` | boolean | `false` | Compare every file by checksum after the transfer, and fail the run when a copy is wrong. Separate from `restore --verify` |
 

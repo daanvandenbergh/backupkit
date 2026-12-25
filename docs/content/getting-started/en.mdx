@@ -11,7 +11,7 @@ keywords:
     - quickstart
     - setup
 image: "/assets/docs/getting-started/hero.en.jpg"
-updated: "2026-08-12"
+updated: "2026-12-25"
 ---
 
 By the end of this page you will have backupkit installed, a config that passes validation, and a scheduler taking dated snapshots.
@@ -118,6 +118,10 @@ The `destination` has to exist too. Backupkit never creates a folder for backups
 sudo mkdir -p /srv/backups/var-www
 ```
 
+macOS has no `/srv`, and lets nobody make it. Take a folder on another disk there, such as `/Volumes/Backup/var-www`, as `destination`.
+
+**A source on a Mac.** macOS guards some folders, such as `Documents`, `Desktop` and `Downloads`, also against programs of the user they belong to: a backup of them fails, or is a warning that names what is missing, with `Operation not permitted`. For a Mac that is backed up over ssh, switch on *Allow full disk access for remote users* under System Settings > General > Sharing > Remote Login (the "i" next to it). For one that runs backupkit itself, give *Full Disk Access* under System Settings > Privacy & Security to your terminal, or, for the service, to `node`.
+
 See the [Configuration Reference](/configuration/) for every field, and [Push vs Pull](/push-vs-pull/) for why pull is the default.
 
 ## Step 3: check it
@@ -130,7 +134,7 @@ sudo backupkit check
 
 It validates the config, checks your local `rsync` version against the 3.2.5 floor (and every remote's), confirms `ssh` runs, loads your keys, and opens a test connection to each remote. On a terminal it also records the host key of any remote you have not connected to before. For push targets it prints the `authorized_keys` jail line to install on the archive server - unless that target sets `"jail": false`, which gets a warning instead.
 
-Fix whatever it reports and run it again until it is clean. It exits `2` on a config error and `1` if any check fails - an unusable local `rsync` or `ssh`, a key that will not load, a remote that cannot be used, a source or destination folder on this machine that is not in order, or a target that the jail on the server turns away.
+Fix whatever it reports and run it again until it is clean. It exits `2` on a config error and `1` if any check fails - an unusable local `rsync` or `ssh`, a key that will not load, a remote that cannot be used, a source that is missing, cannot be read or is suddenly empty, a destination that is not in order, a run history that cannot be read, or a target that the jail on the server turns away.
 
 Its last lines are the fork in the road - the two ways to schedule *this* config, with the `--config` path already filled in where one is needed, and the service line replaced by `NOT POSSIBLE` (naming the key) when a passphrase-protected key rules it out, or by `NOT YET` when a path in the config starts with `~`, which is root's own home for a service.
 

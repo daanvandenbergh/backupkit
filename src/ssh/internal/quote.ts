@@ -32,9 +32,14 @@ export function quoteShellArg(value: string): string {
     return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
+/** Whether a server that parses no quotes can be sent `value` as one word. */
+export function isBareWord(value: string): boolean {
+    return BARE_SAFE.test(value);
+}
+
 /** `value` in a command that a person is to paste into a shell: as it is when it can be, so that it stays easy to read. */
 export function pasteable(value: string): string {
-    return BARE_SAFE.test(value) ? value : quoteShellArg(value);
+    return isBareWord(value) ? value : quoteShellArg(value);
 }
 
 /**
@@ -52,7 +57,7 @@ export function pasteable(value: string): string {
  * (`"restrictedShell": true`) and never the default.
  */
 export function bareShellArg(value: string): string {
-    if (!BARE_SAFE.test(value)) {
+    if (!isBareWord(value)) {
         throw new SshError(
             "refusing to send an unquotable value to a restrictedShell remote: " +
                 "only [A-Za-z0-9._/@:=+,-] may appear in a bare argument",

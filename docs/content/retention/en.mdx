@@ -12,7 +12,7 @@ keywords:
     - prune
     - GFS
 image: "/assets/docs/retention/hero.en.jpg"
-updated: "2026-12-24"
+updated: "2026-12-25"
 ---
 
 Every run leaves behind a dated snapshot. Retention decides how many of those you keep as they pile up. This page covers both.
@@ -47,10 +47,10 @@ rsync also reports "some files were not transferred" for very different situatio
 | The source is missing, cannot be listed, or lost more than half its files mid-run (an unplugged disk) | Fails, saves nothing |
 | The source is **empty** while a snapshot in the archive has files, or the unfinished backup of an earlier run | Fails, saves nothing, also with `--force` - that is what an unmounted disk looks like. Folders with nothing in them are empty as well. A source that never had a file is saved as a warning |
 | The source has files, but **none** of them could be copied | Fails, saves nothing |
-| The **archive** is empty while this target was backed up before, or a run had begun with it (its disk is not mounted) | Fails, saves nothing. `backupkit run <target> --force` starts a new archive there, and when that first copy is cut off, the next runs go on with it by themselves. Another `destination` is another archive: a new one that is empty is simply filled |
+| The **archive** is empty while this target was backed up before, or a run had begun with it (its disk is not mounted) | Fails, saves nothing. `backupkit run <target> --force` starts a new archive there, and when that first copy is cut off, the target is due at once, also when this schedule window had its backup in the old archive: the next run goes on with it by itself, and a scheduler that is running does within a few minutes, or when the wait after a failure is over. Run it with `--force` once more when a backup was made on another disk in between, or when nothing at all had been copied to a server yet. The same goes for the copy of a mirror. Another `destination` is another archive: a new one that is empty is simply filled |
 | The archive directory on this machine does not exist (any more) | Fails, saves nothing, also with `--force`. Backupkit never creates it: in the place of an ejected disk that would be a directory on the system disk |
 | The archive directory on a server does not exist | Makes it, as every command does that looks into that archive, so a mistyped `destination` becomes a new archive there. When this target was backed up there before, the run fails as one with an empty archive |
-| The destination cannot store a name, a symlink or, with `preserveDevices`, a pipe (exFAT, some SMB shares), or a path is too long for the rsync that reads the source | Saves the snapshot without it, as a warning that names it |
+| The destination cannot store a name, a symlink or, with `preserveDevices`, a pipe (exFAT, some SMB shares), or only root could make a device there, or a path is too long for the rsync that reads the source | Saves the snapshot without it, as a warning that names it |
 | A path is too long for the rsync that **receives** it: 1023 bytes on a Mac, while a Linux source can have 4095 | Fails, saves nothing, and quotes the path right before it. Shorten that path, or add its folder to `exclude` |
 | The destination has no hard links (exFAT, some SMB shares) | Saves every name of a file with several names as a file of its own. Every snapshot then takes the full size of the source, whatever changed, and `minFree` counts on that |
 | The destination disk treats two names in the source as one, such as `README` and `readme` (any ordinary Mac volume, exFAT) | Saves the snapshot with one of the two, as a warning that says how many are missing. Two folders, such as `Docs` and `docs`, become one folder with the files of both. When one is a file and the other a folder, such as `BUILD` and `build`, it names what is missing. See [below](#names-that-a-disk-treats-as-the-same) |
@@ -75,7 +75,7 @@ cd /var/www && find . \
     | sort -f | uniq -di
 ```
 
-Renaming one of each pair always helps. For upper and lower case, so does a destination that keeps them apart, such as a case-sensitive APFS volume or disk image. For accents that takes a disk that macOS did not format, on a Linux server for example. This check only runs when the backup is on the machine that runs backupkit. With `rsync.verify` on, such a source fails the check instead of being saved. Of two folders such as `Docs` and `docs`, a mirror keeps the files of only one. A mirror that may not read part of its source also counts a name of which only the case changed, because its copy keeps the old name until a run can read everything. When `docs/private` is a file and `Docs/private` a folder, the file can get the time of the folder, also in older snapshots, which share the file as long as it does not change. What is in it stays right.
+Renaming one of each pair always helps. For upper and lower case, so does a destination that keeps them apart, such as a case-sensitive APFS volume or disk image. For accents that takes a disk that macOS did not format, on a Linux server for example. This check only runs when the backup is on the machine that runs backupkit. With `rsync.verify` on, such a source fails the check instead of being saved. Of two folders such as `Docs` and `docs`, a mirror keeps the files of only one, and on a FAT disk some of its runs fail (`got a block match with no basis file`) until you rename one. A mirror that may not read part of its source also counts a name of which only the case changed, because its copy keeps the old name until a run can read everything. When `docs/private` is a file and `Docs/private` a folder, the file can get the time of the folder, also in older snapshots, which share the file as long as it does not change. What is in it stays right.
 
 Version 2.5.0 and older could save a snapshot in the situations marked "saves nothing" above. Those snapshots are not re-checked; `backupkit restore <target> <snapshot> --output <path>` and a look at the result is the way to be sure of one you depend on. One kind is recognised: the snapshot it saved while the source was missing, or while an empty folder was in its place because a disk was not mounted.
 
@@ -96,7 +96,7 @@ FAT is the worst of them: macOS 15 does not keep the date of a file there, so ne
 - The log says how many of them are left. Delete them yourself when you want to be rid of them. If macOS says that there is no such file, rename it first.
 - One of them can hide that the disk took two such names for one, `Été` and `été` for example. So can any file that stays because part of the source could not be read. Other names that are [missing for that reason](#names-that-a-disk-treats-as-the-same) are counted all the same. That costs one more look at the source after a run that copied something.
 - A file called `._<name>` is not deleted by itself either where macOS keeps attributes in such files, as on exFAT.
-- When the power goes off during a run, the unfinished file (`.<name>.AbC123`) of such a name can stay on exFAT.
+- When the power goes off during a run, the unfinished file (`.<name>.AbC123`) of such a name can stay on exFAT or FAT.
 
 Backupkit can only find out about a disk on the machine that runs it. If you push to a Mac, use an APFS disk there.
 

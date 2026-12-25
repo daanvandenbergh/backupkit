@@ -59,6 +59,25 @@ async function withRuleFile<T>(rules: string[], fn: (file: string) => Promise<T>
     }
 }
 
+/** What the functions below make in a folder to find out about its disk, also as HFS+ lists it. */
+const PROBE_NAME = /^\.backupkit-((\u00e9|e\u0301)-)?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}(-2)?$/;
+
+/** How old such a thing is when whoever made it is surely gone. It is there for a few milliseconds. */
+const PROBE_LEFT_MS = 10 * 60_000;
+
+/**
+ * Delete what a backupkit that was killed at that moment left of them in `dir`: the next runs refused to mirror to
+ * a folder that had something else in it. Only what is empty, as all of them are.
+ */
+export async function sweepProbes(dir: string): Promise<void> {
+    for (const probe of (await readdir(dir).catch((): string[] => [])).filter((name) => PROBE_NAME.test(name)).map((name) => join(dir, name))) {
+        const found = await lstat(probe).catch(() => null);
+        if (found !== null && Date.now() - found.mtimeMs > PROBE_LEFT_MS && (found.isDirectory() || (found.isFile() && found.size === 0))) {
+            await (found.isDirectory() ? rmdir(probe) : rm(probe)).catch(() => undefined);
+        }
+    }
+}
+
 /**
  * Whether the disk under the folder `dir` lists names decomposed - an accent as
  * a letter of its own, whatever it was given - as HFS+, exFAT and FAT do on a

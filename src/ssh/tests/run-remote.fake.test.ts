@@ -159,7 +159,7 @@ describe("runRemote (fake ssh)", () => {
         { stderr: "ssh: connect to host 10.0.0.11 port 22: Connection refused", says: "Connection refused)" },
         {
             stderr: "",
-            says: "ssh failed and did not say why. To see why, run: SSH -v -p 22 -i /keys/id_ed25519 -o UserKnownHostsFile=/cfg/known_hosts backup@10.0.0.11",
+            says: "ssh failed and did not say why. To see why, run: SSH -v -p 22 -i /keys/id_ed25519 -o IdentitiesOnly=yes -o IdentityAgent=SSH_AUTH_SOCK -o ControlPath=none -o UserKnownHostsFile=/cfg/known_hosts backup@10.0.0.11",
         },
         { stderr: "", remote: ALIAS, says: "ssh failed and did not say why. To see why, run: SSH -v myserver" },
     ])("says what ssh said, or how to see it - never 'offline' as a guess: $says", async ({ stderr, says, remote }) => {

@@ -1169,7 +1169,7 @@ describe("runTransfer: retry wiring", () => {
             const there: boolean[] = [];
             let discards = 0;
             const how = kind === "mirror" ? { mirror: { maxDelete: 0 } } : { linkDestBase: "2026-08-09T031500Z" };
-            const spec: TransferSpec = { ...localSpec(), dst: { kind: "local", path: dir }, rewritesNames, sidecars: true, ...how };
+            const spec: TransferSpec = { ...localSpec(), exclude: ["+ *.jpg"], dst: { kind: "local", path: dir }, rewritesNames, sidecars: true, ...how };
             const outcome = await settle(
                 runTransfer({
                     rsyncBin: "/bin/rsync",
@@ -1393,6 +1393,8 @@ describe("runTransfer: retry wiring", () => {
                 expect(ok).toMatchObject({ status: "warning", mergedNames: 1 });
                 expect(linked).toEqual([true, false]);
                 expect(looks[0].args).toEqual(expect.arrayContaining(["--exclude=/.Trashes", "--exclude=/lost+found", "--filter=P,p /.Trashes"]));
+                // `+ */` in front of them kept what the look has to leave out: every run of a healthy mirror said that names are missing.
+                looks.forEach(({ args }) => expect(args.indexOf("--exclude=/lost+found")).toBeLessThan(args.indexOf("--exclude=+ *.jpg")));
             });
 
             it.skipIf(process.getuid?.() === 0)("also when nobody may look into it", async () => {
@@ -1702,6 +1704,28 @@ describe("runTransfer: retry wiring", () => {
             // There nobody can count them, but there are two names.
             const remote: Endpoint = { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: dir };
             expect(await limits({ dst: remote })).toEqual(["--max-delete=10", "--max-delete=12"]);
+        });
+
+        // rsync exits 0 there: "Success", and the /dev/null of a chroot was in no backup.
+        it.each(["fresh", "resumed", "mirror"] as const)("one that this account may not make is named when `preserveDevices` is on (%s)", async (kind) => {
+            const { fn, calls } = queuedExec([res({ stdout: SKIPPED }), res({ stdout: ONE_FILE })]);
+            const { log, lines } = captureLogger();
+            const spec = { ...localSpec(), dst: { kind: "local" as const, path: dir } };
+            const { ok } = await settle(
+                runTransfer({
+                    rsyncBin: "/bin/rsync",
+                    spec: { ...spec, options: { ...spec.options, preserveDevices: true } },
+                    retryAttempts: 1,
+                    log,
+                    execFn: fn,
+                    staging: kind === "mirror" ? undefined : { resumed: kind === "resumed", discard: async () => undefined },
+                }),
+            );
+            // The second pass has the one that is in the copy in its excludes, and does not name it any more.
+            expect(calls).toHaveLength(kind === "fresh" ? 1 : 2);
+            expect(ok).toMatchObject({ status: "warning", skippedFiles: ["x", "run/sock"], skippedCount: 2 });
+            expect(ok?.leftOut).toEqual(expect.arrayContaining(["x", "run/sock"]));
+            expect(lines).toEqual([expect.stringContaining("x (only root can make a device), run/sock (only root can make a device). Write the copy as root, set `preserveDevices` to false, or add them to this target's exclude list.")]);
         });
 
         it("nothing of the kind can be in a snapshot that started empty", async () => {

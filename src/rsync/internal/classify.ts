@@ -97,6 +97,12 @@ const STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
             "the previous snapshot this run was going to hard-link against is gone - the next run makes a full copy instead",
     },
     {
+        needle: /got a block match with no basis file/,
+        meaning:
+            "the older version of a file was gone while rsync updated it - another program changed the copy, or the disk of the copy takes two names in the " +
+            "source for one, such as Docs and docs (then rename one of them); the next run goes on",
+    },
+    {
         needle: /@ERROR: auth failed/,
         meaning: "the rsync DAEMON on the far side refused the login (this is rsync's own auth, not ssh's)",
     },
@@ -137,7 +143,7 @@ const STDERR_MEANING: readonly { needle: RegExp; meaning: string }[] = [
     {
         needle: /failed verification/,
         meaning:
-            "a file could not be copied intact, not even on a second try - the source disk may be failing; if only this file is affected, add it to the exclude list",
+            "a file could not be copied intact, not even on a second try - a file that is rewritten all the time does this, and so does a failing disk; if it is always the same file, copy it to another one first and back that up, or add it to the exclude list",
     },
 ];
 
@@ -229,6 +235,9 @@ const NO_ROOM = /^could not make way for new [a-z ]+: (.*)$/;
 
 /** The reason that `skippedPaths` gives for such a file. */
 export const IN_THE_WAY = "what has this name in the copy could not be deleted";
+
+/** The reason for a device that the account which writes the copy may not make. rsync says that on stdout only, and exits 0. */
+export const NO_DEVICE = "only root can make a device";
 
 /**
  * Whether the line is about a file whose content did arrive: only metadata is

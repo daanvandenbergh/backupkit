@@ -114,10 +114,10 @@ export const SSH_TOO_SLOW_MESSAGE = "the host did not finish in time - it is ver
 /** The plain-language meaning of each transient cause. */
 const TRANSIENT_CAUSE_MESSAGE: Record<TransientSshCause, string> = {
     "no-network": "no network route from this machine (dropped Wi-Fi/VPN, or an unplugged link) - not the host",
-    dns: "the hostname could not be resolved - DNS on this machine or its network, not the host",
+    dns: "the hostname could not be resolved - no network or DNS on this machine, a typo in the name, or a name in .local of a host that is off",
     refused: "the host is UP but refused the ssh port - sshd is not listening, or a firewall rejected it",
     unanswered: SSH_NO_ANSWER_MESSAGE,
-    dropped: "the connection dropped mid-session - a flaky link, not a configuration problem",
+    dropped: "the connection dropped - a flaky link, or the host turns this machine away for now (too many connections or failed logins)",
 };
 
 /**
@@ -127,13 +127,13 @@ const TRANSIENT_CAUSE_MESSAGE: Record<TransientSshCause, string> = {
  * failure differently.
  */
 const TRANSIENT_PATTERNS: readonly { cause: TransientSshCause; needle: RegExp }[] = [
-    { cause: "no-network", needle: /Network is (unreachable|down)|No route to host|Host is unreachable/ },
+    { cause: "no-network", needle: /Network is (unreachable|down)/ },
     {
         cause: "dns",
         needle: /Could not resolve hostname|Name or service not known|Temporary failure in name resolution|nodename nor servname provided|No address associated with hostname/,
     },
     { cause: "refused", needle: /Connection refused/ },
-    { cause: "unanswered", needle: /Connection timed out|Operation timed out|Host is down/ },
+    { cause: "unanswered", needle: /Connection timed out|Operation timed out|Host is down|No route to host|Host is unreachable/ },
     { cause: "dropped", needle: /Timeout, server .* not responding|Connection reset by peer|Connection closed by|Broken pipe|kex_exchange_identification/ },
 ];
 

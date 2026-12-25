@@ -551,6 +551,8 @@ export interface MirrorRunnerDeps {
     lastRunAt: () => Promise<Date | null>;
     /** Whether what this target last wrote to its destination was a mirror, and a whole one (`lastWroteMirror`). */
     mirroredBefore: () => Promise<"whole" | "part" | "no">;
+    /** Whether somebody has begun a new copy with `--force`, which is not finished yet (`isStartedOver`). */
+    startedOver: () => Promise<boolean>;
     /**
      * How many snapshots there are in the destination, and how many of them no mirror can have put there: they were made after
      * this one last wrote there, and are not in the source. Asked only when this run would delete something.
@@ -685,6 +687,8 @@ export async function runMirror(
     let stats: RunStats | null = null;
     let missing: MissingFiles = { skippedFiles: [] };
     let contentCollapse: TargetRunReport["contentCollapse"] = null;
+    /** Whether this run begins a new copy by `--force`, and the last one is elsewhere, or gone. */
+    let startedOver = false;
     /** Whether the last look refused this run because it goes by an old config. */
     let byOldConfig = false;
     /** The folder that this run mirrors to, once it may, by each name it has had since (`remember`). */
@@ -708,6 +712,7 @@ export async function runMirror(
         historyInsertion: null,
         completeCount: null,
         ...(folders.length === 0 ? {} : { folders: [...new Set(folders)] }),
+        ...(startedOver ? { startedOver } : {}),
     });
 
     try {
@@ -716,7 +721,7 @@ export async function runMirror(
         // archive listing; a mirror has none, so it asks its own run reports.
         const last = options.override === true ? null : await deps.lastRunAt();
         if (options.force !== true) {
-            if (last !== null && windowIndex(target.schedule, last) === windowIndex(target.schedule, start)) {
+            if (last !== null && windowIndex(target.schedule, last) === windowIndex(target.schedule, start) && !(await deps.startedOver())) {
                 deps.log.debug("already backed up in this window - nothing to do", {
                     lastRunAt: last.toISOString(),
                 });
@@ -737,6 +742,8 @@ export async function runMirror(
         const previous = await deps.previousStats();
         const hadFiles = previous !== null && previous.totalFiles > 1;
         let emptyCopy: string | null = null;
+        /** Whether there is nothing in the copy. */
+        let bare = false;
         let deletes = 0;
         let foreign: string | null = null;
         /** What the first look said that would be deleted. That was fine, and a retry goes on with the same. */
@@ -806,6 +813,7 @@ export async function runMirror(
                 deletes <= finder &&
                 estimated.createdFiles >= estimated.entries - 1 - (finder - deletes) &&
                 !(spec.rewritesNames === true && (await hasKept(spec.dst.path)));
+            bare = nothingThere;
             /** Whether the copy has to have something in it, by what is on record. */
             const wasFilled = async (): Promise<boolean> =>
                 last === null ? (await whichFolder()).elsewhere : hadFiles && !(await whichFolder()).last;
@@ -877,6 +885,7 @@ export async function runMirror(
             return report("success", "dry-run", hasNoFiles(before) ? NO_FILES : null);
         }
 
+        startedOver = options.override === true && (bare || !(await whichFolder()).last);
         await remember();
         await begin();
         let deleted = 0;
@@ -906,10 +915,13 @@ export async function runMirror(
                     await begin();
                 },
             });
-            // A server that went away would only cost more time.
             const result = await copied.catch(async (error: unknown) => {
                 if (target.dst.kind === "local") {
                     await closeTop(target.dst.path);
+                }
+                // A server that went away would only cost more time. One with a full disk did not, and with nothing copied yet, the
+                // new copy was "EMPTY" to every run after it.
+                if (target.dst.kind === "local" || !isTransientFailure(error)) {
                     await remember();
                 }
                 throw error;

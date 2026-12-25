@@ -1,13 +1,13 @@
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, statfs, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, statfs, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { exec } from "../../exec/exec.js";
 import { Logger } from "../../shared/logger.js";
-import { existing, hasDiskFolder, hasSidecar, isDiskFolder, mergedNames, sidecarsAmong, withExcludeFile, withoutSidecars } from "../internal/local-files.js";
-import { verifyTransfer } from "../rsync.js";
+import { existing, hasDiskFolder, hasSidecar, isDiskFolder, mergedNames, sidecarsAmong, sweepProbes, withExcludeFile, withoutSidecars } from "../internal/local-files.js";
+import { fitToDisk, type TransferSpec, verifyTransfer } from "../rsync.js";
 
 vi.mock("../../exec/exec.js", async (importOriginal) => {
     const real = await importOriginal<typeof import("../../exec/exec.js")>();
@@ -28,6 +28,49 @@ const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/p
 function pretend(platform: NodeJS.Platform): void {
     vi.spyOn(process, "platform", "get").mockReturnValue(platform);
 }
+
+describe("sweepProbes", () => {
+    const ID = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    let dir = "";
+
+    beforeEach(async () => {
+        dir = await mkdtemp(join(tmpdir(), "backupkit-probes-"));
+    });
+
+    afterEach(() => rm(dir, { recursive: true }));
+
+    // `kill -9` at that moment, and every run after it refused to mirror into a folder "with something else in it".
+    it("deletes what a run that was killed has left, and nothing else", async () => {
+        const old = new Date(Date.now() - 11 * 60_000);
+        const make = async (name: string, content: string | null, at = old): Promise<void> => {
+            await (content === null ? mkdir(join(dir, name)) : writeFile(join(dir, name), content));
+            await utimes(join(dir, name), at, at);
+        };
+        for (const [name, content] of [[`.backupkit-${ID}`, null], [`.backupkit-e\u0301-${ID}`, null], [`.backupkit-${ID.replace("0", "1")}`, ""], [`.backupkit-${ID.replace("0", "1")}-2`, ""]] as const) {
+            await make(name, content);
+        }
+        await make(`.backupkit-${ID.replace("0", "2")}`, "text");
+        await make(`.backupkit-${ID.replace("0", "3")}`, null);
+        await writeFile(join(dir, `.backupkit-${ID.replace("0", "3")}`, "file"), "");
+        await utimes(join(dir, `.backupkit-${ID.replace("0", "3")}`), old, old);
+        await make(`.backupkit-${ID}.txt`, "");
+        await make("empty", null);
+        await make(`.backupkit-${ID.replace("0", "4")}`, null, new Date());
+        await symlink("nowhere", join(dir, `.backupkit-${ID.replace("0", "5")}`));
+        await sweepProbes(dir);
+        expect((await readdir(dir)).sort()).toEqual([...["2", "3", "4", "5"].map((digit) => `.backupkit-${ID.replace("0", digit)}`), `.backupkit-${ID}.txt`, "empty"].sort());
+        await sweepProbes(join(dir, "nowhere"));
+    });
+
+    it("before every run that looks at the disk of its copy", async () => {
+        await mkdir(join(dir, `.backupkit-${ID}`));
+        await utimes(join(dir, `.backupkit-${ID}`), 1, 1);
+        const options = { preserveOwnership: false, preserveDevices: false, xattrs: false, compress: false, checksum: false, bwlimit: null, verify: false } as unknown as TransferSpec["options"];
+        const spec = { src: { kind: "local", path: "/s" }, dst: { kind: "local", path: join(dir, "x.partial") }, linkDestBase: null, exclude: [], options } as unknown as TransferSpec;
+        await fitToDisk(spec);
+        expect(await readdir(dir)).toEqual([]);
+    });
+});
 
 describe("withExcludeFile", () => {
     it("writes one pattern per path, byte for byte, and escapes only where rsync reads escapes", async () => {

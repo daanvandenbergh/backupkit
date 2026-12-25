@@ -207,6 +207,10 @@ describe("describeRsyncStderr", () => {
         expect(cls.message).toContain("hard-link against is gone");
         expect(cls.message).toContain("(rsync exit 2)");
         expect(cls.message).not.toContain("likely a backupkit bug");
+        // `Docs` and `docs` in a mirror on a FAT disk.
+        const basis = classifyExit(2, 'got a block match with no basis file for "docs/a" [receiver]\nrsync error: protocol incompatibility (code 2) at receiver.c(385)');
+        expect(basis.message).toContain("such as Docs and docs (then rename one of them); the next run goes on (rsync exit 2)");
+        expect(basis.message).not.toContain("likely a backupkit bug");
 
         const disk = classifyExit(11, 'rsync: write failed on "/archive/x": No space left on device (28)');
         expect(disk.message).toContain("the destination filesystem is FULL (rsync exit 11)");

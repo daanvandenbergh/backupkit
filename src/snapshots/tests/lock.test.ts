@@ -12,6 +12,7 @@ import {
     forceUnlock,
     isPidAlive,
     isPidRecycled,
+    isRunning,
     LockJournal,
     startTime,
     withLockScope,
@@ -753,6 +754,14 @@ describe("startTime", () => {
         const utc = await exec("ps", ["-p", String(process.pid), "-o", "lstart="], { env: { ...minimalEnv(), TZ: "UTC" } });
         expect(await startTime(process.pid)).toEqual({ pidStartTime: asOld.stdout.trim(), pidStartTimeUtc: utc.stdout.trim() });
     });
+});
+
+it("isRunning: only a process that is there, and is the one that wrote it down", async () => {
+    const own = { pid: process.pid, ...(await startTime(process.pid)) };
+    expect(await isRunning(own)).toBe(true);
+    expect(await isRunning({ ...own, pidStartTime: "Mon Jan  1 00:00:00 2001", pidStartTimeUtc: "Mon Jan  1 00:00:00 2001" })).toBe(false);
+    expect(await isRunning({ ...own, pid: 2 ** 30 })).toBe(false);
+    expect(await isRunning({ ...own, pidNamespace: "pid:[1]" })).toBe(false);
 });
 
 describe("isPidRecycled", () => {

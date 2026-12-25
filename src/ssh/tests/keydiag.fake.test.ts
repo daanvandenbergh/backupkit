@@ -100,6 +100,16 @@ describe("diagnoseAliasAuth (fake binaries)", () => {
         expect(message).toBe(`the SSH key needs a passphrase and no ssh-agent is running. Fix: eval "$(ssh-agent)"; ssh-add ${keyPath}, and start backupkit again from that same terminal`);
     });
 
+    // 1Password and Secretive: ssh asks their agent, whatever this one has, so `ssh-add` changed nothing.
+    it.each([
+        ["an agent of its own", "identityagent ~/Library/1password/agent.sock\n", false],
+        ["none at all", "identityagent none\n", false],
+        ["the one of this process", "identityagent SSH_AUTH_SOCK\n", true],
+    ])("ssh_config gives the alias %s", async (_name, line, advice) => {
+        const message = await diagnoseAliasAuth("archive", options([{ exit: 0, stdout: line + sshConfigOutput(keyPath) }], [LOCKED]));
+        expect(message !== null).toBe(advice);
+    });
+
     it("encrypted key with an agent that does not answer: says so, never claims the key is missing", async () => {
         const message = await diagnoseAliasAuth(
             "archive",

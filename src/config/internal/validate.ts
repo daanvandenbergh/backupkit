@@ -23,7 +23,7 @@ import type {
     ScheduleInput,
     TargetConfig,
 } from "../types.js";
-import { invisible, type JsoncArrayNode, type JsoncNode, type JsoncObjectNode } from "./jsonc.js";
+import { invisible, STRAY, type JsoncArrayNode, type JsoncNode, type JsoncObjectNode } from "./jsonc.js";
 
 /** One validated remote with its document-order position preserved. */
 export interface ValidatedRemote {
@@ -216,11 +216,20 @@ class Validator {
         return value as T;
     }
 
+    /** Warn about a character that came along with a copied path or pattern: nothing has that name, and it looks right. */
+    private warnStray(path: string, value: string): void {
+        const stray = STRAY.exec(value)?.[0];
+        if (stray !== undefined) {
+            this.warnings.push(`${path}: "${value}" has ${invisible(stray)}, in it - delete that, unless the name on the disk has it too`);
+        }
+    }
+
     /** Reject any key of `obj` not in the allowed list (first offender, document order). */
     private rejectUnknownKeys(obj: JsoncObjectNode, path: string, allowed: readonly string[]): void {
         for (const [key, valueNode] of obj.entries) {
             if (!allowed.includes(key)) {
-                this.fail(valueNode, path === "" ? key : `${path}.${key}`, `unknown key "${key}"`);
+                const stray = STRAY.exec(key)?.[0];
+                this.fail(valueNode, path === "" ? key : `${path}.${key}`, `unknown key "${key}"${stray === undefined ? "" : ` - it has ${invisible(stray)}, in it: delete that`}`);
             }
         }
     }
@@ -277,6 +286,7 @@ class Validator {
         noWhitespaceQuotes: boolean,
         side: PathSide,
     ): string {
+        this.warnStray(path, value);
         if (value.startsWith("~")) {
             // A REMOTE path is not ours to expand: this machine's home says
             // nothing about the archive host's, and the expansion would be
@@ -564,10 +574,14 @@ class Validator {
         return arrayNode.items.map((item, index) => {
             const pattern = this.expectString(item, `${path}[${index}]`);
             if (/[\0\n\r]/.test(pattern)) {
-                this.fail(item, `${path}[${index}]`, "exclude pattern may not contain NUL or newline characters");
+                this.fail(item, `${path}[${index}]`, "exclude pattern may not contain NUL, newline or carriage return characters (`Icon?` is for the `Icon` file of a Mac folder)");
             }
             if (pattern === "- " || pattern === "+ ") {
                 this.fail(item, `${path}[${index}]`, `"${pattern}" has no pattern behind it, and rsync refuses that`);
+            }
+            // One right behind the sign gets a warning with what to write.
+            if (!/^[+-]$/.test(pattern.charAt(0)) || !STRAY.test(pattern.charAt(1))) {
+                this.warnStray(path, pattern);
             }
             return pattern;
         });

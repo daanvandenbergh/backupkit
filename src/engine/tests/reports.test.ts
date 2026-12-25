@@ -9,6 +9,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
+    fulfilledAt,
+    isStartedOver,
     detectHistoryInsertion,
     madeSnapshot,
     STOPPED_WHILE_SAVING,
@@ -851,6 +853,28 @@ describe("report persistence", () => {
             const derived = deriveBackoff([at("2026-08-10T13:04:00.000Z"), at("2026-08-09T00:00:00.000Z")], now);
             expect(derived.lastSuccessAt?.toISOString()).toBe("2026-08-10T13:04:00.000Z");
         });
+    });
+});
+
+describe("isStartedOver", () => {
+    const failed = (over = {}): TargetRunReport => makeReport({ status: "failed", snapshot: null, error: "x", ...over });
+    const saved = makeReport({ status: "success" });
+
+    it.each([
+        ["nothing on record", [], false],
+        ["a backup", [saved], false],
+        ["a run with --force that was cut off", [failed({ startedOver: true }), saved], true],
+        ["and one after it that failed before it got there", [failed(), failed({ startedOver: true }), saved], true],
+        ["the first backup in it", [{ ...saved, startedOver: true }, failed({ startedOver: true }), saved], false],
+        ["a failure since", [failed(), { ...saved, startedOver: true }, failed({ startedOver: true })], false],
+        ["the old disk that is back", [saved, failed({ startedOver: true }), saved], false],
+        ["only failures", [failed(), saved], false],
+        ["the backup of this window that is in the archive", [makeReport({ status: "skipped", reason: "window", snapshot: null }), failed({ startedOver: true }), saved], false],
+    ] as [string, TargetRunReport[], boolean][])("%s", (_name, reports, is) => {
+        expect(isStartedOver(reports)).toBe(is);
+        const derived = deriveBackoff(reports);
+        expect(derived.startedOver).toBe(is);
+        expect(fulfilledAt(derived)).toEqual(is ? null : derived.lastSuccessAt);
     });
 });
 

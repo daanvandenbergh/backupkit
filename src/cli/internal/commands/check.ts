@@ -169,8 +169,10 @@ export async function checkCommand(argv: string[], deps: CliDeps): Promise<numbe
                 ? `    as a root service: sudo backupkit service install${flag}`
                 : `    as a root service: NOT YET - "~" in ${config.homePaths.join(", ")} is root's own home for a service. Write the whole path first.`,
         );
-        const aliases = Object.values(config.remotes).filter((remote) => remote.kind === "alias");
-        if (aliases.length > 0) {
+        // With sudo it was root's ssh_config that was used.
+        const used = new Set(config.targets.filter(({ enabled }) => enabled).map((target) => target.remoteName));
+        const aliases = Object.values(config.remotes).filter((remote) => remote.kind === "alias" && used.has(remote.name));
+        if (aliases.length > 0 && deps.euid !== 0) {
             deps.stdout(
                 `Note: ${count(aliases.length, "remote")} (${aliases.map((r) => r.name).join(", ")}) resolve${aliases.length === 1 ? "s" : ""} through ssh_config. ` +
                     "This check used YOURS; a root service uses root's ssh_config and root's agent, which is a different arrangement - verify it there, or switch to an explicit remote.",

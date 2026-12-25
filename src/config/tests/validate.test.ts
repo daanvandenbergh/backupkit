@@ -72,6 +72,27 @@ describe("root level", () => {
         expectFail(base({ top: { verbose: true } }), 'unknown key "verbose"', "verbose");
     });
 
+    // `unknown key "mode "`, of a line that was copied from a web page.
+    it("names the character in a key that nobody sees", () => {
+        expectFail(base({ top: { "logging\u00a0": {} } }), 'unknown key "logging\u00a0" - it has U+00A0, an invisible character, in it: delete that');
+    });
+
+    it.each([
+        ["a path", { source: "/srv/\u200bweb" }, 'targets.t1.source: "/srv/\u200bweb" has U+200B, an invisible character, in it'],
+        ["a pattern", { exclude: ["\u00a0*.log"] }, 'targets.t1.exclude: "\u00a0*.log" has U+00A0, an invisible character, in it'],
+        ["the second place of a pattern", { exclude: ["a\u00a0b"] }, 'targets.t1.exclude: "a\u00a0b" has U+00A0, an invisible character, in it'],
+        ["a pattern with a sign", { exclude: ["- a\ufeffb"] }, 'targets.t1.exclude: "- a\ufeffb" has U+FEFF, an invisible character, in it'],
+    ])("warns about one in %s", (_name, over, says) => {
+        expect(validate(base({ targets: { t1: { ...TARGET, ...over } } })).warnings).toEqual([`${says} - delete that, unless the name on the disk has it too`]);
+    });
+
+    it("not about a character that belongs in a name, nor twice", () => {
+        const exclude = ["\u{1f468}\u200d\u{1f469}/", "\u0645\u06cc\u200c\u062e", "Screenshot 10.00.00\u202fPM.png"];
+        expect(validate(base({ targets: { t1: { ...TARGET, exclude } } })).warnings).toEqual([]);
+        const { warnings } = validate(base({ targets: { t1: { ...TARGET, exclude: ["*.log", "+\u00a0keep.log"] } } }));
+        expect(warnings).toEqual([expect.stringContaining("no space after the")]);
+    });
+
     it.each([["remotes"], ["targets"]])("requires %s", (key) => {
         const config = base() as Record<string, unknown>;
         delete (config as Record<string, unknown>)[key];
@@ -495,7 +516,8 @@ describe("targets", () => {
     });
 
     it("rejects a newline in an exclude pattern", () => {
-        expectFail(base({ targets: { t1: { ...TARGET, exclude: ["a\nb"] } } }), "NUL or newline");
+        expectFail(base({ targets: { t1: { ...TARGET, exclude: ["a\nb"] } } }), "NUL, newline or carriage return");
+        expectFail(base({ targets: { t1: { ...TARGET, exclude: ["Icon\r"] } } }), "(`Icon?` is for the `Icon` file of a Mac folder)");
     });
 
     it("accepts hostile-but-legal exclude patterns", () => {

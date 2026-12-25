@@ -95,6 +95,12 @@ export type JsoncNode =
 /** Maximum object/array nesting depth. */
 const MAX_DEPTH = 64;
 
+/**
+ * A space of a web page or a word processor, or one without any width. Not every character that nobody sees: the ones that
+ * join letters or parts of an emoji belong in a name.
+ */
+export const STRAY = /[\u00a0\u200b\u2060\ufeff]/;
+
 /** How a message names a character that nobody can see. */
 export function invisible(ch: string): string {
     return `U+${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}, an invisible character`;
@@ -194,7 +200,7 @@ class Parser {
         const value = this.parseValue(1);
         this.skipTrivia();
         if (this.peek() !== undefined) {
-            this.fail("unexpected trailing content after the top-level value");
+            this.fail(`unexpected trailing content after the top-level value: ${this.found()}`);
         }
         return value;
     }

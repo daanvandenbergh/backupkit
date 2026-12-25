@@ -358,10 +358,18 @@ function shrunk(report: TargetRunReport): boolean {
     return (report.contentCollapse ?? null) !== null && report.collapseAccepted !== true;
 }
 
-/** Whether somebody has begun a new archive with `--force` where the old one was gone, and nothing has been saved in it yet (`reports`: newest first). */
+/** The last backup of a target, or null when it is in an archive that was given up for a new one: then this schedule window has none. */
+export function fulfilledAt({ lastSuccessAt, startedOver }: Pick<DerivedBackoff, "lastSuccessAt" | "startedOver">): Date | null {
+    return startedOver === true ? null : lastSuccessAt;
+}
+
+/**
+ * Whether somebody has begun a new archive with `--force` where the old one was gone, and there is no backup in it yet (`reports`:
+ * newest first). A run that found this window's backup in the archive says that the old one is back, or that it has one.
+ */
 export function isStartedOver(reports: readonly TargetRunReport[]): boolean {
-    const last = reports.find((report) => completed(report) || report.startedOver === true);
-    return last !== undefined && !completed(last);
+    const last = reports.find((report) => completed(report) || report.reason === "window" || report.startedOver === true);
+    return last !== undefined && !completed(last) && last.reason !== "window";
 }
 
 /** Whether a report claims a snapshot of a source without a single file: a backup only while no other snapshot has any. */
@@ -1024,6 +1032,8 @@ export interface DerivedBackoff {
      * target failing for weeks is exactly the one this must not forget.
      */
     lastSuccessAt: Date | null;
+    /** Whether that backup is in an archive that somebody has given up for a new one, which has none yet (`isStartedOver`): then it fulfils no window. */
+    startedOver?: boolean;
     /**
      * Why this target is not backing up: the `error` of the newest FAILED
      * report, or of a newer BLOCKING skip (`lock-held`, `disk-low`); null when
@@ -1147,6 +1157,7 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
         // One that goes on right now, or was killed, has no result.
         lastResult: reports.find(({ reason }) => reason !== "unfinished")?.status ?? null,
         lastSuccessAt,
+        startedOver: isStartedOver(reports),
         lastError,
         lastErrorAt,
         lastWarning: alsoSaying(lastWarning, problems),

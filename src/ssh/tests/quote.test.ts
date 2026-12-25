@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { isBackupkitError } from "../../shared/errors.js";
-import { bareShellArg, pasteable, quoteShellArg } from "../internal/quote.js";
+import { bareShellArg, isBareWord, pasteable, quoteShellArg } from "../internal/quote.js";
 
 describe("quoteShellArg", () => {
     it.each([
@@ -41,6 +41,11 @@ describe("quoteShellArg", () => {
 // already one inert word. Every element backupkit sends bare is narrower than
 // this charset by construction, so a rejection here means a bug upstream, not a
 // legitimate path the operator should work around.
+it("isBareWord: only what is one word in every shell", () => {
+    expect(["/srv/web", "a-b_c.d:e@f=g,h+i"].map(isBareWord)).toEqual([true, true]);
+    expect(["", "/srv/my web", "/srv/caf\u00e9", "a;b", "$HOME", "a\nb"].map(isBareWord)).toEqual([false, false, false, false, false, false]);
+});
+
 describe("bareShellArg", () => {
     it.each([
         ["absolute path", "/home/backupkit/persistance"],

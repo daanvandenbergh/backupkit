@@ -110,8 +110,8 @@ describe("sshStderrTail", () => {
 const TRANSIENT_FIXTURES = [
     { label: "linux network unreachable", stderr: "ssh: connect to host backup port 22: Network is unreachable", cause: "no-network" },
     { label: "network down", stderr: "ssh: connect to host backup port 22: Network is down", cause: "no-network" },
-    { label: "no route", stderr: "ssh: connect to host 10.0.0.11 port 22: No route to host", cause: "no-network" },
-    { label: "host unreachable", stderr: "ssh: connect to host 10.0.0.11 port 22: Host is unreachable", cause: "no-network" },
+    { label: "no route", stderr: "ssh: connect to host 10.0.0.11 port 22: No route to host", cause: "unanswered" },
+    { label: "host unreachable", stderr: "ssh: connect to host 10.0.0.11 port 22: Host is unreachable", cause: "unanswered" },
     { label: "dns could not resolve", stderr: "ssh: Could not resolve hostname backup: Name or service not known", cause: "dns" },
     { label: "dns temporary failure", stderr: "ssh: Could not resolve hostname backup: Temporary failure in name resolution", cause: "dns" },
     { label: "dns macos wording", stderr: "ssh: Could not resolve hostname backup: nodename nor servname provided, or not known", cause: "dns" },
@@ -134,10 +134,19 @@ describe("transient ssh cause", () => {
         expect(describeTransientSshStderr(tail)).toBeTruthy();
     });
 
-    it("blames THIS machine for a dead link or DNS, and never the host", () => {
+    it("blames THIS machine for a dead link, and names it first for DNS", () => {
         for (const { stderr } of TRANSIENT_FIXTURES.filter((f) => f.cause === "no-network" || f.cause === "dns")) {
             expect(describeTransientSshStderr(sshStderrTail(stderr))).toContain("this machine");
         }
+    });
+
+    // "not the host", "not a configuration problem": and the NAS was off, or its fail2ban had this machine on its list.
+    it.each([
+        ["ssh: connect to host 192.168.1.9 port 22: No route to host", "the host is offline"],
+        ["ssh: Could not resolve hostname nas.local: nodename nor servname provided, or not known", "a host that is off"],
+        ["kex_exchange_identification: Connection closed by remote host", "the host turns this machine away for now"],
+    ])("%s can be the host as well", (stderr, says) => {
+        expect(describeTransientSshStderr(sshStderrTail(stderr))).toContain(says);
     });
 
     it("says the host is UP when it actively refused the port", () => {

@@ -568,6 +568,25 @@ describe("restore", () => {
         expect(calls.map((args) => args.includes("--no-specials"))).toEqual([false, true]);
     });
 
+    // Without root, rsync says it on stdout and exits 0: "Restored", "contents verified", and the device was not there.
+    it.each([true, false])("devices that this account may not make are named when they are wanted (%s)", async (preserveDevices) => {
+        const { log, lines } = captureLogger("warn");
+        fixture = await makeKit({
+            target: { rsync: { ...makeTarget().rsync, preserveDevices } },
+            deps: {
+                logger: log,
+                execFn: async (_bin, args) => {
+                    await writeFile(join(args.at(-1) as string, "a.txt"), "x");
+                    return makeExecResult({ stdout: 'skipping non-regular file "dev/null"\nskipping non-regular file "dev/zero"\n' });
+                },
+            },
+        });
+        await seedSnapshots(fixture);
+        const out = join(fixture.root, "out");
+        expect(await fixture.kit.restore({ target: "web", snapshot: "latest", output: out, verify: true })).toMatchObject({ verified: true });
+        expect(lines).toEqual(preserveDevices ? [expect.stringContaining(`every file was restored to ${out}, but 2 sockets, pipes or devices could not be made there: dev/null, dev/zero`)] : []);
+    });
+
     describe("a snapshot whose attributes macOS keeps in `._name` files", () => {
         const sidecar = 'rsync: [sender] get_xattr_names: llistxattr("/a/2026-08-05T000000Z/._a.txt",1024) failed: Operation not permitted (1)';
 

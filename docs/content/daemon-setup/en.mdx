@@ -13,7 +13,7 @@ keywords:
     - logs
     - passphrase
 image: "/assets/docs/daemon-setup/hero.en.jpg"
-updated: "2026-12-24"
+updated: "2026-12-25"
 ---
 
 There are exactly two ways to run backupkit on a schedule, and this page is one of them: **the OS runs it, as root, unattended** - a systemd unit on Linux, a launchd daemon on macOS. The other is [running the scheduler yourself](/run-it-yourself/) in your own session. They use different commands, different config files, different state directories, and they differ on one hard constraint: **a service cannot hold a key that has a passphrase.**
@@ -166,7 +166,7 @@ The service has a `/tmp` and a `/var/tmp` of its own (`PrivateTmp=true`), so it 
 
 The unit also has `PrivateDevices=true`, which keeps every device file away from the daemon, unless a target sets [`preserveDevices`](/configuration/): with it no device can be made in a backup.
 
-You do not have to remember this. `start` and `restart` both re-derive the unit from the current config and rewrite it when it differs, printing `Config changed since install - refreshed the service unit.` **`restart` is the verb that makes the new unit take effect** - on macOS it always unloads and loads the job again (`bootout` plus `bootstrap`), because launchd would otherwise start the plist it has in memory. `start` against an already-running service refreshes the file on disk and then reports `Service is already running.` without reloading anything.
+You do not have to remember this. `start` and `restart` both re-derive the unit from the current config and rewrite it when it differs, printing `The service unit was not that of this config and this version - refreshed it.` **`restart` is the verb that makes the new unit take effect** - on macOS it always unloads and loads the job again (`bootout` plus `bootstrap`), because launchd would otherwise start the plist it has in memory. `start` against an already-running service refreshes the file on disk (and has systemd read it), and the running service goes on as it was started: it says so, with the `restart` command that applies the change.
 
 So adding a target is an edit plus:
 
@@ -187,7 +187,7 @@ backupkit logs -n 500     # last 500 lines
 
 On macOS the log directory `/var/log/backupkit` is `0750 root:wheel`, so read them with `sudo backupkit logs`.
 
-If there is no log source yet it distinguishes the two reasons: no unit installed (it names the command that registers one), or a unit that has written nothing yet (it points at `backupkit service status`, since the usual cause is a daemon failing to start). Either way it exits 1. There is no `--json`, because journald already offers `-o json`.
+If there is no log source yet it distinguishes the two reasons: no unit installed (it names the command that registers one), or, on macOS, a unit that has written nothing yet (it points at `sudo launchctl print system/com.daanvandenbergh.backupkit`, since the usual cause is a daemon failing to start). Either way it exits 1. On Linux a unit without logs gives what `journalctl` says, and its exit code. There is no `--json`, because journald already offers `-o json`.
 
 This command reads the *service's* logs only. A scheduler you started yourself logs to its own terminal - see [Run It Yourself](/run-it-yourself/#while-it-runs).
 
@@ -281,7 +281,7 @@ An exit code names a *class* of failure; the line that says *which* failure is i
 | `EXDEV: cross-device link, rename ...` | source and destination are on different filesystems - an archive root must be one filesystem |
 | `ENOSPC: no space left on device` | the filesystem is full |
 | `mv: ... Invalid cross-device link` on the server | the same, on the backup server |
-| `ssh: Could not resolve hostname ...` | the hostname could not be resolved - DNS on this machine or its network, not the host |
+| `ssh: Could not resolve hostname ...` | the hostname could not be resolved - no network or DNS on this machine, a typo in the name, or a name in `.local` of a host that is off |
 
 The specific cause **replaces** the exit code's generic reading rather than following it, so a message never says the same thing twice; the exit code stays as a parenthetical, because it is the fact that decided whether the run is retried. The raw text is always kept alongside, quoted as `[rsync said: ...]`, `[ssh said: ...]` or `[the server said: ...]` - the explanation is a reading, and the original is the evidence. An error backupkit does not recognise keeps the generic reading and is passed through exactly as the tool wrote it, rather than padded with a guess.
 

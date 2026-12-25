@@ -262,8 +262,31 @@ describe("Linux lifecycle", () => {
         });
         expect(await main(["service", verb], h.deps)).toBe(0);
         expect(h.fileMap.get(SYSTEMD_UNIT_PATH)).toContain('"-/mnt/archive"');
-        expect(h.out).toContain("Config changed since install - refreshed the service unit.");
+        // "Already running" was all it said, and the service went on with the unit from before.
+        expect(h.out).toEqual([
+            "The service unit was not that of this config and this version - refreshed it.",
+            verb === "restart" ? "Service restarted." : "Service started.",
+        ]);
         expect(h.execCalls.map((call) => [call.bin, ...call.args])).toContainEqual(["systemctl", "daemon-reload"]);
+    });
+
+    it.each(["linux", "darwin"] as const)("start of a service that runs with an older unit says how to apply the new one (%s)", async (platform) => {
+        const config = defaultConfig();
+        config.targets = [makeTarget(), makeTarget({ name: "db", destination: "/mnt/archive", dst: { kind: "local", path: "/mnt/archive" } })];
+        const h = fakeDeps({
+            platform,
+            config,
+            files: { ...installedFiles(platform, defaultConfig()), ...(platform === "darwin" ? { "/Library/LaunchDaemons/com.daanvandenbergh.backupkit.plist": "an older version" } : {}) },
+            execResults: [
+                { match: (_bin, args) => args[0] === "is-active", result: makeExecResult({ stdout: "active\n" }) },
+                { match: (_bin, args) => args[0] === "print", result: makeExecResult({ stdout: "\tpid = 71\n" }) },
+            ],
+        });
+        expect(await main(["service", "start"], h.deps)).toBe(0);
+        expect(h.out).toEqual([
+            "The service unit was not that of this config and this version - refreshed it.",
+            expect.stringMatching(/^Service is already running, as it was started before - apply this with: sudo .*backupkit.* service restart/),
+        ]);
     });
 
     // The reload after an earlier change had failed: the file was right, and systemd went on with the unit from before it.

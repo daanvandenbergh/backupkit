@@ -133,6 +133,15 @@ describe("writing", () => {
         expect(h.err).toEqual(["A config already exists at /tmp/bk/config.json. Pass --force to overwrite it."]);
     });
 
+    // `init --config config.json` wrote one next to it, and then every command said "both exist - keep one".
+    it("refuses when a sibling config.jsonc exists as well, and no other name", async () => {
+        const h = fakeDeps({ files: { "/tmp/bk/config.jsonc": "old" } });
+        expect(await main(["init", "--config", "/tmp/bk/config.json"], h.deps)).toBe(1);
+        expect(h.err).toEqual(["A config already exists at /tmp/bk/config.jsonc. Pass --force to overwrite it."]);
+        expect(await main(["init", "--config", "/tmp/bk/web.json"], h.deps)).toBe(0);
+        expect(h.fileMap.get("/tmp/bk/web.json")).toBe(STARTER_CONFIG);
+    });
+
     it("overwrites with --force", async () => {
         const h = fakeDeps({ files: { "/tmp/bk/config.jsonc": "old" } });
         expect(await main(["init", "--config", "/tmp/bk/config.jsonc", "--force"], h.deps)).toBe(0);

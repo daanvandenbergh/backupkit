@@ -47,6 +47,7 @@ describe.each(["snapshot", "mirror"] as const)("a disk that lists names in anoth
             execFn: async (_bin, args) => (spawned.push([...args]), makeExecResult({ stdout: "*deleting   cafe\\#314\\#201\n" })),
             previousStats: async () => null,
             lastRunAt: async () => null,
+            startedOver: async () => false,
             mirroredBefore: async () => "whole" as const,
             snapshotsThere: async () => ({ all: 0, strange: 0 }),
             serverTop: async () => [],

@@ -58,7 +58,7 @@ export async function listCommand(argv: string[], deps: CliDeps): Promise<number
     // The disk that it is on is away, and "no snapshots yet" was the answer to somebody who looked for a file.
     const lost = (empty.length === 0 ? [] : await engine.status({ targets: empty, onError: () => undefined }).catch(() => [])).filter(({ lastSuccessAt }) => lastSuccessAt !== null);
     const warnings = lost.map(
-        ({ target, lastSuccessAt }) => `${target}: Warning: the archive is EMPTY, but this target was last backed up ${formatUtc(new Date(lastSuccessAt as string))} - is its disk mounted?`,
+        ({ target, lastSuccessAt }) => `${target}: Warning: the archive is EMPTY, but this target was last backed up ${formatUtc(new Date(lastSuccessAt as string))} - is its disk mounted, or was a new archive begun there that has no backup yet?`,
     );
     if (values.json === true) {
         deps.stdout(JSON.stringify(infos, null, 2));

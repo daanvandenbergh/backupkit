@@ -76,7 +76,7 @@ function expandHome(path: string, home: string | undefined): string {
 /**
  * The alias's effective IdentityFile paths per `ssh -G <alias>`, in ssh's own
  * order, `~`-expanded and filtered to absolute paths. Empty when ssh cannot
- * resolve the alias.
+ * resolve the alias, or has an agent of its own for it.
  */
 async function identityFiles(alias: string, options: AliasAuthDiagnosisOptions): Promise<string[]> {
     const result = await probe(options.sshBin, ["-G", alias], options);
@@ -86,6 +86,10 @@ async function identityFiles(alias: string, options: AliasAuthDiagnosisOptions):
     const paths: string[] = [];
     for (const raw of result.stdout.split("\n")) {
         const line = sanitize(raw).trim();
+        // ssh asks that agent (1Password, Secretive) or none at all, and not the one that the advice below is about.
+        if (/^identityagent (?!SSH_AUTH_SOCK$)/.test(line)) {
+            return [];
+        }
         if (!line.startsWith("identityfile ")) {
             continue;
         }

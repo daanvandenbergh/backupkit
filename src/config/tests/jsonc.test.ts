@@ -248,6 +248,7 @@ describe("parseJsonc: targeted rejections", () => {
         ["a short unicode escape", '{"a": "\\u12"}', "four hex digits"],
         ["a missing colon", '{"a" 1}', 'expected ":" after key "a"'],
         ["trailing garbage", '{"a": 1} 2', "unexpected trailing content"],
+        ["a space of a web page after the end", '{"a": 1}\u00a0', "unexpected trailing content after the top-level value: U+00A0, an invisible character - delete it"],
         ["two top-level values", "1 2", "unexpected trailing content"],
         ["a bare word", "hello", 'unexpected token "hello"'],
         ["a stray character", "@", "unexpected character"],

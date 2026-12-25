@@ -1724,3 +1724,28 @@ the sink, not the file.
     ```
     *graduated: `src/engine/tests/snapshot-integrity.test.ts` ("what changes at the source between two passes changes nothing in an older
     snapshot") and `src/rsync/tests/run-transfer.test.ts` ("before every pass but the first of the run").*
+109. The date of the last backup says two things: how old the newest backup is, and whether this schedule window has one. They differ once somebody
+    has begun a new archive with `--force` because the old one was gone: the backup of this window is in the old one, and until the
+    new one has its first, the target is due. A question about the window that used the date of the last backup left a new archive that was cut off
+    unfinished until the next window, up to a month, while `status` said nothing. So what decides whether to run asks `fulfilledAt` or
+    `fulfilledFor`; `lastSuccessAt` and `lastSuccessFor` are for what a person reads, and for what is compared with the snapshots on the disk.
+    ✗ `isDue(target.schedule, backoff.lastSuccessFor(target.name), now)`
+    ✓ `isDue(target.schedule, backoff.fulfilledFor(target.name), now)`
+    ```hunt
+    rg -n "isDue\(|isOverdue\(|nextDueAt\(|windowIndex\(|fulfilledAt\(|fulfilledFor\(" src/engine --glob '!**/tests/**'
+    expect: >= 25
+    witness: src/engine/internal/scheduler.ts
+    ```
+    *graduated: `src/engine/tests/run-history.test.ts` ("and somebody begins a new one with --force") and `src/engine/tests/scheduler.test.ts`
+    ("a backup that somebody made by hand is that of the window, unless it is in an archive that was given up since").*
+110. The first pattern of an `--exclude` list that matches decides. What backupkit itself has to leave out (`/lost+found`, `.DS_Store` files of the
+    disk, the names it leaves out in a second pass, which are in `excludeFile`) comes in FRONT of the list of the user: behind an exception like `+ *.jpg` or `+ */` it left nothing out, so a
+    healthy mirror warned about missing names at every run, and a first backup to HFS+ or exFAT started over for ever.
+    ✗ `exclude: [...spec.exclude, ...own]`
+    ✓ `exclude: [...own, ...spec.exclude]`
+    ```hunt
+    rg -n "exclude: \[|excludes?\.(push|unshift|concat)\(|--exclude=|excludeFile" src/rsync src/engine --glob '!**/tests/**'
+    expect: >= 9
+    witness: src/rsync/rsync.ts
+    ```
+    *graduated: `src/rsync/tests/run-transfer.test.ts` (the order of the patterns in the look after a mirror).*

@@ -725,7 +725,7 @@ describe("Backupkit", () => {
     it("restoring an empty snapshot says so", async () => {
         for (const [files, snapshot, said] of [
             [0, "latest", "snapshot 2026-08-01T000000Z is EMPTY - there are no files in it"],
-            [0, "2026-08-01T000000Z", "snapshot 2026-08-01T000000Z is EMPTY, so nothing was restored"],
+            [0, "2026-08-01T000000Z", "there are no files in snapshot 2026-08-01T000000Z, so "],
             [1, "2026-08-01T000000Z", null],
         ] as const) {
             const { log, lines } = captureLogger("warn");
@@ -1822,7 +1822,30 @@ describe("Backupkit", () => {
             expect(await pulls((src) => mkdirSync(join(src, "a"), { recursive: true }))).toEqual([]);
             expect(await pulls(() => undefined)).toEqual(["target web: the source SRC on the server does not exist, or this account may not look there"]);
             expect(await pulls((src) => writeFileSync(src, ""))).toEqual(["target web: the source SRC on the server is a file - name the folder that it is in"]);
-            expect(await pulls((src) => mkdirSync(src, 0))).toEqual(["target web: the source SRC on the server cannot be read by this account"]);
+            expect(await pulls((src) => mkdirSync(src, 0))).toEqual([expect.stringMatching(/^target web: the source SRC on the server cannot be read by this account \(the server said: ls: .*Permission denied\)$/)]);
+        });
+
+        // `~/Documents` of a Mac that lets nobody in over ssh: its mode says yes, and `check` said "ready".
+        it.each([
+            ["Operation not permitted", ["target web: the source SRC on the server cannot be read by this account (the server said: ls: x: Operation not permitted)"]],
+            ["Input/output error", []],
+        ])("a pull whose source has the right mode and cannot be listed: %s", async (why, says) => {
+            expect(await pulls(mkdirSync, {}, `case "$last" in "'ls'"*) echo "ls: x: ${why}" >&2; exit 1 ;; esac; eval "$last"`)).toEqual(says);
+        });
+
+        it("one that says so in another language is asked with `test`", async () => {
+            const ssh = `case "$last" in "'ls'"*) echo "ls: x: Keine Berechtigung" >&2; exit 1 ;; esac; eval "$last"`;
+            expect(await pulls((src) => mkdirSync(src, 0), {}, ssh)).toEqual([expect.stringContaining("cannot be read by this account")]);
+        });
+
+        // rsync gets such a path there, and `check` failed for ever: "refusing to send an unquotable value".
+        it("a pull from a server that parses no quotes is asked about when its path can be sent there", async () => {
+            const from = (path: string): Partial<ResolvedTarget> => ({ source: path, src: { kind: "remote", remote: { ...remote, restrictedShell: true }, path } });
+            expect(await pulls(() => undefined, from("/srv/caf\u00e9"))).toEqual([]);
+            expect(await pulls(() => undefined, from("/srv/no-such-folder"))).toEqual(["target web: the source /srv/no-such-folder on the server does not exist, or this account may not look there"]);
+            // No run could make a folder of that name.
+            const push = (own: ResolvedTarget, root: string): Partial<ResolvedTarget> => ({ dst: { kind: "remote", remote: { ...remote, restrictedShell: true }, path: join(root, "caf\u00e9") } });
+            expect((await problems("caf\u00e9", push)).errors).toEqual([expect.stringContaining("refusing to send an unquotable value")]);
         });
 
         it("no false alarm for one that only the program for sudo can read, or on a server that knows few commands", async () => {
@@ -1830,6 +1853,7 @@ describe("Backupkit", () => {
             expect(await pulls((src) => mkdirSync(src, 0), { rsync: { ...rsync, remoteRsyncBin: "/opt/sudo-rsync" } })).toEqual([]);
             expect(await pulls(() => undefined, {}, "echo 'Command not found.' >&2; exit 1")).toEqual([]);
             expect(await pulls(mkdirSync, {}, `case "$last" in "'ls'"*) exit 1 ;; esac; eval "$last"`)).toEqual([]);
+            expect(await pulls((src) => mkdirSync(src, 0), {}, `case "$last" in "'ls'"*) exit 127 ;; esac; eval "$last"`)).toEqual([]);
         });
 
         it("a pull whose source is empty and was not: is its disk mounted?", async () => {

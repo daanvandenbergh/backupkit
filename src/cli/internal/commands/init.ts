@@ -7,7 +7,7 @@
  */
 
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import { normalizeConfigPath, SYSTEM_CONFIG_DIR } from "../../../config/config.js";
 import { STARTER_CONFIG } from "../../../config/internal/starter.js";
@@ -49,7 +49,7 @@ export async function initCommand(argv: string[], deps: CliDeps): Promise<number
     // Refuse overwriting the target path or its sibling spelling. The sibling
     // is also what --force overwrites: config.json next to a new config.jsonc
     // would trip the "keep one" resolution error in every command.
-    const sibling = wanted.endsWith("config.jsonc") ? join(dirname(wanted), "config.json") : null;
+    const sibling = ["config.jsonc", "config.json"].includes(basename(wanted)) ? wanted.replace(/json(c?)$/, (_, c: string) => (c === "" ? "jsonc" : "json")) : null;
     const existing = [wanted, sibling].find((path) => path !== null && deps.files.exists(path)) ?? null;
     if (existing !== null && values.force !== true) {
         deps.stderr(`A config already exists at ${existing}. Pass --force to overwrite it.`);

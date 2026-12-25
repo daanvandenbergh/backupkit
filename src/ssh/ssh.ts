@@ -25,6 +25,8 @@ import {
 import { diagnoseAliasAuth } from "./internal/keydiag.js";
 import { bareShellArg, quoteShellArg } from "./internal/quote.js";
 
+export { isBareWord } from "./internal/quote.js";
+
 /**
  * Invocation context deciding the StrictHostKeyChecking policy: "unattended"
  * (run/daemon, any non-TTY invocation) pins strictly; "interactive" (`check`
@@ -200,7 +202,7 @@ async function sshFailureMessage(
     // At LogLevel=ERROR ssh says nothing when the two sides have no algorithm
     // in common, or when a connection that was up goes dead. "The host is
     // offline" was a guess, and wrong about a server that had just answered.
-    const by = remote.kind === "alias" ? "" : ` -p ${remote.port} -i ${remote.identityFile} -o UserKnownHostsFile=${remote.knownHostsFile}`;
+    const by = remote.kind === "alias" ? "" : ` -p ${remote.port} -i ${remote.identityFile} -o IdentitiesOnly=yes -o IdentityAgent=SSH_AUTH_SOCK -o ControlPath=none -o UserKnownHostsFile=${remote.knownHostsFile}`;
     return `${dest}: ssh failed and did not say why. To see why, run: ${options.sshBin} -v${by} ${dest}`;
 }
 
