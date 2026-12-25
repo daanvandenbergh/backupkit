@@ -196,8 +196,10 @@ export async function readTargetReports(
     const reports: TargetRunReport[] = [];
     /** The archive of the oldest report that names one. */
     let oldest: string | undefined;
-    for (const name of names.filter((entry) => entry.endsWith(".json")).sort().reverse()) {
-        const path = join(dir, name);
+    const paths = names.filter((entry) => entry.endsWith(".json")).sort().reverse().map((name) => join(dir, name));
+    // All at once: a run asks for its history dozens of times, and one file after another took it seconds on a busy machine.
+    const texts = await Promise.all(paths.map((path) => readFile(path, "utf8").catch((error: unknown) => ({ error }))));
+    for (const [index, path] of paths.entries()) {
         // Split READ failure from CORRUPTION. A failed read is NOT corruption:
         // a permission error (reports written by a root daemon, read by a
         // non-root `status`), a transient EMFILE/EIO, or a concurrent unlink.
@@ -205,10 +207,9 @@ export async function readTargetReports(
         // to `.corrupt` - so an unreadable-but-valid report was destroyed, and a
         // transient error could wipe EVERY report (history + backoff state).
         // Only rename aside when the file READ fine but is not a valid report.
-        let text: string;
-        try {
-            text = await readFile(path, "utf8");
-        } catch (error) {
+        const text = texts[index];
+        if (typeof text !== "string") {
+            const { error } = text;
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
                 if (!reportedUnreadable.has(path)) {
                     reportedUnreadable.add(path);

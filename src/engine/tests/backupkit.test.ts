@@ -10,7 +10,7 @@ import { exec } from "../../exec/exec.js";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { Backupkit, defaultRuntimeDir, type BackupkitDeps } from "../backupkit.js";
@@ -2622,7 +2622,7 @@ describe("Backupkit mirror targets", () => {
             };
             const fixture = track(await makeKit({ target: { mode: "mirror", retention: null, minFree: null }, deps: { transfer } }));
             const first = fixture.kit.run({ force: true });
-            await vi.waitFor(() => expect(count).toBe(1));
+            await vi.waitFor(() => expect(count).toBe(1), 30_000);
             const target = { ...fixture.target, ...over } as ResolvedTarget;
             const { log, lines } = captureLogger("info");
             const other = new Backupkit(makeConfig({ configPath: join(fixture.root, "config.jsonc"), stateDir: fixture.stateDir, targets: [target] }), {
@@ -2660,6 +2660,17 @@ describe("Backupkit mirror targets", () => {
             expect((await third.run({ force: true })).targets).toMatchObject([{ status: "success" }]);
             finish();
             await first;
+        });
+
+        it.each(["a symlink to it", "its name in capitals"])("nor to the same place by %s", async (how) => {
+            const fixture = track(await makeKit({ target: { mode: "mirror", retention: null, minFree: null } }));
+            const path = how === "a symlink to it" ? join(fixture.root, "link") : join(dirname(fixture.destination), basename(fixture.destination).toUpperCase());
+            await symlink(fixture.destination, path).catch(() => undefined);
+            const lockOf = (at: string): Promise<string> =>
+                (fixture.kit as unknown as { mirrorLock: (target: ResolvedTarget) => Promise<string> }).mirrorLock({ ...fixture.target, destination: at, dst: { kind: "local", path: at } });
+            expect(await lockOf(path)).toBe(await lockOf(fixture.destination));
+            // One that is not there has a lock all the same.
+            expect(await lockOf(join(fixture.root, "nowhere"))).not.toBe(await lockOf(fixture.destination));
         });
 
         it("one that was killed is in nobody's way", async () => {

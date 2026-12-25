@@ -143,7 +143,7 @@ Mind the order in that second case: `/etc/backupkit/` is probed **before** `~/.b
 | --- | --- |
 | `install` | Write the unit (plus enable on systemd). On a Linux that does not run systemd, such as Alpine, most containers or a WSL without it, it changes nothing and exits 1: let the init system there run `backupkit start`, or [cron](/run-it-yourself/) `backupkit run` |
 | `uninstall` | Stop the unit, disable it on systemd, and remove the unit definition. State directories, log directories, and log files are left alone |
-| `start` | Start the unit. Already up? Then it changes nothing, names the `restart` command that applies a change of the config, and exits 0. On macOS it also starts a job that is loaded without a process, as after somebody ended the process by hand |
+| `start` | Start the unit. Already up? Then the running service goes on as it was, and it names the `restart` command that applies a change of the config, and exits 0. On macOS it also starts a job that is loaded without a process, as after somebody ended the process by hand |
 | `stop` | Stop the unit. Already down? `Service is already stopped.` and exit 0 |
 | `restart` | Restart the running unit |
 | `status` | The unit-state header line, plus the per-target table |

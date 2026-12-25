@@ -555,7 +555,7 @@ describe("a mirror over backupkit's own files", () => {
         await writeFile(file, "");
         await symlink(join(root, "home"), join(root, "link"));
         await expect(check(over(file))).rejects.toThrow(`${what} of backupkit, `);
-        await expect(check(over(file.replace("/home/", "/link/")))).rejects.toThrow("Fix: move it somewhere else, or give the mirror another destination");
+        await expect(check(over(join(root, "link", ".backupkit", "x")))).rejects.toThrow("Fix: move it somewhere else, or give the mirror another destination");
         // A snapshot archive deletes nothing but its own snapshots.
         await expect(check({ ...over(file), targets: [{ ...config.targets[0], mode: "snapshot" }] })).resolves.toBeUndefined();
     });

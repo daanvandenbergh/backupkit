@@ -23,7 +23,7 @@ import type {
     ScheduleInput,
     TargetConfig,
 } from "../types.js";
-import { invisible, STRAY, type JsoncArrayNode, type JsoncNode, type JsoncObjectNode } from "./jsonc.js";
+import { invisible, STRAY, strayNote, type JsoncArrayNode, type JsoncNode, type JsoncObjectNode } from "./jsonc.js";
 
 /** One validated remote with its document-order position preserved. */
 export interface ValidatedRemote {
@@ -169,8 +169,7 @@ class Validator {
     /** Throw the fail-first ConfigError: `<file>:<line>: <dotted.path>: <problem>`. */
     private fail(node: JsoncNode, path: string, problem: string): never {
         // The value looks right, and the message said of a right one what is wrong with it.
-        const stray = node.kind === "string" ? STRAY.exec(node.value)?.[0] : undefined;
-        const why = stray === undefined || problem.includes("invisible character") ? "" : ` - it has ${invisible(stray)}, in it: delete that`;
+        const why = node.kind !== "string" || problem.includes("invisible character") ? "" : strayNote(node.value);
         throw new ConfigError(`${node.file}:${node.line}: ${path}: ${problem}${why}`, {
             file: node.file,
             line: node.line,
@@ -231,8 +230,7 @@ class Validator {
     private rejectUnknownKeys(obj: JsoncObjectNode, path: string, allowed: readonly string[]): void {
         for (const [key, valueNode] of obj.entries) {
             if (!allowed.includes(key)) {
-                const stray = STRAY.exec(key)?.[0];
-                this.fail(valueNode, path === "" ? key : `${path}.${key}`, `unknown key "${key}"${stray === undefined ? "" : ` - it has ${invisible(stray)}, in it: delete that`}`);
+                this.fail(valueNode, path === "" ? key : `${path}.${key}`, `unknown key "${key}"${strayNote(key)}`);
             }
         }
     }
@@ -329,7 +327,7 @@ class Validator {
             this.fail(
                 node,
                 path,
-                `invalid name "${key}" - names must match /^[a-z0-9][a-z0-9._@-]*$/ and be at most 64 characters`,
+                `invalid name "${key}" - names must match /^[a-z0-9][a-z0-9._@-]*$/ and be at most 64 characters${strayNote(key)}`,
             );
         }
     }
@@ -675,7 +673,8 @@ class Validator {
                     // A folder without what is in it is not what somebody means who has "*.log" as well. And nothing takes back all.
                     const write = shut?.write ?? (isAll ? [] : [`+ ${kept}${kept.endsWith("/") ? "***" : ""}`]);
                     // Nothing is known of what those leave out: the list that this came with kept nothing either, and was not warned about.
-                    const isOdd = shut === null && /[^/]\/[^/]/.test(kept) && [kept, ...others].some((one) => /[[\\]/.test(one));
+                    // Nor where a `**/` begins: any folder can be the one that is left out.
+                    const isOdd = shut === null && (/^\*\*\/./.test(kept) || (/[^/]\/[^/]/.test(kept) && [kept, ...others].some((one) => /[[\\]/.test(one))));
                     this.warnings.push(
                         `${path}.exclude: "${pattern}" takes nothing back from the other patterns, and only excludes what is called that` +
                             (isOdd

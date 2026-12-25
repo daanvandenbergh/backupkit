@@ -151,6 +151,14 @@ describe("include", () => {
         write("config.jsonc", { include: "nope.jsonc" });
         expect(() => load("config.jsonc")).toThrow(ConfigError);
         expect(() => load("config.jsonc")).toThrow("included file not found");
+        expect(() => load("config.jsonc")).toThrow(/nope\.jsonc$/);
+    });
+
+    // The path in the message was that of a file which is there.
+    it("names an invisible character in the path of a missing one", () => {
+        write("base.jsonc", BASE);
+        write("config.jsonc", { include: "base.jsonc\u200b" });
+        expect(() => load("config.jsonc")).toThrow(/included file not found: .*base\.jsonc\u200b - it has U\+200B, an invisible character, in it: delete that$/);
     });
 
     it("fails on an include cycle, naming the chain", () => {

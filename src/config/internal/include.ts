@@ -27,7 +27,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { ConfigError, describeError } from "../../shared/errors.js";
 import { expandHome } from "./home.js";
-import { parseJsonc, type JsoncNode, type JsoncObjectNode } from "./jsonc.js";
+import { parseJsonc, strayNote, type JsoncNode, type JsoncObjectNode } from "./jsonc.js";
 
 /**
  * How deep an include chain may nest. An included file may itself include,
@@ -101,7 +101,7 @@ function includePaths(node: JsoncNode, from: string, home: string): string[] {
         }
         const path = resolve(dirname(from), expanded.path);
         if (!existsSync(path)) {
-            fail(item, `included file not found: ${path}`);
+            fail(item, `included file not found: ${path}${strayNote(item.value)}`);
         }
         paths.push(path);
     }

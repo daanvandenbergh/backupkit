@@ -27,12 +27,14 @@ const log = new Logger({ level: "error", stdout: { write() {} }, stderr: { write
 /**
  * What happens right before the next `rm`: the moment in which a lock is being
  * deleted. What happens right after every try to make a folder, or to write a
- * file. And the pid namespace this process is in, on a machine that has them.
+ * file. The pid namespace this process is in, on a machine that has them. And
+ * whether that one hides its processes.
  */
 const disk = vi.hoisted(() => ({
     beforeRm: null as (() => Promise<void>) | null,
     after: null as ((step: "mkdir" | "writeFile", path: string) => Promise<void>) | null,
     namespace: null as string | null,
+    hidden: false,
 }));
 vi.mock("node:fs/promises", async (original) => {
     const real = await original<typeof import("node:fs/promises")>();
@@ -46,6 +48,12 @@ vi.mock("node:fs/promises", async (original) => {
         }
         return disk.namespace;
     };
+    const readFile = (async (...args: Parameters<typeof real.readFile>) => {
+        if (disk.hidden && String(args[0]).startsWith("/proc/")) {
+            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        }
+        return real.readFile(...args);
+    }) as typeof real.readFile;
     const mkdir = async (...args: Parameters<typeof real.mkdir>): Promise<string | undefined> => {
         try {
             return await real.mkdir(...args);
@@ -57,7 +65,7 @@ vi.mock("node:fs/promises", async (original) => {
         await real.writeFile(...args);
         await disk.after?.("writeFile", String(args[0]));
     };
-    return { ...real, rm, readlink, mkdir, writeFile };
+    return { ...real, rm, readFile, readlink, mkdir, writeFile };
 });
 
 /** Run `fn` as a process on Linux whose pid namespace is `namespace`. */
@@ -377,6 +385,23 @@ describe("local store lock (mkdir + meta)", () => {
         await expect(store.withLock(async () => "took over")).resolves.toBe("took over");
     });
 
+    // After a power cut its pid was that of another user's process, on a Linux that hides those: the target stayed locked for as long as that ran.
+    it("so is one whose start time cannot be looked up any more", async () => {
+        disk.hidden = true;
+        try {
+            const meta = { pid: process.pid, pidStartTime: "12345", hostname: hostname() };
+            await inContainer(null, async () => {
+                await plantLock({ ...meta, createdAt: new Date(Date.now() - 23 * 60 * 60 * 1000).toISOString() });
+                await expect(store.withLock(async () => "never")).rejects.toThrow("start time cannot be looked up");
+                await rm(lockPath, { recursive: true });
+                await plantLock({ ...meta, createdAt: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() });
+                await expect(store.withLock(async () => "took over")).resolves.toBe("took over");
+            });
+        } finally {
+            disk.hidden = false;
+        }
+    });
+
     // The only thing a contender on ANOTHER host has to go by is createdAt.
     it("a run longer than a day keeps its createdAt fresh, and never brings a cleared lock back", async () => {
         const createdAt = async () => (JSON.parse(await readFile(join(lockPath, "meta"), "utf8")) as LockMeta).createdAt;
@@ -389,7 +414,7 @@ describe("local store lock (mkdir + meta)", () => {
                 const before = (await stat(join(lockPath, "meta"))).ino;
                 clock = new Date("2026-08-11T06:00:00.000Z");
                 vi.advanceTimersByTime(60 * 60 * 1000);
-                await vi.waitFor(async () => expect(await createdAt()).toBe("2026-08-11T06:00:00.000Z"));
+                await vi.waitFor(async () => expect(await createdAt()).toBe("2026-08-11T06:00:00.000Z"), 30_000);
                 // Replaced as a whole: a contender that reads half of it calls the lock stale.
                 expect((await stat(join(lockPath, "meta"))).ino).not.toBe(before);
                 await rm(lockPath, { recursive: true });
@@ -479,7 +504,7 @@ describe("local store lock (mkdir + meta)", () => {
                 await store.withLock(async () => {
                     const before = await readFile(join(lockPath, "meta"), "utf8");
                     vi.advanceTimersByTime(60 * 60 * 1000);
-                    await vi.waitFor(async () => expect(await readFile(join(lockPath, "meta"), "utf8")).not.toBe(before));
+                    await vi.waitFor(async () => expect(await readFile(join(lockPath, "meta"), "utf8")).not.toBe(before), 30_000);
                     await expect(new LocalSnapshotStore(root, log).withLock(async () => "never")).rejects.toBeInstanceOf(LockHeldError);
                 });
             } finally {

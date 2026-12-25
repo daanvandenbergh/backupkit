@@ -267,12 +267,17 @@ describe.skipIf(rsyncProbe === null)("rsync integration (real local rsync)", () 
             expect(result).toMatchObject({ status: "success", stats: { filesTransferred: 1 } });
             expect((await stat(join(second, "key"))).ino).toBe((await stat(join(first, "key"))).ino);
             expect(await verifyTransfer({ ...how, spec: again, transferred: result })).toEqual([]);
-            // The way back, as `restore` does it.
-            const out = join(root, "out");
-            await mkdir(out);
-            const back = await execFn(bin, ["-a", "--fake-super", "-M--no-super", `${second}/`, out]);
-            expect([back.exitCode, back.stderr, (await lstat(join(out, "key"))).mode & 0o777]).toEqual([0, "", 0o400]);
-            expect((await readdir(out)).sort()).toEqual((await readdir(srcDir)).sort());
+            // The way back, as `restore` does it, next to a folder that its name fits as a pattern.
+            for (const [to, beside] of [[`out ${name}`, `out ${name.replace("[x]*?", "xyz")}2`], [`out [1] ${name}`, `out 1 ${name.replace("[x]*?", "xyz")}`]]) {
+                const [out, other] = [join(root, to), join(root, beside)];
+                await mkdir(out);
+                await mkdir(other);
+                await writeFile(join(other, "key"), "of today");
+                const back = await execFn(bin, ["-a", "--fake-super", "-M--no-super", `${second}/`, out]);
+                expect([back.exitCode, back.stderr, (await lstat(join(out, "key"))).mode & 0o777]).toEqual([0, "", 0o400]);
+                expect((await readdir(out)).sort()).toEqual((await readdir(srcDir)).sort());
+                expect([await readdir(other), await readFile(join(other, "key"), "utf8")]).toEqual([["key"], "of today"]);
+            }
             expect([await readdir(cwd), await readdir(join(cwd, "keep"))]).toEqual([["keep"], ["me"]]);
         });
     });

@@ -421,6 +421,10 @@ class LocalLockBackend implements LockBackend {
         if (await isPidRecycled(meta.pid, meta)) {
             return stale(`pid ${meta.pid} was recycled`);
         }
+        if ((await startTime(meta.pid)).pidStartTime === null) {
+            // A Linux that hides the processes of other users (`hidepid`): after a power cut this can be one of theirs.
+            return byAge(`pid ${meta.pid}, start time cannot be looked up`);
+        }
         return {
             stale: false,
             pid: meta.pid,

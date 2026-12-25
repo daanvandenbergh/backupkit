@@ -1131,7 +1131,11 @@ describe("runTransfer: retry wiring", () => {
                 };
                 expect(await go([broken("2026-08-10T031500Z.partial"), res()])).toMatchObject({ ok: { status: "success" }, passes: 2, discarded: 1 });
                 // In a finished one it has to be named, and nothing is thrown away. Nor is a mirror.
-                expect(await go([broken("2026-08-09T031500Z"), res()])).toMatchObject({ err: { exitCode: 11 }, passes: 1, discarded: 0 });
+                for (const at of ["2026-08-09T031500Z", "2026-08-10T031500Z.partial/../2026-08-09T031500Z"]) {
+                    expect(await go([broken(at), res()])).toMatchObject({ err: { exitCode: 11 }, passes: 1, discarded: 0 });
+                }
+                // Nor does it go on for ever on a disk that breaks each one anew.
+                expect(await go([broken("2026-08-10T031500Z.partial"), broken("2026-08-10T031500Z.partial"), res()])).toMatchObject({ err: { exitCode: 11 }, passes: 2, discarded: 1 });
                 expect(await go([broken("2026-08-10T031500Z.partial"), res()], false)).toMatchObject({ err: { exitCode: 11 }, passes: 1 });
             });
 
@@ -1772,6 +1776,14 @@ describe("runTransfer: retry wiring", () => {
             // A disk that went away meanwhile is noticed as before.
             const { err } = await run([first, res({ stdout: rest.replace("13 (reg: 10, dir: 3)", "1 (dir: 1)") })], kind, remote);
             expect((err as Error).message).toMatch(/^the source had 53 files when this backup started and has 1 now/);
+            // Nor does it look as if there were still files in a small source: who called this refuses an empty one.
+            const small = (files: string): string => NOTHING_NEW.replace(/^Number of files: [^\n]*/, `Number of files: ${files}`);
+            const two = res({ stdout: `skipping non-regular file "a"\nskipping non-regular file "b"\n${small("4 (reg: 1, dir: 1, special: 2)")}` });
+            expect((await run([two, res({ stdout: small("1 (dir: 1)") })], kind, remote)).ok).toMatchObject({ stats: { totalFiles: 1 } });
+            expect((await run([two, res({ stdout: small("2 (reg: 1, dir: 1)") })], kind, remote)).ok).toMatchObject({ stats: { totalFiles: 4 } });
+            // One that never had more than them has not lost anything.
+            const only = res({ stdout: two.stdout.replace("4 (reg: 1, dir: 1, special: 2)", "3 (dir: 1, special: 2)") });
+            expect((await run([only, res({ stdout: small("1 (dir: 1)") })], kind, remote)).ok).toMatchObject({ stats: { totalFiles: 3 } });
         });
 
         it("a pass that could not delete it is followed by one that does", async () => {

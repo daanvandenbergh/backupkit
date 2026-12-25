@@ -93,6 +93,13 @@ describe("root level", () => {
         expect(warnings).toEqual([expect.stringContaining(`has U+${code.toUpperCase()}, an invisible character, in it - delete that`)]);
     });
 
+    // `invalid name "web"`, of a name that looks like any other.
+    it.each(["targets", "remotes"])("names one in a name of %s", (what) => {
+        const key = "web\u200b";
+        const raw = what === "targets" ? { targets: { [key]: TARGET } } : { remotes: { [key]: REMOTE }, targets: { t1: { ...TARGET, remote: key } } };
+        expectFail(base(raw), "be at most 64 characters - it has U+200B, an invisible character, in it: delete that");
+    });
+
     // `expected one of "snapshot", "mirror"`, of a value that said "snapshot".
     it("names one in a value that is refused for it, and in no other", () => {
         expectFail(base({ targets: { t1: { ...TARGET, mode: "snapshot\u200b" } } }), 'expected one of "snapshot", "mirror" - it has U+200B, an invisible character, in it: delete that');
@@ -624,6 +631,8 @@ describe("targets", () => {
             `"${list[1]}" takes nothing back from the other patterns, and only excludes what is called that - an exception is written with a "+ " and goes before the pattern that leaves it out, ` +
                 `and every folder above it has to be let in as well (if that is the name, write "- ${list[1]}")`,
         ]),
+        // "+ **/keep/***" kept nothing of uploads/keep.
+        [["!**/keep/", "uploads/"], '"!**/keep/" takes nothing back from the other patterns, and only excludes what is called that - an exception is written with a "+ " and goes before the pattern that leaves it out, and every folder above it has to be let in as well (if that is the name, write "- !**/keep/")'],
         // Another one in the list does not matter once it is known which one leaves it out.
         [["[Tt]mp", "build/", "!build/keep"], '"!build/keep" takes nothing back from the other patterns, and only excludes what is called that - to keep "build/keep" in the backup, write "+ build/", "+ build/keep", "build/*" right before "build/" instead (if that is the name, write "- !build/keep")'],
         // One at the top is in no folder that could be left out.

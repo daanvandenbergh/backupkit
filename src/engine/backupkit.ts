@@ -2169,16 +2169,18 @@ export class Backupkit {
     /**
      * The lock that keeps two runs from mirroring to one place at a time: an hourly cron job began a second rsync while the
      * first was still busy with a big file, and its `--delete` removed what that one had of it. In the state directory, by
-     * the place that is mirrored to: in the copy itself `--delete` would remove it. ponytail: two state directories, as of
-     * two users or two machines, do not see each other's.
+     * the place that is mirrored to: in the copy itself `--delete` would remove it. By the folder on the disk when that is
+     * here, or a symlink to it, or its name in capitals on a Mac, had a lock of its own. ponytail: two state directories,
+     * as of two users or two machines, do not see each other's, and neither do two names of one server.
      */
-    private mirrorLock(target: ResolvedTarget): string {
-        return join(this.config.stateDir, "mirrors", archiveKey(this.placeOf(target.dst)));
+    private async mirrorLock({ dst }: ResolvedTarget): Promise<string> {
+        const folder = dst.kind === "local" && (await answers(dst.path)) ? await realpath(dst.path).catch(() => null) : null;
+        return join(this.config.stateDir, "mirrors", archiveKey(folder ?? this.placeOf(dst)));
     }
 
     /** What takes and clears that lock; it makes the folder that it is in. */
     private async mirrorLocks(target: ResolvedTarget): Promise<SnapshotStore> {
-        const path = this.mirrorLock(target);
+        const path = await this.mirrorLock(target);
         await mkdir(path, { recursive: true, mode: 0o700 });
         return openStore({ name: target.name, dst: { kind: "local", path }, jail: false }, { log: this.log.with({ target: target.name }), now: this.deps.now });
     }
@@ -2617,7 +2619,7 @@ export class Backupkit {
             // report false here (the run/prune verbs still see the real lock).
             // That of a mirror is in the state directory, wherever it goes to.
             let lockHeld = false;
-            const lockRoot = target.mode === "mirror" ? this.mirrorLock(target) : target.dst.kind === "local" ? target.dst.path : null;
+            const lockRoot = target.mode === "mirror" ? await this.mirrorLock(target) : target.dst.kind === "local" ? target.dst.path : null;
             // On a dead network share the look never came back, and `start` shows this table first.
             if (lockRoot !== null && (await answers(lockRoot))) {
                 lockHeld = await lstat(join(lockRoot, ".backupkit.lock")).then(
@@ -3616,15 +3618,22 @@ export class Backupkit {
         }
 
         // Every run would say that it cannot write its history down. What else is wrong with that folder is said elsewhere.
-        const runs = join(this.config.stateDir, "runs");
-        const probe = join((await stat(runs).catch(() => null)) === null ? this.config.stateDir : runs, `.check-${process.pid}`);
-        await writeFile(probe, Buffer.alloc(4096), { mode: 0o600 }).catch((error: NodeJS.ErrnoException) => {
-            const closed = readable && ["EACCES", "EPERM"].includes(error.code ?? "");
-            if (closed || ["ENOSPC", "EDQUOT", "EROFS"].includes(error.code ?? "")) {
-                errors.push(`the state directory ${this.config.stateDir} cannot be written: ${describeError(error)}`);
+        const { stateDir, targets } = this.config;
+        const isThere = (path: string): Promise<boolean> => lstat(path).then(() => true, () => false);
+        const [runs, mirrors] = [join(stateDir, "runs"), join(stateDir, "mirrors")];
+        // And a mirror would run without its lock.
+        const locks = targets.some(({ enabled, mode }) => enabled && mode === "mirror") && (await isThere(mirrors));
+        for (const dir of [(await isThere(runs)) ? runs : stateDir, ...(locks ? [mirrors] : [])]) {
+            const probe = join(dir, `.check-${process.pid}`);
+            const refused = await writeFile(probe, Buffer.alloc(4096), { mode: 0o600 }).then(() => null, (error: NodeJS.ErrnoException) => error);
+            await rm(probe, { force: true }).catch(() => undefined);
+            // A symlink to a folder that is away is there, and nothing can be in it.
+            const lost = dir === stateDir ? [] : ["ENOENT", "ENOTDIR"];
+            if ([...(readable ? ["EACCES", "EPERM", ...lost] : []), "ENOSPC", "EDQUOT", "EROFS"].includes(refused?.code ?? "")) {
+                errors.push(`the state directory ${stateDir} cannot be written: ${describeError(refused)}`);
+                break;
             }
-        });
-        await rm(probe, { force: true }).catch(() => undefined);
+        }
 
         // Which of the two ways to schedule this config supports. Reported, not
         // judged: an encrypted key is a valid setup that belongs to

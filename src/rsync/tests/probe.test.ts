@@ -61,6 +61,19 @@ describe("execForRsync: a copy on this machine with -M", () => {
         ]);
     });
 
+    // The rsync at the other end takes the path for a pattern: a restore to "restored [1]" went over the files in "restored 1".
+    it.each([
+        ["/r/restored [1]", "/r/restored \\[1]"],
+        ["/r/a*b?", "/r/a\\*b\\?"],
+        ["/r/a\\b [x]", "/r/a\\\\b \\[x]"],
+        ["/r/a\\b", "/r/a\\b"],
+        ["/r/{a,b}]", "/r/{a,b}]"],
+    ])("names %j and no other", async (to, given) => {
+        const { fn, calls } = fakeExecByBin({ rsync: res({}) });
+        await execForRsync({ bin: "rsync", version: "3.2.7" }, fn)("rsync", ["-a", "-M--no-super", "/a [b]/", to]);
+        expect(calls[0].args.slice(-2)).toEqual(["/a [b]/", `localhost:${given}`]);
+    });
+
     it("hands on the options and the result", async () => {
         const seen: unknown[] = [];
         const fn: ExecFn = async (_bin, _args, options) => {

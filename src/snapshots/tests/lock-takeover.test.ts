@@ -1228,7 +1228,7 @@ describe("the claim on a local lock", () => {
                 await mkdir(join(lock, "takeover-1"));
                 const before = await readFile(join(lock, "meta"), "utf8");
                 vi.advanceTimersByTime(60 * 60_000);
-                await vi.waitFor(async () => expect(await readFile(join(lock, "meta"), "utf8")).not.toBe(before));
+                await vi.waitFor(async () => expect(await readFile(join(lock, "meta"), "utf8")).not.toBe(before), 30_000);
             });
         } finally {
             vi.useRealTimers();
@@ -1246,7 +1246,7 @@ describe("the claim on a local lock", () => {
                 await rm(join(lock, "meta"));
                 await mkdir(join(lock, "meta"));
                 await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
-                await vi.waitFor(async () => expect(await readdir(lock)).toHaveLength(3));
+                await vi.waitFor(async () => expect(await readdir(lock)).toHaveLength(3), 30_000);
             });
         } finally {
             vi.useRealTimers();

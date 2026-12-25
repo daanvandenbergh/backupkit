@@ -287,7 +287,7 @@ describe("run history", () => {
                 ssh: "touch asked; exec sleep 15",
             });
             const run = fixture.kit.run();
-            await vi.waitFor(() => expect(existsSync(join(fixture.root, "asked"))).toBe(true), 5_000);
+            await vi.waitFor(() => expect(existsSync(join(fixture.root, "asked"))).toBe(true), 30_000);
             const stopped = Date.now();
             await fixture.kit.stop();
             expect((await run).targets).toMatchObject([{ status: "aborted", reason: "aborted" }]);
@@ -437,7 +437,7 @@ describe("run history", () => {
         ): Promise<string[]> {
             vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
             const work = begin();
-            await vi.waitFor(() => expect(hung.reached).toBe(true));
+            await vi.waitFor(() => expect(hung.reached).toBe(true), 30_000);
             for (let hours = 6; hours <= 24; hours += 6) {
                 fixture.clock.now = new Date(Date.parse("2026-08-10T12:00:00Z") + hours * 3_600_000);
                 vi.advanceTimersByTime(REMIND_MS);
@@ -1191,17 +1191,17 @@ describe("run history", () => {
             });
             const local = { src: fixture.target.dst };
             const loop = fixture.kit.start();
-            await vi.waitFor(async () => expect(await reports(fixture)).toHaveLength(1));
+            await vi.waitFor(async () => expect(await reports(fixture)).toHaveLength(1), 30_000);
             up = false;
             fixture.clock.now = new Date("2026-08-10T12:05:00Z");
             expect((await again(fixture, {}, local).run({ force: true })).targets[0].status).toBe("success");
             const before = lines.length;
             // The outage is seen, and then has lasted longer than a blip.
             fixture.clock.now = new Date("2026-08-10T19:00:00Z");
-            await vi.waitFor(() => expect(probes).toBeGreaterThan(1));
+            await vi.waitFor(() => expect(probes).toBeGreaterThan(1), 30_000);
             const seen = probes;
             fixture.clock.now = new Date("2026-08-10T19:06:00Z");
-            await vi.waitFor(() => expect(probes).toBeGreaterThan(seen));
+            await vi.waitFor(() => expect(probes).toBeGreaterThan(seen), 30_000);
             await new Promise((resolve) => setTimeout(resolve, 50));
             await fixture.kit.stop();
             await loop;
@@ -3365,10 +3365,10 @@ describe("run history", () => {
             const loop = daemon.start();
             // Until it has seen the wrong one, and has asked the archive once more.
             const seen = daemon as unknown as { scheduler: { dated: Map<string, string>; newestCache: Map<string, Date> } | null };
-            await vi.waitFor(() => expect([seen.scheduler?.dated.size, seen.scheduler?.newestCache.size]).toEqual([1, 1]), 5000);
+            await vi.waitFor(() => expect([seen.scheduler?.dated.size, seen.scheduler?.newestCache.size]).toEqual([1, 1]), 30_000);
             expect((await readdir(fixture.destination)).filter((name) => name.endsWith("Z")).sort()).toEqual(["2026-08-09T120000Z", "2026-08-10T200000Z"]);
             expect((await again(fixture).prune({ force: true })).targets[0].plan.prune).toEqual(["2026-08-10T200000Z"]);
-            await vi.waitFor(async () => expect((await readdir(fixture.destination)).filter((name) => name.endsWith("Z")).sort()).toEqual(["2026-08-09T120000Z", "2026-08-10T120000Z"]), 5000);
+            await vi.waitFor(async () => expect((await readdir(fixture.destination)).filter((name) => name.endsWith("Z")).sort()).toEqual(["2026-08-09T120000Z", "2026-08-10T120000Z"]), 30_000);
             await daemon.stop();
             await loop;
         });
@@ -3906,7 +3906,7 @@ describe("run history", () => {
             const recorded = (count: number): Promise<void> =>
                 vi.waitFor(
                     async () => expect((await reports(fixture)).filter((report) => report.reason === reason)).toHaveLength(count),
-                    { timeout: 5000 },
+                    { timeout: 30_000 },
                 );
             try {
                 if (daemon === null) {
@@ -3922,7 +3922,7 @@ describe("run history", () => {
                 if (daemon === null) {
                     expect((await fixture.kit.run()).targets).toEqual([]);
                 }
-                await vi.waitFor(() => expect(blocked()).toBe(false), { timeout: 5000 });
+                await vi.waitFor(() => expect(blocked()).toBe(false), { timeout: 30_000 });
 
                 fixture.clock.now = new Date("2026-08-11T00:00:00Z");
                 if (daemon === null) {

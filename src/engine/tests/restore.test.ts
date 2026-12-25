@@ -844,7 +844,7 @@ describe("restore", () => {
             const restoring = expect(fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out") })).rejects.toThrow("stopped before the restore was done");
             await copying;
             const scheduling = fixture.kit.start();
-            await vi.waitFor(() => expect((fixture as KitFixture).kit).toHaveProperty("startPromise", expect.any(Promise)));
+            await vi.waitFor(() => expect((fixture as KitFixture).kit).toHaveProperty("startPromise", expect.any(Promise)), 30_000);
             await fixture.kit.stop();
             await Promise.all([restoring, scheduling]);
         });

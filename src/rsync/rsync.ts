@@ -508,6 +508,8 @@ export async function runTransfer(params: {
     const vanished = new Set<string>();
     /** Files rsync could not copy intact; see `damagedFiles`. */
     const damaged = new Set<string>();
+    /** Whether this run has started over because of a broken record (`hasBrokenRecord`). */
+    let mended = false;
     /** Unreadable paths reported by a pass before this one, which no longer mentions them. */
     const unread: SkippedPath[] = [];
     /** Devices that the account which writes the copy may not make, by path. */
@@ -598,7 +600,9 @@ export async function runTransfer(params: {
             replaced = null;
             // It would do the same again, unless every name is a file of its own.
             merges ||= goesRound(result.stderr, params.spec.dst.path) || lostItsBasis(result.stderr);
-            if (params.staging !== undefined && hasBrokenRecord(result.stderr, basename(params.spec.dst.path))) {
+            // Once: a disk that breaks every one that it is given would have this go on for ever.
+            if (params.staging !== undefined && !mended && hasBrokenRecord(result.stderr, basename(params.spec.dst.path))) {
+                mended = true;
                 return startOver();
             }
             const again = links !== "apart" && (merges || lostItsPlace(result.stderr));
@@ -640,7 +644,8 @@ export async function runTransfer(params: {
                 );
             }
             // This pass was told to leave these out. They are in the source all the same: a folder of sockets had "shrunk".
-            stats.totalFiles += hidden;
+            // Not where nothing but the top folder is left of more than that: then the source is gone, and they are as well.
+            stats.totalFiles += stats.totalFiles > 1 || mostFiles - hidden <= 1 ? hidden : 0;
             mostFiles = Math.max(mostFiles, stats.totalFiles);
             if (params.spec.src.kind === "local") {
                 stats.filesTransferred = Math.max(0, stats.filesTransferred - unopened);

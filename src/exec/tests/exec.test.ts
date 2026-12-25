@@ -112,7 +112,8 @@ describe("exec", () => {
         const result = await exec("/bin/sh", ["-c", "sleep 30 & echo $!"]);
         expect(result.exitCode).toBe(0);
         await new Promise((resolve) => setTimeout(resolve, 50));
-        expect(pipes()).toBe(before);
+        // Not equal to it: those of the test before this one can still have been closing.
+        expect(pipes()).toBeLessThanOrEqual(before);
         process.kill(Number(result.stdout.trim()));
     });
 

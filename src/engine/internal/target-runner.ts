@@ -11,7 +11,7 @@
  * `runMirror` is the MIRROR pipeline: window dedup, collapse guard, transfer
  * straight into `<destination>`, optional verify pass. It shares the argv
  * builder and the retry loop and nothing else - there is no snapshot store, so
- * no lock, no partial, no promote, and no retention. The two are separate
+ * no partial, no promote, and no retention, and the caller holds the lock. The two are separate
  * functions with separate dependency sets rather than one function with a mode
  * flag, so neither can be handed a seam the other needs and it does not.
  */
@@ -666,11 +666,11 @@ async function foreignFolder(
 /**
  * Run one MIRROR target: window dedup, pre-transfer estimate, collapse guard,
  * transfer straight into `<destination>`, optional verify pass. Returns a
- * report on every path; nothing escapes (there is no lock to contend for).
+ * report on every path; nothing escapes (the caller has taken the lock).
  *
- * What this pipeline deliberately does NOT have, and why: no lock (the store's
- * lock directory would live inside the mirrored tree, where `--delete` would
- * remove it), no `.partial` and no promote (the destination IS the tree - there
+ * What this pipeline deliberately does NOT have, and why: no lock of its own (the
+ * store's would live inside the mirrored tree, where `--delete` would remove it,
+ * so `Backupkit.aloneIn` keeps one in the state directory), no `.partial` and no promote (the destination IS the tree - there
  * is nothing to promote it from), no retention (no history), and no disk guard
  * (a mirror frees roughly what it writes instead of adding a snapshot).
  *

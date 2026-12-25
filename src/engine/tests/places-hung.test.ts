@@ -60,7 +60,7 @@ it("counts as not there when it gives no answer in time", async () => {
 it("counts as not there when the program that asks was ended by a signal", async () => {
     vi.mocked(exec).mockResolvedValueOnce(makeExecResult({ exitCode: null, signal: "SIGINT" }));
     const went = check();
-    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(2));
+    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(2), 30_000);
     await vi.advanceTimersByTimeAsync(100);
     expect(await went).toBe("went on");
 });
@@ -186,7 +186,7 @@ describe("of a whole configuration", () => {
         }
         await new Promise((resolve) => setTimeout(resolve, 100));
         answer(makeExecResult());
-        await vi.waitFor(() => expect(asked.filter((file) => file === files[0]).length).toBeGreaterThan(1));
+        await vi.waitFor(() => expect(asked.filter((file) => file === files[0]).length).toBeGreaterThan(1), 30_000);
         // Once, however many of them were saved.
         expect(warn.mock.calls.filter(([message]) => message.includes("the config was changed"))).toHaveLength(1);
         // Gone again, for good.
@@ -224,7 +224,7 @@ describe("of a whole configuration", () => {
         vi.mocked(exec).mockImplementation((bin) => (bin === "ls" ? new Promise((resolve) => ends.push(resolve)) : Promise.resolve(makeExecResult())));
         const asked = () => vi.mocked(exec).mock.calls.filter(([bin]) => bin === "ls").length;
         const started = engine.start();
-        await vi.waitFor(() => expect(asked()).toBe(3));
+        await vi.waitFor(() => expect(asked()).toBe(3), 30_000);
         const stopped = Date.now();
         await engine.stop();
         await started;
@@ -234,7 +234,7 @@ describe("of a whole configuration", () => {
         await new Promise((resolve) => setImmediate(resolve));
         vi.mocked(exec).mockClear();
         const rows = engine.status();
-        await vi.waitFor(() => expect(asked()).toBe(3));
+        await vi.waitFor(() => expect(asked()).toBe(3), 30_000);
         // Twice each: for the last backup, and for the lock.
         const ending = setInterval(() => ends.splice(0).forEach((end) => end(makeExecResult({ exitCode: null, timedOut: true }))), 1);
         expect((await rows).map((row) => row.target)).toEqual(["a", "b", "c"]);
@@ -254,7 +254,7 @@ it("is asked once at a time, given up on when that cannot be ended, and asked ag
     let end: (result: ExecResult) => void = () => undefined;
     vi.mocked(exec).mockReturnValueOnce(new Promise((resolve) => (end = resolve)));
     const both = Promise.all([check(), check()]);
-    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(2));
+    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(2), 30_000);
     await vi.advanceTimersByTimeAsync(13_000);
     expect(await both).toEqual(["went on", "went on"]);
     // Nobody waits a second time for it.

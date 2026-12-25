@@ -3,7 +3,7 @@
  * filesystem call is mocked, so this is a file of its own.
  */
 
-import { chmod, mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { afterEach, expect, it, vi } from "vitest";
@@ -71,6 +71,36 @@ it("the one that the reports go to decides, once it is there", async () => {
     await fixture.kit.check();
     const asked = vi.mocked(writeFile).mock.calls.map(([path]) => dirname(String(path))).filter((dir, index, all) => dir.startsWith(fixture.stateDir) && all.indexOf(dir) === index);
     expect(asked).toEqual([fixture.stateDir, join(fixture.stateDir, "runs")]);
+});
+
+// On another disk, which was away: "ready", and no run was ever in the history.
+it("a link to a folder that is away takes no reports", async () => {
+    const fixture = await makeKit();
+    fixtures.push(fixture);
+    await mkdir(fixture.stateDir, { recursive: true, mode: 0o700 });
+    await symlink(join(fixture.root, "away"), join(fixture.stateDir, "runs"));
+    const { errors } = await fixture.kit.check();
+    expect(errors).toEqual([expect.stringMatching(new RegExp(`^the state directory ${fixture.stateDir} cannot be written: .*ENOENT.*/runs/`))]);
+});
+
+it("a file in its place is said once", async () => {
+    const fixture = await makeKit();
+    fixtures.push(fixture);
+    await mkdir(fixture.stateDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(fixture.stateDir, "runs"), "");
+    expect((await fixture.kit.check()).errors).toEqual([expect.stringContaining("cannot read the run history of web")]);
+});
+
+// Of root, after a run with sudo: every run went on without the lock.
+it.skipIf(process.getuid?.() === 0)("the folder for the locks of mirrors has to take one, when there is a mirror", async () => {
+    for (const [mode, enabled, said] of [["mirror", true, 1], ["mirror", false, 0], ["snapshot", true, 0]] as const) {
+        const fixture = await makeKit({ target: { mode, enabled, retention: null, minFree: null } });
+        fixtures.push(fixture);
+        const { errors } = await fixture.kit.check();
+        await mkdir(join(fixture.stateDir, "mirrors"), { mode: 0o500 });
+        const found = (await fixture.kit.check()).errors.filter((line) => !errors.includes(line));
+        expect(found).toEqual(said === 0 ? [] : [expect.stringMatching(new RegExp(`^the state directory ${fixture.stateDir} cannot be written: .*EACCES.*/mirrors/`))]);
+    }
 });
 
 it("another error is not taken for that, and a good one leaves nothing behind", async () => {

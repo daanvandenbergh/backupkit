@@ -229,11 +229,14 @@ const NO_SSH = `/bin/sh -c 'shift; exec "$@"' sh`;
  * Ubuntu 24.04 (popt 1.19) has thrown away the two paths by then. It copied to a folder with a random name in its current
  * directory or, with `--delete`, made that one like the source, whatever was in it - and exited 0.
  *
- * `-s` sends the path over the connection, so no shell reads it. The files go whole, as in any local copy.
+ * `-s` sends the path over the connection, so no shell reads it. The rsync at that end reads it as a pattern all the same:
+ * a restore to `restored [1]` went into `restored 1`, over the files that were in there. It takes a backslash for itself
+ * where there is no wildcard. The files go whole, as in any local copy.
  */
 export function asServerCopy(args: readonly string[], bin: string): string[] {
     const [src, dst] = args.slice(-2);
-    return [...args.slice(0, -2), "--whole-file", "-s", `--rsync-path=${bin}`, "-e", NO_SSH, src, `localhost:${dst}`];
+    const exact = /[*?[]/.test(dst) ? dst.replace(/[\\*?[]/g, "\\$&") : dst;
+    return [...args.slice(0, -2), "--whole-file", "-s", `--rsync-path=${bin}`, "-e", NO_SSH, src, `localhost:${exact}`];
 }
 
 /**

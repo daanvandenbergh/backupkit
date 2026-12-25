@@ -161,6 +161,11 @@ describe("a record of --fake-super that was cut short", () => {
         [line("/v/a/2026-12-23T010000Z/x"), false],
         [line("/v/a/x", `/${PARTIAL}/`), false],
         [line(`/v/a/${PARTIAL}2/x`), false],
+        // What rsync says of the one that --link-dest names: a good unfinished snapshot was deleted for it, or the run began again without end.
+        [line(`/v/a/${PARTIAL}/../2026-12-23T010000Z/d/x`), false],
+        [line(`/v/my "own" disk/${PARTIAL}/x`, "\n"), true],
+        [line(`/v/my "own" disk/${PARTIAL}/../2026-12-23T010000Z/x`), false],
+        [`Corrupt rsync.%stat xattr attached to "/v/a/${PARTIAL}/x`, true],
         [`rsync: [receiver] mkstemp "/v/a/${PARTIAL}/x" failed: No space left on device (28)`, false],
         ["", false],
     ])("in the unfinished snapshot: %j is %s", (text, is) => {

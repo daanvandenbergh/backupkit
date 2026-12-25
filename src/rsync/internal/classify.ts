@@ -396,10 +396,12 @@ export function lostItsBasis(stderr: string): boolean {
 /**
  * Whether rsync stopped at a record of --fake-super that was cut short, in the unfinished snapshot `partial` (the name of its
  * folder; `text` is a stderr or its tail). A `kill -9` or a crash while a small file is written leaves one on exFAT, where macOS
- * keeps an attribute in a file of its own.
+ * keeps an attribute in a file of its own. A file of the last finished snapshot is named by way of the unfinished one:
+ * `<partial>/../<snapshot>/x`.
  */
 export function hasBrokenRecord(text: string, partial: string): boolean {
-    return /Corrupt \S*rsync\.%stat xattr attached to "([^"]*)/.exec(text)?.[1].includes(`/${partial}/`) === true;
+    const path = /Corrupt \S*rsync\.%stat xattr attached to "(.*?)(?:": "|$)/m.exec(text)?.[1] ?? "";
+    return path.includes(`/${partial}/`) && !path.includes(`/${partial}/../`);
 }
 
 /** Whether an rsync stderr line reports an extra entry left at the destination; nothing is missing from the copy. */

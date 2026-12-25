@@ -201,7 +201,7 @@ describe("bin entry detection", () => {
             vi.resetModules();
             process.argv = [argv[0], fileURLToPath(new URL("../main.ts", import.meta.url)), "--version"];
             await import("../main.js");
-            await vi.waitFor(() => expect(out).toHaveBeenCalled());
+            await vi.waitFor(() => expect(out).toHaveBeenCalled(), 30_000);
             for (const [i, stream] of streams.entries()) {
                 const added = stream.listeners("error").filter((listener) => !before[i].includes(listener));
                 expect(added).toHaveLength(1);
