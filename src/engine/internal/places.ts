@@ -7,7 +7,7 @@
  * asks the disk, for a push `checkServerPlace` asks the server.
  */
 
-import { access, constants, realpath, stat } from "node:fs/promises";
+import { access, constants, realpath, stat, statfs } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import type { ResolvedConfig, ResolvedTarget } from "../../config/types.js";
@@ -41,6 +41,28 @@ export async function placeOf(path: string): Promise<Place | null> {
     } catch {
         return null;
     }
+}
+
+/** The types that `statfs` of Linux gives: ext2 to ext4, XFS, Btrfs and ZFS. */
+const LASTING_DISKS: readonly number[] = [0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1];
+
+/** How many files `statfs` of a Mac says that a Mac OS Extended (HFS+) disk can hold, whatever its size: the limit of that format. */
+const HFS_FILES = 0xffffffff - 16;
+
+/**
+ * Whether a folder on the disk at `path` keeps its number and its birth time for as
+ * long as it exists. On any other disk, such as exFAT or a network share, a folder
+ * with an unknown number can be a known one.
+ *
+ * A Mac numbers its types in the order in which it loads them, so there the one of
+ * APFS is that of the disk it runs from.
+ */
+export async function keepsNumbers(path: string): Promise<boolean> {
+    const { type, files } = await statfs(path);
+    if (process.platform === "darwin") {
+        return files === HFS_FILES || type === (await statfs("/")).type;
+    }
+    return process.platform === "linux" && LASTING_DISKS.includes(type);
 }
 
 /** How long a disk that is not the target's own may take to answer: one that is asleep, or a busy machine, needs a few seconds. */

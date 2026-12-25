@@ -76,6 +76,9 @@ function previous(totalFiles: number): RunStats {
     return { filesTransferred: 1, bytesTransferred: 1, totalFiles, deltaBytes: 1 };
 }
 
+/** What a destination without snapshots says. */
+const NONE = { all: 0, strange: 0 };
+
 /** Mirror runner deps with quiet defaults (never ran before, nothing to compare against). */
 function makeDeps(overrides: Partial<MirrorRunnerDeps> = {}): MirrorRunnerDeps {
     return {
@@ -90,7 +93,7 @@ function makeDeps(overrides: Partial<MirrorRunnerDeps> = {}): MirrorRunnerDeps {
         previousStats: async () => null,
         lastRunAt: async () => null,
         mirroredBefore: async () => "no",
-        snapshotsThere: async () => [],
+        snapshotsThere: async () => NONE,
         folder: async () => null,
         knownFolders: async () => [],
         ...overrides,
@@ -347,7 +350,10 @@ describe("runMirror pipeline", () => {
                     // Never fewer than before: that is another guard.
                     estimate: async () => makeStats({ totalFiles: 9999, createdFiles, deletedFiles }),
                     transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ deletedFiles }) }), seen),
-                    snapshotsThere: async () => (await readdir(dir)).filter((name) => name.endsWith("Z")),
+                    snapshotsThere: async () => {
+                        const all = (await readdir(dir)).filter((name) => name.endsWith("Z")).length;
+                        return { all, strange: over.mirroredBefore === undefined ? all : 0 };
+                    },
                     ...over,
                 }),
                 options,
@@ -359,28 +365,54 @@ describe("runMirror pipeline", () => {
         // had advised; two disks that take turns; a link that dropped halfway. Each was "not a copy of the source", on
         // every run from then on. The folder itself tells.
         describe("the folder that an earlier run mirrored to", () => {
+            /** The folder of the target in this test, as another one or on another kind of disk if need be. */
+            const here = (id = "5:17 /src", lasting = true) => async () => ({ id, lasting });
             const HERE = "5:17 /src";
-            const on = (over: Partial<MirrorRunnerDeps> = {}): Partial<MirrorRunnerDeps> => ({
-                folder: async () => HERE,
-                knownFolders: async () => ["6:18 /src", HERE],
-                snapshotsThere: async () => Promise.reject(new Error("nobody has to look")),
-                ...over,
-            });
+            const on = (over: Partial<MirrorRunnerDeps> = {}): Partial<MirrorRunnerDeps> => ({ folder: here(), knownFolders: async () => ["6:18 /src", HERE], ...over });
 
             it("is the right one, whatever is in it, and is handed on", async () => {
-                const { report, transfers } = await run(9, 40, {}, on());
+                const { report, transfers } = await run(9, 40, {}, on({ snapshotsThere: async () => ({ all: 3, strange: 0 }) }));
                 expect([report.status, transfers, report.folders]).toEqual(["success", 1, [HERE]]);
+                // Also on a server that lists nothing.
+                const refused = async () => Promise.reject(new SshError("remote listing failed (exit 126)", { retriable: false }));
+                expect((await run(9, 40, {}, on({ snapshotsThere: refused }))).report.status).toBe("success");
+            });
+
+            // `web` was a mirror for three days and then made snapshots there for seven. A scheduler with the old config,
+            // or a state directory out of a backup, knew the folder and deleted them all, with "Success".
+            it.each([
+                { name: "it is known", over: on() },
+                { name: "they are as many files as were left there", over: { mirroredBefore: async () => "whole" as const, previousStats: async () => previous(41) } },
+                { name: "the last run was cut off", over: { mirroredBefore: async () => "part" as const, previousStats: async () => previous(41) } },
+            ])("is not to be emptied when snapshots were made there since: $name", async ({ over }) => {
+                const { report, transfers } = await run(9, 40, {}, { ...over, snapshotsThere: async () => ({ all: 9, strange: 7 }) });
+                expect([report.status, transfers, report.folders]).toEqual(["failed", 0, undefined]);
+                expect(report.error).toContain("is not only a copy of the source: a mirror would delete 40 files and folders in it, with 7 snapshots. ");
             });
 
             it.each([
-                { name: "another folder", over: { folder: async () => "7:19 /src" } },
-                { name: "the same one with another source", over: { folder: async () => "5:17 /other" } },
+                { name: "another folder", over: { folder: here("7:19 /src", false) } },
+                { name: "the same one with another source", over: { folder: here("5:17 /other") } },
                 { name: "a disk that does not tell", over: { folder: async () => null } },
                 { name: "none on record", over: { knownFolders: async () => [] } },
             ])("is not: $name, and that one is not on record afterwards", async ({ over }) => {
-                const { report, transfers } = await run(9, 40, {}, { ...on(over), snapshotsThere: async () => [] });
+                const { report, transfers } = await run(9, 40, {}, on(over));
                 expect([report.status, transfers, report.folders]).toEqual(["failed", 0, undefined]);
                 expect(report.error).toContain("is not a copy of the source");
+            });
+
+            // Three dumps with a date in their name, and four disk images of a virtual machine on another disk. Or a new source,
+            // and the copy of the old one is of course what the last run left there.
+            it.each([
+                { name: "another folder of a disk that keeps its numbers", folder: here("7:19 /src"), status: "failed" },
+                { name: "one that has got another source", folder: here("5:17 /other", false), status: "failed" },
+                { name: "another one of a disk that gives new numbers", folder: here("7:19 /src", false), status: "success" },
+                { name: "one on a disk that gives none", folder: async () => null, status: "success" },
+            ])("as many files as were left there are not enough in $name: $status", async ({ folder, status }) => {
+                const over = on({ folder, mirroredBefore: async () => "whole", previousStats: async () => previous(41) });
+                expect((await run(9, 40, {}, over)).report.status).toBe(status);
+                // Half of it is in the source: that is a copy, wherever it was made.
+                expect((await run(4, 5, {}, over)).report.status).toBe("success");
             });
 
             it.each([{ override: true }, { override: true, force: true }])("is on record after a person let it go: %j", async (options) => {
@@ -392,6 +424,33 @@ describe("runMirror pipeline", () => {
                 expect((await run(9, 0, { dryRun: true }, on())).report.folders).toBeUndefined();
             });
 
+            // rsync gives the folder the date of the source, and a Mac moves its birth time back to that.
+            it.each([
+                { name: "it was made earlier than it said", after: "5:3 /src", folders: ["5:3 /src", HERE] },
+                { name: "its disk went away meanwhile", after: "9:21 /src", folders: [HERE] },
+                { name: "it does not tell any more", after: null, folders: [HERE] },
+            ])("is on record as it is after the copy: $name", async ({ after, folders }) => {
+                for (const fails of [false, true]) {
+                    let done = false;
+                    const { report } = await run(1, 1, {}, on({
+                        folder: async () => (done ? (after === null ? null : { id: after, lasting: true }) : { id: HERE, lasting: true }),
+                        transfer: async () => {
+                            done = true;
+                            return fails ? Promise.reject(new Error("no space left")) : makeTransferResult();
+                        },
+                    }));
+                    expect([report.status, report.folders]).toEqual([fails ? "failed" : "success", folders]);
+                }
+            });
+
+            it("a server that went away during the copy is not asked again", async () => {
+                let asked = 0;
+                const folder = async () => ({ id: `${(asked += 1)}:1 /src`, lasting: false });
+                const target = mirrorTarget({ dst: { kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: "/d" }, direction: "push" });
+                const report = await runMirror(target, makeDeps({ folder, transfer: async () => Promise.reject(new Error("connection lost")) }));
+                expect([report.folders, asked]).toEqual([["1:1 /src"], 1]);
+            });
+
             // rsync deletes the dump of yesterday before that of today is there, and then the link drops.
             it.each([
                 { name: "it is still there", after: HERE, status: "success" },
@@ -400,10 +459,9 @@ describe("runMirror pipeline", () => {
                 let started = false;
                 const { report } = await run(1, 1, {}, on({
                     knownFolders: async () => [],
-                    folder: async () => (started ? after : HERE),
+                    folder: async () => ({ id: started ? after : HERE, lasting: true }),
                     lastRunAt: async () => new Date("2026-08-09T09:00:00Z"),
                     previousStats: left(100),
-                    snapshotsThere: async () => [],
                     estimate: async () => makeStats({ totalFiles: 9999, createdFiles: started ? 9 : 1, deletedFiles: started ? 0 : 1 }),
                     transfer: async (params) => {
                         started = true;
@@ -414,11 +472,24 @@ describe("runMirror pipeline", () => {
                 expect(report.status).toBe(status);
                 expect(report.folders).toEqual([HERE]);
             });
+
+            // The first run of all went to the bare mount point. Weeks later the disk was away, and all of it went there again.
+            it.each([
+                { name: "the one that was written to last", known: [HERE, "6:18 /src"], status: "success" },
+                { name: "one from before that", known: ["6:18 /src", HERE], status: "failed" },
+            ])("empty before a run: $name", async ({ known, status }) => {
+                const over = on({ knownFolders: async () => known, lastRunAt: async () => new Date("2026-08-09T09:00:00Z"), previousStats: left(9) });
+                const { report } = await run(9, 0, {}, over);
+                expect(report.status).toBe(status);
+                expect(report.error ?? "").toContain(status === "failed" ? "is EMPTY, but this target was last backed up" : "");
+            });
         });
 
         // Finder leaves one in the empty folder of a disk that is away, and everything was copied to the system disk.
         it.each([
             { name: "nothing else", files: [".DS_Store"], deleted: 1, says: "is EMPTY, but this target was last backed up" },
+            // One file with a fixed name, and somebody looked at the copy: every run said that it was EMPTY.
+            { name: "the one file that did not change", files: [".DS_Store", "dump"], created: 8, deleted: 1, says: null },
             { name: "the source has one too", files: [".DS_Store"], created: 8, deleted: 0, says: "is EMPTY, but this target was last backed up" },
             { name: "a file as well", files: [".DS_Store", "photo"], deleted: 2, says: "is not a copy of the source: a mirror would delete 1 file or folder in it" },
             { name: "a file, and no .DS_Store", files: ["photo"], deleted: 1, says: "is not a copy of the source: a mirror would delete 1 file or folder in it" },
@@ -427,7 +498,7 @@ describe("runMirror pipeline", () => {
                 await writeFile(join(dir, name), "x");
             }
             const { report } = await run(created, deleted, {}, { lastRunAt: async () => new Date("2026-08-09T09:00:00Z"), previousStats: left(9) });
-            expect(report).toMatchObject({ status: "failed", error: expect.stringContaining(says) });
+            expect(report).toMatchObject(says === null ? { status: "success", error: null } : { status: "failed", error: expect.stringContaining(says) });
         });
 
         /** The last run on record left so many files and folders there. */
@@ -493,13 +564,17 @@ describe("runMirror pipeline", () => {
         });
 
         it("a server that cannot be asked for snapshots: the way out is said, unless it is only away", async () => {
-            const refused = async (): Promise<string[]> => Promise.reject(new SshError("remote listing failed (exit 126)", { retriable: false }));
+            const refused = async (): Promise<never> => Promise.reject(new SshError("remote listing failed (exit 126)", { retriable: false }));
             expect((await run(4, 2, {}, { snapshotsThere: refused })).report.error).toBe(
                 `it cannot be seen whether there are snapshots in ${dir}, and a mirror would delete 2 files and folders in it: remote listing failed (exit 126). ` +
                     "If they can go, run `backupkit run --force persistance`",
             );
-            const away = async (): Promise<string[]> => Promise.reject(new SshError("connection timed out", { retriable: true }));
+            const away = async (): Promise<never> => Promise.reject(new SshError("connection timed out", { retriable: true }));
             expect((await run(4, 2, {}, { snapshotsThere: away })).report.error).toBe("connection timed out");
+            // It did not say so before the runs that left it as it is.
+            const over = { mirroredBefore: async () => "whole" as const, previousStats: left(9) };
+            expect((await run(4, 2, {}, { ...over, snapshotsThere: refused })).report.status).toBe("success");
+            expect((await run(4, 6, {}, { ...over, snapshotsThere: refused })).report.error).toContain("it cannot be seen whether");
         });
 
         it.each([
@@ -531,7 +606,7 @@ describe("runMirror pipeline", () => {
         });
 
         it("nobody is asked for snapshots when nothing would be deleted, and one that cannot say fails the run", async () => {
-            const snapshotsThere = async (): Promise<string[]> => Promise.reject(new Error("the server is gone"));
+            const snapshotsThere = async (): Promise<never> => Promise.reject(new Error("the server is gone"));
             expect((await run(4, 0, {}, { snapshotsThere })).report.status).toBe("success");
             const { report, transfers } = await run(4, 1, {}, { snapshotsThere });
             expect([report.status, transfers]).toEqual(["failed", 0]);

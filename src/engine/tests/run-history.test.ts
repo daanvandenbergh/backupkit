@@ -20,6 +20,7 @@ import { RemoteSnapshotStore } from "../../snapshots/internal/remote-store.js";
 import type { RemoteEndpoint } from "../../ssh/reach.js";
 import { defaultPermissionDeps } from "../../ssh/permissions.js";
 import { Backupkit, type BackupkitDeps } from "../backupkit.js";
+import { keepsNumbers } from "../internal/places.js";
 import { forgetAhead, readTargetReports, REPORTS_KEPT, writeTargetReport } from "../internal/reports.js";
 import { REMIND_MS } from "../internal/scheduler.js";
 import type { TargetRunReport } from "../types.js";
@@ -564,8 +565,9 @@ describe("run history", () => {
             fixture.clock.now = new Date("2026-08-10T12:10:00Z");
             const [report] = (await other.run({ force: true })).targets;
             expect(report).toMatchObject({ status: "failed", error: expect.stringContaining("cannot read the run history of web") });
-            // The archive itself knows.
-            expect(report.lastSuccessAt).toBe("2026-08-10T12:00:00.000Z");
+            // The archive has one, and nobody can tell whose it is.
+            expect(report.lastSuccessAt).toBeUndefined();
+            expect(lines.join("\n")).toContain("when it was last backed up is not known, because its run history cannot be read");
             expect(lines.filter((line) => line.includes("not save this run"))).toHaveLength(1);
         });
 
@@ -596,6 +598,8 @@ describe("run history", () => {
             // Another host's run saved this window's backup meanwhile.
             await mkdir(join(fixture.destination, "2026-08-10T121000Z", "docs"), { recursive: true });
             fixture.clock.now = new Date("2026-08-10T12:20:00Z");
+            // That it has the files of this source is found out once. From then on it is on record.
+            expect((await fixture.kit.run()).targets).toMatchObject([{ status: "skipped", reason: "window" }]);
             expect((await fixture.kit.run()).targets).toEqual([]);
             const settled = {
                 consecutiveFailures: 0,
@@ -625,7 +629,7 @@ describe("run history", () => {
             await rm(join(fixture.stateDir, "runs"), { recursive: true });
             await mkdir(join(fixture.destination, "2099-01-01T000000Z"));
             // Due, though: nobody knows whose backup that is, see "a copied destination".
-            const row = { lastSnapshot: "2026-08-10T120000Z", lastSuccessAt: "2026-08-10T12:00:00.000Z", due: true, overdue: false };
+            const row = { lastSnapshot: "2026-08-10T120000Z", lastSuccessAt: null, due: true, overdue: true };
             expect((await again(fixture).status())[0]).toMatchObject(row);
             await rm(fixture.destination, { recursive: true });
             expect((await again(fixture).status())[0]).toMatchObject({ lastSnapshot: null, lastSuccessAt: null, due: true });
@@ -659,7 +663,7 @@ describe("run history", () => {
                 await mkdir(join(fixture.destination, EMPTY));
                 const [good] = await readTargetReports(fixture.stateDir, "web", captureLogger().log);
                 await writeTargetReport(fixture.stateDir, {
-                    ...good, runId: `${EMPTY}_web`, snapshot: EMPTY, status: "warning",
+                    ...good, runId: `${EMPTY}_web`, snapshot: EMPTY, status: "warning", completeCount: 3,
                     startedAt: "2026-08-11T12:00:00.000Z", finishedAt: "2026-08-11T12:00:01.000Z", ...found,
                 });
                 fixture.clock.now = new Date("2026-08-11T18:00:00Z");
@@ -707,6 +711,7 @@ describe("run history", () => {
             await mkdir(join(fixture.destination, EMPTY));
             await writeFile(join(fixture.destination, EMPTY, "a.txt"), "a");
             fixture.clock.now = new Date("2026-08-11T18:00:00Z");
+            await again(fixture).run();
             expect((await again(fixture).status())[0]).toMatchObject({ lastSuccessAt: "2026-08-11T12:00:00.000Z", lastWarning: null });
         });
 
@@ -865,7 +870,7 @@ describe("run history", () => {
                 ]);
                 const carried = { ...old("2026-08-03T000000Z", 1), snapshot: null, status: "failed" as const, lastSuccessAt: "2026-08-01T00:00:00.000Z" };
                 const lost = await upgraded([carried, old(EMPTIES[0], 1)], "local");
-                expect((await lost.fixture.kit.status())[0].lastSnapshot).toBe(REAL[1]);
+                expect((await lost.fixture.kit.status())[0].lastSnapshot).toBe(REAL[0]);
             });
 
             // The daemon had read "last backup: yesterday" at its start, and went on writing it down.
@@ -1044,6 +1049,7 @@ describe("run history", () => {
             await again(fixture, { logger: log }).run({ dryRun: true });
             expect(await reports(fixture)).toHaveLength(1);
             const moved = again(fixture, { logger: log });
+            expect((await moved.run()).targets).toMatchObject([{ status: "skipped", reason: "window" }]);
             expect((await moved.run()).targets).toEqual([]);
             expect((await moved.status())[0]).toMatchObject({
                 lastSnapshot: "2026-08-10T120000Z",
@@ -1051,10 +1057,12 @@ describe("run history", () => {
                 overdue: false,
                 nextDueAt: "2026-08-11T00:00:00.000Z",
             });
-            expect(lines).toEqual([expect.stringContaining("already in the archive - snapshot 2026-08-10T120000Z")]);
+            // The dry run found it as well.
+            const said = expect.stringContaining("already in the archive - snapshot 2026-08-10T120000Z");
+            expect(lines).toEqual([said, said]);
             // Once: the next process finds it on record.
             await again(fixture, { logger: log }).run();
-            expect([lines.length, (await reports(fixture)).length]).toEqual([1, 2]);
+            expect([lines.length, (await reports(fixture)).length]).toEqual([2, 2]);
         });
 
         // Each hourly `run` of an evening with the server off counted as a failure,
@@ -1523,6 +1531,55 @@ describe("run history", () => {
             expect(await engine["folderOf"](target)).toBeNull();
         });
 
+        // The same path on two servers behind one address is another source.
+        it("the folder of a mirror goes with its source, port and all, and only some disks never give a number again", async () => {
+            const { kit: engine, destination, root } = await kit({});
+            const remote = (await makeRemote(root)) as Extract<ResolvedRemote, { kind: "explicit" }>;
+            const from = async (port: number) =>
+                (await engine["folderOf"](makeTarget({ dst: { kind: "local", path: destination }, src: { kind: "remote", remote: { ...remote, port }, path: "/data" } })));
+            const [plain, other] = [await from(22), await from(2222)];
+            expect(plain?.id).toMatch(/^\d+:\d+ \S+:\/data$/);
+            expect(other?.id).toBe(`${plain?.id} (port 2222)`);
+            expect(plain?.lasting).toBe(await keepsNumbers(destination));
+            // The numbers of one system mean nothing on another.
+            vi.spyOn(process, "platform", "get").mockReturnValue("freebsd");
+            try {
+                expect((await from(22))?.lasting).toBe(false);
+            } finally {
+                vi.restoreAllMocks();
+            }
+        });
+
+        // A mirror of an archive has the snapshots of its source. Any other one was made there, and its next run deleted it.
+        it("counts the snapshots in the copy of a mirror, and which of them it cannot have put there", async () => {
+            const mirror: Partial<ResolvedTarget> = { mode: "mirror", retention: null, minFree: null };
+            const fixture = await kit({ target: mirror });
+            const target = { ...fixture.target, ...mirror } as ResolvedTarget;
+            const from = join(fixture.root, "an-archive");
+            const at = { ...target, src: { kind: "local" as const, path: from } };
+            const under = async () => again(fixture)["snapshotsUnder"](at);
+            await mkdir(join(from, "2026-08-11T000000Z"), { recursive: true });
+            expect(await under()).toEqual({ all: 0, strange: 0 });
+            for (const name of ["2026-08-01T000000Z", "2026-08-11T000000Z", "2026-08-12T000000Z", "2026-08-12T000000Z.partial", "docs"]) {
+                await mkdir(join(fixture.destination, name));
+            }
+            // It was never mirrored: nobody knows whose they are.
+            expect(await under()).toEqual({ all: 3, strange: 3 });
+            await writeTargetReport(fixture.stateDir, makeReport({
+                mode: "mirror", archive: fixture.destination, snapshot: null, finishedAt: "2026-08-10T12:00:00.000Z",
+                attempts: [{ exitCode: 0, class: "ok", durationMs: 1, stderrTail: "" }],
+            }));
+            // Of the two that are later, the source has one: the clock of the machine that made it runs ahead.
+            expect(await under()).toEqual({ all: 3, strange: 1 });
+            // Without its source nobody can say that.
+            const later = ["2026-08-11T000000Z", "2026-08-12T000000Z"];
+            const list = vi.spyOn(LocalSnapshotStore.prototype, "listComplete").mockResolvedValueOnce(later).mockRejectedValueOnce(new Error("EACCES"));
+            expect(await under()).toEqual({ all: 2, strange: 2 });
+            list.mockRestore();
+            await rm(from, { recursive: true });
+            expect(await under()).toEqual({ all: 3, strange: 2 });
+        });
+
         // Two disks that take turns once a week, and a run every hour: 50 reports know nothing of the other one.
         it("every run of a mirror hands on the folders of the ones before it, up to 20", async () => {
             const over: Partial<ResolvedTarget> = { mode: "mirror", retention: null, minFree: null };
@@ -1579,10 +1636,7 @@ describe("run history", () => {
         // were deleted by the first run of `db`.
         it("the archive of another target: its snapshots stay until somebody says that they may go", async () => {
             const all = (files: number): Partial<BackupkitDeps> => ({
-                transfer: async (params) => {
-                    await mkdir(join(params.spec.dst.path, "docs"), { recursive: true });
-                    return makeTransferResult({ stats: makeStats({ totalFiles: 10, filesTransferred: files }) });
-                },
+                transfer: savesFile, estimate: async () => makeStats({ totalFiles: 10, filesTransferred: files }),
             });
             const fixture = await kit({ target: { retention: { keepLast: 9 } } });
             const day = (at: string): void => void (fixture.clock.now = new Date(`2026-08-${at}T12:00:00Z`));
@@ -1626,25 +1680,73 @@ describe("run history", () => {
                 over.direction = "push";
                 over.jail = false;
             }
-            const seams = { transfer: savesFile, probeRemote: async () => "3.2.7", loadKeysFn: async () => ({ sock: null, failures: new Map() }) };
+            const seams = {
+                transfer: savesFile, probeRemote: async () => "3.2.7", loadKeysFn: async () => ({ sock: null, failures: new Map() }),
+                estimate: async () => makeStats({ filesTransferred: strange ? 10 : 3 }),
+            };
             const db = () => again(fixture, seams, over);
             fixture.clock.now = new Date("2026-08-10T12:00:01Z");
-            expect((await db().status())[0]).toMatchObject({ due: true, nextDueAt: fixture.clock.now.toISOString() });
-            seams.transfer = strange ? async (params) => (await savesFile(params), makeTransferResult({ stats: makeStats({ filesTransferred: 10 }) })) : savesFile;
-            const said = strange ? expect.stringContaining("1 older snapshot that no run of this target is known to have made here") : null;
-            expect((await db().run()).targets).toMatchObject([{ target: "db", snapshot: "2026-08-10T120001Z", error: said }]);
+            expect((await db().status())[0]).toMatchObject({ due: true, lastSuccessAt: null, nextDueAt: fixture.clock.now.toISOString() });
+            const said = expect.stringContaining("1 older snapshot that no run of this target is known to have made here") as string;
+            const made = (snapshot: string) => (strange ? { target: "db", snapshot, status: "warning" } : { target: "db", status: "skipped", reason: "window" });
+            expect((await db().run()).targets).toMatchObject([strange ? { ...made("2026-08-10T120001Z"), error: said } : made("")]);
             expect((await db().run()).targets).toEqual([]);
-            expect((await db().status())[0]).toMatchObject({ due: false, lastSnapshot: "2026-08-10T120001Z" });
-            // From then on another host may make it, as for every target. Not while nothing there is known to be of this one.
-            fixture.clock.now = new Date("2026-08-11T12:00:00Z");
-            await mkdir(join(fixture.destination, "2026-08-11T110000Z", "docs"), { recursive: true });
-            expect((await db().run()).targets).toHaveLength(strange ? 1 : 0);
-            if (strange) {
-                expect((await db().prune({ force: true })).targets[0]).toMatchObject({ errors: [] });
-                fixture.clock.now = new Date("2026-08-12T12:00:00Z");
-                await mkdir(join(fixture.destination, "2026-08-12T110000Z", "docs"), { recursive: true });
+            const last = strange ? "2026-08-10T120001Z" : "2026-08-10T120000Z";
+            expect((await db().status())[0]).toMatchObject({ due: false, lastSnapshot: last });
+            // It is asked of every new one, also after somebody has accepted those that were there.
+            for (const day of ["11", "12"]) {
+                fixture.clock.now = new Date(`2026-08-${day}T12:00:00Z`);
+                await mkdir(join(fixture.destination, `2026-08-${day}T110000Z`, "docs"), { recursive: true });
+                expect((await db().run()).targets).toMatchObject([made(`2026-08-${day}T120000Z`)]);
                 expect((await db().run()).targets).toEqual([]);
+                expect((await db().prune({ force: true })).targets[0]).toMatchObject({ errors: [] });
             }
+        });
+
+        // The one that was there first lost its history: its retention took the snapshots of the other one for its newest.
+        it.each([true, false])("both that write to one archive notice it, and nothing of either is deleted (%s first)", async (first) => {
+            const fixture = await kit({ target: { retention: { keepLast: 2 } } });
+            const engine = (name: string, state: string): Backupkit => {
+                const over = { transfer: savesFile, estimate: async () => makeStats({ filesTransferred: 10 }) };
+                const config = makeConfig({ configPath: join(fixture.root, "config.jsonc"), stateDir: join(fixture.root, state), targets: [{ ...fixture.target, name }] });
+                return new Backupkit(config, { ...over, now: () => fixture.clock.now, runtimeDir: join(fixture.root, "run"), env: {}, hasTty: false,
+                    logger: captureLogger("error").log, probeRsync: async () => ({ bin: "/fake/rsync", version: "3.2.7" }) });
+            };
+            for (const day of ["01", "02"]) {
+                fixture.clock.now = new Date(`2026-08-${day}T12:00:00Z`);
+                await engine("web", "state").run();
+            }
+            const found: (string | null)[][] = [];
+            for (const day of ["03", "04", "05"]) {
+                for (const name of first ? ["db", "web"] : ["web", "db"]) {
+                    fixture.clock.now = new Date(fixture.clock.now.getTime() + 1000);
+                    fixture.clock.now = new Date(`2026-08-${day}T12:00:${name === "db" === first ? "00" : "01"}Z`);
+                    const [report] = (await engine(name, name === "db" ? "state-db" : "state").run()).targets;
+                    found.push([name, report.status, report.snapshot]);
+                    expect(report.lastSuccessAt).toBeUndefined();
+                }
+            }
+            // Every one of them is backed up in every window, and says that something is wrong once there is something to see.
+            expect(found.map(([, , snapshot]) => snapshot)).not.toContain(null);
+            expect(found.slice(2).map(([, status]) => status)).toEqual(["warning", "warning", "warning", "warning"]);
+            // `web` deleted one of its own on the third day, before the other had come.
+            expect((await readdir(fixture.destination)).filter((name) => name.endsWith("Z"))).toHaveLength(first ? 8 : 7);
+        });
+
+        // A state directory that takes nothing: the next `run` cannot know that this window has its backup, and made another.
+        it.skipIf(process.getuid?.() === 0)("no run can be put on record: one backup in a window is still enough", async () => {
+            const fixture = await kit({ deps: { transfer: savesFile } });
+            const runs = join(fixture.stateDir, "runs", "web");
+            await mkdir(runs, { recursive: true, mode: 0o700 });
+            await chmod(runs, 0o500);
+            await fixture.kit.run();
+            const looks = vi.fn(async () => makeStats());
+            const next = again(fixture, { transfer: savesFile, estimate: looks });
+            expect((await next.run()).targets).toMatchObject([{ status: "skipped", reason: "window" }]);
+            // The process that found out remembers it: a daemon asks every 30 seconds.
+            expect((await next.run()).targets).toEqual([]);
+            expect(looks).toHaveBeenCalledTimes(1);
+            expect((await readdir(fixture.destination)).filter((name) => name.endsWith("Z"))).toHaveLength(1);
         });
 
         // The link dropped right after the snapshot was saved: that one is ours, and one a window is enough.
@@ -1801,13 +1903,21 @@ describe("run history", () => {
         it("comes from the archive when no report has it", async () => {
             const fixture = await kit({ deps: { transfer: badTransfer } });
             await mkdir(join(fixture.destination, "2026-08-09T030000Z"));
-            // A plant, or a clock that was wrong: never "the last backup".
-            await mkdir(join(fixture.destination, "2029-01-01T000000Z"));
+            for (const plant of [false, true]) {
+                if (plant) {
+                    // Or a clock that was wrong: never "the last backup".
+                    await mkdir(join(fixture.destination, "2029-01-01T000000Z"));
+                }
+                const [failed] = (await fixture.kit.run({ targets: ["web"] })).targets;
+                expect(failed).toMatchObject({ status: "failed", reason: plant ? "clock-skew" : null, lastSuccessAt: "2026-08-09T03:00:00.000Z" });
+                expect((await fixture.kit.status())[0].lastSuccessAt).toBe("2026-08-09T03:00:00.000Z");
+            }
+            await rm(join(fixture.destination, "2029-01-01T000000Z"), { recursive: true });
+            // Not when it has other files than this source.
             await rm(join(fixture.stateDir, "runs"), { recursive: true, force: true });
-            const [failed] = (await fixture.kit.run()).targets;
-            expect(failed.status).not.toBe("success");
-            expect(failed.lastSuccessAt).toBe("2026-08-09T03:00:00.000Z");
-            expect((await fixture.kit.status())[0].lastSuccessAt).toBe("2026-08-09T03:00:00.000Z");
+            const other = again(fixture, { transfer: badTransfer, estimate: async () => makeStats({ filesTransferred: 10 }) });
+            expect((await other.run()).targets).toMatchObject([{ status: "failed", lastSuccessAt: null }]);
+            expect((await other.status())[0]).toMatchObject({ lastSnapshot: "2026-08-09T030000Z", lastSuccessAt: null });
         });
 
         // What changed in the source during those hours is not in the backup.
@@ -1993,6 +2103,9 @@ describe("run history", () => {
             const { ino, birthtimeNs } = await stat(fixture.destination, { bigint: true });
             await writeTargetReport(fixture.stateDir, { ...report, folders: [`${ino}:${birthtimeNs} ${report.folders?.[0].split(" ")[1]}`] });
             expect((await again(fixture).check()).errors).toEqual([]);
+            // The bare mount point can have been mirrored to as well, before its disk was there.
+            await writeTargetReport(fixture.stateDir, { ...report, folders: ["1:1 /src", `${ino}:${birthtimeNs} ${report.folders?.[0].split(" ")[1]}`] });
+            expect((await again(fixture).check()).errors).toEqual([expect.stringMatching(/is EMPTY, but this target was last backed up/)]);
         });
 
         // It said that the archive was EMPTY, and how to start a new one.
@@ -2040,9 +2153,36 @@ describe("run history", () => {
             expect((await again(fixture).check()).errors).toHaveLength(errors);
         });
 
+        // `check` said that all was well, and the next run of the mirror was refused.
+        it("snapshots that were made in a mirror since its last run are an error, older ones are not", async () => {
+            const fixture = await kit({ target: { mode: "mirror", retention: null, minFree: null } });
+            await writeTargetReport(fixture.stateDir, makeReport({
+                mode: "mirror", archive: fixture.destination, snapshot: null, finishedAt: "2026-08-09T12:00:00.000Z",
+                attempts: [{ exitCode: 0, class: "ok", durationMs: 1, stderrTail: "" }],
+            }));
+            await mkdir(join(fixture.destination, "2026-08-01T120000Z"));
+            expect((await again(fixture).check()).errors).toEqual([]);
+            await mkdir(join(fixture.destination, "2026-08-10T000000Z"));
+            expect((await again(fixture).check()).errors).toEqual([expect.stringMatching(/^target web: there is 1 snapshot in .*, and a mirror deletes what the source does not have/)]);
+            await mkdir(join(fixture.destination, "2026-08-10T010000Z"));
+            expect((await again(fixture).check()).errors).toEqual([expect.stringMatching(/there are 2 snapshots in /)]);
+        });
+
         it("is right for a target that was never backed up", async () => {
             expect((await (await kit()).kit.check()).errors).toEqual([]);
         });
+    });
+
+    // `status` showed `warning`, and no reason.
+    it.each([{ mode: "snapshot" as const }, { mode: "mirror" as const, retention: null, minFree: null }])("what is wrong with a copy is on record and in status (%j)", async (over) => {
+        const fixture = await kit({ target: over });
+        const flawed: BackupkitDeps["transfer"] = async (params) => {
+            await mkdir(join(params.spec.dst.path, "docs"), { recursive: true });
+            return makeTransferResult({ status: "warning", flaws: ["owners are not in this backup", "some times were not copied"] });
+        };
+        const said = "owners are not in this backup; some times were not copied";
+        expect((await again(fixture, { transfer: flawed }).run({ force: true, targets: ["web"] })).targets).toMatchObject([{ status: "warning", error: said }]);
+        expect((await again(fixture).status())[0]).toMatchObject({ lastResult: "warning", lastWarning: said, lastError: null });
     });
 
     describe("status: overdue", () => {

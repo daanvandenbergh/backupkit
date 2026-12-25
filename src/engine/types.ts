@@ -426,7 +426,11 @@ export interface RestoreReport {
 export interface TargetStatus {
     /** Target name. */
     target: string;
-    /** The snapshot of the last successful backup, whoever made it, or null (always null for a mirror target). */
+    /**
+     * The snapshot of the last successful backup, or null (always null for a mirror
+     * target). With `lastSuccessAt` null it is only the newest one in a local archive:
+     * no run of this target is known to have made it.
+     */
     lastSnapshot: string | null;
     /** ISO time the target is next due (including any active backoff delay), or null when disabled. */
     nextDueAt: string | null;

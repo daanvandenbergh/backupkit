@@ -237,6 +237,16 @@ export async function existing(dir: string, paths: string[]): Promise<string[]> 
     return found;
 }
 
+/** The size in bytes of the files `paths` together, byte strings relative to `dir`. One that is gone counts for nothing. */
+export async function sizeOf(dir: string, paths: readonly string[]): Promise<number> {
+    const root = Buffer.from(`${dir}/`).toString("latin1");
+    let bytes = 0;
+    for (const path of paths) {
+        bytes += (await lstat(Buffer.from(root + path, "latin1")).catch(() => null))?.size ?? 0;
+    }
+    return bytes;
+}
+
 /**
  * Whether the disk under `dir` treats `README` and `readme` as one name, tried
  * on an entry that is already there. True as well when no entry has a letter to

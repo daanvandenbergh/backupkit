@@ -28,6 +28,8 @@ import {
     uncheckedBy,
     unreadableDifferences,
     uncopiedPaths,
+    isSidecar,
+    isSidecarOfCopy,
 } from "../internal/classify.js";
 
 /** One row of the exit-code matrix: input exit + stderr tail, expected classification. */
@@ -289,6 +291,19 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
         ]) {
             expect(spoiledBy(`${remark}\n${line}\n${SUMMARY}\n`, false)).toBeNull();
         }
+    });
+
+    // Only what is said of every file of a copy may be left out of the output. In a restore that copy is the source.
+    it.each([
+        { line: 'rsync: [generator] failed to read xattr rsync.%stat for "/d/sub/._x": Operation not permitted (1)', copy: true, restore: true },
+        { line: 'rsync: [receiver] get_xattr_names: llistxattr("/d/._x.AbCdEf",1024) failed: Operation not permitted (1)', copy: true, restore: true },
+        // rsync leaves out a file of the source for this one, so each of those has to be read.
+        { line: 'rsync: [sender] get_xattr_names: llistxattr("/s/._x",1024) failed: Operation not permitted (1)', copy: false, restore: true },
+        { line: 'rsync: [generator] failed to read xattr rsync.%stat for "/d/x": Operation not permitted (1)', copy: false, restore: false },
+        { line: 'rsync: [sender] send_files failed to open "/s/._x": Permission denied (13)', copy: false, restore: false },
+        { line: SUMMARY, copy: false, restore: false },
+    ])("a line about one of macOS's own files: $line", ({ line, copy, restore }) => {
+        expect([isSidecarOfCopy(line), isSidecar(line)]).toEqual([copy, restore]);
     });
 
     // Exit 23 means something is missing. When no line says what, saving it is a

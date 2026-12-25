@@ -43,9 +43,16 @@ function failureNotes(rows: TargetStatus[], now: Date): string[] {
         const when = row.lastErrorAt === null ? "" : `${formatUtc(new Date(row.lastErrorAt))}: `;
         const times = row.consecutiveFailures > 1 ? `, failed ${row.consecutiveFailures} times in a row` : "";
         const lastSuccess = describeLastSuccess(row.lastSuccessAt === null ? null : new Date(row.lastSuccessAt), now);
+        const unclaimed =
+            row.lastSuccessAt !== null || row.lastSnapshot === null
+                ? []
+                : [
+                      `  No run of this target is known to have made the newest snapshot there, ${row.lastSnapshot}: another target can have ` +
+                          'the same "destination", or the run history is gone. The next backup finds out.',
+                  ];
         lines.push("");
         if (error === null) {
-            lines.push(`${row.target}: NOT BACKED UP - ${lastSuccess}`);
+            lines.push(`${row.target}: NOT BACKED UP - ${lastSuccess}`, ...unclaimed);
             lines.push(
                 "  No failed run is on record: is `backupkit start` or the service running, was it started again after the " +
                     `last change of the config, and can it reach the server? \`backupkit run ${row.target}\` backs it up now, or says what is wrong.`,
@@ -53,7 +60,7 @@ function failureNotes(rows: TargetStatus[], now: Date): string[] {
             continue;
         }
         lines.push(`${row.target}: FAILED - ${lastSuccess}${times}`);
-        lines.push(`  ${when}${short(error)}`);
+        lines.push(`  ${when}${short(error)}`, ...unclaimed);
         if ((row.consecutiveFailures > 0 || !row.due) && row.nextDueAt !== null) {
             const when = timeUntil(row.nextDueAt, now);
             const at = `${when} (${formatUtc(new Date(row.nextDueAt))})`;

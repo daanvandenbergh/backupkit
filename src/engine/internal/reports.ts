@@ -296,12 +296,25 @@ export function lastWroteMirror(reports: readonly TargetRunReport[]): "whole" | 
     return last !== undefined && completed(last) ? "whole" : mirrors.length > 0 ? "part" : "no";
 }
 
+/** When a run of this mirror last wrote to its destination, or may have; null when there is none on record. */
+export function lastMirrorAt(reports: readonly TargetRunReport[]): Date | null {
+    const mirrors = ofMode(reports, "mirror");
+    const last = mirrors.find(wrote)?.finishedAt ?? mirrors.find((report) => typeof report.lastSuccessAt === "string")?.lastSuccessAt;
+    return typeof last === "string" ? new Date(last) : null;
+}
+
 /** How many folders a report of a mirror names (`TargetRunReport.folders`): that many disks can take turns. */
 export const FOLDERS_KEPT = 20;
 
-/** The folders that the runs of a mirror went to: each run hands on the ones it knew of. */
+/** The folders that the runs of a mirror went to, the last one first: each run hands on the ones it knew of. */
 export function knownFolders(reports: readonly TargetRunReport[]): readonly string[] {
     return reports.find((report) => Array.isArray(report.folders))?.folders ?? [];
+}
+
+/** Those of a run and then the `earlier` ones. Without what an earlier one had put into the same folder: a copy of another source is no longer there. */
+export function handOnFolders(own: readonly string[], earlier: readonly string[]): string[] {
+    const written = new Set(own.map((id) => id.split(" ")[0]));
+    return [...own, ...earlier.filter((id) => !written.has(id.split(" ")[0]))].slice(0, FOLDERS_KEPT);
 }
 
 /** Whether the snapshot of a run has far fewer files than an earlier one, and nobody has said since that this is right. */
@@ -538,7 +551,7 @@ export function insertionProblem({ target, historyInsertion }: Pick<TargetRunRep
           ]
         : [
               `${added} older snapshot${added === 1 ? "" : "s"} appeared that this backupkit did not make - retention skipped`,
-              `the source may have planted them. Review with \`backupkit prune ${target} --dry-run\`, delete what is not yours, ${accept}`,
+              `another target or another machine may have the same "destination", or the source may have planted them. Review with \`backupkit prune ${target} --dry-run\`, delete what is not yours, ${accept}`,
           ];
 }
 
@@ -599,9 +612,32 @@ export function newestHistoryMark(reports: readonly TargetRunReport[], complete:
     return report === undefined ? null : markOn(report);
 }
 
-/** Whether the snapshots in an archive with this mark are those of the target: some run has counted them, and did not find that they are strange. */
-export function knowsArchive(mark: HistoryMark | null): boolean {
-    return mark !== null && mark.count > 0;
+/**
+ * Those of the snapshots `names` in an archive that are backups of this target: the
+ * ones that it is known to have `made`, and all that was there when one of its runs last
+ * counted them, as long as nothing has been added to those since. A later one that
+ * somebody else made is not. With the `destination` of another target copied along,
+ * that one was backed up at the same times, and this one never: `run` and `status` said
+ * that all was well.
+ */
+export function ownAmong(names: readonly string[], reports: readonly TargetRunReport[], made: ReadonlySet<string>): string[] {
+    const mark = newestHistoryMark(reports, names);
+    const counted = mark !== null && names.includes(mark.newest) && detectHistoryInsertion(names, mark) === null ? mark.newest : "";
+    return names.filter((name) => made.has(name) || name <= counted);
+}
+
+/**
+ * What the insertion guard compares an archive with in which `stranger` is of
+ * something else: how many of the snapshots `complete` up to that one are
+ * backups of this target. Both targets that write there see it, also the one that was there
+ * first. Its own retention took the snapshots of the other one for its newest ones, and
+ * deleted its own.
+ */
+export function markBelow(stranger: string, complete: readonly string[], reports: readonly TargetRunReport[], made: ReadonlySet<string>): HistoryMark {
+    const mark = newestHistoryMark(reports, complete);
+    const known = mark !== null && complete.includes(mark.newest) ? mark : { newest: "", count: 0 };
+    const counted = Math.min(known.count, complete.filter((name) => name <= known.newest).length);
+    return { newest: stranger, count: counted + complete.filter((name) => name > known.newest && name <= stranger && made.has(name)).length };
 }
 
 /**
@@ -664,7 +700,9 @@ export async function acceptHistory(
     mark: HistoryMark,
 ): Promise<void> {
     // The last backup as well, when runs have failed since: `status` went on asking for the `prune` that had just been done.
-    for (const report of new Set([historyReport(reports, complete), reports.find((one) => completed(one) && one.historyInsertion)])) {
+    // Not one to another disk in the same place: nobody has looked at that one, and the next run deleted what was on it.
+    const last = reports.find((one) => completed(one) && one.historyInsertion && complete.includes(one.snapshot ?? ""));
+    for (const report of new Set([historyReport(reports, complete), last])) {
         if (report !== undefined) {
             await writeTargetReport(stateDir, { ...report, error: without(report.error, insertionProblem(report)), historyAccepted: mark });
         }
@@ -763,7 +801,7 @@ export function snapshotCaveat(report: TargetRunReport): string | null {
 }
 
 /** Parse an ISO time out of a report, or null when it is not one. */
-function validDate(iso: string): Date | null {
+export function validDate(iso: string): Date | null {
     const date = new Date(iso);
     return Number.isNaN(date.getTime()) ? null : date;
 }

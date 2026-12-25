@@ -682,8 +682,13 @@ describe("restore", () => {
     it("verify: output that was cut off is not a clean pass", async () => {
         let call = 0;
         const limits: (number | undefined)[] = [];
+        const few: (boolean | undefined)[][] = [];
         fixture = await makeKit({ deps: { execFn: async (_bin, _args, options) => {
             limits.push(options?.maxCapturedChars);
+            few.push([
+                'rsync: [sender] failed to read xattr rsync.%stat for "/a/2026-08-10T000000Z/docs/._x": Operation not permitted (1)',
+                'rsync: [sender] send_files failed to open "/a/2026-08-10T000000Z/docs/x": Permission denied (13)',
+            ].map((line) => options?.fewOf?.(line)));
             return makeExecResult({ truncated: (call += 1) === 2 });
         } } });
         await seedSnapshots(fixture);
@@ -693,6 +698,8 @@ describe("restore", () => {
             new RestoreError(`restore verify did not finish: rsync printed more than backupkit can read. Everything is in ${out}, but it was not checked`),
         );
         expect(limits).toEqual([16 * 1024 * 1024, 16 * 1024 * 1024]);
+        // One for each file on an exFAT disk: 100,000 of them filled that, and no snapshot could be restored.
+        expect(few).toEqual([[true, false], [true, false]]);
     });
 
     it("verify: a content-change itemize line is a RestoreError listing the path", async () => {

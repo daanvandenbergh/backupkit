@@ -10,7 +10,7 @@ import { LocalSnapshotStore } from "../internal/local-store.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
     const real = await importOriginal<typeof import("node:fs/promises")>();
-    return { ...real, rm: vi.fn(real.rm) };
+    return { ...real, rm: vi.fn(real.rm), statfs: vi.fn(real.statfs) };
 });
 
 /** Make every delete fail while `fn` runs, as for a folder that belongs to somebody else. */
@@ -482,6 +482,18 @@ describe("LocalSnapshotStore", () => {
             } else {
                 expect(inodes).toBeGreaterThan(0);
             }
+        });
+
+        // macOS says "1 file, 0 free" of every exFAT disk: with the default minFree no snapshot was ever made on one.
+        it.each([
+            { files: 0, ffree: 0, says: null },
+            { files: 1, ffree: 0, says: null },
+            { files: 2, ffree: 0, says: 0 },
+            { files: 1000, ffree: 7, says: 7 },
+        ])("$ffree free of $files is $says", async ({ files, ffree, says }) => {
+            await mkdir(root, { recursive: true });
+            vi.mocked(statfs).mockResolvedValueOnce({ files, ffree } as Awaited<ReturnType<typeof statfs>>);
+            expect(await store.freeInodes()).toBe(says);
         });
 
         it("is null (never a guess) when statfs fails", async () => {

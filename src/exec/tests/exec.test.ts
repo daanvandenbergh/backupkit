@@ -165,6 +165,43 @@ describe("exec", () => {
         expect(result.truncated).toBe(true);
     });
 
+    // 100,000 files on an exFAT disk: rsync says the same of each of them, and what else it said was cut off.
+    describe("a child that says the same of every file", () => {
+        /** What is kept of the output of a child that runs `script`. */
+        const said = async (script: string, maxCapturedChars = 64 * 1024) => {
+            const result = await exec(NODE, ["-e", script], { maxCapturedChars, fewOf: (line) => line.startsWith("same ") });
+            return { ...result, lines: result.stderr.split("\n") };
+        };
+
+        it("the first hundred of those are kept, and every other line, in order", async () => {
+            const { lines, truncated } = await said(
+                "let all = 'first\\n'; for (let i = 0; i < 20000; i++) all += `same ${i}\\n${i === 9000 ? 'middle\\n' : ''}`; process.stderr.write(all + 'last');",
+            );
+            expect(truncated).toBe(false);
+            expect(lines).toEqual(["first", ...Array.from({ length: 100 }, (_, i) => `same ${i}`), "middle", "last"]);
+        });
+
+        it("also when a line arrives in parts", async () => {
+            const { stderr } = await said(
+                "const parts = ['sa', 'me 1\\nno', 't same\\nsame', ' 2']; const next = () => { const part = parts.shift(); if (part !== undefined) process.stderr.write(part, () => setTimeout(next, 30)); }; next();",
+            );
+            expect(stderr).toBe("same 1\nnot same\nsame 2");
+        });
+
+        it("a line without an end is cut off like any other output", async () => {
+            const { stderr, truncated } = await said("process.stderr.write('x'.repeat(300 * 1024) + 'END');");
+            expect([stderr.length, stderr.endsWith("xEND"), truncated]).toEqual([64 * 1024, true, true]);
+        });
+
+        it("a line that is too long to wait for is there once, whatever it says", async () => {
+            const { stderr } = await said(
+                "let long = 'same '; for (let i = 0; i < 40000; i++) long += i; process.stderr.write('same x\\n'.repeat(200) + long + '\\nlast');",
+                1024 * 1024,
+            );
+            expect(stderr).toBe(`${"same x\n".repeat(100)}same ${Array.from({ length: 40000 }, (_, i) => i).join("")}\nlast`);
+        });
+    });
+
     it("inherit mode runs the child and returns empty stdout/stderr", async () => {
         const result = await exec(NODE, ["-e", "process.exit(7)"], { stdio: "inherit" });
         expect(result.exitCode).toBe(7);

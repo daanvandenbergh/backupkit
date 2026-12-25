@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { deleteRewritten, hasKept, ignoresOwners, lacksHardLinks, listsDecomposed } from "../internal/local-files.js";
+import { deleteRewritten, hasKept, ignoresOwners, lacksHardLinks, listsDecomposed, sizeOf } from "../internal/local-files.js";
 import { Logger } from "../../shared/logger.js";
 import { dryRunStats, fitToDisk, type TransferSpec } from "../rsync.js";
 
@@ -129,17 +129,26 @@ describe("lacksHardLinks", () => {
         expect(await real.readdir(dir)).toEqual([]);
     });
 
+    it("sizeOf adds up the files that are there", async () => {
+        await real.mkdir(join(dir, "sub"));
+        await real.writeFile(join(dir, "a"), "12345");
+        await real.writeFile(join(dir, "sub", "é"), "1234567");
+        expect(await sizeOf(dir, ["a", Buffer.from("sub/é").toString("latin1"), "gone"])).toBe(12);
+        expect(await sizeOf(dir, [])).toBe(0);
+    });
+
     // An exFAT disk: "no new or changed files" on each run, and each took the size of the whole source until it was full.
     it("a snapshot that will be a full copy is counted as one", async () => {
         const base = "--link-dest=../2026-08-09T031500Z";
         const stats = "Number of files: 1 (dir: 1)\nNumber of regular files transferred: 0\nTotal transferred file size: 0 bytes\n";
         /** The options of one look at what a run would copy, to this disk or to a server. */
-        const look = async (dst: TransferSpec["dst"], linkDestBase: string | null = "2026-08-09T031500Z"): Promise<string[]> => {
+        const look = async (dst: TransferSpec["dst"], linkDestBase: string | null = "2026-08-09T031500Z", more: { compare?: boolean; mirror?: TransferSpec["mirror"] } = {}): Promise<string[]> => {
             let argv: string[] = [];
             await dryRunStats({
                 rsyncBin: "/bin/rsync",
+                compare: more.compare,
                 spec: {
-                    src: { kind: "local", path: "/src" }, dst, exclude: [], sshTokens: [], linkDestBase, fakeSuper: false,
+                    src: { kind: "local", path: "/src" }, dst, exclude: [], sshTokens: [], linkDestBase, fakeSuper: false, mirror: more.mirror,
                     options: { compress: false, bwlimit: null, ioTimeoutSec: 600, xattrs: false, preserveOwnership: true, preserveDevices: false, remoteRsyncBin: null },
                 },
                 log: new Logger({ level: "error" }),
@@ -151,14 +160,22 @@ describe("lacksHardLinks", () => {
             return argv;
         };
         const partial: TransferSpec["dst"] = { kind: "local", path: join(dir, "2026-08-10T031500Z.partial") };
-        expect(await look(partial)).toContain(base);
+        expect(await look(partial)).toEqual(expect.arrayContaining([base, "-H"]));
+        expect(await look(partial, null)).toContain("-H");
         vi.mocked(link).mockClear();
-        expect(await look(partial, null)).not.toContain(base);
         const remote = { kind: "alias" as const, restrictedShell: false, name: "srv", alias: "srv" };
         expect(await look({ kind: "remote", remote, path: join(dir, "2026-08-10T031500Z.partial") })).toContain(base);
         expect(link).not.toHaveBeenCalled();
+        // What it compares with counts, not what it costs.
+        expect(await look(partial, undefined, { compare: true })).toEqual(expect.arrayContaining([base, "-H"]));
+        expect(await look({ kind: "local", path: dir }, null, { mirror: { maxDelete: 0 } })).toContain("-H");
+        expect(link).not.toHaveBeenCalled();
         refuse();
-        expect(await look(partial)).not.toContain(base);
+        // One of 80 MB with 8 names took 640 MB, also in the first snapshot, and the disk had less than its floor left.
+        for (const argv of [await look(partial), await look(partial, null)]) {
+            expect(argv).not.toContain(base);
+            expect(argv).not.toContain("-H");
+        }
     });
 });
 

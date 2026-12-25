@@ -16,6 +16,7 @@ import {
 } from "../rsync.js";
 import { TransferError } from "../../shared/errors.js";
 import { REWRITTEN_PATTERNS } from "../internal/args.js";
+import { isSidecarOfCopy } from "../internal/classify.js";
 
 /** A parsable stats2 stdout for successful attempts. */
 const STATS_OUT = [
@@ -233,6 +234,7 @@ describe("runTransfer: retry wiring", () => {
         );
         // The second one looks for other names of the unreadable file.
         expect(calls).toHaveLength(2);
+        expect(calls.map(({ options }) => options?.fewOf)).toEqual([isSidecarOfCopy, isSidecarOfCopy]);
         expect(lines.some((l) => l.includes(": retrying ("))).toBe(false);
         expect(outcome.ok).toMatchObject({
             status: "warning",
@@ -243,6 +245,29 @@ describe("runTransfer: retry wiring", () => {
         // rsync's own reason travels with the path: "fix the permissions" is the
         // wrong advice for a source directory that is not there at all.
         expect(lines.some((l) => l.includes("/var/www/secret.txt (Permission denied)"))).toBe(true);
+    });
+
+    // "1 file copied (9.5 MiB)", of 5 bytes: rsync counts a file before it tries to open it.
+    it("the size of a file that could not be read is not in what was copied", async () => {
+        const dir = mkdtempSync(join(tmpdir(), "backupkit-bytes-"));
+        try {
+            writeFileSync(join(dir, "secret"), "x".repeat(300));
+            const stdout = STATS_OUT.replace(/^Total transferred file size: .*$/m, "Total transferred file size: 305 bytes");
+            const stderr = `rsync: [sender] send_files failed to open "${dir}/secret": Permission denied (13)`;
+            const bytes = async (src: TransferSpec["src"], said = stdout): Promise<number | undefined> => {
+                const { fn } = queuedExec([res({ exitCode: 23, stderr, stdout: said }), res({ exitCode: 23, stderr, stdout: said })]);
+                const { ok } = await settle(runTransfer({ rsyncBin: "/bin/rsync", spec: { ...localSpec(), src }, retryAttempts: 5, log: captureLogger().log, execFn: fn }));
+                return ok?.stats?.totalTransferredSize;
+            };
+            // It takes three passes, and each says so.
+            const local = await bytes({ kind: "local", path: dir });
+            // On a pull it only counts what arrives.
+            const pulled = await bytes({ kind: "remote", remote: { kind: "alias", restrictedShell: false, name: "srv", alias: "srv" }, path: dir });
+            expect([local, pulled]).toEqual([3 * 5, 3 * 305]);
+            expect(await bytes({ kind: "local", path: dir }, STATS_OUT.replace(/^Total transferred file size: .*$/m, "Total transferred file size: 5 bytes"))).toBe(0);
+        } finally {
+            rmSync(dir, { recursive: true });
+        }
     });
 
     it("exit 23 on a source that is not there is a failure, not a backup with one path missing", async () => {
@@ -732,6 +757,7 @@ describe("runTransfer: retry wiring", () => {
                 res({ exitCode: 23, stderr: UNREADABLE, stdout: `IO error encountered -- skipping file deletion\n${STATS_OUT}` }),
             ]);
             expect(outcome.ok).toMatchObject({ status: "warning", extrasLeft: true });
+            expect(outcome.ok?.flaws).toEqual(["part of the source could not be read, so the copy may still have files that the source no longer has"]);
             expect(lines.some((l) => l.includes("the copy may still have files that the source no longer has"))).toBe(true);
         });
 
@@ -745,6 +771,7 @@ describe("runTransfer: retry wiring", () => {
             const stderr = 'rsync: [generator] opendir "/d/.Trashes" failed: Permission denied (13)';
             const { outcome, lines } = await damagedRun([res({ exitCode: 23, stderr })], false);
             expect(outcome.ok).toMatchObject({ status: "warning", skippedFiles: [] });
+            expect(outcome.ok?.flaws).toEqual([`some files that the source no longer has could not be deleted from the copy: ${stderr}`]);
             expect(lines.some((l) => l.includes("could not be deleted from the copy") && l.includes(".Trashes"))).toBe(true);
             expect(lines.some((l) => l.includes("could not copy"))).toBe(false);
         });
@@ -1848,6 +1875,7 @@ describe("dryRunStats", () => {
         expect(outcome.ok).toEqual({ filesTransferred: 12, totalFiles: 100, totalTransferredSize: 4096, deletedFiles: 0, createdFiles: 0, createdFolders: 0, entries: 100, folders: 10 });
         // The stats are the last thing rsync prints, after a line for every socket.
         expect(calls[0].options?.maxCapturedChars).toBe(16 * 1024 * 1024);
+        expect(calls[0].options?.fewOf).toBe(isSidecarOfCopy);
         expect(calls[0].args).toContain("--dry-run");
         expect(calls[0].args).not.toContain("--checksum");
     });
@@ -1909,6 +1937,7 @@ describe("verifyTransfer", () => {
         skippedFiles: [],
         skippedCount: 0,
         mergedNames: 0,
+        flaws: [],
         stored: null,
         storedFiles: null,
         leftOut: [],
@@ -1931,7 +1960,9 @@ describe("verifyTransfer", () => {
         expect(ok?.map((entry) => entry.line)).toEqual([">fc........ a", "cL+++++++++ l -> x", "*deleting   b"]);
         expect(calls[0].args).toContain("--checksum");
         expect(calls[0].args).toContain("--dry-run");
-        expect(calls[0].options?.maxCapturedChars).toBe(16 * 1024 * 1024);
+        // On an exFAT disk there is a line for each file in both of its outputs.
+        expect(calls[0].options?.maxCapturedChars).toBe(64 * 1024 * 1024);
+        expect(calls[0].options?.fewOf).toBe(isSidecarOfCopy);
     });
 
     // HFS+ lists `é` as two characters: a push to such a Mac with `verify` never was a backup.

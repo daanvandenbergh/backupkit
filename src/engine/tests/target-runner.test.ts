@@ -8,7 +8,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { LockHeldError, SshError, TransferError } from "../../shared/errors.js";
-import type { dryRunStats, runTransfer } from "../../rsync/rsync.js";
+import type { dryRunStats, RsyncStats, runTransfer } from "../../rsync/rsync.js";
 import type { TransferResult } from "../../rsync/rsync.js";
 import { sortArchive } from "../internal/contents.js";
 import { runTarget, type TargetRunnerDeps, type TargetRunOptions } from "../internal/target-runner.js";
@@ -62,6 +62,7 @@ function makeDeps(store: FakeStore, overrides: Partial<TargetRunnerDeps> = {}): 
         diskLowTargets: new Set(),
         previousStats: async () => null,
         previousHistory: async () => null,
+        ours: async (names) => names,
         sort: allGood,
         removeEmpty: (name) => store.removeEmpty(name),
         lastSuccessAt: async () => null,
@@ -181,14 +182,89 @@ describe("runTarget pipeline", () => {
         expect(store.calls.some((call) => call.startsWith("promote"))).toBe(false);
     });
 
-    // The snapshots of a target whose `destination` was copied along, made at the same time every day.
-    it("not when no run of this target has counted what is there; and that run is on record at once", async () => {
+    // The snapshots of a target whose `destination` was copied along, made at the same time every day. Or of another
+    // machine that backs up the same files.
+    describe("the newest snapshot is not known to be of this target", () => {
+        /** A run while this window has a snapshot, with what a copy to a new place next to it would have to do. */
+        const beside = async (look: Partial<RsyncStats>, over: Partial<TargetRunnerDeps> = {}, options: TargetRunOptions = {}) => {
+            const store = new FakeStore();
+            store.names = ["2026-08-09T031500Z", "2026-08-10T031500Z"];
+            const [saved, asked]: [TargetRunReport[], Parameters<typeof dryRunStats>[0][]] = [[], []];
+            const { log, lines } = captureLogger();
+            const deps = makeDeps(store, {
+                log,
+                ours: async (names) => names.filter((name) => name < "2026-08-10"),
+                previousHistory: async (_names, stranger) => (stranger === undefined ? null : { newest: stranger, count: 1 }),
+                estimate: async (params) => (asked.push(params), makeStats(look)),
+                saved: async (early) => void saved.push(early),
+                ...over,
+            });
+            return { report: await runTarget(makeTarget(), deps, options), store, saved, asked, lines };
+        };
+
+        it("of the same source: this window has its backup", async () => {
+            const { report, store, asked, lines } = await beside({ totalFiles: 10, folders: 2, filesTransferred: 4 });
+            expect(report).toMatchObject({ status: "skipped", reason: "window", snapshot: null, lastSuccessAt: "2026-08-10T03:15:00.000Z" });
+            expect(store.names).toHaveLength(2);
+            expect(lines.join("\n")).toContain("this window's backup is already in the archive - snapshot 2026-08-10T031500Z");
+            // Compared with that one, for a folder that is not there, also when there is an unfinished one.
+            expect(asked).toMatchObject([{ compare: true, spec: { linkDestBase: "2026-08-10T031500Z", dst: { path: expect.stringMatching(/T\d{6}Z\.partial$/) as string } } }]);
+            expect((asked[0].spec.dst as { path: string }).path).not.toContain(SNAP);
+        });
+
+        it("of something else: it is backed up, says so, and is on record while the lock is held", async () => {
+            const links: (string | null)[] = [];
+            const transfer: TargetRunnerDeps["transfer"] = async ({ spec }) => (links.push(spec.linkDestBase), makeTransferResult());
+            const { report, saved } = await beside({ totalFiles: 10, folders: 2, filesTransferred: 5 }, { transfer });
+            const historyInsertion = { previousNewest: "2026-08-10T031500Z", previousCount: 1, count: 2 };
+            expect(report).toMatchObject({ status: "warning", snapshot: SNAP, completeCount: 3, historyInsertion });
+            expect(saved).toMatchObject([{ status: "failed", historyInsertion }, { status: "warning", historyInsertion }]);
+            expect(links).toEqual(["2026-08-09T031500Z"]);
+        });
+
+        it("a dry run finds out as well", async () => {
+            expect((await beside({ filesTransferred: 0 }, {}, { dryRun: true })).report).toMatchObject({ status: "skipped", reason: "window" });
+            expect((await beside({ filesTransferred: 10 }, {}, { dryRun: true })).report).toMatchObject({ status: "success", reason: "dry-run" });
+        });
+
+        it("a source that cannot be read is no backup, and the last one is that of this target", async () => {
+            const { report, store } = await beside({}, { estimate: async () => Promise.reject(new Error("the source is not there")) });
+            expect(report).toMatchObject({ status: "failed", error: "the source is not there", lastSuccessAt: "2026-08-09T03:15:00.000Z" });
+            expect(store.names).toHaveLength(2);
+        });
+
+        it("a failure after that names it once it is known to be a backup of this source", async () => {
+            const transfer = async () => Promise.reject(new Error("link down"));
+            const last = async (filesTransferred: number) => (await beside({ filesTransferred }, { transfer }, { force: true })).report.lastSuccessAt;
+            expect([await last(0), await last(10)]).toEqual(["2026-08-10T03:15:00.000Z", "2026-08-09T03:15:00.000Z"]);
+        });
+
+        // Both ran at the same second, and this one said "already backed up", with the date of the other.
+        it.each([
+            { name: "of the same source", look: { filesTransferred: 0 }, expected: { status: "skipped", reason: "window" } },
+            { name: "of something else", look: { filesTransferred: 10 }, expected: { status: "failed", error: expect.stringContaining(`saved snapshot ${SNAP} there at the same moment`) as string } },
+        ])("made at the same second: $name", async ({ look, expected }) => {
+            const store = new FakeStore();
+            store.names = [SNAP];
+            const report = await runTarget(makeTarget(), makeDeps(store, { ours: async () => [], estimate: async () => makeStats(look) }), { force: true });
+            expect(report).toMatchObject(expected);
+        });
+
+        it("one dated in the future is not looked at: that is the clock", async () => {
+            const store = new FakeStore();
+            store.names = ["2029-01-01T000000Z"];
+            const estimate = vi.fn(async () => makeStats());
+            const report = await runTarget(makeTarget(), makeDeps(store, { ours: async () => [], estimate }));
+            expect(report).toMatchObject({ status: "failed", reason: "clock-skew" });
+            expect(estimate).not.toHaveBeenCalled();
+        });
+    });
+
+    it("the run is on record while the lock is held: one that waited for it has to see whose snapshot that is", async () => {
         const store = new FakeStore();
-        store.names = ["2026-08-10T031500Z"];
-        const saved: TargetRunReport[] = [];
-        const report = await runTarget(makeTarget(), makeDeps(store, { saved: async (early) => void saved.push(early) }));
-        expect(report).toMatchObject({ status: "success", snapshot: SNAP, completeCount: 2 });
-        expect(saved).toMatchObject([{ status: "success", completeCount: 2 }]);
+        const saved: boolean[] = [];
+        await runTarget(makeTarget(), makeDeps(store, { saved: async () => void saved.push(store.locked) }));
+        expect(saved).toEqual([true]);
     });
 
     it("force bypasses the window dedup", async () => {
@@ -448,6 +524,17 @@ describe("runTarget pipeline", () => {
         expect(diskLow.has("web")).toBe(false);
         expect(lines.some((line) => line.includes("disk space recovered"))).toBe(true);
         expect(lines.filter((line) => line.includes("backing up"))).toHaveLength(1);
+    });
+
+    // "needs 256.0 MiB plus a 35.0 MiB floor, only 699.4 MiB free", of a disk that was short of inodes.
+    it("says of what there is not enough", async () => {
+        const store = new FakeStore();
+        store.freeInodes = async () => 5;
+        const { log, lines } = captureLogger();
+        const report = await runTarget(makeTarget({ minFree: { kind: "bytes", bytes: 1 } }), makeDeps(store, { log }));
+        const short = expect.stringMatching(/needs \d+ free inodes, only 5 available/) as string;
+        expect(report).toMatchObject({ status: "skipped", reason: "disk-low", error: short });
+        expect(lines.filter((line) => line.includes("not enough free disk space"))).toEqual([short]);
     });
 
     it("disk guard disabled (minFree null): the estimator is never called", async () => {
@@ -882,12 +969,6 @@ describe("runTarget pipeline", () => {
             expect(names).toEqual(["2026-08-01T000000Z", "2026-08-02T000000Z", SNAP]);
         });
 
-        it("not when there is nothing to delete: the report follows at once", async () => {
-            const saved = vi.fn(async () => undefined);
-            const previousHistory = async () => ({ newest: "2026-08-02T000000Z", count: 2 });
-            await runTarget(makeTarget({ retention: { keepLast: 5 } }), makeDeps(new FakeStore(), { previousHistory, saved }));
-            expect(saved).not.toHaveBeenCalled();
-        });
     });
 
     // Every transfer runs `--delete --force` and retention selects purely on
@@ -1079,22 +1160,17 @@ describe("runTarget pipeline", () => {
         it.each([
             { name: "half of the files were there", stats: { totalFiles: 10, folders: 2, filesTransferred: 4 }, prunes: true },
             { name: "most of them were not", stats: { totalFiles: 10, folders: 2, filesTransferred: 5 }, prunes: false },
-            { name: "nobody knows how many", stats: null, prunes: false },
-            { name: "an unfinished run had copied some", stats: { filesTransferred: 0 }, resumed: true, prunes: false },
-            { name: "a run has counted them", stats: { filesTransferred: 10 }, known: { newest: "2026-08-02T000000Z", count: 2 }, prunes: true },
+            { name: "there is not one file", stats: { totalFiles: 10, folders: 10, filesTransferred: 0 }, prunes: false },
+            // What it had copied is not in the count of the run itself.
+            { name: "an unfinished run had copied some", stats: { filesTransferred: 0 }, resumed: true, prunes: true },
+            { name: "an unfinished run of something else", stats: { filesTransferred: 10 }, resumed: true, prunes: false },
+            { name: "a run has counted them", stats: { filesTransferred: 10 }, known: true, prunes: true },
             { name: "there are none", stats: { filesTransferred: 10 }, older: [], prunes: true },
             // `transferred` has no symlinks, no further names of a file and nothing that could not be read, and 10 of the
             // 12 snapshots of another target were deleted under "Success".
             { name: "most of it are symlinks and further names", stats: { totalFiles: 10, folders: 2, filesTransferred: 1, createdFiles: 10, createdFolders: 2 }, prunes: false },
             { name: "only folders are new", stats: { totalFiles: 10, folders: 6, filesTransferred: 0, createdFiles: 6, createdFolders: 6 }, prunes: true },
-            { name: "most of it cannot be read", stats: { totalFiles: 10, folders: 2, filesTransferred: 1 }, unread: 7, prunes: false },
-            // The count is that of the last attempt.
-            { name: "the link dropped, and the rest came after that", stats: { totalFiles: 10, folders: 2, filesTransferred: 1 }, log: ["transient", "ok"], prunes: false },
-            { name: "a second pass was needed", stats: { totalFiles: 10, folders: 2, filesTransferred: 1 }, log: ["warning", "ok"], prunes: true },
-            // The disk of another machine in the place of this one's: fewer snapshots than were counted, so nothing had been planted.
-            { name: "a run has counted those of another disk", stats: { filesTransferred: 10 }, known: { newest: "2026-08-04T000000Z", count: 24 }, prunes: false },
-            { name: "the same, and most of the files are there", stats: { filesTransferred: 2 }, known: { newest: "2026-08-04T000000Z", count: 24 }, prunes: true },
-        ])("the first run goes by what it has in common with them: $name", async ({ stats, resumed, known, older, prunes, unread = 0, log = [] }) => {
+        ])("the first run goes by what it has in common with them: $name", async ({ stats, resumed, known, older, prunes }) => {
             const store = new FakeStore();
             store.names = older ?? ["2026-08-01T000000Z", "2026-08-02T000000Z"];
             const count = store.names.length;
@@ -1105,12 +1181,10 @@ describe("runTarget pipeline", () => {
                 makeTarget({ retention: { keepLast: 1 } }),
                 makeDeps(store, {
                     previousStats: async () => null,
-                    previousHistory: async () => known ?? null,
-                    transfer: async (params) => {
-                        params.attemptLog?.push(...log.map((name) => ({ exitCode: 0, class: name as "ok", durationMs: 1, stderrTail: "" })));
-                        const skippedFiles = Array.from({ length: unread }, (_, index) => `/src/${index}`);
-                        return makeTransferResult({ stats: stats === null ? null : makeStats(stats), skippedFiles, skippedCount: unread });
-                    },
+                    previousHistory: async (_names, stranger) => (stranger === undefined ? null : { newest: stranger, count: 0 }),
+                    ours: async (names) => (known === true ? names : []),
+                    // The transfer itself says nothing about it: the link can have dropped halfway.
+                    estimate: async ({ compare }) => makeStats(compare === true ? stats : {}),
                 }),
             );
             expect(report.historyInsertion).toEqual(prunes ? null : { previousNewest: "2026-08-02T000000Z", previousCount: 0, count: 2 });
@@ -1128,7 +1202,9 @@ describe("runTarget pipeline", () => {
                 const report = await runTarget(
                     makeTarget({ retention: { keepLast: 1 } }),
                     makeDeps(store, {
-                        transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ filesTransferred: 10 }) })),
+                        previousHistory: async (_names, stranger) => (stranger === undefined ? null : { newest: stranger, count: 0 }),
+                        ours: async () => [],
+                        estimate: async () => makeStats({ filesTransferred: 10 }),
                         saved: async (early) => void saved.push([early, [...store.names]]),
                     }),
                 );

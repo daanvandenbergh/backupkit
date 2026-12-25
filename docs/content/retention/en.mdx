@@ -211,7 +211,9 @@ backupkit prune --force       # I have looked; go ahead
 
 The first run of a target has nothing to count from, and neither has the first one in an archive that no recorded run was about, such as another disk in the same place. When there are snapshots there already, and the run had to copy more than half of its files, those snapshots are most likely of something else: a target whose block you copied in the config, with its `destination`, or another machine whose disk has the same name. They are then treated like planted ones. The backup is saved, the run is a warning, and no old snapshot is deleted until you have given the target a `destination` of its own, mounted the right disk, or accepted them with `backupkit prune <target> --force`. Until then they do not count as backups of this target either, so it is backed up in every window, whatever else is in there.
 
-A run whose connection dropped halfway, or that went on with an unfinished one, does not know how much it copied in all. It is taken for more than half. A target that only got a new name, or a new state directory, has most of its files in the newest snapshot. It makes one backup at the next opportunity, also when there is one of this window, and goes on as before.
+The same goes for a snapshot that appears later. When the newest one is not known to be of a run of this target, a dry run compares it with the source before anything else happens. If most files are the same, it counts as a backup of this target, whoever made it. If they are not, two targets write to one place: each of them is backed up, each says so in a warning, and neither deletes an old snapshot.
+
+A run whose connection dropped halfway, or that went on with an unfinished one, does not know how much it copied in all. It is taken for more than half. A target that only got a new name, or a new state directory, has most of its files in the newest snapshot. It goes on as before, and makes no extra backup when there is one of this window.
 
 ### What it cannot see
 

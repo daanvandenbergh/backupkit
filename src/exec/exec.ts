@@ -47,6 +47,12 @@ export interface ExecOptions {
      */
     stopOn?: (part: string) => boolean;
     /**
+     * Keep only the first FEW_LINES of the stderr lines for which this is true:
+     * for a child that says the same of every file. A hundred thousand of them
+     * filled the whole capture, and nobody could read what else it had said.
+     */
+    fewOf?: (line: string) => boolean;
+    /**
      * Do not keep this process running for the child: it ends when all else is
      * done, whether the child has or not. For one that may never end, not even
      * by SIGKILL. Its output is not captured.
@@ -89,6 +95,12 @@ export interface ExecResult {
  * of stdout, so this window is orders of magnitude more than they need.
  */
 const MAX_CAPTURED_CHARS = 1024 * 1024;
+
+/** How many of the lines that `ExecOptions.fewOf` is about are kept. */
+const FEW_LINES = 100;
+
+/** The longest line that `ExecOptions.fewOf` can be about. One that never ends must not be looked through again with every part of it. */
+const LINE_MAX_CHARS = 64 * 1024;
 
 /**
  * The minimal default child environment: PATH and HOME copied from this
@@ -146,6 +158,9 @@ export function exec(bin: string, args: readonly string[], options: ExecOptions 
 
         let stdout = "";
         let stderr = "";
+        /** What of a line has arrived, for `fewOf`. */
+        let half = "";
+        let few = 0;
         let truncated = false;
         let stopped = false;
         const cap = options.maxCapturedChars ?? MAX_CAPTURED_CHARS;
@@ -167,6 +182,15 @@ export function exec(bin: string, args: readonly string[], options: ExecOptions 
                 killTimer = later(() => child.kill("SIGKILL"), 2000);
             }, options.timeoutMs);
         }
+
+        /** Add to the captured stderr, of which the end is kept. */
+        const keep = (text: string): void => {
+            stderr += text;
+            if (stderr.length > cap) {
+                stderr = stderr.slice(-cap);
+                truncated = true;
+            }
+        };
 
         /** SIGTERM the child now; escalate to SIGKILL after 10 s if it lingers. */
         const onAbort = (): void => {
@@ -201,6 +225,7 @@ export function exec(bin: string, args: readonly string[], options: ExecOptions 
             // holds the other end, and an open pipe keeps this process running.
             child.stdout?.destroy();
             child.stderr?.destroy();
+            keep(half);
             resolve({
                 exitCode,
                 signal: exitSignal,
@@ -232,10 +257,17 @@ export function exec(bin: string, args: readonly string[], options: ExecOptions 
             if (stopped) {
                 return;
             }
-            stderr += chunk;
-            if (stderr.length > cap) {
-                stderr = stderr.slice(-cap);
-                truncated = true;
+            const { fewOf } = options;
+            if (fewOf === undefined) {
+                keep(chunk);
+            } else {
+                const lines = (half + chunk).split("\n");
+                half = lines.pop() as string;
+                keep(lines.filter((line) => !fewOf(line) || (few += 1) <= FEW_LINES).map((line) => `${line}\n`).join(""));
+                if (half.length > LINE_MAX_CHARS) {
+                    keep(half);
+                    half = "";
+                }
             }
             if (options.stopOn?.(chunk) === true) {
                 stopped = true;

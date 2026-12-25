@@ -725,13 +725,15 @@ export class LocalSnapshotStore implements SnapshotStore {
 
     /**
      * Free inodes via the same statfs (`ffree`), or null when the filesystem
-     * reports no inode accounting at all (`files === 0`, e.g. APFS/btrfs) - a
+     * reports no inode accounting at all (`files === 0`, e.g. FAT/btrfs) - a
      * dynamic-inode filesystem cannot be exhausted this way, so the guard's
-     * inode half is skipped rather than fed a meaningless zero.
+     * inode half is skipped rather than fed a meaningless zero. macOS says 1 file
+     * and 0 free of every exFAT disk: with the default `minFree` no snapshot was
+     * ever made on one.
      */
     async freeInodes(): Promise<number | null> {
         const stats = await statfs(this.root).catch(() => null);
-        if (stats === null || stats.files === 0) {
+        if (stats === null || stats.files <= 1) {
             return null;
         }
         return stats.ffree;

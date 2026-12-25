@@ -7,22 +7,64 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, realpath, rm, statfs, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ResolvedConfig, ResolvedTarget } from "../../config/types.js";
 import { exec } from "../../exec/exec.js";
 import { SshError } from "../../shared/errors.js";
-import { checkPlace, checkServerPlace, holds, placeOf, remoteIdentity } from "../internal/places.js";
+import { checkPlace, checkServerPlace, holds, keepsNumbers, placeOf, remoteIdentity } from "../internal/places.js";
 import { captureLogger, makeConfig, makeKit, makeRemote, makeTarget, type KitFixture } from "./fakes.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+    const real = await importOriginal<typeof import("node:fs/promises")>();
+    return { ...real, statfs: vi.fn(real.statfs) };
+});
 
 /** A mirror target into `path`. */
 function mirror(name: string, path: string, over: Partial<ResolvedTarget> = {}): ResolvedTarget {
     return makeTarget({ name, mode: "mirror", destination: path, dst: { kind: "local", path }, ...over });
 }
+
+describe("keepsNumbers", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    // A Mac gives APFS another number after another start, and here HFS+ had 0x19 where every table says 0x11.
+    it.each<{ platform: NodeJS.Platform; name: string; type: number; files: number; says: boolean }>([
+        { platform: "darwin", name: "APFS", type: 0x1c, files: 606040, says: true },
+        { platform: "darwin", name: "HFS+", type: 0x19, files: 4294967279, says: true },
+        { platform: "darwin", name: "exFAT", type: 0x18, files: 1, says: false },
+        { platform: "darwin", name: "FAT", type: 0x18, files: 0, says: false },
+        { platform: "darwin", name: "a share", type: 0x1e, files: 65535, says: false },
+        { platform: "linux", name: "ext4", type: 0xef53, files: 1000, says: true },
+        { platform: "linux", name: "XFS", type: 0x58465342, files: 1000, says: true },
+        { platform: "linux", name: "Btrfs", type: 0x9123683e, files: 0, says: true },
+        { platform: "linux", name: "ZFS", type: 0x2fc12fc1, files: 1000, says: true },
+        { platform: "linux", name: "exFAT", type: 0x2011bab0, files: 0, says: false },
+        { platform: "linux", name: "NFS", type: 0x6969, files: 4294967279, says: false },
+        { platform: "freebsd", name: "anything", type: 0xef53, files: 1000, says: false },
+    ])("$platform, $name: $says", async ({ platform, type, files, says }) => {
+        vi.spyOn(process, "platform", "get").mockReturnValue(platform);
+        const real = vi.mocked(statfs).getMockImplementation() as typeof statfs;
+        vi.mocked(statfs).mockImplementation((async (path: string) => (path === "/" ? { type: 0x1c, files: 9 } : { type, files })) as unknown as typeof statfs);
+        try {
+            expect(await keepsNumbers("/copy")).toBe(says);
+        } finally {
+            vi.mocked(statfs).mockImplementation(real);
+        }
+    });
+
+    it.runIf(process.platform === "darwin")("the disk of this Mac does", async () => {
+        expect(await keepsNumbers(tmpdir())).toBe(true);
+    });
+
+    it("cannot say it of a folder that is not there", async () => {
+        await expect(keepsNumbers("/no/such/folder")).rejects.toThrow("ENOENT");
+    });
+});
 
 describe("placeOf and holds", () => {
     let root: string;

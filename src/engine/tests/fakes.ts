@@ -290,6 +290,7 @@ export function makeTransferResult(overrides: Partial<TransferResult> = {}): Tra
         skippedFiles: [],
         skippedCount: overrides.skippedFiles?.length ?? 0,
         mergedNames: 0,
+        flaws: [],
         stored: null,
         storedFiles: null,
         leftOut: [],

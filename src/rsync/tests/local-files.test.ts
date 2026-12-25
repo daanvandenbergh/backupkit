@@ -316,7 +316,7 @@ describe("mergedNames", () => {
                     linkDestBase: null,
                     fakeSuper: false,
                 },
-                transferred: { status: "success", attempts: [], stats: null, skippedFiles: [], skippedCount: 0, mergedNames: 0, stored: null, storedFiles: null, leftOut: [], extrasLeft: false, how: { fakeSuper: false } },
+                transferred: { status: "success", attempts: [], stats: null, skippedFiles: [], skippedCount: 0, mergedNames: 0, flaws: [], stored: null, storedFiles: null, leftOut: [], extrasLeft: false, how: { fakeSuper: false } },
                 log: new Logger({ level: "error", stdout: { write() {} }, stderr: { write() {} } }),
                 execFn: async () => ({
                     exitCode: 0,

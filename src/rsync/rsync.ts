@@ -35,6 +35,7 @@ import {
     isAttributeRefused,
     isMetadataOnly,
     isNotDeleted,
+    isSidecarOfCopy,
     lostItsBasis,
     lostItsPlace,
     noAttributes,
@@ -58,6 +59,7 @@ import {
     isDiskFolder,
     ignoresOwners,
     lacksHardLinks,
+    sizeOf,
     listsDecomposed,
     mergedNames,
     sidecarsAmong,
@@ -73,6 +75,7 @@ export {
     type Difference,
     type ExitClass,
     type ExitClassification,
+    isSidecar,
     onlySidecars,
     readableName,
 } from "./internal/classify.js";
@@ -283,6 +286,8 @@ export interface TransferResult {
     skippedCount: number;
     /** How many more are missing because the destination disk gave two files the same name; see `mergedNames`. */
     mergedNames: number;
+    /** What else is wrong with the copy, one sentence each: what could not be deleted from it, and what the disk did not keep. */
+    flaws: string[];
     /** How many files and folders of the source are in the copy, the top folder included; null when rsync did not say. */
     stored: number | null;
     /**
@@ -497,6 +502,7 @@ export async function runTransfer(params: {
                 execFn(params.rsyncBin, buildArgs({ ...params.spec, ...how, excludeFile, ignoreErrors: sweeping, adding }, "transfer"), {
                     env: params.env,
                     maxCapturedChars: TRANSFER_CAPTURE_CHARS,
+                    fewOf: isSidecarOfCopy,
                     stopOn: (part) => goesRound(part, params.spec.dst.path),
                 }),
             params.staging === undefined ? leftOut : [],
@@ -586,7 +592,10 @@ export async function runTransfer(params: {
                 );
             }
             mostFiles = Math.max(mostFiles, stats.totalFiles);
-            stats.filesTransferred = Math.max(0, stats.filesTransferred - (params.spec.src.kind === "local" ? unopened : 0));
+            if (params.spec.src.kind === "local") {
+                stats.filesTransferred = Math.max(0, stats.filesTransferred - unopened);
+                stats.totalTransferredSize = Math.max(0, stats.totalTransferredSize - (await sizeOf(params.spec.src.path, uncopied.unopened)));
+            }
             unlinked ||= links === "apart" && stats.filesTransferred > 0;
             stats.filesTransferred += copied.files;
             stats.totalTransferredSize += copied.bytes;
@@ -808,12 +817,18 @@ export async function runTransfer(params: {
                     `${advice}, or add ${them} to this target's exclude list.`,
             );
         }
+        const flaws: string[] = [];
+        /** Say what is wrong with the copy, also in the report: `status` showed `warning`, and no reason. */
+        const flaw = (text: string): void => {
+            params.log.warn(text);
+            flaws.push(text);
+        };
         const undeleted = lines.find(isNotDeleted);
         if (undeleted !== undefined) {
-            params.log.warn(`some files that the source no longer has could not be deleted from the copy: ${sanitize(undeleted)}`);
+            flaw(`some files that the source no longer has could not be deleted from the copy: ${sanitize(undeleted)}`);
         }
         if (params.staging === undefined && notAllDeleted) {
-            params.log.warn("part of the source could not be read, so the copy may still have files that the source no longer has");
+            flaw("part of the source could not be read, so the copy may still have files that the source no longer has");
         }
         // Only when it is the whole story: rsync also prints one of these for
         // every unreadable file, which is named above.
@@ -822,7 +837,7 @@ export async function runTransfer(params: {
         // It never prints this one about a file that it could not read.
         const refusal = lines.find(isAttributeRefused);
         if (refusal !== undefined || (metadata !== undefined && wholeStory)) {
-            params.log.warn(
+            flaw(
                 `${wholeStory ? "every file was copied, but some" : "some"} permissions, owners, times or attributes were not${wholeStory ? "" : " copied"}: ` +
                     sanitize(refusal ?? (metadata as string)) +
                     (refusal === undefined || params.staging === undefined ? "" : ". A file that has attributes takes its full size in every snapshot on this disk"),
@@ -830,7 +845,7 @@ export async function runTransfer(params: {
         }
         const ownersLost = fakeSuper === "refused";
         if (ownersLost) {
-            params.log.warn(
+            flaw(
                 "owners are not in this backup, and some permissions may not be: backupkit records them in extended attributes " +
                     "here, and the disk of the archive has none. The files themselves are not affected.",
             );
@@ -874,6 +889,7 @@ export async function runTransfer(params: {
             skippedFiles: [...notIntact, ...skipped.map((entry) => entry.path)].slice(0, SKIPPED_FILES_CAP),
             skippedCount: notIntact.length + skipped.length,
             mergedNames: nameless,
+            flaws,
             stored: stats === null || stats.entries === 0 ? null : stats.entries - absent - nameless,
             storedFiles:
                 stats === null || stats.entries === 0
@@ -941,17 +957,19 @@ export async function dryRunStats(params: {
     env?: Record<string, string>;
     /** Spawn function, injectable for tests. */
     execFn?: ExecFn;
+    /** Count what is not in the snapshot before, also on a disk where an unchanged file has to be copied again. */
+    compare?: boolean;
 }): Promise<RsyncStats> {
     const execFn = params.execFn ?? exec;
-    const { dst, linkDestBase } = params.spec;
+    const { dst, mirror } = params.spec;
     // Without hard links rsync copies an unchanged file out of the last snapshot. It counts that as nothing, and
-    // every snapshot of an exFAT disk was a full one until the disk was.
-    const copies = linkDestBase !== null && dst.kind === "local" && (await lacksHardLinks(dirname(dst.path)));
-    const argv = buildArgs(copies ? { ...params.spec, linkDestBase: null } : params.spec, "estimate");
+    // every snapshot of an exFAT disk was a full one until the disk was. The same goes for each further name of a file.
+    const copies = params.compare !== true && mirror === undefined && dst.kind === "local" && (await lacksHardLinks(dirname(dst.path)));
+    const argv = buildArgs(copies ? { ...params.spec, linkDestBase: null, separateLinks: true } : params.spec, "estimate");
     return withTransientRetry(
         async () => {
             // The stats come last, after a line for every socket in the source.
-            const result = await execFn(params.rsyncBin, argv, { env: params.env, maxCapturedChars: TRANSFER_CAPTURE_CHARS });
+            const result = await execFn(params.rsyncBin, argv, { env: params.env, maxCapturedChars: TRANSFER_CAPTURE_CHARS, fewOf: isSidecarOfCopy });
             const tail = sshStderrTail(result.stderr);
             const cls = classifyExit(result.exitCode, tail);
             if (!cls.promote) {
@@ -1021,7 +1039,9 @@ export async function verifyTransfer(params: {
             const result = await withExcludeFile(leftOut, (excludeFile) =>
                 execFn(params.rsyncBin, buildArgs({ ...params.spec, ...how, excludeFile }, "verify"), {
                     env: params.env,
-                    maxCapturedChars: TRANSFER_CAPTURE_CHARS,
+                    // On an exFAT disk of a Mac there is a line in stdout as well for every file, about its `._name`.
+                    maxCapturedChars: 4 * TRANSFER_CAPTURE_CHARS,
+                    fewOf: isSidecarOfCopy,
                 }),
             );
             const tail = sshStderrTail(result.stderr);

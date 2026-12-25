@@ -1619,13 +1619,15 @@ the sink, not the file.
     (`folderOf`): recorded before the guards, a folder that a run refused, or a disk that is not ours, would be a
     known one at the next run, and be emptied. The first run in an archive is judged before the promote: a reply
     that got lost after it left a snapshot of ours and no word, and the next run deleted the snapshots of the other
-    target. And as long as a mark counts nothing as ours (`knowsArchive`), a snapshot that no report of this target
-    names is not its backup: the target was never backed up, and `status` said that all was well.
+    target. And a snapshot that no report of this target names or has counted (`ownAmong`) is not its backup until a
+    look has found most of the source in it: the target was never backed up, and `status` said that all was well.
+    A folder that is ours can have something else in it since: snapshots made after the last mirror run
+    (`snapshotsUnder`) are asked for first, whatever the folder is.
     ✗ `const folder = await deps.folder(); refuseForeign(...)`   / ✗ `if (newest !== null && inWindow) { return null; }`
-    ✓ `refuseForeign(...); folder = await deps.folder(); await transfer()`   / ✓ `if (ours && inWindow) { return null; }`
+    ✓ `refuseForeign(...); await remember(); await transfer()`   / ✓ `if (ours.includes(newest) && inWindow) { return null; }`
     ```hunt
-    rg -n "folderOf\(|deps\.folder\(|knownFolders\(|knowsArchive\(|isOurs\(|markOf\(" src/engine --glob '!**/tests/**'
-    expect: >= 17
+    rg -n "folderOf\(|deps\.folder\(|knownFolders\(|whichFolder\(|snapshotsUnder\(|snapshotsThere\(|oursAmong\(|ownAmong\(|deps\.ours\(|madeBy\(|markOf\(" src/engine --glob '!**/tests/**'
+    expect: >= 25
     witness: src/engine/internal/target-runner.ts
     ```
     *graduated: `src/engine/tests/mirror-runner.test.ts` ("is not: $name, and that one is not on record afterwards"),

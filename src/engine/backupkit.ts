@@ -42,6 +42,7 @@ import {
     isRemoteMac,
     MERGED_NAMES,
     mergedNames,
+    isSidecar,
     onlySidecars,
     parseStats2,
     probeLocalRsync,
@@ -74,8 +75,11 @@ import {
     newestHistoryMark,
     newestStats,
     knownFolders,
-    knowsArchive,
-    FOLDERS_KEPT,
+    markBelow,
+    ownAmong,
+    validDate,
+    handOnFolders,
+    lastMirrorAt,
     ofMode,
     openCollapse,
     readTargetReports,
@@ -97,9 +101,10 @@ import {
     placeOf,
     remoteIdentity,
     sourceProblem,
+    keepsNumbers,
 } from "./internal/places.js";
 import { backoffUntil, BackoffTracker, isOverdue, nextDueAt, REMIND_MS, Scheduler } from "./internal/scheduler.js";
-import { deletePlanned, emptyDestination, moveAway, planPruning, runMirror, runTarget, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
+import { deletePlanned, emptyDestination, moveAway, planPruning, runMirror, runTarget, type MirrorFolder, type MirrorRunnerDeps, type TargetRunnerDeps, type TargetRunOptions } from "./internal/target-runner.js";
 import type {
     CheckOptions,
     CheckProgress,
@@ -308,7 +313,6 @@ function jailCommandPrefix(destination: string): string {
  */
 const DISK_LOW_RECHECK_MS = 5 * 60_000;
 
-/** The versioned-backup engine over one resolved config. */
 /**
  * One `CheckReport.errors` entry for a problem with a remote - the SINGLE
  * wording, so `backupkit check` can recognise which of its collected errors a
@@ -321,6 +325,7 @@ export function remoteCheckError(remote: string, message: string): string {
     return `remote ${remote}: ${message}`;
 }
 
+/** The versioned-backup engine over one resolved config. */
 export class Backupkit {
     /** The fully resolved config this instance runs. */
     private readonly config: ResolvedConfig;
@@ -980,19 +985,27 @@ export class Backupkit {
     }
 
     /**
-     * Whether the backup of `at` can be one of this target. A snapshot that none of its
-     * runs made is not, until one of them has counted what is in the archive, and as
-     * long as that count says that nothing there is known to be ours (`markOf` in
-     * `runTarget`). It can be of another target, whose `destination` was copied along and
-     * that is backed up at the same times: this one never had a first run, or never a
-     * second, and `run` and `status` said that all was well.
+     * The names of the snapshots that are known to be backups of this target: those that its runs made, in this archive
+     * or in one that it came from, and one of another machine that a run found to be of the same source, which is in its
+     * report as the last backup. Also what only this process knows, when no report can be written.
      */
-    private async isOurs(target: ResolvedTarget, at: Date): Promise<boolean> {
-        return (
-            target.mode === "mirror" ||
-            knowsArchive(newestHistoryMark(await this.reportsOf(target))) ||
-            (await this.reportsOf(target, true)).some(({ snapshot }) => snapshot === formatSnapshotName(at))
-        );
+    private async madeBy(target: ResolvedTarget): Promise<ReadonlySet<string>> {
+        const reports = await this.reportsOf(target, true);
+        const last = [...reports.map(({ lastSuccessAt }) => validDate(lastSuccessAt ?? "")), this.backoff.lastSuccessFor(target.name)];
+        return new Set([...reports.flatMap(({ snapshot }) => snapshot ?? []), ...last.flatMap((at) => (at === null ? [] : [formatSnapshotName(at)]))]);
+    }
+
+    /** Those of the snapshots `names` in the archive that are backups of this target (`ownAmong`). */
+    private async oursAmong(target: ResolvedTarget, names: string[]): Promise<string[]> {
+        return names.length === 0 ? names : ownAmong(names, await this.reportsOf(target), await this.madeBy(target));
+    }
+
+    /** The newest backup among `some` of the snapshots `all` in the archive of a target. One without files is none while there are files in another. */
+    private async newestOf(target: ResolvedTarget, store: SnapshotStore, some: string[], all: string[]): Promise<string | null> {
+        /** Whether there is nothing in a snapshot that `newestIn` has looked into. */
+        const isEmpty = (name: string | null): boolean => this.kindsOf(target).get(name ?? "") === "empty";
+        const newest = await this.newestIn(target, store, some);
+        return isEmpty(newest) && !isEmpty(await this.newestIn(target, store, all)) ? null : newest;
     }
 
     /**
@@ -1002,9 +1015,8 @@ export class Backupkit {
      *
      * The two modes answer from different records, and it has to be this way. A
      * snapshot target answers from its ARCHIVE, because the archive is the truth
-     * about what exists: a snapshot another writer (a manual run on another
-     * host, an operator's `--force`) put there fulfils the window just as well
-     * as one of ours. A mirror writes no snapshot and keeps no history, so its
+     * about what exists, as far as it is known to be of this target
+     * (`oursAmong`). A mirror writes no snapshot and keeps no history, so its
      * only record that a window was fulfilled is its own run reports.
      *
      * `record: false` (a dry run) leaves the run reports alone.
@@ -1018,21 +1030,25 @@ export class Backupkit {
             const { lastSuccessAt } = await this.historyOf(target);
             return isDue(target.schedule, lastSuccessAt, this.deps.now()) ? null : lastSuccessAt;
         };
-        // The archive also knows the backups this host's reports do not: made by
-        // another host, or older than a wiped state dir. A name dated in the
+        // One that no report tells of can be of another target: the run itself
+        // finds out (`runTarget`). A name dated in the
         // future is a wrong clock or a plant, never a last backup.
         let newest: string | null;
         let genuine: string | null;
+        /** Whether there are snapshots, and none that is a backup of this target. */
+        let strange: boolean;
         try {
-            [newest, genuine] = await this.audibly(target, "the archive has still not answered", async () => {
+            [newest, genuine, strange] = await this.audibly(target, "the archive has still not answered", async () => {
                 if (target.dst.kind === "remote") {
                     await this.retryKey(target, signal);
                 }
                 await this.checkRoot(target, signal);
                 const store = this.storeFor(target, "unattended", signal);
-                const names = await store.listComplete();
+                const all = await store.listComplete();
+                const names = await this.oursAmong(target, all);
                 const past = splitFutureSnapshots(names, this.deps.now()).genuine;
-                return [await this.newestIn(target, store, names), await this.newestIn(target, store, past)];
+                const any = await this.newestOf(target, store, names, all);
+                return [any, await this.newestOf(target, store, past, all), names.length < all.length && any === null];
             });
         } catch (error) {
             // Its disk or its server is away, but this window's backup was made:
@@ -1045,7 +1061,7 @@ export class Backupkit {
         }
         const now = this.deps.now();
         const seen = parseSnapshotName(genuine ?? "");
-        if (seen !== null && !(await this.isOurs(target, seen))) {
+        if (strange) {
             return null;
         }
         if (seen !== null) {
@@ -1085,9 +1101,13 @@ export class Backupkit {
 
     /** What every report has to say of the target it is about, or it would count for another archive or mode. */
     private aboutTarget({ dst, mode }: ResolvedTarget): Required<Pick<TargetRunReport, "archive" | "mode">> {
-        // Two servers behind one router differ in nothing else, and the second had "had its backup".
-        const port = dst.kind === "remote" && dst.remote.kind === "explicit" && dst.remote.port !== 22 ? ` (port ${dst.remote.port})` : "";
-        return { archive: `${formatEndpoint(dst)}${port}`, mode };
+        return { archive: this.placeOf(dst), mode };
+    }
+
+    /** What names an endpoint in the reports. Two servers behind one router differ in nothing but the port, and the second had "had its backup". */
+    private placeOf(at: Endpoint): string {
+        const port = at.kind === "remote" && at.remote.kind === "explicit" && at.remote.port !== 22 ? ` (port ${at.remote.port})` : "";
+        return `${formatEndpoint(at)}${port}`;
     }
 
     /**
@@ -1095,11 +1115,17 @@ export class Backupkit {
      * and also when another disk is mounted in its place: its number, and when it was
      * made. With the source, because the copy of another one is something else. Null
      * when the disk or the server does not say.
+     *
+     * Linux gives a folder on an exFAT or FAT disk, and on some network shares, another
+     * number when it is mounted again. So an unknown one says something only on a disk
+     * that is known to keep them.
      */
-    private async folderOf({ src, dst }: ResolvedTarget, signal?: AbortSignal): Promise<string | null> {
+    private async folderOf({ src, dst }: ResolvedTarget, signal?: AbortSignal): Promise<MirrorFolder | null> {
+        let lasting = false;
         const ask = async (): Promise<string> => {
             if (dst.kind === "local") {
                 const { ino, birthtimeNs } = await stat(dst.path, { bigint: true });
+                lasting = await keepsNumbers(dst.path);
                 return `${ino}:${birthtimeNs}`;
             }
             // Linux, and then a Mac or BSD.
@@ -1119,7 +1145,26 @@ export class Backupkit {
             return "";
         };
         const id = await ask().catch(() => "");
-        return /^\d+:[1-9]\d*$/.test(id) ? `${id} ${formatEndpoint(src)}` : null;
+        return /^\d+:[1-9]\d*$/.test(id) ? { id: `${id} ${this.placeOf(src)}`, lasting } : null;
+    }
+
+    /**
+     * How many snapshots there are in the destination of a mirror, and how many of
+     * them it cannot have put there: they were made after it last wrote to it. A
+     * mirror of an archive has some of its own, and when the clock of the machine that
+     * made them runs ahead, one can seem to be later. That one is in the source too.
+     */
+    private async snapshotsUnder(target: ResolvedTarget, signal?: AbortSignal): Promise<{ all: number; strange: number }> {
+        // Only a list of names: nothing is ever deleted through this store.
+        const list = (dst: Endpoint): Promise<string[]> => this.storeFor({ ...target, dst, mode: "snapshot" }, "unattended", signal).listComplete();
+        const names = await list(target.dst);
+        const last = lastMirrorAt(await this.reportsOf(target));
+        if (last === null) {
+            return { all: names.length, strange: names.length };
+        }
+        const later = names.filter((name) => (parseSnapshotName(name) as Date) > last);
+        const source = later.length === 0 ? [] : await list(target.src).catch((): string[] => []);
+        return { all: names.length, strange: later.filter((name) => !source.includes(name)).length };
     }
 
     /** The run reports of `reportsOf` as they are on disk. */
@@ -1202,7 +1247,7 @@ export class Backupkit {
     }
 
     /** What a target's run reports say about its failures and its last backup. */
-    private async historyOf(target: ResolvedTarget, signal?: AbortSignal): Promise<DerivedBackoff> {
+    private async historyOf(target: ResolvedTarget, signal?: AbortSignal): Promise<DerivedBackoff & { unclaimed?: Date }> {
         const now = this.deps.now();
         const reports = await this.reportsOf(target);
         const derived = deriveBackoff(reports, now);
@@ -1221,15 +1266,19 @@ export class Backupkit {
         if (derived.lastSuccessAt !== null && !gone(derived.lastSuccessAt) && !reports.some(mayBeEmpty)) {
             return derived;
         }
-        const { genuine, future } = splitFutureSnapshots(names, now);
-        const word = await this.wordOf(target);
-        const newest = (await newestBackup(genuine, word, store, this.kindsOf(target))) ?? (await newestBackup(future, word, store, this.kindsOf(target)));
+        const newestAmong = async (some: string[]): Promise<Date | null> => {
+            const { genuine, future } = splitFutureSnapshots(some, now);
+            return parseSnapshotName((await this.newestOf(target, store, genuine, names)) ?? (await this.newestOf(target, store, future, names)) ?? "");
+        };
+        const newest = await newestAmong(await this.oursAmong(target, names));
         const corrected = deriveBackoff(await this.reportsOf(target), now);
         const known = gone(corrected.lastSuccessAt) ? null : corrected.lastSuccessAt;
-        const lastSuccessAt = latestBackup(known, parseSnapshotName(newest ?? ""), now);
+        const lastSuccessAt = latestBackup(known, newest, now);
         // A warning is about the backup of its own run, not about a later one.
         const lastWarning = lastSuccessAt?.getTime() === corrected.lastSuccessAt?.getTime() ? corrected.lastWarning : null;
-        return { ...corrected, lastSuccessAt, lastWarning };
+        // Nobody has looked yet whose they are: the state directory is a new one, or the target is.
+        const unclaimed = lastSuccessAt === null ? await newestAmong(names) : null;
+        return { ...corrected, lastSuccessAt, lastWarning, ...(unclaimed === null ? {} : { unclaimed }) };
     }
 
     /** Resolve target names to targets in CONFIG order; unknown names are a ConfigError listing the valid ones. */
@@ -1300,7 +1349,7 @@ export class Backupkit {
                 report.baselineFiles = newestStats(earlier, this.deps.now())?.totalFiles;
                 report.openCollapse = openCollapse(earlier) ?? undefined;
             }
-            const folders = [...new Set([...(report.folders ?? []), ...knownFolders(earlier)])].slice(0, FOLDERS_KEPT);
+            const folders = handOnFolders(report.folders ?? [], knownFolders(earlier));
             if (folders.length > 0) {
                 report.folders = folders;
             }
@@ -1687,8 +1736,7 @@ export class Backupkit {
                     newestStats(await this.reportsOf(target), this.deps.now()),
                 lastRunAt: async () => (await this.historyOf(target)).lastSuccessAt,
                 mirroredBefore: async () => lastWroteMirror(await this.reportsOf(target)),
-                // Only a list of names: nothing is ever deleted through this store.
-                snapshotsThere: () => this.storeFor({ ...target, mode: "snapshot" }, "unattended", options.signal).listComplete(),
+                snapshotsThere: () => this.snapshotsUnder(target, options.signal),
                 folder: () => this.folderOf(target, options.signal),
                 knownFolders: async () => knownFolders(await this.reportsOf(target)),
             };
@@ -1711,8 +1759,11 @@ export class Backupkit {
                 diskLowTargets: this.diskLowTargets,
                 previousStats: async () =>
                     newestStats(await this.reportsOf(target), this.deps.now()),
-                previousHistory: async (complete) =>
-                    newestHistoryMark(await this.reportsOf(target), complete),
+                previousHistory: async (complete, stranger) => {
+                    const reports = await this.reportsOf(target);
+                    return stranger === undefined ? newestHistoryMark(reports, complete) : markBelow(stranger, complete, reports, await this.madeBy(target));
+                },
+                ours: (names) => this.oursAmong(target, names),
                 sort: (names) => this.sortFor(target, store, names),
                 removeEmpty: (name) => this.removeEmpty(target, store, name),
                 lastSuccessAt: async () =>
@@ -2052,8 +2103,8 @@ export class Backupkit {
             // (an ssh round-trip for a push target). Reports are what it reads,
             // so a snapshot another writer added shows up here only after this
             // host's next run - the same trade this row has always made.
-            const newest = derived.lastSuccessAt;
-            const counts = newest !== null && (await this.isOurs(target, newest)) ? newest : null;
+            const last = derived.lastSuccessAt;
+            const newest = last ?? derived.unclaimed ?? null;
             // Named after the last backup rather than taken from the last report
             // that created one: another host may have made it, or a run that lost
             // the reply to its last command. A snapshot's name IS its start time.
@@ -2073,11 +2124,11 @@ export class Backupkit {
             return {
                 target: target.name,
                 lastSnapshot,
-                nextDueAt: target.enabled ? nextDueAt(target.schedule, counts, until, now).toISOString() : null,
-                due: target.enabled && isDue(target.schedule, counts, now),
-                overdue: target.enabled && isOverdue(target.schedule, newest, now),
+                nextDueAt: target.enabled ? nextDueAt(target.schedule, last, until, now).toISOString() : null,
+                due: target.enabled && isDue(target.schedule, last, now),
+                overdue: target.enabled && isOverdue(target.schedule, last, now),
                 lastResult: derived.lastResult,
-                lastSuccessAt: derived.lastSuccessAt === null ? null : derived.lastSuccessAt.toISOString(),
+                lastSuccessAt: last === null ? null : last.toISOString(),
                 consecutiveFailures: derived.consecutiveFailures,
                 lockHeld,
                 lastError: derived.lastError,
@@ -2419,7 +2470,7 @@ export class Backupkit {
                     bin,
                     // Without the last one it can hang on a retry; see `buildArgs`.
                     ["-a", "--sparse", "-H", "--no-inc-recursive", ...hardening, ...recorded, ...preview, ...remoteArgs, src, output],
-                    { env, signal, maxCapturedChars: TRANSFER_CAPTURE_CHARS },
+                    { env, signal, maxCapturedChars: TRANSFER_CAPTURE_CHARS, fewOf: isSidecar },
                 );
                 // Only a dropped link is thrown here, and so retried: it goes on
                 // where it stopped, where a second `restore` has to start over.
@@ -2484,7 +2535,7 @@ export class Backupkit {
             const verify = await this.deps.execFn(
                 bin,
                 ["-a", "--checksum", "--dry-run", "--itemize-changes", ...hardening, ...recorded, ...onlyContent(target.rsync.xattrs), ...remoteArgs, src, output],
-                { env, signal, maxCapturedChars: TRANSFER_CAPTURE_CHARS },
+                { env, signal, maxCapturedChars: TRANSFER_CAPTURE_CHARS, fewOf: isSidecar },
             );
             const changed: string[] = [];
             const closed: string[] = [];
@@ -2863,10 +2914,10 @@ export class Backupkit {
         await access(target.dst.path, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
         const there = await readdir(target.dst.path);
         const reports = await this.reportsOf(target);
-        const snapshots = there.filter(isSnapshot);
-        if (target.mode === "mirror" && snapshots.length > 0 && lastWroteMirror(reports) === "no") {
+        const strange = target.mode === "mirror" ? (await this.snapshotsUnder(target)).strange : 0;
+        if (strange > 0) {
             return (
-                `there ${snapshots.length === 1 ? "is 1 snapshot" : `are ${snapshots.length} snapshots`} in ${target.dst.path}, and a mirror deletes what the source does not ` +
+                `there ${strange === 1 ? "is 1 snapshot" : `are ${strange} snapshots`} in ${target.dst.path}, and a mirror deletes what the source does not ` +
                 `have. Give the mirror a "destination" of its own, or, if they can go, run \`backupkit run --force ${target.name}\``
             );
         }
@@ -2882,10 +2933,10 @@ export class Backupkit {
         // The same question as each runner asks. A mirror of a source without files is rightly empty.
         const empty =
             target.mode === "snapshot"
-                ? snapshots.length === 0
+                ? !there.some(isSnapshot)
                 : there.every((name) => isDiskFolder(name) || name === ".DS_Store") &&
                   (newestStats(reports, this.deps.now())?.totalFiles ?? 0) > 1 &&
-                  !knownFolders(reports).includes((await this.folderOf(target)) ?? "");
+                  knownFolders(reports)[0] !== ((await this.folderOf(target))?.id ?? "");
         const last = empty ? (await this.historyOf(target)).lastSuccessAt : null;
         return last === null ? null : emptyDestination(target.dst.path, last, target);
     }

@@ -733,6 +733,25 @@ describe("status", () => {
         expect(h.out).toContain("  Another try is due now; `backupkit run db` tries it now.");
     });
 
+    // The snapshots of another target, whose `destination` was copied along, or of this one, whose run history is gone.
+    it("a snapshot that nobody is known to have made is no backup, and is named", async () => {
+        const h = fakeDeps();
+        const row = { lastSuccessAt: null, lastSnapshot: "2026-08-22T030000Z", due: true, overdue: true };
+        h.engine.statusRows = [
+            statusRow({ ...row, target: "web" }),
+            statusRow({ ...row, target: "db", lastError: "key refused", consecutiveFailures: 1 }),
+            statusRow({ ...row, target: "api", lastSnapshot: null }),
+            // Of this target: a run is known to have made it, however long ago.
+            statusRow({ ...row, target: "old", lastSuccessAt: "2026-08-22T03:00:00.000Z" }),
+        ];
+        expect(await main(["status"], h.deps)).toBe(0);
+        const said = expect.stringContaining("  No run of this target is known to have made the newest snapshot there, 2026-08-22T030000Z: another target can");
+        const at = (start: string): number => h.out.findIndex((line) => line.startsWith(start));
+        expect(h.out.slice(at("web: NOT"), at("web: NOT") + 2)).toEqual(["web: NOT BACKED UP - there is NO successful backup on record", said]);
+        expect(h.out.slice(at("db: FAILED"), at("db: FAILED") + 3)).toEqual([expect.any(String), expect.stringContaining("key refused"), said]);
+        expect(h.out.filter((line) => line.includes("is known to have made"))).toHaveLength(2);
+    });
+
     // The table said "warning", and nothing said which file is in no backup.
     it("a backup with a problem says what is wrong, also when runs have failed since", async () => {
         const h = fakeDeps();

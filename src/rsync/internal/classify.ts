@@ -233,6 +233,20 @@ function contentArrived(line: string): boolean {
     );
 }
 
+/**
+ * Whether the line is about one of macOS's own `._name` files in a copy. On an exFAT disk there is one for each file of a
+ * snapshot, and so there is such a line: after 100,000 of them the output was cut off, and every run with an unfinished
+ * one before it, every `verify` and every restore failed, for ever.
+ */
+export function isSidecarOfCopy(line: string): boolean {
+    return SIDECAR.test(line) && contentArrived(line);
+}
+
+/** The same in a restore, where the copy is what is read. */
+export function isSidecar(line: string): boolean {
+    return SIDECAR.test(line);
+}
+
 /** Whether an rsync stderr line reports a metadata failure, i.e. the content did arrive. */
 export function isMetadataOnly(line: string): boolean {
     return METADATA_ONLY.test(line) && !SIDECAR.test(line);

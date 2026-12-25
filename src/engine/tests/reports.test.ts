@@ -11,7 +11,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
     acceptHistory,
     insertionProblem,
+    handOnFolders,
     knownFolders,
+    lastMirrorAt,
+    markBelow,
+    ownAmong,
     acceptShrink,
     collapseProblem,
     deriveBackoff,
@@ -180,6 +184,63 @@ describe("report persistence", () => {
         expect(knownFolders([])).toEqual([]);
     });
 
+    it("handOnFolders: a folder is named once for each source, and only with the last one it is a copy of", () => {
+        expect(handOnFolders(["1:1 /a"], ["2:2 /a", "3:3 /a"])).toEqual(["1:1 /a", "2:2 /a", "3:3 /a"]);
+        // A, then B, then A again: what B had put there is gone.
+        expect(handOnFolders(["1:1 /b"], ["1:1 /a", "2:2 /a"])).toEqual(["1:1 /b", "2:2 /a"]);
+        expect(handOnFolders(["1:1 /a"], ["1:1 /b", "2:2 /a"])).toEqual(["1:1 /a", "2:2 /a"]);
+        expect(handOnFolders([], ["2:2 /a"])).toEqual(["2:2 /a"]);
+        expect(handOnFolders(["0:0 /a"], Array.from({ length: 30 }, (_, i) => `${i + 1}:1 /a`))).toHaveLength(20);
+    });
+
+    it("lastMirrorAt: when a run last wrote to the copy, or handed on that one did", () => {
+        const mirror = (over: Partial<TargetRunReport>) => makeReport({ mode: "mirror", snapshot: null, ...over });
+        const attempts = [{ exitCode: 0, class: "ok" as const, durationMs: 1, stderrTail: "" }];
+        const good = mirror({ attempts, finishedAt: "2026-08-09T12:05:00.000Z" });
+        const skipped = mirror({ status: "skipped", attempts: [], finishedAt: "2026-08-10T12:00:00.000Z" });
+        const refused = mirror({ status: "failed", attempts: [], finishedAt: "2026-08-11T12:00:00.000Z", lastSuccessAt: "2026-08-08T12:00:00.000Z" });
+        expect(lastMirrorAt([refused, skipped, good])).toEqual(new Date("2026-08-09T12:05:00Z"));
+        expect(lastMirrorAt([refused, skipped])).toEqual(new Date("2026-08-08T12:00:00Z"));
+        expect(lastMirrorAt([skipped])).toBeNull();
+        expect(lastMirrorAt([makeReport({ mode: "snapshot" })])).toBeNull();
+        expect(lastMirrorAt([])).toBeNull();
+    });
+
+    // Two targets with one `destination`: each took the snapshots of the other for its own.
+    describe("whose a snapshot is", () => {
+        const [A, B, C, D] = ["2026-08-01T000000Z", "2026-08-02T000000Z", "2026-08-03T000000Z", "2026-08-04T000000Z"];
+        const none = new Set<string>();
+
+        it("ownAmong: what was counted, and what this target is known to have made since", () => {
+            const counted = [makeReport({ snapshot: B, completeCount: 2 })];
+            expect(ownAmong([A, B, C, D], counted, none)).toEqual([A, B]);
+            expect(ownAmong([A, B, C, D], counted, new Set([D]))).toEqual([A, B, D]);
+            // Fewer than were counted: retention took one.
+            expect(ownAmong([B, C], counted, none)).toEqual([B]);
+            expect(ownAmong([], counted, none)).toEqual([]);
+        });
+
+        it("ownAmong: nothing goes by the count when one was put among them, when it was made elsewhere, or when nobody counted", () => {
+            expect(ownAmong([A, B, C], [makeReport({ snapshot: B, completeCount: 1 })], new Set([B]))).toEqual([B]);
+            expect(ownAmong([A, C], [makeReport({ snapshot: B, completeCount: 2 })], none)).toEqual([]);
+            expect(ownAmong([A, B], [], none)).toEqual([]);
+            expect(ownAmong([A, B], [], new Set([A, D]))).toEqual([A]);
+        });
+
+        it("markBelow: only the own ones up to the strange one count, so that it shows as one too many", () => {
+            const counted = [makeReport({ snapshot: B, completeCount: 2 })];
+            expect(markBelow(C, [A, B, C], counted, none)).toEqual({ newest: C, count: 2 });
+            expect(markBelow(D, [A, B, C, D], counted, new Set([C]))).toEqual({ newest: D, count: 3 });
+            // Retention took one of those that were counted: it is no longer there to count.
+            expect(markBelow(C, [B, C], counted, none)).toEqual({ newest: C, count: 1 });
+            // One was put among those that were counted: that one is still one too many.
+            expect(markBelow(C, [A, B, C], [makeReport({ snapshot: B, completeCount: 1 })], none)).toEqual({ newest: C, count: 1 });
+            // Not of this archive, or nothing on record.
+            expect(markBelow(C, [A, C], counted, none)).toEqual({ newest: C, count: 0 });
+            expect(markBelow(A, [A], [], none)).toEqual({ newest: A, count: 0 });
+        });
+    });
+
     it("acceptHistory marks the run that the guard goes by, and writes nothing when there is none", async () => {
         const mark = { newest: "2026-08-10T120000Z", count: 2 };
         const clean = makeReport({ completeCount: 5 });
@@ -196,11 +257,15 @@ describe("report persistence", () => {
         const [text] = [insertionProblem(tripped).join("; ")];
         // It can say it as well, when the answer to its promote was lost.
         const failedSince = onDay("11", { status: "failed", snapshot: null, historyMark: { newest: "2026-08-01T000000Z", count: 1 }, historyInsertion: tripped.historyInsertion });
-        await acceptHistory(stateDir, [failedSince, { ...tripped, status: "warning", error: `${text}; something else` }], ["2026-08-01T000000Z"], mark);
+        await acceptHistory(stateDir, [failedSince, { ...tripped, status: "warning", error: `${text}; something else` }], ["2026-08-01T000000Z", tripped.snapshot as string], mark);
         expect(await readTargetReports(stateDir, "web", log)).toEqual([
             { ...failedSince, historyAccepted: mark },
             { ...tripped, status: "warning", error: "something else", historyAccepted: mark },
         ]);
+        // Not one to another disk in the same place: nobody has looked at that one, and the next run deleted what was on it.
+        const other = onDay("14", { completeCount: 2, historyInsertion: tripped.historyInsertion });
+        await acceptHistory(stateDir, [other, onDay("13", { completeCount: 3 })], [onDay("13").snapshot as string], mark);
+        expect((await readTargetReports(stateDir, "web", log)).map(({ runId }) => runId)).not.toContain(other.runId);
         await rm(join(stateDir, "runs"), { recursive: true });
         // The one that counts for the archive at hand, which a failed run can be as well.
         const carrier = onDay("12", { status: "failed", snapshot: null, historyMark: { newest: "2026-08-01T000000Z", count: 1 } });
