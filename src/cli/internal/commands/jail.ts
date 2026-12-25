@@ -14,6 +14,7 @@
 import { dirname, isAbsolute, join } from "node:path";
 
 import type { CliDeps } from "../context.js";
+import { pasteable } from "../../../ssh/internal/quote.js";
 import { parseFlags, UsageError } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
 
@@ -89,7 +90,7 @@ function install(deps: CliDeps, dest: string): number {
 function installCommandFor(dest: string): string {
     return dest === JAIL_INSTALL_PATH
         ? "sudo backupkit jail install"
-        : `sudo backupkit jail install --path ${dest}`;
+        : `sudo backupkit jail install --path ${pasteable(dest)}`;
 }
 
 /** Report whether the installed copy at `dest` matches the shipped script and can be run. Exit 0 only when both are so. */

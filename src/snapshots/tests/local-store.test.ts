@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmod, link, mkdir, mkdtemp, readdir, rename, rm, stat, statfs, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, statfs, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,7 +10,7 @@ import { LocalSnapshotStore } from "../internal/local-store.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
     const real = await importOriginal<typeof import("node:fs/promises")>();
-    return { ...real, rm: vi.fn(real.rm), statfs: vi.fn(real.statfs) };
+    return { ...real, rm: vi.fn(real.rm), statfs: vi.fn(real.statfs), unlink: vi.fn(real.unlink) };
 });
 
 /** Make every delete fail while `fn` runs, as for a folder that belongs to somebody else. */
@@ -199,14 +199,51 @@ describe("LocalSnapshotStore", () => {
         // uid) chmod/chown THROUGH the link and mutate an already-promoted -
         // immutable - snapshot. Verified with the real argv: the promoted
         // snapshot's mode went from -rw-r--r-- to -rw-rw-rw-.
-        it("discards a partial that hardlinks into a promoted snapshot instead of resuming into it", async () => {
+        //
+        // Discarded as a whole, a source with more new files than one run can
+        // copy never got another backup: every run began again.
+        it("takes what a promoted snapshot has as well out of a partial, at any depth, and resumes the rest", async () => {
             await makeDir(OLD);
             await makeDir(`${MID}.partial`);
-            await rm(join(root, `${MID}.partial`, "file.txt"));
-            await link(join(root, OLD, "file.txt"), join(root, `${MID}.partial`, "file.txt"));
+            const deep = join(root, `${MID}.partial`, "a", "b");
+            await mkdir(deep, { recursive: true });
+            await link(join(root, OLD, "file.txt"), join(root, `${MID}.partial`, "linked.txt"));
+            await link(join(root, OLD, "file.txt"), join(deep, "linked.txt"));
+            await writeFile(join(deep, "copied.txt"), "copied");
+            await symlink("/nowhere", join(deep, "symlink"));
+            await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: true });
+            expect((await readdir(root)).sort()).toEqual([OLD, `${NEW}.partial`]);
+            expect((await readdir(join(root, `${NEW}.partial`))).sort()).toEqual(["a", "file.txt"]);
+            expect((await readdir(join(root, `${NEW}.partial`, "a", "b"))).sort()).toEqual(["copied.txt", "symlink"]);
+            expect(await readFile(join(root, `${NEW}.partial`, "a", "b", "copied.txt"), "utf8")).toBe("copied");
+            // The promoted snapshot it linked into is as it was.
+            expect((await stat(join(root, OLD, "file.txt"))).nlink).toBe(1);
+        });
+
+        it.skipIf(process.getuid?.() === 0)("also in a folder that its owner may not write into, or not even open", async () => {
+            await makeDir(OLD);
+            for (const [name, mode] of [["readonly", 0o555], ["closed", 0o000], ["listed", 0o600]] as const) {
+                const dir = join(root, `${MID}.partial`, name);
+                await mkdir(dir, { recursive: true });
+                await link(join(root, OLD, "file.txt"), join(dir, "linked.txt"));
+                await writeFile(join(dir, "copied.txt"), "copied");
+                await chmod(dir, mode);
+            }
+            await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: true });
+            for (const name of ["readonly", "closed", "listed"]) {
+                expect(await readdir(join(root, `${NEW}.partial`, name))).toEqual(["copied.txt"]);
+            }
+            expect((await stat(join(root, OLD, "file.txt"))).nlink).toBe(1);
+        });
+
+        // Unknown is not the same as safe.
+        it("discards the partial when a file that a snapshot shares cannot be taken out of it", async () => {
+            await makeDir(OLD);
+            await makeDir(`${MID}.partial`);
+            await link(join(root, OLD, "file.txt"), join(root, `${MID}.partial`, "linked.txt"));
+            vi.mocked(unlink).mockRejectedValueOnce(Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" }));
             await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: false });
-            // The partial is gone; the promoted snapshot it linked into is untouched.
-            expect((await readdir(root)).sort()).toEqual([OLD]);
+            expect(await readdir(root)).toEqual([OLD]);
             expect((await stat(join(root, OLD, "file.txt"))).nlink).toBe(1);
         });
 
@@ -253,20 +290,14 @@ describe("LocalSnapshotStore", () => {
         // Links inside the source (rsync -H keeps them) are links within the
         // partial. Taken for links into a snapshot, a first backup of such a
         // source started over after every interruption.
-        it("resumes a partial with hard links of its own while there is no snapshot they could lead into", async () => {
+        it("resumes a partial with hard links of its own, and keeps one name of each next to a snapshot", async () => {
             await makeDir(`${MID}.partial`);
             await link(join(root, `${MID}.partial`, "file.txt"), join(root, `${MID}.partial`, "same.txt"));
             await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: true });
+            expect((await readdir(join(root, `${NEW}.partial`))).sort()).toEqual(["file.txt", "same.txt"]);
             await makeDir(OLD);
-            await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: false });
-        });
-
-        it("discards a partial whose hardlink sits in a nested directory", async () => {
-            await makeDir(OLD);
-            await makeDir(`${MID}.partial`);
-            await mkdir(join(root, `${MID}.partial`, "nested"), { recursive: true });
-            await link(join(root, OLD, "file.txt"), join(root, `${MID}.partial`, "nested", "file.txt"));
-            await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: false });
+            await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: true });
+            expect(await readdir(join(root, `${NEW}.partial`))).toHaveLength(1);
         });
     });
 

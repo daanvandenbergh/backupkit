@@ -6,7 +6,7 @@
  */
 
 import type { CliDeps } from "../context.js";
-import { parseFlags, selectTargets } from "../context.js";
+import { givenConfigFlag, parseFlags, selectTargets } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
 
 /** The `backupkit unlock` command entry. */
@@ -36,7 +36,7 @@ export async function unlockCommand(argv: string[], deps: CliDeps): Promise<numb
                 // `detail` says who can.
                 const advice = row.detail.includes("that user or root")
                     ? ""
-                    : ` Stop it, or clear the lock with \`backupkit unlock ${row.target} --force\` when you are sure that it is gone.`;
+                    : ` Stop it, or clear the lock with \`backupkit unlock ${row.target} --force${givenConfigFlag(values.config as string | undefined, deps)}\` when you are sure that it is gone.`;
                 deps.stderr(`Error: ${row.target} is locked by a backupkit that seems to be running (${row.detail}).${advice}`);
                 failed = true;
                 break;

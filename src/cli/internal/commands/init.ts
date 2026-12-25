@@ -25,11 +25,12 @@ import { COMMAND_HELP } from "../help.js";
 export function initPath(configArg: string | undefined, deps: CliDeps): string {
     const verbatim = configArg ?? (deps.env.BACKUPKIT_CONFIG || undefined);
     if (verbatim !== undefined) {
-        if (verbatim.endsWith("/")) {
-            // It became a FILE of that name, where the folder of the config belongs.
-            throw new UsageError(`${verbatim} is a folder - name the file too: ${verbatim}config.jsonc`);
+        const path = normalizeConfigPath(verbatim, deps.env.HOME ?? homedir());
+        if (verbatim.endsWith("/") || deps.files.exists(`${path}/.`)) {
+            // It became a FILE of that name, where the folder of the config belongs. Or it is there: that was "a config", which --force could not overwrite.
+            throw new UsageError(`${verbatim} is a folder - name the file too: ${verbatim.replace(/\/+$/, "")}/config.jsonc`);
         }
-        return normalizeConfigPath(verbatim, deps.env.HOME ?? homedir());
+        return path;
     }
     if (deps.euid === 0) {
         return "/etc/backupkit/config.jsonc";

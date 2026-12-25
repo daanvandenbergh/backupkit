@@ -7,9 +7,9 @@
  */
 
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ResolvedTarget } from "../../config/types.js";
@@ -1858,6 +1858,139 @@ describe("run history", () => {
             expect(await left()).toBe(2);
         });
 
+        // A name is a time in whole seconds, and two targets of one `run` often make the same one. Each knew the newest snapshot of the
+        // other by its name, took that archive for its own, and deleted a good snapshot of the other one on every run, under "Success".
+        describe("two targets whose snapshots have the same names", () => {
+            /** What each of them copies: a folder with its name. As good as nothing of it is in a snapshot of the other. */
+            const seams = (name: string): Partial<BackupkitDeps> => ({
+                probeRemote: async () => "3.2.7",
+                loadKeysFn: async () => ({ sock: null, failures: new Map() }),
+                transfer: async (params) => {
+                    await mkdir(join(params.spec.dst.path, name), { recursive: true });
+                    return makeTransferResult();
+                },
+                estimate: async ({ spec }) => {
+                    const known = spec.linkDestBase !== null && existsSync(join(dirname(spec.dst.path), spec.linkDestBase, name));
+                    return makeStats({ filesTransferred: known ? 1 : 10 });
+                },
+            });
+            /** Both after four good days, each with its own archive: how to run them, and what is there. */
+            async function world(where: "local" | "remote") {
+                const fixture = await kit({ ssh: 'for last; do :; done; eval "$last"' });
+                const places = [fixture.destination, join(fixture.root, "db-archive")];
+                await mkdir(places[1], { mode: 0o700 });
+                const remote = where === "remote" ? await makeRemote(fixture.root) : null;
+                const engine = (index: number): Backupkit => {
+                    const path = places[index];
+                    const name = ["web", "db"][index];
+                    const over: Partial<ResolvedTarget> = { name, destination: path, dst: { kind: "local", path }, retention: { keepLast: 2 } };
+                    return again(fixture, seams(name), remote === null ? over : { ...over, dst: { kind: "remote", remote, path }, direction: "push", jail: false });
+                };
+                const days = async (...list: string[]) => {
+                    const last: TargetRunReport[] = [];
+                    for (const day of list) {
+                        fixture.clock.now = new Date(`2026-08-${day}T12:00:00Z`);
+                        last.splice(0, 2, (await engine(0).run()).targets[0], (await engine(1).run()).targets[0]);
+                    }
+                    return last;
+                };
+                const there = async (index: number): Promise<string[]> => (await readdir(places[index])).filter((name) => name.endsWith("Z")).map((name) => name.slice(8, 10)).sort();
+                expect((await days("01", "02", "03", "04")).map(({ status }) => status)).toEqual(["success", "success"]);
+                expect(await there(0)).toEqual(["03", "04"]);
+                return { fixture, places, engine, days, there };
+            }
+            const said = (count: number): unknown =>
+                expect.stringContaining(`there ${count === 1 ? "is 1 older snapshot" : `are ${count} older snapshots`} that no run of this target is known to have made here - no old ones are deleted`);
+            const strange = (count: number) => ({ status: "warning", error: said(count) });
+
+            it.each(["local", "remote"] as const)("and whose destinations are exchanged in the config, and put right again (%s)", async (where) => {
+                const { places, engine, days, there } = await world(where);
+                places.reverse();
+                // In the same window: nothing is due, by the name of the newest one, and that puts nothing on record.
+                expect((await engine(0).run()).targets).toEqual([]);
+                expect(await days("05", "06")).toMatchObject([strange(2), strange(2)]);
+                expect([await there(0), await there(1)]).toEqual([["03", "04", "05", "06"], ["03", "04", "05", "06"]]);
+                expect((await engine(0).prune()).targets[0]).toMatchObject({ executed: false, errors: [said(2)] });
+                places.reverse();
+                expect((await engine(0).status())[0]).toMatchObject({ lastSnapshot: "2026-08-04T120000Z", due: true });
+                expect(await days("07")).toMatchObject([strange(2), strange(2)]);
+                expect(await there(0)).toEqual(["03", "04", "05", "06", "07"]);
+                expect((await engine(0).prune({ force: true })).targets[0]).toMatchObject({ executed: true, errors: [] });
+                expect(await there(0)).toEqual(["06", "07"]);
+                expect((await days("08"))[0]).toMatchObject({ status: "success", error: null });
+            });
+
+            it("and whose disks come up in each other's place", async () => {
+                const { places, engine, days, there } = await world("local");
+                const swap = async (): Promise<void> => {
+                    await rename(places[0], `${places[0]}-away`);
+                    await rename(places[1], places[0]);
+                    await rename(`${places[0]}-away`, places[1]);
+                };
+                await swap();
+                // Before a run has looked at it, `prune` leaves all of it alone.
+                expect((await engine(0).prune()).targets[0]).toMatchObject({ errors: [], plan: { prune: [] } });
+                expect(await days("05", "06")).toMatchObject([strange(2), strange(2)]);
+                expect(await there(0)).toEqual(["03", "04", "05", "06"]);
+                await swap();
+                // Its own are still its own, and the two that the other one has put there are not.
+                expect(await days("07")).toMatchObject([strange(2), strange(2)]);
+                expect(await there(0)).toEqual(["03", "04", "05", "06", "07"]);
+            });
+
+            it("what somebody has accepted on one disk says nothing about the other", async () => {
+                const { places, engine, days, there } = await world("local");
+                const own = `${places[0]}-own`;
+                await rename(places[0], own);
+                // One less than on its own disk, which then had "one too many".
+                await rm(join(places[1], "2026-08-03T120000Z"), { recursive: true });
+                await rename(places[1], places[0]);
+                expect((await engine(0).prune({ force: true })).targets[0]).toMatchObject({ plan: { prune: [] }, errors: [] });
+                await rename(places[0], places[1]);
+                await rename(own, places[0]);
+                expect(await days("05")).toMatchObject([{ status: "success", error: null }, { status: "success", error: null }]);
+                expect([await there(0), await there(1)]).toEqual([["04", "05"], ["04", "05"]]);
+            });
+
+            it("and does not take back what was wrong with the other", async () => {
+                const { places, engine, days, there } = await world("local");
+                await mkdir(join(places[0], "2026-08-02T120000Z"));
+                await writeFile(join(places[0], "2026-08-02T120000Z", "old"), "x");
+                expect((await days("05"))[0]).toMatchObject({ status: "warning" });
+                const own = `${places[0]}-own`;
+                await rename(places[0], own);
+                await rename(places[1], places[0]);
+                await engine(0).prune({ force: true });
+                await rename(places[0], places[1]);
+                await rename(own, places[0]);
+                expect((await engine(0).status())[0].lastWarning).toContain("1 older snapshot appeared");
+                expect((await days("06"))[0]).toMatchObject({ status: "warning" });
+                expect(await there(0)).toEqual(["02", "03", "04", "05", "06"]);
+            });
+        });
+
+        // A bigger disk in the place of the old one: another folder, with the same snapshots.
+        it.each([
+            { how: "with its file times", copied: 1, after: { status: "success", error: null }, left: 2 },
+            { how: "without them, which nobody can tell from the archive of something else", copied: 10, after: { status: "warning" }, left: 4 },
+        ])("an archive that was copied to another disk in the same place, $how", async ({ copied, after, left }) => {
+            const seams = { transfer: savesFile, estimate: async () => makeStats({ filesTransferred: copied }) };
+            const fixture = await kit({ target: { retention: { keepLast: 3 } }, deps: seams });
+            const day = (at: string): void => void (fixture.clock.now = new Date(`2026-08-${at}T12:00:00Z`));
+            for (const at of ["01", "02", "03"]) {
+                day(at);
+                await again(fixture, seams).run();
+            }
+            await rename(fixture.destination, `${fixture.destination}-old`);
+            await cp(`${fixture.destination}-old`, fixture.destination, { recursive: true, preserveTimestamps: true });
+            await chmod(fixture.destination, 0o700);
+            const engine = () => again(fixture, seams, { retention: { keepLast: 2 } });
+            expect((await engine().status())[0]).toMatchObject({ due: false, lastSnapshot: "2026-08-03T120000Z" });
+            day("04");
+            expect((await engine().run()).targets[0]).toMatchObject(after);
+            expect((await readdir(fixture.destination)).filter((name) => name.endsWith("Z"))).toHaveLength(left);
+        });
+
         // The config of one server on another one, with the same schedule: `db` never had a first run, `run` said that there
         // was nothing to do, and `status` showed the snapshot of `web` as its last backup.
         it.each([
@@ -2066,6 +2199,21 @@ describe("run history", () => {
             fixture.clock.now = new Date("2026-08-10T12:00:01Z");
             expect((await again(fixture).status())[0]).toMatchObject({ due: false });
             expect((await again(fixture).run()).targets).toEqual([]);
+            // Nor does it become the one of another target on a day that everything has changed.
+            fixture.clock.now = new Date("2026-08-11T12:00:00Z");
+            const changed = { transfer: savesFile, estimate: async () => makeStats({ filesTransferred: 10 }) };
+            expect((await again(fixture, changed).run()).targets[0]).toMatchObject({ status: "success", error: null });
+        });
+
+        // "there is NO successful backup on record", next to an archive with one of an hour ago.
+        it("a dry run that finds the last backup in the archive says when it was, also when no report does", async () => {
+            const fixture = await kit();
+            await again(fixture, { transfer: savesFile }).run();
+            await rm(join(fixture.stateDir, "runs"), { recursive: true });
+            fixture.clock.now = new Date("2026-08-11T12:00:00Z");
+            const estimate: BackupkitDeps["estimate"] = async ({ compare }) => makeStats({ filesTransferred: 1, totalFiles: compare === true ? 10 : 0 });
+            const [report] = (await again(fixture, { estimate }).run({ dryRun: true })).targets;
+            expect(report).toMatchObject({ status: "failed", reason: "content-collapse", lastSuccessAt: "2026-08-10T12:00:00.000Z" });
         });
 
         it("a target with a new name goes on with its own archive", async () => {
@@ -2081,9 +2229,11 @@ describe("run history", () => {
         // Two servers behind one router: the second had "had its backup", and then lost what was on it.
         it("another port is another server", async () => {
             const over: Partial<ResolvedTarget> = { mode: "mirror", retention: null, minFree: null, direction: "push", jail: false };
-            const fixture = await kit({ target: over });
+            // With a key of its own, and nobody who loads it: the real one started an ssh-agent that outlived the test.
+            const fixture = await kit({ target: over, ssh: "exit 1" });
+            const seams = { ...source(10), probeRemote: async () => "3.2.7", loadKeysFn: async () => ({ sock: null, failures: new Map() }) };
             const on = async (port: number) =>
-                again(fixture, source(10), { ...over, dst: { kind: "remote", remote: { ...(await makeRemote(fixture.root)), port }, path: "/srv/www" } });
+                again(fixture, seams, { ...over, dst: { kind: "remote", remote: { ...(await makeRemote(fixture.root)), port }, path: "/srv/www" } });
             await (await on(22)).run({ force: true });
             await (await on(2202)).run({ force: true });
             const archives = (await reports(fixture)).map(({ archive }) => archive);

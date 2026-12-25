@@ -34,6 +34,8 @@ The copy runs `rsync -a --sparse -H --no-inc-recursive --numeric-ids --chmod=ug-
 - **device nodes, fifos, and sockets are skipped**, exactly as they were on the way in, unless that target sets `"preserveDevices": true` in its [rsync options](/configuration/).
 - **on a disk without hard links** (exFAT, most network shares) every name of a file with several names becomes a file of its own, and `-H` is left out.
 - **owners, permissions, times or extended attributes that could not be set**, because the disk does not keep them or you may not read the restored file yourself, are not a failure when every file is there: the restore warns about them.
+- **files from a push target have lost their owners** unless the push logs in to the server as root: they all belong to [the account there](/push-vs-pull/#what-a-push-does-not-keep).
+- **access control lists and creation dates are in no backup**, and neither are extended attributes, such as the tags and comments of Finder, unless the target sets `"xattrs": true`.
 - **files and directories from a push target are readable by their owner, and directories writable**, also when they were not at the source: a file with mode `0000` comes back as `0400`. Without that, the account on the archive server could not restore such a file, or ever delete the snapshot again. The same goes for an archive that was written without root to a disk without extended attributes. Nobody else gets access that they did not have. A file that was read-only for its owner can come back writable for them, when a later backup to a server without the [push jail](/security-model/#the-push-jail) was interrupted and the file was deleted at the source before it went on.
 
 **Use `restore` rather than `cp` on an archive that was written without root, or to a disk that ignores owners.** Backupkit then cannot give files their real owner, or a mode such as `0400`, so it records them in an extended attribute next to the file - and on Linux it stores a symlink as a small text file. `restore` reads those records (`--fake-super`) and gives back the real thing; a plain copy gives you the stand-ins.
@@ -103,9 +105,11 @@ A restore does not wait for a running backup, and a backup does not wait for a r
 
 ## Verify the copy
 
-Add `--verify` for an integrity check after the copy. It runs a second `rsync --checksum --dry-run --itemize-changes` pass over the snapshot and the restored tree; if the content of anything differs, the restore fails and lists up to 20 of the differing entries as rsync itemize lines. Owners, modes and attributes are not compared, because not every disk can store them. (Files that vanished from the source mid-pass are tolerated, not treated as a mismatch. A pass whose output is too long to read in full is not: that fails too.)
+Add `--verify` for an integrity check after the copy. It runs a second `rsync --checksum --dry-run --itemize-changes` pass over the snapshot and the restored tree; if the content of anything differs, the restore fails and lists up to 20 of the differing entries as rsync itemize lines. Owners, modes and attributes are not compared, because not every disk can store them. (Files that vanished from the source mid-pass are tolerated, not treated as a mismatch.)
 
-The verify pass runs **after** the copy is on disk, and a failure cleans nothing up: the restored tree stays where it is, so delete it or pick a new `--output` before retrying - restore refuses an existing path.
+A dropped connection is retried here as well. When the pass cannot be finished, the restore fails with `restore verify did not finish` and the reason. That says nothing about the copy: everything is in `--output`, and it was not checked.
+
+The verify pass runs **after** the copy is on disk, and a failure cleans nothing up: the restored tree stays where it is, so rename or delete it, or pick a new `--output`, before retrying - restore refuses an existing path.
 
 ```bash
 backupkit restore var-www latest --output /tmp/restored-www --verify

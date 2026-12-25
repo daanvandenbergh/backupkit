@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResolvedTarget } from "../../config/types.js";
 import type { TargetStatus } from "../../engine/types.js";
 import { SshError } from "../../shared/errors.js";
+import type { ResolvedRemote } from "../../shared/types.js";
 import { logStyleFor } from "../internal/context.js";
 import { main } from "../main.js";
 import { fakeDeps, makeConfig, makeRunReport, makeTarget, type FakeDeps, type FakeEngine } from "./fakes.js";
@@ -1058,6 +1059,9 @@ describe("unlock", () => {
             "Error: web is locked by a backupkit that seems to be running (pid 4242 on mbprodaan). " +
                 "Stop it, or clear the lock with `backupkit unlock web --force` when you are sure that it is gone.",
         );
+        // The config that was named here has to be named there too.
+        expect(await main(["unlock", "--config", "/srv/my conf.jsonc"], h.deps)).toBe(1);
+        expect(h.err.at(-1)).toContain("`backupkit unlock web --force --config '/srv/my conf.jsonc'`");
     });
 
     // It ended with `--force`, which this user cannot do: EACCES.
@@ -1130,6 +1134,32 @@ describe("check", () => {
             expect.stringMatching(/^Warning: targets a, c log in with the same key\..*Give each its own entry in "remotes", with its own key\.$/),
             expect.stringContaining("targets d, e log in"),
         ]);
+    });
+
+    // The files of ten accounts, all of them of the account "backup" after a restore.
+    it.each([
+        { what: "root pushes to another account", over: {}, euid: 0, user: "backup", says: true },
+        { what: "root pushes to root", over: {}, euid: 0, user: "root", says: false },
+        { what: "nobody knows the account of an alias", over: {}, euid: 0, user: null, says: false },
+        { what: "somebody pushes their own files", over: {}, euid: 501, user: "backup", says: false },
+        { what: "owners are not asked for", over: { preserveOwnership: false }, euid: 0, user: "backup", says: false },
+        { what: "the target is switched off", over: {}, enabled: false, euid: 0, user: "backup", says: false },
+    ])("says whose the files on the server are: $what", async ({ over, enabled = true, euid, user, says }) => {
+        for (const kind of ["alias", "explicit"] as const) {
+            if (kind === "explicit" && user === null) {
+                continue;
+            }
+            const remote = (
+                kind === "alias" ? { kind, restrictedShell: false, name: "srv", alias: "myserver" } : { kind, restrictedShell: false, name: "srv", host: "h", user, port: 22 }
+            ) as ResolvedRemote;
+            const base = makeTarget({ name: "www", direction: "push", remoteName: "srv", dst: { kind: "remote", remote, path: "/srv/b" }, destination: "/srv/b" });
+            const targets = [{ ...base, enabled, rsync: { ...base.rsync, ...over } }];
+            const h = fakeDeps({ euid, config: { ...makeConfig({ configPath: "/etc/backupkit/config.jsonc", stateDir: "/var/lib/backupkit", targets }), remotes: { srv: remote } } });
+            const resolved = kind === "alias" && user !== null ? { hostname: "h", user, port: "22", proxied: false } : null;
+            h.engine.checkReport = { ...h.engine.checkReport, remotes: [{ remote: "srv", kind, reachable: true, rsyncVersion: "3.4.1", resolved, error: null }] };
+            await main(["check"], h.deps);
+            expect(h.out.filter((line) => line.includes("Note: push target www logs in as"))).toHaveLength(says ? 1 : 0);
+        }
     });
 
     it("prints a note for each jail-disabled push target instead of a jail line", async () => {

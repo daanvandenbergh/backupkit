@@ -182,7 +182,7 @@ describe("the command that puts it right", () => {
     it.each([
         ["a state directory", { stateDir: "/srv/My State" }, dir(0o755, 501), "chmod 700 '/srv/My State'"],
         ["a log file", { loggingFile: "/srv/My State" }, file(0o644, 501), "chmod 640 '/srv/My State'"],
-        ["a log file others can write", { loggingFile: "/srv/My State" }, file(0o666, 501), "chmod go-w '/srv/My State'"],
+        ["a log file others can write", { loggingFile: "/srv/My State" }, file(0o666, 501), "chmod 640 '/srv/My State'"],
     ])("can be pasted: %s", async (_label, input, info, command) => {
         const { deps } = makeDeps(501, { ...goodEntries(501), "/srv/My State": info });
         await expect(checkAll({ ...baseInput([]), ...input }, deps)).rejects.toThrow(`run: ${command}`);
@@ -593,7 +593,8 @@ describe("checkFilePermissions - logging.file", () => {
             /the directory holding the log file, \/var\/log\/backupkit is group\/other-writable/,
         ],
         ["log directory is a file", "/var/log/backupkit", file(0o644, 501), /the directory holding the log file is not a directory: .*/],
-        ["log file group-writable", LOG_PATH, file(0o664, 501), /log file .* is group\/other-writable/],
+        ["log file group-writable", LOG_PATH, file(0o664, 501), /log file .* is group\/other-accessible/],
+        ["log file that only its group may write", LOG_PATH, file(0o620, 501), /log file .* is group\/other-accessible/],
         ["log file foreign-owned", LOG_PATH, file(0o644, 777), /log file .* owned by uid 777/],
         ["log file is a symlink or fifo", LOG_PATH, other(0o644, 501), /log file .* is not a regular file/],
         ["log file is a directory", LOG_PATH, dir(0o755, 501), /log file .* is not a regular file/],

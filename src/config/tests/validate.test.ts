@@ -521,10 +521,23 @@ describe("targets", () => {
     it("warns that an exception with ! is none, and that a lone ! cancels the list", () => {
         const { warnings, targets } = validate(base({ targets: { t1: { ...TARGET, exclude: ["*.log", "!keep.log", "!"] } } }));
         expect(warnings).toEqual([
-            'targets.t1.exclude: "!keep.log" takes nothing back from the other patterns, and only excludes what is called that - to keep "keep.log" in the backup, write "+ keep.log" before the pattern that excludes it (if that is the name, write "- !keep.log")',
+            'targets.t1.exclude: "!keep.log" takes nothing back from the other patterns, and only excludes what is called that - to keep "keep.log" in the backup, write "+ keep.log" at the start of the list instead (if that is the name, write "- !keep.log")',
             'targets.t1.exclude: "!" cancels every pattern before it',
         ]);
         expect(targets[0].target.exclude).toEqual(["*.log", "!keep.log", "!"]);
+    });
+
+    // What the warning said to write kept nothing either, and it was gone: rsync never looks into a folder that is left out.
+    it("says what does keep a file in a folder that is left out", () => {
+        const { warnings } = validate(base({ targets: { t1: { ...TARGET, exclude: ["uploads/", "!uploads/customers.db"] } } }));
+        expect(warnings).toEqual([expect.stringContaining('write "+ uploads/", "+ uploads/customers.db", "uploads/*" at the start of the list instead')]);
+    });
+
+    it.each([
+        [["+ uploads/customers.db", "uploads/"], '"+ uploads/customers.db" keeps nothing, because "uploads/" leaves out the folder "uploads", and nothing in it is looked at - write "+ uploads/", "+ uploads/customers.db", "uploads/*" at the start of the list instead'],
+        [["*.log", "+ keep.log"], '"+ keep.log" keeps nothing, because "*.log" comes before it, and the first pattern that matches decides - write "+ keep.log" at the start of the list instead'],
+    ])("warns about an exception that keeps nothing: %j", (exclude, says) => {
+        expect(validate(base({ targets: { t1: { ...TARGET, exclude } } })).warnings).toEqual([`targets.t1.exclude: ${says}`]);
     });
 
     // The docs say that an exception goes first.
@@ -533,7 +546,7 @@ describe("targets", () => {
         expect(warnings).toEqual([expect.stringContaining('"!keep.log" takes nothing back from the other patterns')]);
     });
 
-    it.each([[["!Archive"]], [["- !Archive", "*.log"]], [["!", "*.log"]], [["+ keep.log", "*.log"]], [["*.log", "a!b"]]])("does not warn about %j", (exclude) => {
+    it.each([[["!Archive"]], [["- !Archive", "*.log"]], [["!", "*.log"]], [["+ keep.log", "*.log"]], [["*.log", "a!b"]], [["+ up/", "+ up/a", "up/*"]], [["+ */", "+ *.js", "*"]]])("does not warn about %j", (exclude) => {
         expect(validate(base({ targets: { t1: { ...TARGET, exclude } } })).warnings).toEqual([]);
     });
 

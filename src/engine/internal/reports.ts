@@ -120,7 +120,7 @@ export async function writeTargetReport(stateDir: string, report: TargetRunRepor
 /** Whether `value` is absent, or an object with the text `name` and the number `count`, as the history fields have them. */
 function isMark(value: unknown, name: string, count: string): boolean {
     const mark = (value ?? { [name]: "", [count]: 0 }) as Record<string, unknown>;
-    return typeof mark[name] === "string" && typeof mark[count] === "number" && areNames(mark.strangers) && areNames(mark.others);
+    return typeof mark[name] === "string" && typeof mark[count] === "number" && areNames(mark.strangers) && areNames(mark.others) && typeof (mark.folder ?? "") === "string";
 }
 
 /** Whether `value` is absent, or a list of names. */
@@ -596,13 +596,26 @@ export interface HistoryMark {
     others?: string[];
     /** Those of the `others` that were not among them at the last run: they are worth a line in the log. Never in a report. */
     appeared?: string[];
+    /** The folder of the archive that this is about (`TargetRunReport.folders`), when a run on this machine wrote to it. */
+    folder?: string;
 }
 
+/**
+ * Whether a folder that a run wrote to is certainly not the one that the archive is in now. The names of the snapshots do not
+ * tell: they are times in whole seconds, and two targets that start together make the same ones. With their disks exchanged
+ * each took the archive of the other for its own, and retention deleted it, a snapshot a day.
+ */
+export type IsAway = (folder: string | undefined) => boolean;
+
+/** For an archive on a server: nothing is known of its folder. */
+const nobodyKnows: IsAway = () => false;
+
 /** Whether the mark on `report` is about the archive with the snapshots `complete`, and not about another disk in its place. */
-function isAbout(report: TargetRunReport | undefined, complete: readonly string[]): boolean {
+function isAbout(report: TargetRunReport | undefined, complete: readonly string[], isAway: IsAway): boolean {
     const mark = report === undefined ? null : markOn(report);
     return (
         mark !== null &&
+        !isAway(mark.folder) &&
         ([mark.newest, ...(mark.strangers ?? [])].some((name) => complete.includes(name)) ||
             // The mark that a tripped run hands on is older than the run, and all of its snapshots can be gone.
             (Boolean(report?.historyInsertion) && !report?.historyAccepted && complete.includes(report?.snapshot ?? "")))
@@ -617,16 +630,17 @@ function isAbout(report: TargetRunReport | undefined, complete: readonly string[
  * planted ones. The guard stays up until the extra names are gone or
  * `backupkit prune --force` accepts them (`historyAccepted`).
  */
-function markOn({ snapshot, completeCount, historyAccepted, historyInsertion, historyMark, others }: TargetRunReport): HistoryMark | null {
+function markOn({ snapshot, completeCount, historyAccepted, historyInsertion, historyMark, others, folders }: TargetRunReport): HistoryMark | null {
+    const place = folders?.[0] === undefined ? {} : { folder: folders[0] };
     if (historyAccepted) {
         return historyAccepted;
     }
     if (historyInsertion) {
         const { previousNewest: newest, previousCount: count, strangers, others: left } = historyInsertion;
-        return { newest, count, ...(strangers === undefined ? {} : { strangers }), ...(left === undefined ? {} : { others: left }) };
+        return { newest, count, ...(strangers === undefined ? {} : { strangers }), ...(left === undefined ? {} : { others: left }), ...place };
     }
     return snapshot !== null && typeof completeCount === "number"
-        ? { newest: snapshot, count: completeCount - (others?.length ?? 0), ...(others === undefined ? {} : { others }) }
+        ? { newest: snapshot, count: completeCount - (others?.length ?? 0), ...(others === undefined ? {} : { others }), ...place }
         : (historyMark ?? null);
 }
 
@@ -637,9 +651,14 @@ function markOn({ snapshot, completeCount, historyAccepted, historyInsertion, hi
  * with the other's every swap looked like planted snapshots. When none is known
  * to be, it is the newest of all: a false alarm costs disk, a missed one the archive.
  */
-function historyReport(reports: readonly TargetRunReport[], complete: readonly string[]): TargetRunReport | undefined {
+function historyReport(reports: readonly TargetRunReport[], complete: readonly string[], isAway: IsAway): TargetRunReport | undefined {
     const marked = reports.filter((report) => markOn(report) !== null);
-    return marked.find((report) => isAbout(report, complete)) ?? marked[0];
+    return marked.find((report) => isAbout(report, complete, isAway)) ?? marked[0];
+}
+
+/** Whether a run on record has counted the archive with the snapshots `complete`, and so has seen whose they are. */
+export function isJudged(complete: readonly string[], reports: readonly TargetRunReport[], isAway: IsAway = nobodyKnows): boolean {
+    return reports.some((report) => isAbout(report, complete, isAway));
 }
 
 /**
@@ -649,8 +668,8 @@ function historyReport(reports: readonly TargetRunReport[], complete: readonly s
  * (`TargetRunReport.historyMark`): 50 failures in a row pushed out every other
  * report, and the next good run deleted the real snapshots and kept the planted ones.
  */
-export function newestHistoryMark(reports: readonly TargetRunReport[], complete: readonly string[] = []): HistoryMark | null {
-    const report = historyReport(reports, complete);
+export function newestHistoryMark(reports: readonly TargetRunReport[], complete: readonly string[] = [], isAway: IsAway = nobodyKnows): HistoryMark | null {
+    const report = historyReport(reports, complete, isAway);
     return report === undefined ? null : markOn(report);
 }
 
@@ -662,11 +681,11 @@ export function newestHistoryMark(reports: readonly TargetRunReport[], complete:
  * that one was backed up at the same times, and this one never: `run` and `status` said
  * that all was well.
  */
-export function ownAmong(names: readonly string[], reports: readonly TargetRunReport[], made: ReadonlySet<string>): string[] {
-    const report = historyReport(reports, names);
+export function ownAmong(names: readonly string[], reports: readonly TargetRunReport[], made: ReadonlySet<string>, isAway: IsAway = nobodyKnows): string[] {
+    const report = historyReport(reports, names, isAway);
     const mark = report === undefined ? null : markOn(report);
     const counted = names.filter((name) => mark !== null && name <= mark.newest && !isForeign(name, mark));
-    const known = new Set(mark !== null && isAbout(report, names) && counted.length <= mark.count ? counted : []);
+    const known = new Set(mark !== null && isAbout(report, names, isAway) && counted.length <= mark.count ? counted : []);
     return names.filter((name) => made.has(name) || known.has(name));
 }
 
@@ -700,10 +719,15 @@ export interface SeenArchive {
  * Both targets that write to one archive see it, also the one that was there first. Its own retention took the
  * snapshots of the other one for its newest ones, and deleted its own.
  */
-export function markFor(complete: readonly string[], reports: readonly TargetRunReport[], { newest, strange, ours }: SeenArchive): HistoryMark | null {
-    const report = historyReport(reports, complete);
+export function markFor(
+    complete: readonly string[],
+    reports: readonly TargetRunReport[],
+    { newest, strange, ours }: SeenArchive,
+    isAway: IsAway = nobodyKnows,
+): HistoryMark | null {
+    const report = historyReport(reports, complete, isAway);
     const mark = report === undefined ? null : markOn(report);
-    const here = isAbout(report, complete) ? mark : null;
+    const here = isAbout(report, complete, isAway) ? mark : null;
     if (newest === undefined || (!strange && here === null)) {
         return mark;
     }
@@ -729,10 +753,10 @@ export function markFor(complete: readonly string[], reports: readonly TargetRun
  * all of them: another disk in the same place, or one where somebody has deleted every snapshot of this target, and left those
  * of another one. None when there is no run on record at all: then the archive is judged as it is.
  */
-export function leftAlone(complete: readonly string[], reports: readonly TargetRunReport[], made: ReadonlySet<string>): string[] {
-    const report = historyReport(reports, complete);
+export function leftAlone(complete: readonly string[], reports: readonly TargetRunReport[], made: ReadonlySet<string>, isAway: IsAway = nobodyKnows): string[] {
+    const report = historyReport(reports, complete, isAway);
     const mark = report === undefined ? null : markOn(report);
-    const known = isAbout(report, complete);
+    const known = isAbout(report, complete, isAway);
     return mark === null ? [] : complete.filter((name) => !made.has(name) && (mark.others?.includes(name) || name > mark.newest || !known));
 }
 
@@ -794,13 +818,16 @@ export async function acceptHistory(
     reports: readonly TargetRunReport[],
     complete: readonly string[],
     mark: HistoryMark,
+    isAway: IsAway = nobodyKnows,
 ): Promise<void> {
     // The last backup as well, when runs have failed since: `status` went on asking for the `prune` that had just been done.
     // Not one to another disk in the same place: nobody has looked at that one, and the next run deleted what was on it.
-    const last = reports.find((one) => completed(one) && one.historyInsertion && complete.includes(one.snapshot ?? ""));
-    for (const report of new Set([historyReport(reports, complete), last])) {
+    const last = reports.find((one) => completed(one) && one.historyInsertion && complete.includes(one.snapshot ?? "") && !isAway(one.folders?.[0]));
+    for (const report of new Set([historyReport(reports, complete, isAway), last])) {
         if (report !== undefined) {
-            await writeTargetReport(stateDir, { ...report, error: without(report.error, insertionProblem(report)), historyAccepted: mark });
+            // What a run found wrong on the other disk is still wrong there.
+            const error = isAway(report.folders?.[0]) ? report.error : without(report.error, insertionProblem(report));
+            await writeTargetReport(stateDir, { ...report, error, historyAccepted: mark });
         }
     }
 }
@@ -1032,7 +1059,8 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
         const own = validDate(report.startedAt);
         lastSuccessAt = latestBackup(lastSuccessAt, own, now);
         // Not once a later backup is known, which another run made.
-        if (report.status === "warning" && (lastSuccessAt?.getTime() ?? 0) <= (own?.getTime() ?? 0)) {
+        // 2.5.0 called one of a source that has shrunk a success, and `prune` refuses for it.
+        if ((report.status === "warning" || shrunk(report)) && (lastSuccessAt?.getTime() ?? 0) <= (own?.getTime() ?? 0)) {
             // The error says it all, except which files are missing.
             const missing = report.skippedFiles.length > 0 || (report.mergedNames ?? 0) > 0;
             const caveat = missing && !shrunk(report) ? snapshotCaveat(report) : null;

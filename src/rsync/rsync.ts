@@ -986,6 +986,8 @@ export async function dryRunStats(params: {
     execFn?: ExecFn;
     /** Count what is not in the snapshot before, also on a disk where an unchanged file has to be copied again. */
     compare?: boolean;
+    /** Abort signal: set = start no further attempts. */
+    signal?: AbortSignal;
 }): Promise<RsyncStats> {
     const execFn = params.execFn ?? exec;
     const { dst, mirror, separateLinks } = params.spec;
@@ -1028,6 +1030,7 @@ export async function dryRunStats(params: {
         CONTROL_RETRY_POLICY,
         params.log,
         "sizing up the changes",
+        params.signal,
     );
 }
 

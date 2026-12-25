@@ -62,7 +62,7 @@ function makeDeps(store: FakeStore, overrides: Partial<TargetRunnerDeps> = {}): 
         diskLowTargets: new Set(),
         previousStats: async () => null,
         previousHistory: async () => null,
-        ours: async (names) => names,
+        ours: async (names) => names, byName: async () => [],
         sort: allGood,
         removeEmpty: (name) => store.removeEmpty(name),
         lastSuccessAt: async () => null,
@@ -686,6 +686,16 @@ describe("runTarget pipeline", () => {
         expect(diskLow.has("web")).toBe(false);
         expect(lines.some((line) => line.includes("disk space recovered"))).toBe(true);
         expect(lines.filter((line) => line.includes("backing up"))).toHaveLength(1);
+    });
+
+    // "1 target checked", and every real run was refused.
+    it("a dry run is refused as well, and is not without a floor", async () => {
+        const store = new FakeStore();
+        store.free = 5000;
+        const deps = makeDeps(store, { estimate: fakeEstimate(1000) });
+        const target = makeTarget({ minFree: { kind: "bytes", bytes: 10_000 } });
+        expect(await runTarget(target, deps, { dryRun: true })).toMatchObject({ status: "skipped", reason: "disk-low", error: expect.stringContaining("free") as string });
+        expect(await runTarget({ ...target, minFree: null }, deps, { dryRun: true })).toMatchObject({ status: "success", reason: "dry-run" });
     });
 
     // "needs 256.0 MiB plus a 35.0 MiB floor, only 699.4 MiB free", of a disk that was short of inodes.

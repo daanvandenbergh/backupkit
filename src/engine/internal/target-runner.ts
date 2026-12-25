@@ -109,6 +109,11 @@ export interface TargetRunnerDeps {
      */
     ours: (names: string[]) => Promise<string[]>;
     /**
+     * Those of them that are so by nothing but their name: this target made one of that name in another archive, and no run on
+     * record has looked at this one. It can have been moved here. Or it is the one of another target that starts at the same times.
+     */
+    byName: (names: string[]) => Promise<string[]>;
+    /**
      * When this target last completed a backup, or null when none is on record -
      * what tells a brand-new archive from one whose disk is not mounted.
      */
@@ -1120,7 +1125,8 @@ export async function runTarget(
             const contents = await deps.sort(listed);
             const complete = contents.good;
             const newest = complete.at(-1) ?? null;
-            const ours = await deps.ours(complete);
+            let ours = await deps.ours(complete);
+            const byName = await deps.byName(complete);
             lastBackup = parseSnapshotName(splitFutureSnapshots(ours, start).genuine.at(-1) ?? "");
             const onlyFiles = options.dryRun !== true && (await deleteEmpty(contents, deps));
             if (onlyFiles) {
@@ -1154,18 +1160,19 @@ export async function runTarget(
             // the same files, or the run reports are gone. What would have to be copied tells. Asked before the
             // transfer, and as if there were no unfinished one: a link that drops halfway leaves counts that say nothing.
             let strange = false;
-            if (newest !== null && newest <= formatSnapshotName(deps.now()) && !ours.includes(newest)) {
+            if (newest !== null && newest <= formatSnapshotName(deps.now()) && (!ours.includes(newest) || byName.includes(newest))) {
                 const dst = partialEndpoint(target, formatSnapshotName(new Date(start.getTime() + 1000)));
                 const { totalFiles, folders, filesTransferred, createdFiles, createdFolders } = await deps.estimate({
-                    rsyncBin: deps.rsyncBin, spec: { ...spec, dst }, log: deps.log, env: deps.env, execFn: execWithSignal, compare: true,
+                    rsyncBin: deps.rsyncBin, spec: { ...spec, dst }, log: deps.log, env: deps.env, execFn: execWithSignal, signal: options.signal, compare: true,
                 });
                 const files = totalFiles - folders;
                 strange = files === 0 || Math.max(filesTransferred, createdFiles - createdFolders) * 2 > files;
                 if (strange) {
+                    ours = ours.filter((name) => !byName.includes(name));
                     // There is little to link to in that one, and every backup of two targets in turns was a full copy.
                     spec.linkDestBase = ours.at(-1) ?? newest;
                 } else {
-                    ours.push(newest);
+                    ours = [...ours.filter((name) => name !== newest), newest];
                     lastBackup = parseSnapshotName(newest);
                 }
             }
@@ -1223,59 +1230,11 @@ export async function runTarget(
 
             const starting = `${startLine(target, `snapshot ${snapName}`, options)}${resumed ? " (resuming the unfinished run)" : ""}`;
 
-            // Dry-run: estimate only - no claim, no transfer, no writes; retention planned, not executed.
-            if (options.dryRun === true) {
-                deps.log.info(starting);
-                const estimated = await deps.estimate({ rsyncBin: deps.rsyncBin, spec, log: deps.log, env: deps.env, execFn: execWithSignal });
-                stats = {
-                    filesTransferred: 0,
-                    bytesTransferred: 0,
-                    totalFiles: estimated.totalFiles,
-                    deltaBytes: estimated.totalTransferredSize,
-                };
-                const empty = emptySource(estimated.totalFiles, contents.hasFiles, await deps.previousStats());
-                if (empty !== null) {
-                    logRunFailure(deps, new Error(empty), empty, start);
-                    return report("failed", "content-collapse", empty);
+            /** What the disk of the archive is short of for what is to be copied, or null. A dry run asks as well: it said that all was well, and every real one was refused. */
+            const shortage = async (estimated: RsyncStats): Promise<string | null> => {
+                if (target.minFree === null) {
+                    return null;
                 }
-                const mark = await markOf(complete);
-                const insertion = detectHistoryInsertion(complete, mark);
-                const held =
-                    insertion !== null
-                        ? insertionProblem({ target: target.name, historyInsertion: insertion })[0]
-                        : collapseAgainst(await deps.previousStats(), stats) !== null
-                          ? "the source has far fewer files than an earlier backup"
-                          : null;
-                if (target.retention !== null && held !== null) {
-                    deps.log.info(`dry run: retention would delete nothing: ${held}`);
-                } else if (target.retention !== null) {
-                    // With the snapshot that a real run would make.
-                    const planned = { ...contents, good: [...complete, snapName] };
-                    const plan = planPruning([...listed, snapName], planned, target.retention, start, mark?.others);
-                    deps.log.info(`dry run: retention would prune ${plan.prune.length} snapshot${plan.prune.length === 1 ? "" : "s"}`, {
-                        count: plan.prune.length,
-                    });
-                }
-                return report("success", "dry-run", null);
-            }
-
-            // For the disk guard, and for a run that has something to lose: a
-            // transfer from an empty source first deletes what an interrupted
-            // run had sent, so after the transfer is too late to look.
-            const estimated =
-                target.minFree === null && !resumed
-                    ? null
-                    : await deps.estimate({ rsyncBin: deps.rsyncBin, spec, log: deps.log, env: deps.env, execFn: execWithSignal });
-            if (estimated !== null) {
-                const empty = emptySource(estimated.totalFiles, contents.hasFiles, await deps.previousStats(), resumed ? estimated.deletedFiles : 0);
-                if (empty !== null) {
-                    logRunFailure(deps, new Error(empty), empty, start);
-                    return report("failed", "content-collapse", empty);
-                }
-            }
-
-            // Disk guard (skipped entirely when minFree is false).
-            if (target.minFree !== null && estimated !== null) {
                 // Through the STORE, like every other archive-filesystem fact
                 // this pipeline reads: that is what puts it behind the shutdown
                 // signal and the truncated-output refusal. The engine used to
@@ -1316,11 +1275,71 @@ export async function runTarget(
                             },
                         );
                     }
-                    return report("skipped", "disk-low", short);
-                }
-                if (deps.diskLowTargets.delete(target.name)) {
+                } else if (deps.diskLowTargets.delete(target.name)) {
                     deps.log.info("disk space recovered - resuming runs");
                 }
+                return short;
+            };
+
+            // Dry-run: estimate only - no claim, no transfer, no writes; retention planned, not executed.
+            if (options.dryRun === true) {
+                deps.log.info(starting);
+                const estimated = await deps.estimate({ rsyncBin: deps.rsyncBin, spec, log: deps.log, env: deps.env, execFn: execWithSignal, signal: options.signal });
+                stats = {
+                    filesTransferred: 0,
+                    bytesTransferred: 0,
+                    totalFiles: estimated.totalFiles,
+                    deltaBytes: estimated.totalTransferredSize,
+                };
+                const empty = emptySource(estimated.totalFiles, contents.hasFiles, await deps.previousStats());
+                if (empty !== null) {
+                    logRunFailure(deps, new Error(empty), empty, start);
+                    return report("failed", "content-collapse", empty);
+                }
+                const low = await shortage(estimated);
+                if (low !== null) {
+                    return report("skipped", "disk-low", low);
+                }
+                const mark = await markOf(complete);
+                const insertion = detectHistoryInsertion(complete, mark);
+                const held =
+                    insertion !== null
+                        ? insertionProblem({ target: target.name, historyInsertion: insertion })[0]
+                        : collapseAgainst(await deps.previousStats(), stats) !== null
+                          ? "the source has far fewer files than an earlier backup"
+                          : null;
+                if (target.retention !== null && held !== null) {
+                    deps.log.info(`dry run: retention would delete nothing: ${held}`);
+                } else if (target.retention !== null) {
+                    // With the snapshot that a real run would make.
+                    const planned = { ...contents, good: [...complete, snapName] };
+                    const plan = planPruning([...listed, snapName], planned, target.retention, start, mark?.others);
+                    deps.log.info(`dry run: retention would prune ${plan.prune.length} snapshot${plan.prune.length === 1 ? "" : "s"}`, {
+                        count: plan.prune.length,
+                    });
+                }
+                return report("success", "dry-run", null);
+            }
+
+            // For the disk guard, and for a run that has something to lose: a
+            // transfer from an empty source first deletes what an interrupted
+            // run had sent, so after the transfer is too late to look.
+            const estimated =
+                target.minFree === null && !resumed
+                    ? null
+                    : await deps.estimate({ rsyncBin: deps.rsyncBin, spec, log: deps.log, env: deps.env, execFn: execWithSignal, signal: options.signal });
+            if (estimated !== null) {
+                const empty = emptySource(estimated.totalFiles, contents.hasFiles, await deps.previousStats(), resumed ? estimated.deletedFiles : 0);
+                if (empty !== null) {
+                    logRunFailure(deps, new Error(empty), empty, start);
+                    return report("failed", "content-collapse", empty);
+                }
+            }
+
+            // Disk guard (skipped entirely when minFree is false).
+            const short = estimated === null ? null : await shortage(estimated);
+            if (short !== null) {
+                return report("skipped", "disk-low", short);
             }
 
             // Not before the guards: the daemon announced a backup every five

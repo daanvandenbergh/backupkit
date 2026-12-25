@@ -50,6 +50,10 @@ The directory it names is that target's `destination` - its archive root, holdin
 
 This is strongly recommended but not required - see [running without the jail](#running-without-the-jail).
 
+### What a push does not keep
+
+Only root can give a file to somebody else. So when a push logs in as another account, such as `backup`, every file on the server belongs to that account, and the snapshot does not say whose it was. A restore as root gives all of them the user number of that account. That does not matter for the files of one person, who restores them without `sudo`. It does for a whole server, where `/etc`, `/home` or `/var/www` belong to many accounts: use a pull there, which records every owner, also without root. `sudo backupkit check` says so for each push target that this goes for.
+
 ### Keep the jail script up to date
 
 `backupkit-remote` lives on the archive server, and the pushing client cannot update it. That is deliberate: a key confined by the jail must never be able to rewrite its own jail.

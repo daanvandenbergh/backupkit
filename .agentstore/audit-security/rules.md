@@ -1622,16 +1622,19 @@ the sink, not the file.
     target. And a snapshot that no report of this target names or has counted (`ownAmong`) is not its backup until a
     look has found most of the source in it: the target was never backed up, and `status` said that all was well.
     A folder that is ours can have something else in it since: snapshots made after the last mirror run
-    (`snapshotsUnder`) are asked for first, whatever the folder is.
-    ✗ `const folder = await deps.folder(); refuseForeign(...)`   / ✗ `if (newest !== null && inWindow) { return null; }`
-    ✓ `refuseForeign(...); await remember(); await transfer()`   / ✓ `if (ours.includes(newest) && inWindow) { return null; }`
+    (`snapshotsUnder`) are asked for first, whatever the folder is. And a NAME is no proof of whose a snapshot is: it is a time in
+    whole seconds, and two targets that start together make the same ones. With their disks or destinations exchanged,
+    each took the archive of the other for its own and deleted it, a snapshot a day, under "Success". A name that is known
+    from a run in another folder or archive (`byName`, `isAway`) counts only until a run has looked at this one.
+    ✗ `const folder = await deps.folder(); refuseForeign(...)`   / ✗ `if (newest !== null && inWindow) { return null; }`   / ✗ `if (!ours.includes(newest)) { compare }`
+    ✓ `refuseForeign(...); await remember(); await transfer()`   / ✓ `if (ours.includes(newest) && inWindow) { return null; }`   / ✓ `if (!ours.includes(newest) || byName.includes(newest)) { compare }`
     ```hunt
-    rg -n "folderOf\(|deps\.folder\(|knownFolders\(|whichFolder\(|snapshotsUnder\(|snapshotsThere\(|oursAmong\(|ownAmong\(|deps\.ours\(|madeBy\(|markOf\(" src/engine --glob '!**/tests/**'
-    expect: >= 25
+    rg -n "folderOf\(|deps\.folder\(|knownFolders\(|whichFolder\(|snapshotsUnder\(|snapshotsThere\(|oursAmong\(|ownAmong\(|deps\.ours\(|madeBy\(|markOf\(|byName|isAway|awayFrom\(" src/engine --glob '!**/tests/**'
+    expect: >= 70
     witness: src/engine/internal/target-runner.ts
     ```
     *graduated: `src/engine/tests/mirror-runner.test.ts` ("is not: $name, and that one is not on record afterwards"),
-    `src/engine/tests/target-runner.test.ts` ("the answer to the promote was lost") and `src/engine/tests/run-history.test.ts` ("a copied destination").*
+    `src/engine/tests/target-runner.test.ts` ("the answer to the promote was lost") and `src/engine/tests/run-history.test.ts` ("a copied destination", "two targets whose snapshots have the same names").*
 104. `--fake-super` is for the side that WRITES the archive, or reads one back. On the side that reads the live source it
     takes the record of another backup (`user.rsync.%stat`) for the truth: a file that has one was saved with the wrong
     owner and mode, or as a device, or not at all. So a local source gets `-M--fake-super`, a pull `--fake-super`, and

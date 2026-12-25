@@ -334,6 +334,51 @@ describe("restore", () => {
         }
     });
 
+    // It was "found differences", of a copy that was right, and the docs say to delete that one.
+    it.each([
+        { drops: 1, says: null },
+        { drops: 9, says: /^restore verify did not finish: .*rsync exit 12.*\. Everything is in \S+, but it was not checked$/s },
+    ])("a link that drops during the check is no difference either (drops $drops times)", async ({ drops, says }) => {
+        vi.useFakeTimers({ toFake: ["setTimeout"] });
+        try {
+            let checks = 0;
+            fixture = await makeKit({
+                target: { retry: { attempts: 2 } },
+                deps: {
+                    execFn: async (_bin, args) => {
+                        if (!args.includes("--checksum")) {
+                            return makeExecResult();
+                        }
+                        checks += 1;
+                        return makeExecResult(checks <= drops ? { exitCode: 12, stderr: "rsync: connection unexpectedly closed" } : {});
+                    },
+                },
+            });
+            await seedSnapshots(fixture);
+            let done: unknown;
+            void fixture.kit
+                .restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out"), verify: true })
+                .then((report) => (done = report), (error: Error) => (done = error.message));
+            while (done === undefined) {
+                await vi.advanceTimersByTimeAsync(checks > 0 ? 400_000 : 0);
+                await new Promise((resolve) => setImmediate(resolve));
+            }
+            expect(checks).toBe(2);
+            expect(done).toEqual(says === null ? expect.objectContaining({ verified: true }) : expect.stringMatching(says));
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("a check that says nothing at all did not finish", async () => {
+        fixture = await makeKit({ deps: { execFn: async (_bin, args) => makeExecResult(args.includes("--checksum") ? { exitCode: 11 } : {}) } });
+        await seedSnapshots(fixture);
+        const out = join(fixture.root, "out");
+        await expect(fixture.kit.restore({ target: "web", snapshot: "latest", output: out, verify: true })).rejects.toThrow(
+            `restore verify did not finish (rsync exit 11): it did not say why. Everything is in ${out}, but it was not checked`,
+        );
+    });
+
     it("a dropped link is retried into the same output, and a restore that gives up says what to do", async () => {
         vi.useFakeTimers({ toFake: ["setTimeout"] });
         try {
@@ -601,7 +646,7 @@ describe("restore", () => {
         expect(lines.some((line) => line.includes("2 restored files could not be checked, because you may not read them: d/e, d/e/x"))).toBe(true);
         // Something that the check itself could not read is no answer.
         stderr = `${stat}\nrsync: [sender] read errors mapping "/a/y": Input/output error (5)`;
-        await expect(restore("two")).rejects.toThrow("restore verify found differences (exit 23)");
+        await expect(restore("two")).rejects.toThrow(/^restore verify did not finish \(rsync exit 23\): .*read errors mapping .* Everything is in \S+, but it was not checked$/s);
     });
 
     it("a failing copy is a RestoreError, never a silent success", async () => {

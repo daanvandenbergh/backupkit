@@ -70,6 +70,9 @@ import {
     deriveBackoff,
     type DerivedBackoff,
     detectHistoryInsertion,
+    type HistoryMark,
+    type IsAway,
+    isJudged,
     disownEmpty,
     aheadOf,
     forgetAhead,
@@ -1056,18 +1059,46 @@ export class Backupkit {
     /**
      * The names of the snapshots that are known to be backups of this target: those that its runs made, in this archive
      * or in one that it came from, and one of another machine that a run found to be of the same source, which is in its
-     * report as the last backup. Also what only this process knows, when no report can be written.
+     * report as the last backup. Also what only this process knows, when no report can be written. Those that were made
+     * `here`, in the folder that the archive is in, and those that were made `elsewhere`: one that has such a name can be of another target.
      */
-    private async madeBy(target: ResolvedTarget): Promise<ReadonlySet<string>> {
-        const reports = await this.reportsOf(target, true);
-        const last = [...reports.map(({ lastSuccessAt }) => validDate(lastSuccessAt ?? "")), this.backoff.lastSuccessFor(target.name)];
-        const unwritten = this.unwritten.get(target.name) ?? [];
-        return new Set([...unwritten, ...reports.flatMap((report) => madeSnapshot(report) ?? []), ...last.flatMap((at) => (at === null ? [] : [formatSnapshotName(at)]))]);
+    private async madeBy(target: ResolvedTarget): Promise<{ here: ReadonlySet<string>; elsewhere: ReadonlySet<string> }> {
+        const isAway = await this.awayFrom(target);
+        const { archive } = this.aboutTarget(target);
+        const here = new Set(this.unwritten.get(target.name) ?? []);
+        const elsewhere = new Set<string>();
+        for (const report of await this.reportsOf(target, true)) {
+            const place = (report.archive ?? archive) === archive && !isAway(report.folders?.[0]) ? here : elsewhere;
+            const made = madeSnapshot(report);
+            const last = validDate(report.lastSuccessAt ?? "");
+            if (made !== null) {
+                place.add(made);
+            }
+            if (last !== null) {
+                // Of a run that found this window's backup in the archive. A failed one hands on what the runs before it had, wherever that was.
+                (report.reason === "window" ? place : elsewhere).add(formatSnapshotName(last));
+            }
+        }
+        const last = this.backoff.lastSuccessFor(target.name);
+        return { here, elsewhere: last === null ? elsewhere : elsewhere.add(formatSnapshotName(last)) };
+    }
+
+    /** What tells whether a run of this target wrote to another folder than the one that its archive is in now. */
+    private async awayFrom(target: ResolvedTarget): Promise<IsAway> {
+        const here = target.dst.kind === "local" ? await this.folderOf(target) : null;
+        return (folder) => folder !== undefined && isElsewhere(here, [folder]);
     }
 
     /** Those of the snapshots `names` in the archive that are backups of this target (`ownAmong`). */
     private async oursAmong(target: ResolvedTarget, names: string[]): Promise<string[]> {
-        return names.length === 0 ? names : ownAmong(names, await this.reportsOf(target), await this.madeBy(target));
+        const { here } = await this.madeBy(target);
+        return ownAmong(names, await this.reportsOf(target), new Set([...here, ...(await this.byNameAmong(target, names))]), await this.awayFrom(target));
+    }
+
+    /** Those of them that nothing but their name says it of (`TargetRunnerDeps.byName`). */
+    private async byNameAmong(target: ResolvedTarget, names: string[]): Promise<string[]> {
+        const { here, elsewhere } = await this.madeBy(target);
+        return isJudged(names, await this.reportsOf(target), await this.awayFrom(target)) ? [] : names.filter((name) => elsewhere.has(name) && !here.has(name));
     }
 
     /** The newest backup among `some` of the snapshots `all` in the archive of a target. One without files is none while there are files in another. */
@@ -1137,7 +1168,8 @@ export class Backupkit {
         if (seen !== null) {
             await this.ensureBackoffState(target);
             const settled = this.backoff.sawBackup(target.name, seen, !isDue(target.schedule, seen, now));
-            if (settled && record) {
+            // By nothing but its name it is not known to be one of this target: only a run can tell, and this would tell the run.
+            if (settled && record && (await this.byNameAmong(target, [formatSnapshotName(seen)])).length === 0) {
                 // `status` reads nothing but reports, and would go on showing
                 // the failure this backup has settled, or no backup at all.
                 this.log.info(`this window's backup is already in the archive - snapshot ${formatSnapshotName(seen)}`, {
@@ -1507,7 +1539,8 @@ export class Backupkit {
     private stampLastSuccess(report: TargetRunReport): void {
         const last = this.backoff.lastSuccessFor(report.target);
         if (report.status !== "success" && report.status !== "warning" && (last !== null || this.rehydrated.has(report.target))) {
-            report.lastSuccessAt = last?.toISOString() ?? null;
+            // What this run has found in the archive counts too: after a change of `stateDir` no report knows of it yet.
+            report.lastSuccessAt = last?.toISOString() ?? report.lastSuccessAt ?? null;
         }
     }
 
@@ -1886,8 +1919,9 @@ export class Backupkit {
                 previousStats: async () =>
                     newestStats(await this.reportsOf(target), this.deps.now()),
                 previousHistory: async (complete, seen) =>
-                    markFor(complete, await this.reportsOf(target), { ...seen, ours: [...seen.ours, ...(await this.madeBy(target))] }),
+                    markFor(complete, await this.reportsOf(target), { ...seen, ours: [...seen.ours, ...(await this.madeBy(target)).here] }, await this.awayFrom(target)),
                 ours: (names) => this.oursAmong(target, names),
+                byName: (names) => this.byNameAmong(target, names),
                 sort: (names) => this.sortFor(target, store, names),
                 removeEmpty: (name) => this.removeEmpty(target, store, name),
                 lastSuccessAt: async () =>
@@ -2380,7 +2414,8 @@ export class Backupkit {
                     detail: outcome.status === "none" ? "" : outcome.detail,
                 });
                 if (outcome.status === "removed") {
-                    this.log.warn("lock cleared by hand", { target: target.name, detail: outcome.detail });
+                    // Whoever asked for it says so.
+                    this.log.debug("lock cleared by hand", { target: target.name, detail: outcome.detail });
                 }
             } catch (error) {
                 const message = describeError(error);
@@ -2604,14 +2639,10 @@ export class Backupkit {
         /** Whether a pass got everything over; what only concerns macOS's own `._name` files does not count. */
         const whole = (result: ExecResult): boolean =>
             result.exitCode === 0 || (result.exitCode === 23 && !result.truncated && (onlySidecars(result.stderr) || refusedByDisk(result.stderr) !== null));
-        const pass = () => withTransientRetry(
+        /** One rsync, tried again when only its link has dropped. */
+        const overLink = (label: string, args: string[]): Promise<ExecResult> => withTransientRetry(
             async () => {
-                const result = await this.deps.execFn(
-                    bin,
-                    // Without the last one it can hang on a retry; see `buildArgs`.
-                    ["-a", "--sparse", ...links, "--no-inc-recursive", ...hardening, ...recorded, ...preview, ...remoteArgs, src, output],
-                    { env, signal, maxCapturedChars: TRANSFER_CAPTURE_CHARS, fewOf: ofEveryRestoredFile },
-                );
+                const result = await this.deps.execFn(bin, args, { env, signal, maxCapturedChars: TRANSFER_CAPTURE_CHARS, fewOf: ofEveryRestoredFile });
                 // Only a dropped link is thrown here, and so retried: it goes on
                 // where it stopped, where a second `restore` has to start over.
                 const cls = classifyExit(result.exitCode, sshStderrTail(result.stderr), result.stderr);
@@ -2622,11 +2653,15 @@ export class Backupkit {
             },
             transferRetryPolicy(target.retry.attempts),
             this.log,
-            "restore",
+            label,
             signal,
-        ).catch(async (error: unknown) => {
-            throw await failure(`restore ${dryRun ? "dry run" : "copy"} failed: ${describeError(error)}`);
-        });
+        );
+        // Without `--no-inc-recursive` it can hang on a retry; see `buildArgs`.
+        const pass = () => overLink("restore", ["-a", "--sparse", ...links, "--no-inc-recursive", ...hardening, ...recorded, ...preview, ...remoteArgs, src, output]).catch(
+            async (error: unknown) => {
+                throw await failure(`restore ${dryRun ? "dry run" : "copy"} failed: ${describeError(error)}`);
+            },
+        );
         let copy = await pass();
         // With --xattrs and without root, a read-only directory gets its mode
         // before its files, which then cannot be written. A pass that leaves every
@@ -2682,11 +2717,13 @@ export class Backupkit {
         let verified = false;
         if (options.verify === true) {
             leaves(`everything is in ${output}, but it was not checked`);
-            const verify = await this.deps.execFn(
-                bin,
-                ["-a", "--checksum", "--dry-run", "--itemize-changes", ...hardening, ...recorded, ...onlyContent(target.rsync.xattrs), ...remoteArgs, src, output],
-                { env, signal, maxCapturedChars: TRANSFER_CAPTURE_CHARS, fewOf: ofEveryRestoredFile },
-            );
+            const unchecked = `Everything is in ${output}, but it was not checked`;
+            // Its link can drop as well: that was a "difference", in a good copy that the docs then said to delete.
+            const verify = await overLink("restore verify", [
+                "-a", "--checksum", "--dry-run", "--itemize-changes", ...hardening, ...recorded, ...onlyContent(target.rsync.xattrs), ...remoteArgs, src, output,
+            ]).catch((error: unknown) => {
+                throw new RestoreError(`restore verify did not finish: ${describeError(error)}. ${unchecked}`);
+            });
             const changed: string[] = [];
             const closed: string[] = [];
             for (const line of verify.stdout.split("\n").filter((entry) => /^[<>ch*]/.test(entry))) {
@@ -2706,13 +2743,15 @@ export class Backupkit {
                 );
             }
             if (verify.truncated) {
-                throw new RestoreError(`restore verify did not finish: rsync printed more than backupkit can read. Everything is in ${output}, but it was not checked`);
+                throw new RestoreError(`restore verify did not finish: rsync printed more than backupkit can read. ${unchecked}`);
             }
             const finished = whole(verify) || verify.exitCode === 24 || (closed.length > 0 && onlyClosed(verify.stderr));
-            if (!finished || changed.length > 0) {
+            if (changed.length > 0) {
+                throw new RestoreError(`restore verify found differences (exit ${verify.exitCode ?? "signal"}): ${changed.slice(0, 20).map(sanitize).join(", ")}`);
+            }
+            if (!finished) {
                 throw new RestoreError(
-                    `restore verify found differences (exit ${verify.exitCode ?? "signal"})` +
-                        (changed.length === 0 ? "" : `: ${changed.slice(0, 20).map(sanitize).join(", ")}`),
+                    `restore verify did not finish (rsync exit ${verify.exitCode ?? "signal"}): ${sanitize(verify.stderr).trim().slice(-500) || "it did not say why"}. ${unchecked}`,
                 );
             }
             verified = true;
@@ -2788,12 +2827,13 @@ export class Backupkit {
                 return stuck === null ? [] : [stuck];
             }
             // The snapshots of an archive that was moved here have their reports at the old place.
-            return this.pruneRefusals(target, complete, contents, await this.reportsOf(target), await this.reportsOf(target, true));
+            const mark = newestHistoryMark(await this.reportsOf(target), complete, await this.awayFrom(target));
+            return this.pruneRefusals(target, complete, contents, mark, await this.reportsOf(target), await this.reportsOf(target, true));
         };
 
         /** Those that nobody knows the maker of (`leftAlone`). They are accepted with `--force`, like everything else. */
         const unknown = async (complete: string[]): Promise<string[]> =>
-            options.force === true ? [] : leftAlone(complete, await this.reportsOf(target), await this.madeBy(target));
+            options.force === true ? [] : leftAlone(complete, await this.reportsOf(target), (await this.madeBy(target)).here, await this.awayFrom(target));
 
         // --dry-run is READ-ONLY, so it takes no lock: it writes nothing
         // either way, and a listing that goes stale under it can only make
@@ -2877,8 +2917,10 @@ export class Backupkit {
                 const newest = left.at(-1);
                 if (newest !== undefined) {
                     const alone = others.filter((name) => left.includes(name));
-                    const mark = { newest, count: left.length - alone.length, ...(alone.length === 0 ? {} : { others: alone }) };
-                    await this.correctHistory(target, (reports) => acceptHistory(this.config.stateDir, reports, complete, mark));
+                    const folder = target.dst.kind === "local" ? (await this.folderOf(target))?.id : undefined;
+                    const mark = { newest, count: left.length - alone.length, ...(alone.length === 0 ? {} : { others: alone }), ...(folder === undefined ? {} : { folder }) };
+                    const isAway = await this.awayFrom(target);
+                    await this.correctHistory(target, (reports) => acceptHistory(this.config.stateDir, reports, complete, mark, isAway));
                 }
             }
             // The message about a source that has shrunk sends people here.
@@ -2940,12 +2982,13 @@ export class Backupkit {
      * paths - the lock-free preview and the destructive pass inside the lock -
      * and those must ask the same question of whichever listing they will act
      * on. `complete` is the listing the CALLER will plan over; passing a
-     * different one is the bug this shape exists to prevent.
+     * different one is the bug this shape exists to prevent. `mark` is what is on record of that one.
      */
     private pruneRefusals(
         target: ResolvedTarget,
         complete: readonly string[],
         contents: ArchiveContents,
+        mark: HistoryMark | null,
         reports: readonly TargetRunReport[],
         everyReport: readonly TargetRunReport[],
     ): string[] {
@@ -2973,7 +3016,6 @@ export class Backupkit {
                     `really is that much smaller, prune and accept it with \`backupkit prune ${target.name} --force\`.`,
             );
         }
-        const mark = newestHistoryMark(reports, complete);
         const insertion = detectHistoryInsertion(complete, mark);
         if (insertion === null || mark === null) {
             return refusals;

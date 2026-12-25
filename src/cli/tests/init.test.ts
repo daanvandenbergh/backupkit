@@ -40,6 +40,16 @@ describe("path resolution", () => {
         expect([...h.fileMap]).toEqual([]);
     });
 
+    // "A config already exists at /etc/backupkit", and with --force it was "illegal operation on a directory".
+    it("refuses a folder that is there, also without the slash and with --force", async () => {
+        const h = fakeDeps();
+        const { exists } = h.deps.files;
+        h.deps.files.exists = (path) => path === "/etc/backupkit" || path === "/etc/backupkit/." || exists(path);
+        expect(await main(["init", "--force", "--config", "/etc/backupkit"], h.deps)).toBe(64);
+        expect(h.err.join("\n")).toContain("/etc/backupkit is a folder - name the file too: /etc/backupkit/config.jsonc");
+        expect([...h.fileMap]).toEqual([]);
+    });
+
     it("ignores XDG_CONFIG_HOME - the user config lives in ~/.backupkit", () => {
         const xdg = fakeDeps({ euid: 501, env: { HOME: "/home/dev", XDG_CONFIG_HOME: "/xdg" } });
         expect(initPath(undefined, xdg.deps)).toBe("/home/dev/.backupkit/config.jsonc");

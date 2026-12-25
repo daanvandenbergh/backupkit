@@ -111,46 +111,39 @@ function assertSnapshotName(name: string): void {
 }
 
 /**
- * Whether any entry under `dir` has a link count above 1 - i.e. writing to it
- * would also write to whatever else shares that inode (a `--link-dest`ed
- * snapshot). Depth-first with an early exit on the first hit, so the common
- * "this partial is linked" answer costs a handful of syscalls. Unreadable
- * entries answer true: unknown is not the same as safe.
+ * Take every file out of the unfinished snapshot `dir` that a finished one has as
+ * well, which `--link-dest` put there: to write to it would be to write to that one
+ * too. The next run links them again without copying a byte, and what is left is what
+ * it had already copied. Throws when a folder cannot be read or changed: unknown is
+ * not the same as safe.
+ *
+ * It takes them by their link count, one name at a time. So of a file that has all of its names in
+ * here, because the source has them, the last one stays.
  *
  * Every stat here is an `lstat` and every type test comes from `readdir`'s own
  * dirent, so nothing inside the tree is ever followed: a symlink is counted as
- * the link (nlink 1), not as whatever it points at, and a symlinked subdirectory
+ * the link, not as whatever it points at, and a symlinked subdirectory
  * is not recursed into. `dir` ITSELF is still followed by this `readdir` - which
  * is exactly why the caller lstats the partial for a symlink BEFORE getting here.
- *
- * ponytail: a full walk in the (rare) all-clear case. Fine - it happens once
- * per run and only when a partial survived. If it ever shows up in a profile,
- * the upgrade path is `find -links +1 -print -quit`.
  */
-async function hasMultiplyLinkedEntry(dir: string): Promise<boolean> {
-    let children;
-    try {
-        children = await readdir(dir, { withFileTypes: true });
-    } catch {
-        return true;
-    }
-    for (const child of children) {
+async function unshare(dir: string): Promise<void> {
+    /** As its owner, who may not always write into a folder with the mode of the source. A folder has no second name. */
+    const opened = async <T>(work: () => Promise<T>): Promise<T> =>
+        work().catch(async (error: unknown) => {
+            if (errnoCode(error) !== "EACCES") {
+                throw error;
+            }
+            await chmod(dir, 0o700);
+            return work();
+        });
+    for (const child of await opened(() => readdir(dir, { withFileTypes: true }))) {
         const path = join(dir, child.name);
         if (child.isDirectory()) {
-            if (await hasMultiplyLinkedEntry(path)) {
-                return true;
-            }
-            continue;
-        }
-        try {
-            if ((await lstat(path)).nlink > 1) {
-                return true;
-            }
-        } catch {
-            return true;
+            await unshare(path);
+        } else if ((await opened(() => lstat(path))).nlink > 1) {
+            await opened(() => unlink(path));
         }
     }
-    return false;
 }
 
 /** Narrow an unknown error to its errno code, or null. */
@@ -544,18 +537,18 @@ export class LocalSnapshotStore implements SnapshotStore {
      * snapshot regex family are never touched, but for the empty folders of
      * backupkits that were killed while they asked the disk for the time.
      *
-     * A survivor that is a SYMLINK, or that contains ANY multiply-linked entry,
-     * is discarded instead of resumed (security invariant 7: a snapshot is
+     * A survivor that is a SYMLINK is discarded instead of resumed, and one that
+     * shares files with a finished snapshot loses those first (`unshare`; security
+     * invariant 7: a snapshot is
      * immutable once promoted, and a run's destination never leaves the archive).
      * `--link-dest` hardlinks unchanged files into the previous snapshot, so
      * resuming into such a partial lets rsync's attribute-only update path
      * (same size and mtime, different mode or uid) `chmod`/`chown` THROUGH the
-     * link and mutate the already-promoted snapshot. Discarding fails safe and
-     * is nearly free: a fresh transfer re-links the unchanged files from
-     * `--link-dest` locally and only re-sends the delta. While the archive holds
-     * no complete snapshot there is nothing to mutate, so then the partial is
-     * always resumed: a link in it is one of the SOURCE's own, and looking for
-     * those made a first backup with a single hard link start over on every run.
+     * link and mutate the already-promoted snapshot. It used to be discarded as a
+     * whole, and a source with more new files than one run can copy, on a laptop that is
+     * online for an hour a day, never got another backup: every run began again.
+     * While the archive holds no complete snapshot there is nothing to mutate, and
+     * a link in it is one of the SOURCE's own.
      */
     async claimPartial(newName: string): Promise<{ resumed: boolean }> {
         assertSnapshotName(newName);
@@ -583,11 +576,10 @@ export class LocalSnapshotStore implements SnapshotStore {
         // SYMLINK planted by anyone who can write the archive root aims that
         // delete at the link's target, outside the archive - and `promote` would
         // then rename the link to the snapshot name, so the "snapshot" is a link
-        // and the data lives outside the archive entirely. The hardlink guard
-        // below cannot catch it: its `readdir` FOLLOWS the link, finds an
-        // ordinary tree and waves it through. Discarded rather than fatal,
-        // matching the hardlink guard right below it - a fresh transfer is cheap
-        // and a hard error here would fail the target every 30 s. (The push side
+        // and the data lives outside the archive entirely. `unshare` below cannot
+        // catch it: its `readdir` FOLLOWS the link, and finds an
+        // ordinary tree. Discarded rather than fatal, because
+        // a hard error here would fail the target every 30 s. (The push side
         // gets this from the jail script's `check_no_symlink_prefix`, invariant
         // 15; the local/pull store had no equivalent.)
         if ((await lstat(keepPath)).isSymbolicLink()) {
@@ -600,10 +592,11 @@ export class LocalSnapshotStore implements SnapshotStore {
             return { resumed: false };
         }
         const history = entries.some((name) => parseSnapshotName(name) !== null);
-        if (history && (await hasMultiplyLinkedEntry(keepPath))) {
+        const failure = history ? await unshare(keepPath).then(() => null, describeError) : null;
+        if (failure !== null) {
             this.log.warn(
                 `discarding the unfinished snapshot ${sanitize(keep)} - it shares files with a completed one, and resuming it could corrupt that backup; starting fresh`,
-                { unfinished: keep },
+                { unfinished: keep, error: failure },
             );
             await this.setAside(keep);
             return { resumed: false };

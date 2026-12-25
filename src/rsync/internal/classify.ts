@@ -28,7 +28,7 @@ import {
  * without a message here fails `npm run typecheck`, so the two cannot drift.
  */
 const PERMANENT_SSH_MESSAGE: Record<PermanentSshPattern, string> = {
-    "auth-failure": "ssh authentication failed (exit 255) - permanent, not retried",
+    "auth-failure": 'ssh authentication failed (exit 255) - the server refused the key; "backupkit check" says what to do',
     "host-key-verification":
         'ssh host key verification failed (exit 255) - permanent; pin the host key via "backupkit check"',
     "host-key-changed": "remote host key changed (exit 255) - permanent, possible MITM; a human must fix known_hosts",

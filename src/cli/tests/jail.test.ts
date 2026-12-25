@@ -147,6 +147,8 @@ describe("jail status", () => {
         const h = jailDeps({ euid: 501 });
         expect(await main(["jail", "install", "--path", "/opt/bk/backupkit-remote"], h.deps)).toBe(1);
         expect(h.err[0]).toContain("sudo backupkit jail install --path /opt/bk/backupkit-remote");
+        expect(await main(["jail", "install", "--path", "/opt/my tools/backupkit-remote"], h.deps)).toBe(1);
+        expect(h.err.at(-1)).toContain("sudo backupkit jail install --path '/opt/my tools/backupkit-remote'");
     });
 });
 

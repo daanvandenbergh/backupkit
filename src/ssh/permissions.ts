@@ -206,7 +206,10 @@ async function checkLoggingFile(path: string, deps: PermissionDeps): Promise<voi
     if (info.kind !== "file") {
         throw new SshError(`log file ${path} is not a regular file`);
     }
-    checkNotGroupOtherWritable(path, "log file", info, deps.euid);
+    if (!ownershipOk(info, deps.euid)) {
+        throw new SshError(`log file ${path} is owned by uid ${info.uid}, not uid ${deps.euid} or root`);
+    }
+    // Of one that others can write too: after `go-w` the next run asked for this.
     if ((info.mode & 0o037) !== 0) {
         throw new SshError(
             `log file ${path} is group/other-accessible (mode ${octal(info.mode)}); run: chmod 640 ${pasteable(path)}`,

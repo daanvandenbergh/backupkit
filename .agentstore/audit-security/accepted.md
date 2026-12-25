@@ -127,6 +127,7 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
   2. Resuming a `.partial` that already holds hard links into older snapshots can change the MODE or
      OWNER of a file those snapshots share. Never its content: rsync replaces files, it does not
      write into them. The second copy of `rsync.verify` goes by content, and can change the DATE like that.
+     That is for an archive on a server only: in a local one the shared files are taken out first (`unshare`).
   3. A `kill -9` of backupkit can orphan its rsync, which keeps writing while the next run resumes.
   4. Nothing is fsynced before the rename, so a power cut on the archive host can lose the newest
      snapshot's data after it got its name.

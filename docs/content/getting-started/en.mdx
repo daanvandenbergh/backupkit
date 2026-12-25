@@ -132,7 +132,7 @@ It validates the config, checks your local `rsync` version against the 3.2.5 flo
 
 Fix whatever it reports and run it again until it is clean. It exits `2` on a config error and `1` if any check fails - an unusable local `rsync` or `ssh`, a key that will not load, a remote that cannot be used, a source or destination folder on this machine that is not in order, or a target that the jail on the server turns away.
 
-Its last lines are the fork in the road - the two ways to schedule *this* config, with the `--config` path already filled in where one is needed, and the service line replaced by `NOT POSSIBLE` (naming the key) when a passphrase-protected key rules it out.
+Its last lines are the fork in the road - the two ways to schedule *this* config, with the `--config` path already filled in where one is needed, and the service line replaced by `NOT POSSIBLE` (naming the key) when a passphrase-protected key rules it out, or by `NOT YET` when a path in the config starts with `~`, which is root's own home for a service.
 
 ## Step 4: take one snapshot by hand
 

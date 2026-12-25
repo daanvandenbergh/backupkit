@@ -2014,6 +2014,24 @@ describe("dryRunStats", () => {
         expect(outcome.ok?.totalTransferredSize).toBe(4096);
     });
 
+    // Ctrl-C during the look at the source: rsync says it was told to stop, and that was "retrying (2/3)".
+    it("a stop is not tried again", async () => {
+        const controller = new AbortController();
+        const calls: number[] = [];
+        const { log, lines } = captureLogger();
+        const outcome = await settle(dryRunStats({
+            rsyncBin: "/bin/rsync", spec: localSpec(), log, signal: controller.signal,
+            execFn: async () => {
+                calls.push(1);
+                controller.abort();
+                return res({ exitCode: 20, stderr: "rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20)" });
+            },
+        }));
+        expect(calls).toHaveLength(1);
+        expect(outcome.err).toBeDefined();
+        expect(lines).toEqual([]);
+    });
+
     it("gives up after the 3 control attempts", async () => {
         const { fn, calls } = queuedExec([res({ exitCode: 12, stderr: "stream error" })]);
         const { log } = captureLogger();

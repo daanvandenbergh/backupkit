@@ -17,6 +17,7 @@ import {
     handOnFolders,
     knownFolders,
     lastMirrorAt,
+    isJudged,
     leftAlone,
     markFor,
     ownAmong,
@@ -247,6 +248,34 @@ describe("report persistence", () => {
             // Fewer than were counted: retention took one.
             expect(ownAmong([B, C], counted, none)).toEqual([B]);
             expect(ownAmong([], counted, none)).toEqual([]);
+        });
+
+        // Its names are those of another target that starts at the same times.
+        it("nothing that a run has seen in another folder says whose the snapshots in this one are", () => {
+            const isAway = (folder: string | undefined) => folder === "2:2 /src";
+            const saved = (folder?: string, over: Partial<TargetRunReport> = {}) =>
+                makeReport({ snapshot: B, completeCount: 2, ...(folder === undefined ? {} : { folders: [folder, "1:1 /src"] }), ...over });
+            for (const here of [saved("1:1 /src"), saved(), saved(undefined, { historyAccepted: { newest: B, count: 2 } })]) {
+                expect(isJudged([A, B], [here], isAway)).toBe(true);
+                expect(ownAmong([A, B], [here], none, isAway)).toEqual([A, B]);
+                expect(leftAlone([A, B], [here], none, isAway)).toEqual([]);
+            }
+            const away = [
+                saved("2:2 /src"),
+                saved("1:1 /src", { historyAccepted: { newest: B, count: 2, folder: "2:2 /src" } }),
+                saved("1:1 /src", { completeCount: undefined, historyMark: { newest: B, count: 2, folder: "2:2 /src" } }),
+                saved("2:2 /src", { historyInsertion: { previousNewest: B, previousCount: 0, count: 2, strangers: [A, B] } }),
+            ];
+            for (const report of away) {
+                expect(isJudged([A, B], [report])).toBe(true);
+                expect(isJudged([A, B], [report], isAway)).toBe(false);
+                expect(ownAmong([A, B], [report], new Set([B]), isAway)).toEqual([B]);
+                expect(leftAlone([A, B], [report], none, isAway)).toEqual([A, B]);
+                // The one about this folder counts, however old it is.
+                expect(newestHistoryMark([report, saved("1:1 /src", { snapshot: A, completeCount: 1 })], [A, B], isAway)).toEqual({ newest: A, count: 1, folder: "1:1 /src" });
+                expect(markFor([A, B], [report], { newest: B, strange: true, ours: [] }, isAway)).toMatchObject({ newest: B, count: 0, strangers: [A, B] });
+            }
+            expect(isJudged([A, B], [])).toBe(false);
         });
 
         it("ownAmong: nothing goes by the count when one was put among them, when it was made elsewhere, or when nobody counted", () => {
@@ -583,7 +612,7 @@ describe("report persistence", () => {
     it.each([
         { historyInsertion: {} }, { historyInsertion: true }, { historyAccepted: {} }, { historyAccepted: "x" },
         { historyAccepted: { newest: "2026-08-08T000000Z", count: "2" } }, { historyInsertion: { previousNewest: 5, previousCount: 2 } },
-        { historyMark: { newest: "2026-08-08T000000Z" } },
+        { historyMark: { newest: "2026-08-08T000000Z" } }, { historyMark: { newest: "2026-08-08T000000Z", count: 1, folder: 3 } },
     ])("a report with a damaged history mark (%j) is set aside", async (damage) => {
         await writeTargetReport(stateDir, onDay("08"));
         await writeTargetReport(stateDir, { ...onDay("09"), ...damage } as unknown as TargetRunReport);
@@ -915,6 +944,10 @@ describe("deriveBackoff - a backup that exists settles the failures before it", 
         const warning = makeReport({ status: "warning", skippedFiles: ["/a"], startedAt: "2026-08-10T12:00:00.600Z" });
         const window = (lastSuccessAt: string) => makeReport({ status: "skipped", reason: "window", snapshot: null, lastSuccessAt });
         expect(deriveBackoff([window("2026-08-10T12:00:00.000Z"), warning]).lastWarning).toContain("missing /a");
+        // 2.5.0 called it a success, and `prune` refused with this for a reason that `status` did not have.
+        const shrunk = makeReport({ status: "success", error: null, contentCollapse: { previousFiles: 100, files: 9 } });
+        expect(deriveBackoff([shrunk]).lastWarning).toContain("possibly NOT complete - it has 9 files");
+        expect(deriveBackoff([{ ...shrunk, collapseAccepted: true }]).lastWarning).toBeNull();
         expect(deriveBackoff([window("2026-08-10T14:00:00.000Z"), warning]).lastWarning).toBeNull();
     });
 

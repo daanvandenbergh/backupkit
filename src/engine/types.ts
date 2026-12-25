@@ -203,6 +203,8 @@ export interface TargetRunReport {
         strangers?: string[];
         /** As in the report itself. */
         others?: string[];
+        /** The folder that those are in, as in `folders`. Absent for an archive on a server. */
+        folder?: string;
     };
     /**
      * Set by `backupkit prune --force`, and by a `prune` that deleted something,
@@ -216,6 +218,8 @@ export interface TargetRunReport {
         count: number;
         /** As in the report itself. A `prune` with `--force` accepts them as well, and leaves none. */
         others?: string[];
+        /** As in `historyMark`. */
+        folder?: string;
     } | null;
 }
 

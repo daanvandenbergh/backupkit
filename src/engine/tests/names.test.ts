@@ -65,7 +65,7 @@ describe.each(["snapshot", "mirror"] as const)("a disk that lists names in anoth
                           store: new FakeStore(),
                           diskLowTargets: new Set(),
                           previousHistory: async () => null,
-                          ours: async (names) => names,
+                          ours: async (names) => names, byName: async () => [],
                           sort: allGood,
                           removeEmpty: async () => false,
                           lastSuccessAt: async () => null,
