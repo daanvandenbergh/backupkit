@@ -114,6 +114,11 @@ export class FakeStore implements SnapshotStore {
     }
 
     /** Recorded, and nothing else. */
+    async tryWrite(): Promise<void> {
+        this.calls.push("tryWrite");
+    }
+
+    /** Recorded, and nothing else. */
     async separatePartial(name: string): Promise<void> {
         this.calls.push(`separatePartial:${name}`);
     }

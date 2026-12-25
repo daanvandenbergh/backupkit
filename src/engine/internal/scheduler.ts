@@ -657,8 +657,7 @@ export class Scheduler {
         log.error(`NOT BACKED UP${until === null ? "" : `, next try in ${formatDuration(Math.max(0, until.getTime() - now.getTime()))}`} - ${backoff.describeLast(target.name, now)}`, {
             target: target.name,
             // A key that was not loaded then can be by now: the first line of `start` gave the old reason as if it were true.
-            ...(failedAt === null ? {} : { failedAt: formatUtc(failedAt) }),
-            error: why ?? backoff.lastErrorFor(target.name) ?? "waiting after the last failure",
+            error: `${failedAt === null ? "" : `at ${formatUtc(failedAt)}: `}${why ?? backoff.lastErrorFor(target.name) ?? "waiting after the last failure"}`,
         });
     }
 

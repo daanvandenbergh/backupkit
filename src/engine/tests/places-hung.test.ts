@@ -59,7 +59,10 @@ it("counts as not there when it gives no answer in time", async () => {
 // Ctrl-C reaches the program too. Taken for an answer, this process looked at the disk itself, and could not end.
 it("counts as not there when the program that asks was ended by a signal", async () => {
     vi.mocked(exec).mockResolvedValueOnce(makeExecResult({ exitCode: null, signal: "SIGINT" }));
-    expect(await check()).toBe("went on");
+    const went = check();
+    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(2));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await went).toBe("went on");
 });
 
 describe("of a whole configuration", () => {
@@ -312,6 +315,16 @@ describe("answers", () => {
         await vi.advanceTimersByTimeAsync(60_000);
         expect(said).toEqual([["other", false, 13], ["late", false, 25], ["own", false, 63]]);
         expect(exec).toHaveBeenCalledTimes(1);
+    });
+
+    // The end of the program came first, and the target had FAILED: "the disk does not answer".
+    it("a Ctrl-C that this process hears of a little later is a stop by the time there is an answer", async () => {
+        vi.mocked(exec).mockResolvedValueOnce(makeExecResult({ exitCode: null, signal: "SIGINT" }));
+        const stop = new AbortController();
+        setTimeout(() => stop.abort(), 20);
+        const answer = answers("/a", undefined, stop.signal).then((yes) => [yes, stop.signal.aborted]);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(await answer).toEqual([false, true]);
     });
 
     it("a stop is not kept waiting, and leaves nothing behind", async () => {

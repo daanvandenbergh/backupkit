@@ -92,7 +92,17 @@ export async function answers(path: string, patienceMs = ANSWER_MS, signal?: Abo
     const look = asked.get(path) ?? {
         at: performance.now(),
         answer: exec("ls", ["-d", `${path}/.`], { timeoutMs: patienceMs, background: true, signal })
-            .then((result) => result.exitCode !== null, () => true)
+            .then(
+                async ({ exitCode, timedOut }) => {
+                    if (exitCode === null && !timedOut) {
+                        // Ctrl-C, and this process can hear of the end of the other one before it gets the signal itself: the
+                        // caller saw no stop, and the target had FAILED because its disk did not answer.
+                        await new Promise((resolve) => setTimeout(resolve, 100));
+                    }
+                    return exitCode !== null;
+                },
+                () => true,
+            )
             .finally(() => asked.delete(path)),
     };
     asked.set(path, look);

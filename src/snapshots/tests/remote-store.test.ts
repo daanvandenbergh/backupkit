@@ -204,6 +204,21 @@ describe("RemoteSnapshotStore", () => {
         });
     });
 
+    describe("tryWrite", () => {
+        const probe = `${ROOT}/1970-01-01T000000Z.deleting`;
+
+        it("makes a folder that a run would sweep, and deletes it", async () => {
+            const { runner, calls } = fakeRunner(() => ({}));
+            await new RemoteSnapshotStore(ROOT, runner, log).tryWrite();
+            expect(calls).toEqual([["mkdir", "-p", "--", probe], ["rm", "-rf", "--", probe]]);
+        });
+
+        it.each(["mkdir", "rm"])("throws what the server says when %s is refused", async (command) => {
+            const { runner } = fakeRunner((argv) => (argv[0] === command ? { exitCode: 1, stderr: `${command}: ${probe}: Permission denied` } : {}));
+            await expect(new RemoteSnapshotStore(ROOT, runner, log).tryWrite()).rejects.toThrow(/write test in the archive.*Permission denied/);
+        });
+    });
+
     // The jail knows no command for the other two.
     it("newestPartial reads the listing; separatePartial and partialBytes ask the server nothing", async () => {
         const { runner, calls } = fakeRunner(rootListing([`${OLD}.partial`, `${MID}.partial`, NEW]));

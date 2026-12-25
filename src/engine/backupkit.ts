@@ -99,6 +99,8 @@ import {
     recordEmpty,
     reportDir,
     runIdFor,
+    alsoSaying,
+    collapseProblem,
     snapshotCaveat,
     maybeSaved,
     unattestedBelow,
@@ -860,27 +862,46 @@ export class Backupkit {
     }
 
     /**
-     * Why the push jail turns this target away, or null. The jail answers
-     * `rsync --version` for any key it holds, also one that it holds in the
-     * folder of another target, so this asks something about the target's own.
-     * Of every target, also a pull: with the key of a jailed one it is turned
-     * away as well. Any other answer than a refusal is fine: the folder may not be
-     * there yet, and a restricted account need not have `df`.
+     * Why every run of this target would fail on its server, or null.
+     *
+     * Of an archive there, whether a run may write in it: with a folder that root had made `check` said "ready", and no
+     * backup was ever made. A mirror's is only looked at, because a run writes nothing in it but the copy.
+     *
+     * Of every other one, whether the push jail turns it away. The jail answers `rsync --version` for any key it holds, also one
+     * that it holds in the folder of another target, so this asks something about the target's own. Of a pull as well: with the
+     * key of a jailed one it is turned away too. Any other answer than a refusal is fine: a restricted account need not have `df`.
      */
-    private async jailProblem(target: ResolvedTarget): Promise<string | null> {
+    private async serverProblem(target: ResolvedTarget): Promise<string | null> {
         const place = target.direction === "push" ? target.dst : target.src;
         if (place.kind !== "remote") {
             return null;
         }
-        try {
-            const { stderr } = await runRemote(place.remote, ["df", "-Pk", "--", place.path], {
+        const ask = (...argv: string[]): Promise<ExecResult> =>
+            runRemote(place.remote, argv, {
                 sshBin: this.sshBin(),
                 context: "unattended",
                 authSock: this.authSockFor(place.remote),
                 log: this.log,
                 timeoutMs: 20_000,
             });
-            return JAIL_REFUSED.needle.test(stderr) ? JAIL_REFUSED.meaning : null;
+        /** Whether the server says yes to a test of `path`. */
+        const is = async (test: "-e" | "-w", path: string): Promise<boolean> => (await ask("test", test, path)).exitCode === 0;
+        try {
+            if (target.dst.kind === "remote" && target.mode === "snapshot") {
+                await this.storeFor(target, "unattended").tryWrite();
+                return null;
+            }
+            const { stderr } = await ask("df", "-Pk", "--", place.path);
+            if (JAIL_REFUSED.needle.test(stderr)) {
+                return JAIL_REFUSED.meaning;
+            }
+            if (target.direction === "pull") {
+                return null;
+            }
+            // rsync makes the folder itself, but not the one it is in.
+            const folder = (await is("-e", place.path)) ? place.path : posix.dirname(place.path);
+            // One that says no to everything, or knows no `test`, says nothing about this folder.
+            return !(await is("-w", folder)) && (await is("-e", "/")) ? `${sanitize(folder)} on the server is not there, or this account may not write in it` : null;
         } catch (error) {
             return describeError(error);
         }
@@ -1107,9 +1128,14 @@ export class Backupkit {
     private async awayFrom(target: ResolvedTarget): Promise<IsAway> {
         const here = target.dst.kind === "local" ? await this.folderOf(target) : null;
         const madeAt = (id: string): string => id.split(" ")[0].split(":").at(-1) as string;
+        /**
+         * Whether two of those are one. A FAT disk has the local time, and a Mac takes it for that of today's: with every change to
+         * or from summer time each folder there was made an hour later or earlier, and the archive was another one.
+         */
+        const isSameTime = (one: string, other: string): boolean => one === other || Math.round(Math.abs(Number(one) - Number(other)) / 1e6) === HOUR_MS;
         return (folder) =>
             folder === MOVED ||
-            (folder !== undefined && here !== null && !isSameFolder(folder, here.id) && (here.lasting || (folder !== NAMELESS && madeAt(folder) !== madeAt(here.id))));
+            (folder !== undefined && here !== null && !isSameFolder(folder, here.id) && (here.lasting || (folder !== NAMELESS && !isSameTime(madeAt(folder), madeAt(here.id)))));
     }
 
     /**
@@ -1164,6 +1190,16 @@ export class Backupkit {
         return moved.length === 0
             ? this.reportsOf(target)
             : moved.map((report) => ({ ...report, folders: [MOVED], historyMark: away(report.historyMark), historyAccepted: away(report.historyAccepted) }));
+    }
+
+    /** What keeps retention from deleting in an archive with the snapshots `complete`: a shrink that nobody has accepted, and snapshots of something else. */
+    private async guardsOf(target: ResolvedTarget, complete: string[]): Promise<Pick<TargetRunReport, "historyInsertion"> & { mark: HistoryMark | null; collapse: ReturnType<typeof openCollapse> }> {
+        // The snapshots of an archive that was moved here have their reports at the old place.
+        const reports = await this.guardedBy(target);
+        const mark = newestHistoryMark(reports, complete, await this.awayFrom(target));
+        const historyInsertion = detectHistoryInsertion(complete, mark);
+        // Those that came after the first run here: `--force` accepts them, and deleted every full one of a source that had shrunk.
+        return { mark, historyInsertion, collapse: openCollapse(reports) ?? (historyInsertion === null ? null : openCollapse(await this.movedFrom(target, true))) };
     }
 
     /** Those of the snapshots `names` in the archive that are backups of this target (`ownAmong`). */
@@ -1495,6 +1531,15 @@ export class Backupkit {
         }
         const store = this.storeFor(target, "unattended");
         names = await store.listComplete().catch((): string[] => []);
+        /**
+         * With why `prune` refuses, which is not about one backup. It was only in the report of the run that found it: with its snapshot
+         * deleted by hand, or killed before it could say so, `status` said nothing.
+         */
+        const guarded = async (history: DerivedBackoff): Promise<DerivedBackoff> => {
+            const { historyInsertion, collapse } = await this.guardsOf(target, names);
+            const problems = [collapse === null ? null : collapseProblem({ target: target.name, contentCollapse: collapse }), insertionProblem({ target: target.name, historyInsertion }).join("; ")];
+            return { ...history, lastWarning: alsoSaying(history.lastWarning, problems) };
+        };
         const derived = derive(reports);
         /** Whether the snapshot of `last` was deleted. An archive without a single one is a disk that is not mounted. */
         const gone = (last: Date | null): boolean => last !== null && names.length > 0 && !names.includes(formatSnapshotName(last));
@@ -1503,7 +1548,7 @@ export class Backupkit {
         // kept, and those of 2.5.0 do not carry its date, or call an empty
         // snapshot one.
         if (derived.lastSuccessAt !== null && !gone(derived.lastSuccessAt) && !reports.some(mayBeEmpty)) {
-            return derived;
+            return guarded(derived);
         }
         const newestAmong = async (some: string[]): Promise<Date | null> => {
             const { genuine, future } = splitFutureSnapshots(some, now);
@@ -1517,7 +1562,7 @@ export class Backupkit {
         const lastWarning = lastSuccessAt?.getTime() === corrected.lastSuccessAt?.getTime() ? corrected.lastWarning : null;
         // Nobody has looked yet whose they are: the state directory is a new one, or the target is.
         const unclaimed = lastSuccessAt === null ? await newestAmong(names) : null;
-        return { ...corrected, lastSuccessAt, lastWarning, ...(unclaimed === null ? {} : { unclaimed }) };
+        return { ...(await guarded({ ...corrected, lastSuccessAt, lastWarning })), ...(unclaimed === null ? {} : { unclaimed }) };
     }
 
     /** Resolve target names to targets in CONFIG order; unknown names are a ConfigError listing the valid ones. */
@@ -2638,9 +2683,12 @@ export class Backupkit {
         const snapshot = options.snapshot === "latest" ? await latest() : options.snapshot.replace(/\/$/, "");
         if (snapshot === null || !complete.includes(snapshot)) {
             const newest = snapshot === null ? null : await latest();
+            const last = complete.length > 0 ? null : (await this.historyOf(target)).lastSuccessAt;
             throw new RestoreError(
                 `no complete snapshot ${options.snapshot === "latest" ? "" : `"${sanitize(options.snapshot)}" `}for target ${target.name}` +
-                    (newest === null ? " (no snapshots exist yet)" : ` - newest complete is ${newest}, and \`backupkit list ${target.name}\` shows all of them`),
+                    (last !== null
+                        ? ` - the archive is EMPTY, but this target was last backed up ${formatUtc(last)}: is its disk mounted?`
+                        : newest === null ? " (no snapshots exist yet)" : ` - newest complete is ${newest}, and \`backupkit list ${target.name}\` shows all of them`),
             );
         }
 
@@ -2965,11 +3013,7 @@ export class Backupkit {
             if (stuck !== null || options.force === true) {
                 return stuck === null ? [] : [stuck];
             }
-            // The snapshots of an archive that was moved here have their reports at the old place.
-            const reports = await this.guardedBy(target);
-            const mark = newestHistoryMark(reports, complete, await this.awayFrom(target));
-            // Those that came after the first run here: `--force` accepts them, and deleted every full one of a source that had shrunk.
-            const collapse = openCollapse(reports) ?? (detectHistoryInsertion(complete, mark) === null ? null : openCollapse(await this.movedFrom(target, true)));
+            const { mark, collapse } = await this.guardsOf(target, complete);
             return this.pruneRefusals(target, complete, contents, mark, collapse, await this.reportsOf(target, true));
         };
 
@@ -3468,6 +3512,11 @@ export class Backupkit {
                     });
                     row.rsyncVersion = row.rsyncVersion ?? version;
                 } catch (error) {
+                    if (error instanceof SshError) {
+                        // It is about the server, so the same for each of them.
+                        problem(describeError(error));
+                        break;
+                    }
                     const names = inUse.filter((t) => t.rsync.remoteRsyncBin === remoteRsyncBin).map((t) => t.name);
                     problem(`${describeError(error)}${binsInUse.length > 1 ? ` (this is about the rsync of ${names.join(", ")})` : ""}`);
                 }
@@ -3477,10 +3526,10 @@ export class Backupkit {
             emit({ kind: "remote", remote: row });
         }
         // Only now: a server's host key may just have been pinned, and one that
-        // did not answer need not be waited for again.
-        const answered = new Set(remoteChecks.filter((row) => row.reachable).map((row) => row.remote));
+        // did not answer need not be waited for again. One of which only one rsync is too old did.
+        const answered = new Set(remoteChecks.filter((row) => row.rsyncVersion !== null).map((row) => row.remote));
         const pushes = this.config.targets.filter((target) => target.dst.kind === "remote" && answered.has(target.dst.remote.name));
-        await checkRoots(pushes);
+        const usablePushes = await checkRoots(pushes);
         for (const target of this.config.targets.filter(({ enabled, src }) => enabled && src.kind === "local")) {
             const why = await sourceProblem(target.src.path);
             if (why !== null) {
@@ -3488,7 +3537,8 @@ export class Backupkit {
             }
         }
         for (const target of this.config.targets.filter((entry) => entry.enabled && answered.has(remoteOf(entry)?.name ?? ""))) {
-            const why = await this.jailProblem(target);
+            // In the place of another target it would only make a folder there.
+            const why = pushes.includes(target) && !usablePushes.includes(target) ? null : await this.serverProblem(target);
             if (why !== null) {
                 errors.push(`target ${target.name}: ${why}`);
             }

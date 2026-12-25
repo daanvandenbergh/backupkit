@@ -34,6 +34,11 @@ import { RemoteSnapshotStore } from "./internal/remote-store.js";
  * Locking is scope-shaped (`withLock`), so leaking a lock is unrepresentable.
  */
 export interface SnapshotStore {
+    /**
+     * Make a folder in the archive and delete it again, and throw when that fails: a run does both before it copies anything. It
+     * makes the archive as well, as a run does. Does nothing on this machine, where one look at the folder says it.
+     */
+    tryWrite(): Promise<void>;
     /** Complete snapshot names, lexically ascending. Ignores anything failing the regex. */
     listComplete(): Promise<string[]>;
     /** Rename the single existing `.partial` (if any) to `<newName>.partial`; delete stray partials/`.deleting` entries. */

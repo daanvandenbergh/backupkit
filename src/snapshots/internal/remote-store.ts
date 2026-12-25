@@ -703,6 +703,13 @@ export class RemoteSnapshotStore implements SnapshotStore {
         return parseListing(result.stdout, this.jailed);
     }
 
+    /** See `SnapshotStore.tryWrite`. With a name that the jail lets through, and that the next run deletes when this is cut off. */
+    async tryWrite(): Promise<void> {
+        const probe = posix.join(this.root, `${formatSnapshotName(new Date(0))}.deleting`);
+        await this.run(["mkdir", "-p", "--", probe], "write test in the archive");
+        await this.run(["rm", "-rf", "--", probe], "write test in the archive");
+    }
+
     /** Complete snapshot names, lexically ascending. Ignores anything failing the regex. */
     async listComplete(): Promise<string[]> {
         return (await this.listEntries()).filter((name) => parseSnapshotName(name) !== null).sort();

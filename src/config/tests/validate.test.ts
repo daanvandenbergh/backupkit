@@ -563,6 +563,19 @@ describe("targets", () => {
         [["+Documents/***", "*.tmp"], '"+Documents/***" has no space after the "+", so it only excludes what is called that - write "+ Documents/***" (if that is the name, write "- +Documents/***")'],
         [["*.tmp", "-cache/"], '"-cache/" has no space after the "-", so it only excludes what is called that - write "- cache/" (if that is the name, write "- -cache/")'],
         [["+ Documents/", "+ /Pictures/***", "*"], '"+ Documents/" keeps the folder, but "*" leaves out what is in it - to keep that as well, add "+ Documents/***" right before "*"'],
+        // The advice kept nothing either, and with it there was no warning any more.
+        ...[["[Bb]uild/", "!build/keep/"], ["build\\*", "!build/keep/"], ["build/", "!build/[Kk]eep/"]].map((list): [string[], string] => [
+            list,
+            `"${list[1]}" takes nothing back from the other patterns, and only excludes what is called that - an exception is written with a "+ " and goes before the pattern that leaves it out, ` +
+                `and every folder above it has to be let in as well (if that is the name, write "- ${list[1]}")`,
+        ]),
+        // Another one in the list does not matter once it is known which one leaves it out.
+        [["[Tt]mp", "build/", "!build/keep"], '"!build/keep" takes nothing back from the other patterns, and only excludes what is called that - to keep "build/keep" in the backup, write "+ build/", "+ build/keep", "build/*" right before "build/" instead (if that is the name, write "- !build/keep")'],
+        // One at the top is in no folder that could be left out.
+        [["[Bb]uild/", "!Build/"], '"!Build/" takes nothing back from the other patterns, and only excludes what is called that - to keep "Build/" in the backup, write "+ Build/" at the start of the list instead (if that is the name, write "- !Build/")'],
+        [["*", "! Documents"], '"! Documents" takes nothing back from the other patterns, and only excludes what is called that - to keep "Documents" in the backup, write "+ Documents", "+ Documents/***" right before "*" instead (if that is the name, write "- ! Documents")'],
+        [["~/Library/Caches"], '"~/Library/Caches" excludes nothing, because a pattern is compared with the path inside the source - write "/Library/Caches" when the source is that home folder'],
+        [["+ ~/keep", "*.log"], '"+ ~/keep" keeps nothing, because a pattern is compared with the path inside the source - write "+ /keep" when the source is that home folder'],
         [["*/", "!**/a.pdf"], '"!**/a.pdf" takes nothing back from the other patterns, and only excludes what is called that (if that is the name, write "- !**/a.pdf")'],
         // It has to be a string of the config.
         [["*.txt", '!my "new" a\\ b.txt'], '"!my "new" a\\ b.txt" takes nothing back from the other patterns, and only excludes what is called that - to keep "my "new" a\\ b.txt" in the backup, ' +

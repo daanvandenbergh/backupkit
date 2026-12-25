@@ -588,6 +588,11 @@ function without(error: string | null, problems: readonly (string | null)[]): st
     return error?.split("; ").filter((problem) => !problems.includes(problem)).join("; ") || null;
 }
 
+/** A warning with those of `problems` that it does not have yet, or null when there is nothing to say. */
+export function alsoSaying(warning: string | null, problems: readonly (string | null)[]): string | null {
+    return [warning, ...problems.filter((problem) => problem && !warning?.includes(problem))].filter(Boolean).join("; ") || null;
+}
+
 /** What a run says that saved far fewer files than an earlier one, or null when it did not. */
 export function collapseProblem({ target, contentCollapse }: Pick<TargetRunReport, "target" | "contentCollapse">): string | null {
     if ((contentCollapse ?? null) === null) {
@@ -693,11 +698,13 @@ function markOn({ snapshot, completeCount, historyAccepted, historyInsertion, hi
  * snapshots `complete`: the newest one that was counted in that very archive.
  * Two disks that take turns at one destination have a history each, and compared
  * with the other's every swap looked like planted snapshots. When none is known
- * to be, it is the newest of all: a false alarm costs disk, a missed one the archive.
+ * to be, it is the newest one that counted up to a snapshot that is there: a copy of the archive that is taken into use
+ * later has fewer than the newest report of all counted, so those that somebody had planted were not too many any more, and
+ * the real ones were deleted. Else it is the newest of all: a false alarm costs disk, a missed one the archive.
  */
 function historyReport(reports: readonly TargetRunReport[], complete: readonly string[], isAway: IsAway): TargetRunReport | undefined {
     const marked = reports.filter((report) => markOn(report) !== null);
-    return marked.find((report) => isAbout(report, complete, isAway)) ?? marked[0];
+    return marked.find((report) => isAbout(report, complete, isAway)) ?? marked.find((report) => complete.includes((markOn(report) as HistoryMark).newest)) ?? marked[0];
 }
 
 /** Whether a run on record has counted the archive with the snapshots `complete`, and so has seen whose they are. */
@@ -1116,14 +1123,13 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
             // The error says it all, except which files are missing.
             const missing = report.skippedFiles.length > 0 || (report.mergedNames ?? 0) > 0;
             const caveat = missing && !shrunk(report) ? snapshotCaveat(report) : null;
-            lastWarning = [caveat, report.error].filter((text) => typeof text === "string").join("; ") || snapshotCaveat(report);
+            lastWarning = [caveat, report.error].filter((text) => typeof text === "string").join("; ") || (shrunk(report) ? null : snapshotCaveat(report));
         }
         break;
     }
     // Its report is gone after 50 runs that failed, or is at the place that the archive was moved from, and `status` said nothing more about it.
-    const open = openCollapse(reports.filter(completed)) === null ? openCollapse(reports) : null;
+    const open = openCollapse(reports);
     const problems = [open === null ? null : collapseProblem({ target: reports[0].target, contentCollapse: open }), added.join("; ")];
-    lastWarning = [lastWarning, ...problems.filter((problem) => problem && !lastWarning?.includes(problem))].filter(Boolean).join("; ") || null;
     return {
         consecutiveFailures,
         lastFailedAt,
@@ -1132,6 +1138,6 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
         lastSuccessAt,
         lastError,
         lastErrorAt,
-        lastWarning,
+        lastWarning: alsoSaying(lastWarning, problems),
     };
 }

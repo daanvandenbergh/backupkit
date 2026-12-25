@@ -416,7 +416,7 @@ function transferStats(result: TransferResult, earlier: RunStats | null, deltaBy
  * no other: an archive that turns empty by itself looks like a disk that is not
  * mounted. Returns whether there are files in every one that is left.
  */
-async function deleteEmpty(contents: ArchiveContents, deps: TargetRunnerDeps): Promise<boolean> {
+async function deleteEmpty(contents: ArchiveContents, deps: TargetRunnerDeps, signal?: AbortSignal): Promise<boolean> {
     const removed: string[] = [];
     for (const name of contents.good.length === 0 ? [] : contents.empty) {
         try {
@@ -424,6 +424,8 @@ async function deleteEmpty(contents: ArchiveContents, deps: TargetRunnerDeps): P
                 removed.push(name);
             }
         } catch (error) {
+            // A stop: nothing is wrong with it.
+            signal?.throwIfAborted();
             deps.log.warn(`could not delete the empty snapshot ${name}`, { error: describeError(error) });
         }
     }
@@ -1158,7 +1160,7 @@ export async function runTarget(
             let ours = await deps.ours(complete);
             const byName = await deps.byName(complete);
             lastBackup = parseSnapshotName(splitFutureSnapshots(ours, start).genuine.at(-1) ?? "");
-            const onlyFiles = options.dryRun !== true && (await deleteEmpty(contents, deps));
+            const onlyFiles = options.dryRun !== true && (await deleteEmpty(contents, deps, options.signal));
             if (onlyFiles) {
                 lookedUpTo = listed.filter((name) => name <= snapName).at(-1);
             }
@@ -1620,8 +1622,12 @@ export async function runTarget(
                 // The snapshot is saved, so whatever goes wrong from here on is a
                 // warning about it: a link that dropped right here made a good
                 // backup a FAILED one, with the date of the previous success.
-                problems.push(`could not list the snapshots after saving, retention skipped: ${describeError(error)}`);
-                deps.log.warn(`could not list the snapshots after saving, so old ones were not pruned - ${describeError(error)}`);
+                if (options.signal?.aborted === true) {
+                    deps.log.info("stopped right after the snapshot was saved - the next run deletes the old ones");
+                } else {
+                    problems.push(`could not list the snapshots after saving, retention skipped: ${describeError(error)}`);
+                    deps.log.warn(`could not list the snapshots after saving, so old ones were not pruned - ${describeError(error)}`);
+                }
             }
             if (historyInsertion) {
                 const [problem, hint] = insertionProblem({ target: target.name, historyInsertion });

@@ -121,6 +121,9 @@ function assertSnapshotName(name: string): void {
  * because the source has them, stays: a pass that links nothing sent it again once per name, and on a fairly full disk no run
  * came to its end. Without `names` one of its names stays.
  *
+ * A folder with a path in it that is too long for this process, which rsync can write from inside that folder, goes as a whole. The
+ * whole unfinished snapshot went, before every pass, and over a link that drops no run ever came further.
+ *
  * With a million files it takes longer than a service gets to stop, so `signal` ends it, by a throw.
  *
  * Every stat here is an `lstat` and every type test comes from `readdir`'s own
@@ -143,7 +146,7 @@ async function unshare(dir: string, names: Map<bigint, number>, signal?: AbortSi
     for (const child of await opened(() => readdir(dir, { withFileTypes: true }))) {
         const path = join(dir, child.name);
         if (child.isDirectory()) {
-            await unshare(path, names, signal);
+            await unshare(path, names, signal).catch((error: unknown) => (errnoCode(error) === "ENAMETOOLONG" ? removeTree(path) : Promise.reject(error)));
             continue;
         }
         const { ino, nlink } = await opened(() => lstat(path, { bigint: true }));
@@ -662,6 +665,9 @@ export class LocalSnapshotStore implements SnapshotStore {
             return false;
         }
     }
+
+    /** See `SnapshotStore.tryWrite`. */
+    async tryWrite(): Promise<void> {}
 
     /** See `SnapshotStore.separatePartial`. Nothing to do when there is no such one (yet). */
     async separatePartial(name: string, signal?: AbortSignal): Promise<void> {

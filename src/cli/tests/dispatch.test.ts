@@ -130,7 +130,8 @@ describe("flag forms and the ls alias", () => {
     it("dispatches ls to the list command", async () => {
         const h = fakeDeps();
         expect(await main(["ls"], h.deps)).toBe(0);
-        expect(h.engine.calls.map((call) => call.method)).toEqual(["listSnapshots"]);
+        // Then whether the archive ever had one.
+        expect(h.engine.calls.map((call) => call.method)).toEqual(["listSnapshots", "status"]);
     });
 
     it("passes positional targets through and rejects an unknown target with exit 64", async () => {

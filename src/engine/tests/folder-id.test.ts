@@ -128,9 +128,26 @@ describe("the folder of an archive", () => {
         await rm(root, { recursive: true });
         // The disk of the other target from the third day on, with snapshots of the same seconds.
         let day = 0;
-        const said = await days(5, () => void (day++ === 3 ? (old.exfat = "2026-07-31T11:00:00Z") : 0));
+        const said = await days(5, () => void (day++ === 3 ? (old.exfat = "2026-07-31T10:30:00Z") : 0));
         expect(said).toEqual([null, null, null, ...Array.from({ length: 2 }, () => expect.stringContaining("no run of this target is known to have made here") as string)]);
         expect((await readdir((fixture as KitFixture).destination)).filter((name) => name.endsWith("Z"))).toHaveLength(4);
+    });
+
+    // FAT has the local time, and a Mac reads it with the clock of today. Every run warned from then on, and deleted nothing.
+    it.each([
+        ["an hour later or earlier, as with summer time on a FAT disk, is the same", ["2026-07-31T11:00:00Z", "2026-07-31T10:00:00Z"], null],
+        ["two hours are not", ["2026-07-31T12:00:00Z", "2026-07-31T12:00:00Z"], expect.stringContaining("no run of this target is known to have made here") as string],
+    ])("a date %s", async (_, dates, last) => {
+        vi.spyOn(process, "platform", "get").mockReturnValue("freebsd");
+        old.exfat = "2026-07-31T10:00:00Z";
+        let day = 0;
+        const said = await days(6, () => {
+            old.mounts += 1;
+            day += 1;
+            old.exfat = day === 4 ? dates[0] : day === 6 ? dates[1] : old.exfat;
+        });
+        expect(said).toEqual([null, null, null, last, last, last]);
+        expect((await readdir((fixture as KitFixture).destination)).filter((name) => name.endsWith("Z"))).toHaveLength(last === null ? 2 : 5);
     });
 
     // An hour, because it can be the clock of a server; and a snapshot that is dated ahead of now says nothing.

@@ -1408,6 +1408,16 @@ describe("run history", () => {
                 expect((await next(fixture)).status).toBe("warning");
             });
 
+            // "prune" spoke of "the last backup", and `status` of nothing.
+            it("status says it after somebody has deleted the small one as well", async () => {
+                const fixture = await shrunk();
+                await rm(join(fixture.destination, "2026-08-04T120000Z"), { recursive: true });
+                expect((await engine(fixture).status())[0]).toMatchObject({ lastSuccessAt: "2026-08-03T12:00:00.000Z", lastWarning: expect.stringContaining("no old ones are deleted until you accept that") });
+                expect((await engine(fixture).prune()).targets[0]).toMatchObject({ executed: false });
+                await engine(fixture).prune({ force: true });
+                expect((await engine(fixture).status())[0].lastWarning).toBeNull();
+            });
+
             // The disk is full, which nothing is deleted from any more, and that is all the reports say.
             it("nor after fifty runs that failed since", async () => {
                 const fixture = await shrunk();
@@ -1543,6 +1553,10 @@ describe("run history", () => {
                     it.each(["shrink", "foreign"] as const)("prune refuses before any run here (%s)", async (what) => {
                         const fixture = await returned(what);
                         expect((await engine(fixture).prune()).targets[0]).toMatchObject({ executed: false, errors: [refuses[what]] });
+                        const logger = captureLogger("info");
+                        expect((await engine(fixture, { logger: logger.log }).prune({ force: true })).targets[0]).toMatchObject({ errors: [] });
+                        // The reports of this place have nothing to accept: that is no reason to say nothing.
+                        expect(logger.lines.some((line) => line.includes("the smaller source is accepted: later backups are compared with its 21 files"))).toBe(what === "shrink");
                     });
 
                     it.each(["shrink", "foreign"] as const)("the next runs warn, and delete nothing (%s)", async (what) => {
@@ -1550,7 +1564,10 @@ describe("run history", () => {
                         const before = await names(fixture.destination);
                         for (const day of [6, 7, 8]) {
                             at(fixture, day);
-                            expect((await engine(fixture).run()).targets[0]).toMatchObject({ status: "warning", error: warns[what] });
+                            const [report] = (await engine(fixture).run()).targets;
+                            expect(report).toMatchObject({ status: "warning", error: warns[what] });
+                            // What this run has written down of itself meanwhile is no run here: the shrink began at the other place.
+                            expect(report.contentCollapse?.since).toBe(what === "shrink" ? "2026-08-05T120000Z" : undefined);
                         }
                         expect((await names(fixture.destination)).slice(0, before.length)).toEqual(before);
                         expect((await engine(fixture).prune({ force: true })).targets[0]).toMatchObject({ executed: true, errors: [] });
@@ -1570,8 +1587,10 @@ describe("run history", () => {
                         const fixture = await returned(what);
                         at(fixture, 5, "18:00:00");
                         if (how === "looked") {
-                            expect((await engine(fixture).run()).targets[0]).toMatchObject({ status: "skipped", reason: "window" });
-                            expect((await engine(fixture).status())[0]).toMatchObject({ lastWarning: warns[what] });
+                            const [report] = (await engine(fixture).run()).targets;
+                            expect(report).toMatchObject({ status: "skipped", reason: "window" });
+                            // With the folder that it has looked into.
+                            expect(report.folders?.[0]).toBe((await engine(fixture)["folderOf"](fixture.target))?.id);
                         } else if (how === "failed") {
                             expect((await engine(fixture, { transfer: badTransfer }).run({ force: true })).targets[0].status).toBe("failed");
                         } else {
@@ -1585,11 +1604,102 @@ describe("run history", () => {
                             const killed = { ...done, status: "aborted", reason: "unfinished", maybeSaved: true, contentCollapse: null, historyInsertion: null, completeCount: null, ...knew };
                             await writeFile(last, JSON.stringify(killed), { mode: 0o600 });
                         }
+                        // After a run that was killed it said nothing until the next one.
+                        expect((await engine(fixture).status())[0]).toMatchObject({ lastWarning: warns[what] });
                         expect((await engine(fixture).prune()).targets[0]).toMatchObject({ executed: false, errors: [refuses[what]] });
                         expect((await engine(fixture).prune({ force: true })).targets[0]).toMatchObject({ errors: [] });
                         expect((await engine(fixture).prune()).targets[0]).toMatchObject({ errors: [] });
                         expect((await engine(fixture).status())[0]).toMatchObject({ lastWarning: null });
                     });
+                });
+
+                // Its runs had counted more by then than there is in the copy, so the ones that somebody had put there were not too many any more,
+                // took the places of the real ones, and those were deleted, under "Success".
+                describe("a copy that is older than the last runs, with snapshots of something else in it", () => {
+                    /** The archive of four days with two planted ones, copied; and three more days at the old place. */
+                    async function late(): Promise<{ fixture: KitFixture; there: (deps?: BackupkitDeps) => Backupkit; path: string }> {
+                        const fixture = await kit({ target: { retention: { keepLast: 4 } } });
+                        files = 21;
+                        for (const day of [1, 2, 3]) {
+                            at(fixture, day);
+                            await engine(fixture).run({ force: true });
+                        }
+                        await plant(fixture.destination, "2026-07-30T000000Z");
+                        await plant(fixture.destination, "2026-07-31T000000Z");
+                        at(fixture, 4);
+                        expect((await engine(fixture).run({ force: true })).targets[0]).toMatchObject({ status: "warning", error: two });
+                        const { path, there } = await moved(fixture, "disk");
+                        for (const day of [5, 6, 7]) {
+                            at(fixture, day);
+                            expect((await engine(fixture).run({ force: true })).targets[0]).toMatchObject({ status: "warning", error: two });
+                        }
+                        at(fixture, 8);
+                        return { fixture, there, path };
+                    }
+                    const two = expect.stringContaining("2 older snapshots appeared") as string;
+
+                    it.each(["run", "prune"])("%s: another disk", async (first) => {
+                        const { there, path } = await late();
+                        const before = await names(path);
+                        expect((await there().prune({ dryRun: true })).targets[0].errors).toHaveLength(1);
+                        if (first === "prune") {
+                            expect((await there().prune()).targets[0]).toMatchObject({ executed: false });
+                        }
+                        expect((await there().run({ force: true })).targets[0]).toMatchObject({ status: "warning", error: two });
+                        expect(await names(path)).toEqual([...before, "2026-08-08T120000Z"]);
+                    });
+
+                    it("and put back in the same place", async () => {
+                        const { fixture, path } = await late();
+                        const before = await names(path);
+                        await rm(fixture.destination, { recursive: true });
+                        await rename(path, fixture.destination);
+                        expect((await engine(fixture).prune()).targets[0]).toMatchObject({ executed: false });
+                        expect((await engine(fixture).run({ force: true })).targets[0]).toMatchObject({ status: "warning", error: two });
+                        expect(await names(fixture.destination)).toEqual([...before, "2026-08-08T120000Z"]);
+                    });
+                });
+
+                // Then only the date of its last backup is left of the runs there, and an older snapshot is one that the first place knows.
+                it("and is not judged by the first place again after fifty failures there", async () => {
+                    const fixture = await kit({ target: { retention: { keepLast: 9 } } });
+                    files = 101;
+                    for (const day of [1, 2]) {
+                        at(fixture, day);
+                        await engine(fixture).run({ force: true });
+                    }
+                    const { there } = await moved(fixture, "disk");
+                    files = 21;
+                    at(fixture, 3);
+                    expect((await there().run({ force: true })).targets[0]).toMatchObject({ status: "warning", error: says });
+                    expect((await there().prune({ force: true })).targets[0].errors).toEqual([]);
+                    for (let run = 0; run < 51; run += 1) {
+                        fixture.clock.now = new Date(Date.UTC(2026, 7, 4, 0, run));
+                        await there({ transfer: badTransfer }).run({ force: true });
+                    }
+                    at(fixture, 5);
+                    expect((await there().run({ force: true })).targets[0]).toMatchObject({ status: "success", error: null });
+                });
+
+                // It had compared them, so they are known to be of this target: `prune` left all of them alone.
+                it("and is known there after a first run that could not list it any more", async () => {
+                    const fixture = await kit({ target: { retention: { keepLast: 2 } } });
+                    files = 21;
+                    for (const day of [1, 2]) {
+                        at(fixture, day);
+                        await engine(fixture).run({ force: true });
+                    }
+                    const { there } = await moved(fixture, "disk");
+                    at(fixture, 3);
+                    const all = LocalSnapshotStore.prototype.listComplete;
+                    const list = vi.spyOn(LocalSnapshotStore.prototype, "listComplete").mockImplementation(async function (this: LocalSnapshotStore) {
+                        const found = await all.call(this);
+                        return found.includes("2026-08-03T120000Z") ? Promise.reject(new Error("EIO")) : found;
+                    });
+                    const [report] = (await there().run({ force: true })).targets;
+                    list.mockRestore();
+                    expect(report).toMatchObject({ status: "warning", completeCount: null, error: expect.stringContaining("could not list the snapshots after saving") });
+                    expect((await there().prune({ dryRun: true })).targets[0].plan.prune).toEqual(["2026-08-01T120000Z"]);
                 });
 
                 // "7 older snapshots appeared", and `--force` accepted those, and deleted every full one of them.
@@ -2226,6 +2336,22 @@ describe("run history", () => {
                 status: "warning",
                 error: expect.stringContaining("there is 1 older snapshot that no run of this target is known to have made here") as string,
             });
+        });
+
+        // The report has the time of that run to the millisecond, and the snapshot to the second.
+        it("and it is not asked again in this window, for a copy in the same place", async () => {
+            const fixture = await kit({ deps: { transfer: savesFile } });
+            fixture.clock.now = new Date("2026-08-10T12:00:00.123Z");
+            await fixture.kit.run();
+            await rename(fixture.destination, `${fixture.destination}-old`);
+            await cp(`${fixture.destination}-old`, fixture.destination, { recursive: true, preserveTimestamps: true });
+            await chmod(fixture.destination, 0o700);
+            const estimate = vi.fn(async (): Promise<never> => Promise.reject(new TransferError("no route to host", { exitCode: 255, retriable: true, stderrTail: "" })));
+            for (const hour of [13, 14, 15]) {
+                fixture.clock.now = new Date(`2026-08-10T${hour}:00:00.123Z`);
+                await again(fixture, { estimate }).run();
+            }
+            expect(estimate).toHaveBeenCalledTimes(1);
         });
 
         // rsync ends as if the link had dropped, and the target counted as backed up by an archive that nobody had looked at.

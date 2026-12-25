@@ -319,6 +319,16 @@ describe("two push destinations on one server", () => {
     });
 
     // sshd uses the first line with a key. Both lines had the same one, so the second target was never backed up, and `check` passed.
+    it("`check` says it once for each, and makes nothing in the folder of the other one", async () => {
+        const { kit, root } = await pair({ mode: "snapshot", src: { kind: "local", path: "/" } });
+        const clone = (kit as unknown as { config: { targets: ResolvedTarget[] } }).config.targets[1];
+        Object.assign(clone, { dst: { ...clone.dst, path: join(root, "server", "link", "new") } });
+        await mkdir(join(root, "server", "web", "new"));
+        const errors = (await kit.check()).errors.filter((error) => error.startsWith("target"));
+        expect(errors.map((error) => error.split(":")[0])).toEqual(["target web", "target clone"]);
+        expect(readFileSync(join(root, "asked"), "utf8")).not.toContain("mkdir");
+    });
+
     describe("in the push jail", () => {
         /** The jail, for the folder of `web`, whatever target logs in. */
         const JAIL = `for last; do :; done; SSH_ORIGINAL_COMMAND="$last" exec /bin/sh '${fileURLToPath(new URL("../../snapshots/internal/backupkit-remote.sh", import.meta.url))}' "$PWD/server/web"`;
@@ -353,7 +363,7 @@ describe("two push destinations on one server", () => {
         });
 
         it("without any jail there is nothing to say", async () => {
-            const { kit, target } = await pair({ mode: "mirror", jail: false, src: { kind: "local", path: "/" } }, "exit 1");
+            const { kit, target } = await pair({ mode: "mirror", jail: false, src: { kind: "local", path: "/" } }, 'for last; do :; done; case "$last" in *mkdir*|*rm*) exit 0 ;; esac; exit 1');
             target.jail = false;
             const { errors, jailLines } = await kit.check();
             expect({ errors, jailLines }).toEqual({ errors: [], jailLines: [] });

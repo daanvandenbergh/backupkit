@@ -136,6 +136,8 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
      same too, later runs see nothing to correct.
      In a mirror it also leaves two names as one file when the source has made them two of the same size and time
      with another mode or owner, and in a first backup that was interrupted between the two. The next snapshot has them right.
+     Not when nothing but that tells them apart (`cp -p` in the source): `--link-dest` links both to the one file of the
+     snapshot before, so a change that somebody makes in one of them after a restore is in the other as well.
 - **Why it is not fixed.** 1 and 2 disappear by never resuming, and on the flaky link this package is
   used on, 73 of 93 completed full snapshots needed a resume or a retry: without it there would have
   been no backup at all. 5 is how rsync's `-H` works, and without `-H` hard links are stored as

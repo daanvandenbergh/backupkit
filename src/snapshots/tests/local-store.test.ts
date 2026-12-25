@@ -78,6 +78,12 @@ describe("LocalSnapshotStore", () => {
         });
     });
 
+    it("tryWrite changes nothing: the folder itself was looked at", async () => {
+        await makeDir(OLD);
+        await store.tryWrite();
+        expect(await readdir(root)).toEqual([OLD]);
+    });
+
     // A second pass over them changed the mode, the owner and the date of the file in every older snapshot too.
     describe("separatePartial", () => {
         /** An unfinished snapshot with a file that `OLD` has as well, one with two names in it, and one of its own. */
@@ -524,6 +530,46 @@ describe("LocalSnapshotStore", () => {
             await rename(join(tmp, "upper"), join(root, OLD, "upper"));
             await store.remove(OLD);
             expect(await readdir(root)).toEqual([NEW]);
+        });
+
+        // The whole unfinished snapshot went, before every pass: over a link that drops no run ever came further.
+        it("an unfinished snapshot with such a path in it loses that folder, and nothing else", async () => {
+            const names = ["a", "b", "c", "d"].map((letter) => letter.repeat(200));
+            for (const half of ["upper", "lower"]) {
+                await mkdir(join(tmp, half, ...names), { recursive: true });
+                await writeFile(join(tmp, half, ...names, "file"), "x");
+            }
+            await makeDir(OLD);
+            await writeFile(join(root, OLD, "same"), "same");
+            await rename(join(tmp, "lower"), join(tmp, "upper", ...names, "lower"));
+            await makeDir(`${MID}.partial`);
+            const partial = join(root, `${MID}.partial`);
+            await rename(join(tmp, "upper"), join(partial, "upper"));
+            await writeFile(join(partial, "big"), "half of it");
+            await link(join(root, OLD, "same"), join(partial, "same"));
+            expect(await store.claimPartial(MID)).toEqual({ resumed: true });
+            expect((await readdir(partial)).filter((name) => name !== "upper")).toEqual(["big", "file.txt"]);
+            expect(await readFile(join(root, OLD, "same"), "utf8")).toBe("same");
+            await store.separatePartial(MID);
+            expect(await readdir(partial)).toContain("big");
+        });
+
+        it("a stop in one of its folders deletes nothing of it", async () => {
+            await makeDir(OLD);
+            await makeDir(`${MID}.partial`);
+            const inner = join(root, `${MID}.partial`, "sub");
+            await mkdir(inner);
+            await writeFile(join(inner, "own"), "copied");
+            const stop = new AbortController();
+            let looks = 0;
+            vi.spyOn(stop.signal, "throwIfAborted").mockImplementation(() => {
+                looks += 1;
+                if (looks > 1) {
+                    throw new Error("stopped");
+                }
+            });
+            await expect(store.claimPartial(MID, stop.signal)).rejects.toThrow("stopped");
+            expect(await readFile(join(inner, "own"), "utf8")).toBe("copied");
         });
 
         // A Mac counts letters: a name has 255 of them, of up to 3 bytes each.

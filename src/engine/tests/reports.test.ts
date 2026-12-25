@@ -942,13 +942,25 @@ describe("deriveBackoff - a backup that exists settles the failures before it", 
         expect(deriveBackoff([{ ...skip, lastSuccessAt: undefined }, failed])).toMatchObject(settled);
     });
 
+    /** What a run says of a source that has shrunk. */
+    const SMALLER = "this snapshot has 3 files where an earlier one had 9 - no old ones are deleted until you accept that with `backupkit prune web --force`";
+
+    // Another machine had made this window's backup. `prune` refused, and `status` said nothing.
+    it("a shrink that nobody has accepted is said after a later backup too", () => {
+        const skip = makeReport({ status: "skipped", reason: "window", snapshot: null, lastSuccessAt: "2026-08-11T12:00:00.000Z" });
+        const small = makeReport({ status: "warning", error: SMALLER, contentCollapse: { previousFiles: 9, files: 3 } });
+        expect(deriveBackoff([skip, small]).lastWarning).toBe(SMALLER);
+        expect(deriveBackoff([skip, { ...small, error: null, collapseAccepted: true }]).lastWarning).toBeNull();
+    });
+
     // `status` showed the word "warning", and nothing said which file is in no backup.
     it.each<[Partial<TargetRunReport>, string | null]>([
         [{ skippedFiles: ["/a", "/b"] }, "NOT complete - missing /a and 1 more"],
         [{ skippedFiles: ["/a"], error: "retention failed: EIO" }, "NOT complete - missing /a; retention failed: EIO"],
-        [{ skippedFiles: ["/a"], error: "it has 3 files", contentCollapse: { previousFiles: 9, files: 3 } }, "it has 3 files"],
+        [{ skippedFiles: ["/a"], error: SMALLER, contentCollapse: { previousFiles: 9, files: 3 } }, SMALLER],
         [{ error: "there were no files in the source" }, "there were no files in the source"],
-        [{ contentCollapse: { previousFiles: 9, files: 3 } }, "possibly NOT complete - it has 3 files, an earlier one had 9"],
+        // 2.5.0 did not say it, and neither did a run that was killed.
+        [{ contentCollapse: { previousFiles: 9, files: 3 } }, SMALLER],
         [{}, null],
         [{ status: "success" }, null],
         [{ status: "success", error: "nothing to mention" }, null],
@@ -989,7 +1001,7 @@ describe("deriveBackoff - a backup that exists settles the failures before it", 
         expect(deriveBackoff([window("2026-08-10T12:00:00.000Z"), warning]).lastWarning).toContain("missing /a");
         // 2.5.0 called it a success, and `prune` refused with this for a reason that `status` did not have.
         const shrunk = makeReport({ status: "success", error: null, contentCollapse: { previousFiles: 100, files: 9 } });
-        expect(deriveBackoff([shrunk]).lastWarning).toContain("possibly NOT complete - it has 9 files");
+        expect(deriveBackoff([shrunk]).lastWarning).toContain("this snapshot has 9 files where an earlier one had 100");
         expect(deriveBackoff([{ ...shrunk, collapseAccepted: true }]).lastWarning).toBeNull();
         expect(deriveBackoff([window("2026-08-10T14:00:00.000Z"), warning]).lastWarning).toBeNull();
     });

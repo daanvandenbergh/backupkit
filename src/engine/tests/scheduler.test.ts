@@ -981,10 +981,9 @@ describe("Scheduler loop (fake timers)", () => {
             expect(runs).toEqual([]);
             expect(errors(lines)).toHaveLength(1);
             expect(errors(lines)[0]).toContain("last successful backup was 1d ago");
-            expect(errors(lines)[0]).toContain("the ssh-agent is empty");
             // The key can be there by now: `start` gave a reason of the day before as that of today.
             expect(errors(lines)[0]).toContain("NOT BACKED UP, next try in 5h 59m - ");
-            expect(errors(lines)[0]).toContain("failedAt=2026-08-10T11:59:00Z");
+            expect(errors(lines)[0]).toContain('error="at 2026-08-10T11:59:00Z: the ssh-agent is empty"');
         });
 
         it("a target that is up to date is never reported, and needs no network to know it", async () => {
@@ -1204,7 +1203,7 @@ describe("Scheduler loop (fake timers)", () => {
             expect(said).toHaveLength(1);
             // What is wrong now, not at the last try.
             expect(said[0]).toMatch(/ ERROR NOT BACKED UP - .*not reachable: no answer/);
-            expect(said[0]).not.toContain("failedAt");
+            expect(said[0]).not.toContain('error="at ');
             scheduler.stop();
             await loop;
         });

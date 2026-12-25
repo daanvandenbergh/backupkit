@@ -112,7 +112,7 @@ sudo ssh-copy-id -i /etc/backupkit/keys/example_ed25519.pub backup-reader@10.0.0
 
 The key must be mode `0600` and owned by you or root - `ssh-keygen` writes it that way, and `check` tells you the exact `chmod` if it is not.
 
-The `destination` has to exist too. Backupkit never creates it: when it is not there, the disk may simply not be mounted, and the backup would fill the system disk instead.
+The `destination` has to exist too. Backupkit never creates a folder for backups on this machine: when it is not there, the disk may simply not be mounted, and the backup would fill the system disk instead.
 
 ```bash
 sudo mkdir -p /srv/backups/var-www

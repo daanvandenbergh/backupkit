@@ -13,7 +13,7 @@
  */
 
 import { describeError } from "../../../shared/errors.js";
-import { formatEndpoint } from "../../../shared/format.js";
+import { formatEndpoint, formatUtc } from "../../../shared/format.js";
 import type { SnapshotInfo } from "../../../snapshots/types.js";
 import type { CliDeps } from "../context.js";
 import { alignRows, parseFlags, selectTargets, timeAgo } from "../context.js";
@@ -62,10 +62,18 @@ export async function listCommand(argv: string[], deps: CliDeps): Promise<number
             deps.stdout(`${mirror.name}: a mirror has no snapshots, only the one live copy in ${formatEndpoint(mirror.dst)}`);
         }
     }
+    const unlisted = new Set([...infos.map(({ target }) => target), ...[...failed.values()].flat()]);
+    const empty = archives.map(({ name }) => name).filter((name) => !unlisted.has(name));
+    // The disk that it is on is away, and "no snapshots yet" was the answer to somebody who looked for a file.
+    const lost = (empty.length === 0 ? [] : await engine.status({ targets: empty, onError: () => undefined }).catch(() => [])).filter(({ lastSuccessAt }) => lastSuccessAt !== null);
+    const warnings = lost.map(
+        ({ target, lastSuccessAt }) => `${target}: Warning: the archive is EMPTY, but this target was last backed up ${formatUtc(new Date(lastSuccessAt as string))} - is its disk mounted?`,
+    );
     if (infos.length === 0 && code === 0) {
-        if (archives.length > 0) {
+        if (empty.length > lost.length) {
             deps.stdout("No snapshots yet. Create the first one with: backupkit run");
         }
+        warnings.forEach((line) => deps.stdout(line));
         return code;
     }
     // AGE, not a second copy of the creation time: a snapshot's NAME already IS
@@ -83,10 +91,10 @@ export async function listCommand(argv: string[], deps: CliDeps): Promise<number
         deps.stdout(line);
     }
     // Without a word, one that was never backed up looked like one that was not asked for.
-    const unlisted = new Set([...infos.map(({ target }) => target), ...[...failed.values()].flat()]);
-    for (const { name } of archives.filter((target) => !unlisted.has(target.name))) {
+    for (const name of empty.filter((one) => !lost.some(({ target }) => target === one))) {
         deps.stdout(`${name}: no snapshots yet`);
     }
+    warnings.forEach((line) => deps.stdout(line));
     // Under the table, only when there is something to say: which of these
     // must not be mistaken for a full backup when choosing one to restore.
     for (const info of infos.filter((entry) => entry.caveat !== null)) {

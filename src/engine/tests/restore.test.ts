@@ -85,6 +85,19 @@ describe("restore", () => {
         ).rejects.toThrow(/no snapshots exist yet/);
     });
 
+    // The disk of the archive was not mounted, and that is when somebody asks for a file back.
+    it.each(["latest", "2026-08-10T120000Z"])("says when the last backup was when the archive is empty now (%s)", async (snapshot) => {
+        fixture = await makeKit();
+        const { clock, kit, destination, root } = fixture;
+        const at = clock.now.toISOString().replace(".000", "");
+        expect((await kit.run({ force: true })).targets[0].status).toBe("success");
+        await expect(kit.restore({ target: "web", snapshot: "2026-01-01T000000Z", output: join(root, "out") })).rejects.toThrow(" - newest complete is ");
+        await rm(join(destination, (await readdir(destination)).find((name) => name.endsWith("Z")) as string), { recursive: true });
+        await expect(kit.restore({ target: "web", snapshot, output: join(root, "out") })).rejects.toThrow(
+            `no complete snapshot ${snapshot === "latest" ? "" : `"${snapshot}" `}for target web - the archive is EMPTY, but this target was last backed up ${at}: is its disk mounted?`,
+        );
+    });
+
     it("rejects an existing output path", async () => {
         fixture = await makeKit();
         await seedSnapshots(fixture);

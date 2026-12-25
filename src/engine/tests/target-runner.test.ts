@@ -627,6 +627,17 @@ describe("runTarget pipeline", () => {
             expect((await runTarget(makeTarget({ retention: null }), deps)).status).toBe("success");
             expect(lines.some((line) => line.includes("WARN") && line.includes("could not delete the empty snapshot"))).toBe(true);
         });
+
+        it("a stop meanwhile is a stop", async () => {
+            const { store, lines, deps } = world([...GOOD, EMPTY[0]]);
+            const stop = new AbortController();
+            store.removeEmpty = async () => {
+                stop.abort();
+                throw new Error("ssh was killed by signal SIGTERM");
+            };
+            expect((await runTarget(makeTarget({ retention: null }), deps, { signal: stop.signal })).status).toBe("aborted");
+            expect(lines.join("\n")).not.toContain("could not delete");
+        });
     });
 
     it("fails with reason clock-skew when the new name would not sort after the newest", async () => {
@@ -1746,6 +1757,25 @@ describe("runTarget pipeline", () => {
         expect(report.error).toContain("retention skipped: connection closed by remote host");
         // Without a listing there is nothing to plan over, so nothing is pruned.
         expect(store.names).toEqual(["2026-08-01T000000Z", "2026-08-02T000000Z", SNAP]);
+    });
+
+    // `status` had a warning until the next backup, about a listing that Ctrl-C had ended.
+    it("a stop right after the snapshot was saved is nothing that is wrong with it", async () => {
+        const store = new FakeStore();
+        const stop = new AbortController();
+        const { log, lines } = captureLogger();
+        const list = store.listComplete.bind(store);
+        store.listComplete = async () => {
+            if (store.names.includes(SNAP)) {
+                stop.abort();
+                throw new SshError("ssh r was killed by signal SIGTERM", { retriable: true });
+            }
+            return list();
+        };
+        const report = await runTarget(makeTarget({ retention: { keepLast: 1 } }), makeDeps(store, { log }), { signal: stop.signal });
+        expect(report).toMatchObject({ status: "success", error: null, snapshot: SNAP, completeCount: null });
+        expect(lines.join("\n")).toContain("stopped right after the snapshot was saved - the next run deletes the old ones");
+        expect(lines.some((line) => line.includes("WARN"))).toBe(false);
     });
 
     it("graceful abort during the verify pass is aborted, never verify-failed (no false backoff)", async () => {

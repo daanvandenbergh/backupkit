@@ -640,9 +640,9 @@ class Validator {
             const source = target.source.replace(/\/+$/, "");
             for (const [index, pattern] of target.exclude.entries()) {
                 // As in a .gitignore. rsync takes it for a name, and nobody heard that the file was in no backup.
-                const name = pattern.slice(1);
+                const name = pattern.slice(1).trimStart();
                 const [, sign, bare] = /^([+-] )?(.*)$/s.exec(pattern) as RegExpExecArray;
-                const inside = source !== "" && bare.startsWith(`${source}/`) ? bare.slice(source.length) : /^\.\/./.test(bare) ? bare.slice(1) : null;
+                const inside = source !== "" && bare.startsWith(`${source}/`) ? bare.slice(source.length) : /^[.~]\/./.test(bare) ? bare.slice(1) : null;
                 const quoted = (patterns: string[]): string => patterns.map((one) => JSON.stringify(one)).join(", ");
                 if (pattern === "!" && index > 0) {
                     this.warnings.push(`${path}.exclude: "!" cancels every pattern before it`);
@@ -651,9 +651,13 @@ class Validator {
                     const others = target.exclude.filter((one) => one !== pattern).map((one) => one.replace(/^!(?=.)/, "+ "));
                     const shut = shutOut(name, others, others);
                     const write = shut?.write ?? [`+ ${name}`];
+                    // Nothing is known of what those leave out: the list that this came with kept nothing either, and was not warned about.
+                    const isOdd = shut === null && /[^/]\/[^/]/.test(name) && [name, ...others].some((one) => /[[\\]/.test(one));
                     this.warnings.push(
                         `${path}.exclude: "${pattern}" takes nothing back from the other patterns, and only excludes what is called that` +
-                            (write.length === 0 ? "" : ` - to keep "${name}" in the backup, write ${quoted(write)} ${shut === null ? "at the start of the list" : `right before ${quoted([shut.at])}`} instead`) +
+                            (isOdd
+                                ? ` - an exception is written with a "+ " and goes before the pattern that leaves it out, and every folder above it has to be let in as well`
+                                : write.length === 0 ? "" : ` - to keep "${name}" in the backup, write ${quoted(write)} ${shut === null ? "at the start of the list" : `right before ${quoted([shut.at])}`} instead`) +
                             ` (if that is the name, write ${quoted([`- ${pattern}`])})`,
                     );
                 } else if (/^[+-][^ ]/.test(pattern) && target.exclude.length > 1) {
@@ -662,7 +666,7 @@ class Validator {
                             ` (if that is the name, write ${quoted([`- ${pattern}`])})`,
                     );
                 } else if (pattern.startsWith("+ ") && inside === null) {
-                    const shut = shutOut(name.slice(1), target.exclude.slice(0, index), target.exclude);
+                    const shut = shutOut(bare, target.exclude.slice(0, index), target.exclude);
                     if (shut !== null) {
                         const kept = pattern.endsWith("/")
                             ? `the folder, but "${shut.by}" leaves out ${shut.by.endsWith("/") ? "the folders in it" : "what is in it"}`
@@ -682,7 +686,8 @@ class Validator {
                 }
                 if (inside !== null) {
                     this.warnings.push(
-                        `${path}.exclude: "${pattern}" ${sign === "+ " ? "keeps" : "excludes"} nothing, because a pattern is compared with the path inside the source - write ${quoted([`${sign ?? ""}${inside}`])}`,
+                        `${path}.exclude: "${pattern}" ${sign === "+ " ? "keeps" : "excludes"} nothing, because a pattern is compared with the path inside the source - write ${quoted([`${sign ?? ""}${inside}`])}` +
+                            (bare.startsWith("~") ? " when the source is that home folder" : ""),
                     );
                 }
             }

@@ -570,6 +570,31 @@ describe("list", () => {
         expect(h.out).toEqual(["No snapshots yet. Create the first one with: backupkit run"]);
     });
 
+    // The server's disk was not mounted, and that was the answer to somebody who needed a file back.
+    it("says when the last backup was of an archive that is empty now", async () => {
+        const h = withTargets({ name: "web" }, { name: "api" }, { name: "db" });
+        h.engine.statusRows = [statusRow({ target: "web", lastSuccessAt: "2026-08-09T03:15:00.000Z" })];
+        const lost = "web: Warning: the archive is EMPTY, but this target was last backed up 2026-08-09T03:15:00Z - is its disk mounted?";
+        expect(await main(["list", "web"], h.deps)).toBe(0);
+        expect(h.out).toEqual([lost]);
+        h.out.length = 0;
+        expect(await main(["list", "web", "api"], h.deps)).toBe(0);
+        expect(h.out).toEqual(["No snapshots yet. Create the first one with: backupkit run", lost]);
+        h.out.length = 0;
+        h.engine.snapshots = [{ target: "db", name: "2026-08-10T031500Z", createdAt: new Date("2026-08-10T03:15:00Z"), caveat: null }];
+        expect(await main(["list"], h.deps)).toBe(0);
+        expect(h.out.slice(2)).toEqual(["api: no snapshots yet", lost]);
+        expect(h.engine.calls.at(-1)).toMatchObject({ method: "status", options: { targets: ["web", "api"] } });
+        // Not at the price of the list, and nothing but the list for a script.
+        h.out.length = 0;
+        h.engine.statusThrows = new Error("EACCES");
+        expect(await main(["list"], h.deps)).toBe(0);
+        expect(h.out.slice(2)).toEqual(["web: no snapshots yet", "api: no snapshots yet"]);
+        h.engine.calls.length = 0;
+        expect(await main(["list", "--json"], h.deps)).toBe(0);
+        expect(h.engine.calls.map(({ method }) => method)).not.toContain("status");
+    });
+
     it("emits one JSON document with --json", async () => {
         const h = fakeDeps();
         h.engine.snapshots = [{ target: "web", name: "2026-08-10T031500Z", createdAt: new Date("2026-08-10T03:15:00Z"), caveat: null }];

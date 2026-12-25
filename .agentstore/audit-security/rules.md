@@ -1636,12 +1636,15 @@ the sink, not the file.
     each took the archive of the other for its own and deleted it, a snapshot a day, under "Success". A name that is known
     from a run in another folder or archive (`byName`, `isAway`) counts only until a run has looked at this one. A disk
     that gives its folders another number when it is plugged in again (exFAT on Linux, a share) is known by when the folder was made
-    alone (`awayFrom`): by the number, the dated dumps of a week were those of somebody else after every mount.
+    alone (`awayFrom`): by the number, the dated dumps of a week were those of somebody else after every mount. An hour more or less
+    is the same time: a FAT disk has the local time, which a Mac reads anew with every change to or from summer time.
     And a birth time that is really the time of the last change, as on an old Linux or a share, is none (`folderOf` returns null).
     The two are also the same for every folder on an exFAT disk of a Mac, and there it is when it was made: a time before the newest
     snapshot in it was begun cannot be that of the last change. Taken for none, two such disks in each other's place were emptied.
     A run that failed before the archive was there knows nothing of it: `movedFrom` asks for one that names a snapshot in it. Any run
-    counted once, an open shrink was forgotten, and every full snapshot was deleted.
+    counted once, an open shrink was forgotten, and every full snapshot was deleted. And the newest report is not always the one to
+    count with (`historyReport`): in a copy of the archive that is older than the last runs there was less than those had counted, also
+    with snapshots of something else among them, and those stayed in the place of the real ones.
     ✗ `const folder = await deps.folder(); refuseForeign(...)`   / ✗ `if (newest !== null && inWindow) { return null; }`   / ✗ `if (!ours.includes(newest)) { compare }`
     ✓ `refuseForeign(...); await remember(); await transfer()`   / ✓ `if (ours.includes(newest) && inWindow) { return null; }`   / ✓ `if (!ours.includes(newest) || byName.includes(newest)) { compare }`
     ```hunt

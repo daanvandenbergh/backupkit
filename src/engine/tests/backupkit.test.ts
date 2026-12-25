@@ -1680,6 +1680,81 @@ describe("Backupkit", () => {
         expect(report.errors.filter((line) => line.includes("too old"))).toEqual(about === null || about === "" ? [] : [`remote srv: ${error}`]);
     });
 
+    // The same connection for each of them, and three times the same problem, each said to be about the rsync of one target.
+    it("check: a server that refuses the key is one problem, whatever number of rsyncs is used there", async () => {
+        const remote: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "srv", alias: "myserver" };
+        const fixture = track(await makeKit());
+        const targets = ["a", "b", "c"].map((name) => ({ ...fixture.target, name, src: { kind: "remote" as const, remote, path: "/srv" }, rsync: { ...fixture.target.rsync, remoteRsyncBin: `/${name}/rsync` } }));
+        const probeRemote = vi.fn(async (): Promise<never> => Promise.reject(new SshError("the server refused the key")));
+        const kit = new Backupkit(makeConfig({ configPath: join(fixture.root, "config.jsonc"), stateDir: fixture.stateDir, targets, remotes: [remote] }), {
+            now: () => fixture.clock.now, runtimeDir: join(fixture.root, "run"), env: {}, hasTty: false, logger: captureLogger("error").log,
+            execFn: async () => makeExecResult(), probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }), probeRemote,
+        });
+        const { errors, remotes } = await kit.check();
+        expect(errors.filter((line) => line.includes("refused the key"))).toEqual(["remote srv: the server refused the key"]);
+        expect(remotes[0]).toMatchObject({ reachable: false, error: "the server refused the key" });
+        expect(probeRemote).toHaveBeenCalledTimes(1);
+    });
+
+    // `check` said "ready", and every backup failed: root had made the folder, as the docs show for one on this machine.
+    describe.skipIf(process.getuid?.() === 0)("check: a folder on a server that no run could write in", () => {
+        const remote: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "srv", alias: "myserver" };
+
+        /** What `check` finds wrong for a push to `path` below the fixture, whose `closed` folder nobody may write in. */
+        async function problems(path: string, over: Partial<ResolvedTarget> = {}, closed = "closed", ssh = 'eval "$last"', bad = false): Promise<{ errors: string[]; root: string; asked: string }> {
+            const fixture = track(await makeKit());
+            const { root } = fixture;
+            await mkdir(join(root, "closed", "web"), { recursive: true });
+            await writeFile(join(root, "ssh"), `#!/bin/sh\nfor last; do :; done\nprintf '%s\\n' "$last" >> ${join(root, "asked")}\n${ssh}\n`, { mode: 0o755 });
+            await chmod(join(root, closed), 0o500);
+            const destination = join(root, path);
+            const push = { ...fixture.target, direction: "push" as const, jail: false, destination, dst: { kind: "remote" as const, remote, path: destination }, ...over };
+            const old = { ...push, name: "old", enabled: true, src: { kind: "remote" as const, remote, path: "/srv" }, direction: "pull" as const, dst: fixture.target.dst, destination: fixture.target.destination, mode: "snapshot" as const, retention: null, rsync: { ...push.rsync, remoteRsyncBin: "/old/rsync" } };
+            const kit = new Backupkit(
+                { ...makeConfig({ configPath: join(root, "config.jsonc"), stateDir: fixture.stateDir, targets: bad ? [push, old] : [push], remotes: [remote] }), sshBin: join(root, "ssh") },
+                {
+                    now: () => fixture.clock.now, runtimeDir: join(root, "run"), env: {}, hasTty: false, logger: captureLogger("error").log,
+                    execFn: async () => makeExecResult(), probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }),
+                    probeRemote: async ({ remoteRsyncBin }) => (remoteRsyncBin === null ? "3.4.4" : Promise.reject(new Error("rsync 2.6.9 is too old"))),
+                },
+            );
+            const { errors } = await kit.check();
+            await chmod(join(root, closed), 0o700);
+            return { errors: errors.filter((line) => line.startsWith("target web")), root, asked: await readFile(join(root, "asked"), "utf8") };
+        }
+        const mirror = { mode: "mirror", retention: null, minFree: null } as const;
+
+        it.each([["closed/web", "closed/web"], ["closed/new", "closed"], ["closed/a/new", "closed"]])("snapshots in %s", async (path, closed) => {
+            const { errors } = await problems(path, {}, closed);
+            expect(errors).toEqual([expect.stringMatching(/^target web: .*write test in the archive.*Permission denied/) as string]);
+        });
+
+        it("a mirror in one, or in a folder that rsync cannot make", async () => {
+            for (const [path, closed, named] of [["closed/web", "closed/web", "closed/web"], ["closed/new", "closed", "closed"], ["none/new", "closed", "none"]]) {
+                const { errors, root } = await problems(path, mirror, closed);
+                expect(errors).toEqual([`target web: ${join(root, named)} on the server is not there, or this account may not write in it`]);
+            }
+        });
+
+        it("is found as well when another rsync on that server is too old", async () => {
+            expect((await problems("closed/web", {}, "closed/web", undefined, true)).errors).toHaveLength(1);
+        });
+
+        it("a good one leaves nothing behind, and a target that is off is not asked about", async () => {
+            const { errors, root } = await problems("new/web");
+            expect([errors, await readdir(join(root, "new", "web"))]).toEqual([[], []]);
+            expect((await problems("web", mirror)).errors).toEqual([]);
+            const off = await problems("closed/web", { enabled: false }, "closed/web");
+            expect([off.errors, off.asked.includes("mkdir")]).toEqual([[], false]);
+        });
+
+        // A storage box knows a handful of commands.
+        it("a server without `test` or `df` says nothing about a mirror", async () => {
+            const { errors } = await problems("web", mirror, "closed", 'case "$last" in *test*|*df*) echo "Command not found." >&2; exit 1 ;; esac; eval "$last"');
+            expect(errors).toEqual([]);
+        });
+    });
+
     it("an un-primeable key fails only that remote's targets: preflight succeeds, siblings run, check reports it", async () => {
         // Regression: one prompt key with no TTY used to reject preflight and
         // crash-loop the daemon, taking every healthy target down with it.
