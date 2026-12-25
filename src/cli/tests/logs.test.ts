@@ -48,6 +48,13 @@ describe("Linux (journalctl)", () => {
         expect(h.execCalls).toEqual([]);
     });
 
+    // The message of Node has two lines, and the second one ran on in the first.
+    it("a negative -n is refused in one sentence", async () => {
+        const h = linuxDeps();
+        expect(await main(["logs", "-n", "-5"], h.deps)).toBe(64);
+        expect(h.err[0]).toMatch(/^Error: option '-n[^\n.]*' argument is ambiguous \(valid flags: /);
+    });
+
     it("repeats --config in the command that installs it", async () => {
         for (const platform of ["linux", "darwin"]) {
             const h = fakeDeps({ platform });

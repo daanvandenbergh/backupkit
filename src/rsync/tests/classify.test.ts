@@ -29,7 +29,10 @@ import {
     unreadableDifferences,
     uncopiedPaths,
     isSidecar,
-    isSidecarOfCopy,
+    ofEveryFile,
+    ofEveryRestoredFile,
+    pathOf,
+    refusedByDisk,
 } from "../internal/classify.js";
 
 /** One row of the exit-code matrix: input exit + stderr tail, expected classification. */
@@ -295,15 +298,57 @@ describe("spoiledBy: which exit 23 may still be saved as a backup", () => {
 
     // Only what is said of every file of a copy may be left out of the output. In a restore that copy is the source.
     it.each([
-        { line: 'rsync: [generator] failed to read xattr rsync.%stat for "/d/sub/._x": Operation not permitted (1)', copy: true, restore: true },
-        { line: 'rsync: [receiver] get_xattr_names: llistxattr("/d/._x.AbCdEf",1024) failed: Operation not permitted (1)', copy: true, restore: true },
+        { line: 'rsync: [generator] failed to read xattr rsync.%stat for "/d/sub/._x": Operation not permitted (1)', copy: true, restore: true, sidecar: true },
+        { line: 'rsync: [receiver] get_xattr_names: llistxattr("/d/._x.AbCdEf",1024) failed: Operation not permitted (1)', copy: true, restore: true, sidecar: true },
         // rsync leaves out a file of the source for this one, so each of those has to be read.
-        { line: 'rsync: [sender] get_xattr_names: llistxattr("/s/._x",1024) failed: Operation not permitted (1)', copy: false, restore: true },
-        { line: 'rsync: [generator] failed to read xattr rsync.%stat for "/d/x": Operation not permitted (1)', copy: false, restore: false },
-        { line: 'rsync: [sender] send_files failed to open "/s/._x": Permission denied (13)', copy: false, restore: false },
-        { line: SUMMARY, copy: false, restore: false },
-    ])("a line about one of macOS's own files: $line", ({ line, copy, restore }) => {
-        expect([isSidecarOfCopy(line), isSidecar(line)]).toEqual([copy, restore]);
+        { line: 'rsync: [sender] get_xattr_names: llistxattr("/s/._x",1024) failed: Operation not permitted (1)', copy: false, restore: true, sidecar: true },
+        { line: 'rsync: [generator] failed to read xattr rsync.%stat for "/d/x": Operation not permitted (1)', copy: true, restore: false, sidecar: false },
+        // An owner that a disk refuses, a symlink of the snapshot before, a hard link on exFAT: 16 MiB of each, and no run was ever saved.
+        { line: 'rsync: [receiver] chown "/d/.x.AbCdEf" failed: Operation not permitted (1)', copy: true, restore: true, sidecar: false },
+        { line: 'rsync: [generator] chgrp "/d/x" failed: Operation not permitted (1)', copy: true, restore: true, sidecar: false },
+        { line: 'rsync: [generator] failed to set times on "/d/x": Operation not permitted (1)', copy: true, restore: true, sidecar: false },
+        { line: 'rsync: [generator] failed to set permissions on "/d/x": Operation not permitted (1)', copy: true, restore: true, sidecar: false },
+        { line: 'rsync: [receiver] failed to write xattr rsync.%stat for "/d/x": Operation not supported (45)', copy: true, restore: false, sidecar: false },
+        { line: 'rsync: [generator] failed to hard-link /d/2026/l with l: Operation not supported (45)', copy: true, restore: false, sidecar: false },
+        { line: 'rsync: [generator] link "/d/b" => a failed: Operation not supported (45)', copy: true, restore: false, sidecar: false },
+        { line: 'rsync: link "/d/b" => a failed: Operation not permitted (1)', copy: true, restore: false, sidecar: false },
+        // One that can be anything, and what is missing for sure.
+        { line: 'rsync: [generator] link "/d/b" => a failed: No such file or directory (2)', copy: false, restore: false, sidecar: false },
+        { line: 'rsync: [generator] symlink "/d/b" -> "a" failed: Operation not permitted (1)', copy: false, restore: false, sidecar: false },
+        { line: 'rsync: [receiver] mkstemp "/d/.x.AbCdEf" failed: Invalid argument (22)', copy: false, restore: false, sidecar: false },
+        { line: 'rsync: [sender] send_files failed to open "/s/._x": Permission denied (13)', copy: false, restore: false, sidecar: false },
+        { line: "", copy: false, restore: false, sidecar: false },
+        { line: SUMMARY, copy: false, restore: false, sidecar: false },
+    ])("a line about something that every file can have: $line", ({ line, copy, restore, sidecar }) => {
+        expect([ofEveryFile(line) !== null, ofEveryRestoredFile(line) !== null, isSidecar(line)]).toEqual([copy, restore, sidecar]);
+    });
+
+    // The first hundred of each kind are kept. As one kind, a hundred owners hid that the disk keeps no attributes.
+    it("two lines are of one kind when they differ only in the name", () => {
+        const chown = (name: string, error = "Operation not permitted (1)") => ofEveryFile(`rsync: [receiver] chown "${name}" failed: ${error}`);
+        expect(chown("/d/a")).toBe('rsync: [receiver] chown : Operation not permitted (1)');
+        expect(chown("/d/b: x (3)")).toBe(chown("/d/a"));
+        expect(chown("/d/a", "Invalid argument (22)")).not.toBe(chown("/d/a"));
+        const written = (name: string) => ofEveryFile(`rsync: [receiver] failed to write xattr rsync.%stat for "${name}": Operation not supported (45)`);
+        expect(written("/d/a")).not.toBe(chown("/d/a"));
+        expect(written("/d/a")).toBe(written(`/d/${"b".repeat(5000)}`));
+        const linked = (name: string) => ofEveryFile(`rsync: [generator] failed to hard-link /d/2026/${name} with ${name}: Operation not supported (45)`);
+        expect(linked("a")).toBe(linked("some/other"));
+    });
+
+    it("refusedByDisk: the first owner, mode or time that was refused, when nothing else went wrong", () => {
+        const chown = 'rsync: [receiver] chown "/o/x" failed: Operation not permitted (1)';
+        const sidecar = 'rsync: [sender] failed to read xattr rsync.%stat for "/a/._x": Operation not permitted (1)';
+        expect(refusedByDisk(`${sidecar}\n${chown}\nrsync: [generator] failed to set times on "/o/y": Operation not permitted (1)\n${SUMMARY}\n`)).toBe(chown);
+        expect(refusedByDisk(`${sidecar}\n${SUMMARY}`)).toBeNull();
+        expect(refusedByDisk(`${chown}\nrsync: [receiver] mkstemp "/o/.y.AbCdEf" failed: Permission denied (13)\n${SUMMARY}`)).toBeNull();
+        expect(refusedByDisk("")).toBeNull();
+    });
+
+    it("pathOf: the name of a difference as a byte string", () => {
+        expect(pathOf("docs/a")).toBe("docs/a");
+        expect(pathOf("caf\\#303\\#251")).toBe("caf\u00c3\u00a9");
+        expect(pathOf("../x")).toBeNull();
     });
 
     // Exit 23 means something is missing. When no line says what, saving it is a

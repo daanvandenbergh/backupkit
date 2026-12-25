@@ -35,11 +35,11 @@ import {
     isAttributeRefused,
     isMetadataOnly,
     isNotDeleted,
-    isSidecarOfCopy,
     lostItsBasis,
     lostItsPlace,
     noAttributes,
     nonRegularPaths,
+    ofEveryFile,
     parseDifference,
     readableName,
     sawVanished,
@@ -76,10 +76,13 @@ export {
     type ExitClass,
     type ExitClassification,
     isSidecar,
+    ofEveryRestoredFile,
     onlySidecars,
+    pathOf,
     readableName,
+    refusedByDisk,
 } from "./internal/classify.js";
-export { hasKept, isDiskFolder, mergedNames, withoutSidecars } from "./internal/local-files.js";
+export { hasKept, isDiskFolder, lacksHardLinks, mergedNames, withoutSidecars } from "./internal/local-files.js";
 export { parseStats2, type RsyncStats } from "./internal/stats.js";
 
 /** The exec/ spawn function shape, injectable for tests (fake exec, no real child). */
@@ -434,9 +437,9 @@ export async function runTransfer(params: {
      * something, a last pass links the names again ("restored"); what it loses
      * hides nothing, because the pass before has been over every name.
      */
-    let links: "kept" | "apart" | "restored" = "kept";
+    let links: "kept" | "apart" | "restored" = params.spec.separateLinks === true ? "apart" : "kept";
     /** Whether that last pass may come: not on a disk where linking goes wrong, which keeps the names apart. */
-    let relink = true;
+    let relink = links === "kept";
     /**
      * Whether the disk is known to take names of the source for one, as `Docs`
      * and `docs`. From then on every name is copied by itself, in full: one can
@@ -502,7 +505,7 @@ export async function runTransfer(params: {
                 execFn(params.rsyncBin, buildArgs({ ...params.spec, ...how, excludeFile, ignoreErrors: sweeping, adding }, "transfer"), {
                     env: params.env,
                     maxCapturedChars: TRANSFER_CAPTURE_CHARS,
-                    fewOf: isSidecarOfCopy,
+                    fewOf: ofEveryFile,
                     stopOn: (part) => goesRound(part, params.spec.dst.path),
                 }),
             params.staging === undefined ? leftOut : [],
@@ -528,7 +531,7 @@ export async function runTransfer(params: {
             sweeping = false;
             adding = false;
             settled = false;
-            links = merges ? "apart" : "kept";
+            links = relink && !merges ? "kept" : "apart";
             vanished.clear();
             Object.assign(copied, { files: 0, bytes: 0, created: 0, folders: 0 });
             return pass();
@@ -555,7 +558,7 @@ export async function runTransfer(params: {
             // It would do the same again, unless every name is a file of its own.
             merges ||= goesRound(result.stderr, params.spec.dst.path) || lostItsBasis(result.stderr);
             const again = links !== "apart" && (merges || lostItsPlace(result.stderr));
-            links = again || merges ? "apart" : "kept";
+            links = again || merges || !relink ? "apart" : "kept";
             if (again) {
                 return pass();
             }
@@ -652,7 +655,7 @@ export async function runTransfer(params: {
                 if (leftovers === "anywhere") {
                     uncopied.unreadable.forEach((path) => leftOut.add(path));
                     uncopied.vanished.forEach((path) => vanished.add(path));
-                    unread.push(...skippedPaths(result.stderr));
+                    unread.push(...skippedPaths(result.stderr, true));
                 }
                 // Names it did not mention may have a leftover too.
                 const hidden = links === "kept" && uncopied.hidesNames;
@@ -747,9 +750,11 @@ export async function runTransfer(params: {
         // disk merges two names, that path can be the other file by then, and
         // the further name got its content. Where the disk has no hard links at
         // all, that name is missing.
-        sawMerged ||= merged > 0;
+        // Not all of those that it refused are named, so nobody knows whether there are more.
+        const taken = merged > 0 && !uncopied.linksRefused;
+        sawMerged ||= taken;
         // A further name of a file that could not be read is missing for that reason. The next pass names each of them.
-        surelyMerged ||= merged > 0 && !uncopied.hidesNames;
+        surelyMerged ||= taken && !uncopied.hidesNames;
         merges ||= sawMerged;
         relink &&= !merges && !uncopied.linksRefused;
         // A snapshot has nothing to delete any more by now.
@@ -765,7 +770,7 @@ export async function runTransfer(params: {
             links = links === "apart" && relink ? "restored" : links;
             vanished.clear();
             uncopied.unopened.forEach((path) => leftOut.add(path));
-            unread.push(...skippedPaths(result.stderr));
+            unread.push(...skippedPaths(result.stderr, true));
             return pass();
         }
         // One deleted folder, or the whole disk: only another look can tell.
@@ -934,6 +939,7 @@ export async function fitToDisk(spec: TransferSpec): Promise<TransferSpec> {
         macReceiver: process.platform === "darwin",
         rewritesNames: await listsDecomposed(root),
         sidecars: await hasSidecar(root),
+        ...((await lacksHardLinks(root)) ? { separateLinks: true } : {}),
         ...(noOwners ? { ignoresOwners: true, fakeSuper: true } : {}),
     };
 }
@@ -961,15 +967,15 @@ export async function dryRunStats(params: {
     compare?: boolean;
 }): Promise<RsyncStats> {
     const execFn = params.execFn ?? exec;
-    const { dst, mirror } = params.spec;
+    const { dst, mirror, separateLinks } = params.spec;
     // Without hard links rsync copies an unchanged file out of the last snapshot. It counts that as nothing, and
     // every snapshot of an exFAT disk was a full one until the disk was. The same goes for each further name of a file.
-    const copies = params.compare !== true && mirror === undefined && dst.kind === "local" && (await lacksHardLinks(dirname(dst.path)));
-    const argv = buildArgs(copies ? { ...params.spec, linkDestBase: null, separateLinks: true } : params.spec, "estimate");
+    const copies = params.compare !== true && mirror === undefined && dst.kind === "local" && separateLinks === true;
+    const argv = buildArgs(copies ? { ...params.spec, linkDestBase: null } : params.spec, "estimate");
     return withTransientRetry(
         async () => {
             // The stats come last, after a line for every socket in the source.
-            const result = await execFn(params.rsyncBin, argv, { env: params.env, maxCapturedChars: TRANSFER_CAPTURE_CHARS, fewOf: isSidecarOfCopy });
+            const result = await execFn(params.rsyncBin, argv, { env: params.env, maxCapturedChars: TRANSFER_CAPTURE_CHARS, fewOf: ofEveryFile });
             const tail = sshStderrTail(result.stderr);
             const cls = classifyExit(result.exitCode, tail);
             if (!cls.promote) {
@@ -1041,7 +1047,7 @@ export async function verifyTransfer(params: {
                     env: params.env,
                     // On an exFAT disk of a Mac there is a line in stdout as well for every file, about its `._name`.
                     maxCapturedChars: 4 * TRANSFER_CAPTURE_CHARS,
-                    fewOf: isSidecarOfCopy,
+                    fewOf: ofEveryFile,
                 }),
             );
             const tail = sshStderrTail(result.stderr);

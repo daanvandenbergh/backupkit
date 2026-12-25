@@ -488,8 +488,16 @@ describe("RemoteSnapshotStore", () => {
             expect(calls.at(-1)).toEqual(["df", "-Pk", "--", ROOT]);
         });
 
+        // FreeBSD, on a disk where only what it keeps back for root is left. That was "unexpected df output".
+        it("fewer than 0 is a full disk", async () => {
+            const { runner } = fakeRunner((argv) => (argv[0] === "df" ? { stdout: DF_OK.replace("400000 21%", "-8112 102%") } : {}));
+            const store = new RemoteSnapshotStore(ROOT, runner, log);
+            await expect(store.freeBytes()).resolves.toBe(0);
+        });
+
         it.each([
             ["garbage text", "no columns here at all"],
+            ["a sign and nothing else", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 500000 100000 - 21% /\n"],
             ["header only", "Filesystem 1024-blocks Used Available Capacity Mounted on\n"],
             ["non-numeric available", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 500000 100000 4oo000 21% /\n"],
             ["missing percent token", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 500000 100000 400000 21 /\n"],

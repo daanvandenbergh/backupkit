@@ -16,7 +16,7 @@ import {
 } from "../rsync.js";
 import { TransferError } from "../../shared/errors.js";
 import { REWRITTEN_PATTERNS } from "../internal/args.js";
-import { isSidecarOfCopy } from "../internal/classify.js";
+import { ofEveryFile } from "../internal/classify.js";
 
 /** A parsable stats2 stdout for successful attempts. */
 const STATS_OUT = [
@@ -234,7 +234,7 @@ describe("runTransfer: retry wiring", () => {
         );
         // The second one looks for other names of the unreadable file.
         expect(calls).toHaveLength(2);
-        expect(calls.map(({ options }) => options?.fewOf)).toEqual([isSidecarOfCopy, isSidecarOfCopy]);
+        expect(calls.map(({ options }) => options?.fewOf)).toEqual([ofEveryFile, ofEveryFile]);
         expect(lines.some((l) => l.includes(": retrying ("))).toBe(false);
         expect(outcome.ok).toMatchObject({
             status: "warning",
@@ -919,6 +919,66 @@ describe("runTransfer: retry wiring", () => {
             const { ok, linked } = await run([res({ exitCode: 23, stderr: link }), res()]);
             expect(linked).toEqual([true, false]);
             expect(ok).toMatchObject({ status: "success", skippedCount: 0, how: { separateLinks: true } });
+        });
+
+        // Fifty thousand of those lines were more than anybody keeps, and then every run failed.
+        describe("a disk that is known to have no hard links", () => {
+            const apart = { separateLinks: true };
+
+            it("every pass gives every name a file of its own", async () => {
+                const { ok, linked } = await run([res()], "fresh", apart);
+                expect(linked).toEqual([false]);
+                expect(ok).toMatchObject({ status: "success", how: { separateLinks: true } });
+                // None of them is there to link the names again, whatever was copied.
+                const more = await run([res({ exitCode: 23, stderr: unreadable("a") }), res({ exitCode: 23, stderr: unreadable("b") })], "resumed", apart);
+                expect(more.linked).toEqual([false, false]);
+            });
+
+            it("also after a link that dropped, and after starting over", async () => {
+                const dropped = await run([res({ exitCode: 12 }), res()], "fresh", apart);
+                expect(dropped.linked).toEqual([false, false]);
+                const again = await run([res({ exitCode: 23, stderr: `${unreadable("a")}\nrsync: something new`, truncated: true }), res()], "resumed", apart);
+                expect(again.linked.every((linked) => !linked)).toBe(true);
+            });
+        });
+
+        // Of the lines about links that a server's disk refused, only the first hundred are kept.
+        it("names that are not mentioned are not taken for ones that the disk merges", async () => {
+            const dir = mkdtempSync(join(tmpdir(), "backupkit-links-"));
+            try {
+                writeFileSync(join(dir, "a"), "x");
+                const NAMES = STATS_OUT.replace(/^Number of files: [^\n]*/, "Number of files: 4 (reg: 3, dir: 1)");
+                const link = `rsync: [generator] link "${dir}/b" => a failed: Operation not supported (45)`;
+                const { fn, calls } = queuedExec([res({ exitCode: 23, stderr: link, stdout: NAMES }), res({ stdout: NAMES })]);
+                const { ok } = await settle(
+                    runTransfer({
+                        rsyncBin: "/bin/rsync",
+                        spec: { ...localSpec(), dst: { kind: "local", path: dir } },
+                        retryAttempts: 0,
+                        log: captureLogger().log,
+                        execFn: async (...call) => {
+                            const result = await fn(...call);
+                            if (calls.length === 2) {
+                                writeFileSync(join(dir, "b"), "x");
+                                writeFileSync(join(dir, "c"), "x");
+                            }
+                            return result;
+                        },
+                        staging: { resumed: false, discard: async () => undefined },
+                    }),
+                );
+                expect(calls).toHaveLength(2);
+                expect(ok).toMatchObject({ status: "success", mergedNames: 0, how: { separateLinks: true, wholeFiles: false } });
+            } finally {
+                rmSync(dir, { recursive: true });
+            }
+        });
+
+        // It was there, and the snapshot was "NOT complete - missing b".
+        it("what one pass could not link is not missing when the next one copied it", async () => {
+            const refused = `${unreadable("z")}\nrsync: [generator] link "/d/b" => a failed: Operation not supported (45)`;
+            const { ok } = await run([res({ exitCode: 23, stderr: refused }), res({ exitCode: 23, stderr: unreadable("z") }), res()], "resumed");
+            expect(ok).toMatchObject({ status: "warning", skippedFiles: ["/src/z"], skippedCount: 1 });
         });
 
         // One name per pass used up the passes there are, and nothing was saved.
@@ -1875,7 +1935,7 @@ describe("dryRunStats", () => {
         expect(outcome.ok).toEqual({ filesTransferred: 12, totalFiles: 100, totalTransferredSize: 4096, deletedFiles: 0, createdFiles: 0, createdFolders: 0, entries: 100, folders: 10 });
         // The stats are the last thing rsync prints, after a line for every socket.
         expect(calls[0].options?.maxCapturedChars).toBe(16 * 1024 * 1024);
-        expect(calls[0].options?.fewOf).toBe(isSidecarOfCopy);
+        expect(calls[0].options?.fewOf).toBe(ofEveryFile);
         expect(calls[0].args).toContain("--dry-run");
         expect(calls[0].args).not.toContain("--checksum");
     });
@@ -1962,7 +2022,7 @@ describe("verifyTransfer", () => {
         expect(calls[0].args).toContain("--dry-run");
         // On an exFAT disk there is a line for each file in both of its outputs.
         expect(calls[0].options?.maxCapturedChars).toBe(64 * 1024 * 1024);
-        expect(calls[0].options?.fewOf).toBe(isSidecarOfCopy);
+        expect(calls[0].options?.fewOf).toBe(ofEveryFile);
     });
 
     // HFS+ lists `é` as two characters: a push to such a Mac with `verify` never was a backup.

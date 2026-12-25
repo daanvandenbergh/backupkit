@@ -21,7 +21,7 @@ There are exactly two ways to run backupkit on a schedule, and this page is one 
 backupkit start
 ```
 
-That is the whole thing. It runs in the foreground until Ctrl-C. After you install a new version of backupkit, stop it and start it again: until then it keeps running [as the old version](/daemon-setup/#after-an-upgrade). The same goes for a change to the config: `start` goes on with the old one, and says so in a yellow line.
+That is the whole thing. It runs in the foreground until Ctrl-C. After you install a new version of backupkit, stop it and start it again: until then it keeps running [as the old version](/daemon-setup/#after-an-upgrade). The same goes for a change to the config: `start` goes on with the old one, and says so in a yellow line. When the change is about what a target deletes, it deletes nothing for that target until then: no old snapshots, and a mirror that would have to is refused.
 
 ## When this is the right mode
 

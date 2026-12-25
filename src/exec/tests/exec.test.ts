@@ -169,7 +169,7 @@ describe("exec", () => {
     describe("a child that says the same of every file", () => {
         /** What is kept of the output of a child that runs `script`. */
         const said = async (script: string, maxCapturedChars = 64 * 1024) => {
-            const result = await exec(NODE, ["-e", script], { maxCapturedChars, fewOf: (line) => line.startsWith("same ") });
+            const result = await exec(NODE, ["-e", script], { maxCapturedChars, fewOf: (line) => /^(same|other|kind\d+) /.exec(line)?.[0] ?? null });
             return { ...result, lines: result.stderr.split("\n") };
         };
 
@@ -179,6 +179,19 @@ describe("exec", () => {
             );
             expect(truncated).toBe(false);
             expect(lines).toEqual(["first", ...Array.from({ length: 100 }, (_, i) => `same ${i}`), "middle", "last"]);
+        });
+
+        it("a hundred of each kind", async () => {
+            const { lines } = await said("let all = ''; for (let i = 0; i < 300; i++) all += `same ${i}\\nother ${i}\\n`; process.stderr.write(all);");
+            expect(lines).toHaveLength(201);
+            expect(lines.slice(198)).toEqual(["same 99", "other 99", ""]);
+        });
+
+        // The other machine writes them, and each kind takes some memory.
+        it("there are at most a hundred kinds, and a line of any other is kept", async () => {
+            const { lines } = await said("let all = ''; for (let i = 0; i < 101 * 150; i++) all += `kind${i % 101} x\\n`; process.stderr.write(all);", 1024 * 1024);
+            expect(lines.filter((line) => line === "kind99 x")).toHaveLength(100);
+            expect(lines.filter((line) => line === "kind100 x")).toHaveLength(150);
         });
 
         it("also when a line arrives in parts", async () => {

@@ -86,9 +86,10 @@ export interface TargetRunReport {
      */
     stored?: number;
     /**
-     * Of a mirror: what tells the folder of its copy from every other one, for this
-     * run first and then for the runs before it that went to another disk. Absent
-     * when the run did not get to the transfer, or where nothing tells.
+     * What tells the folder of the destination from every other one, for this run
+     * first and then for the runs before it that went to another disk: its number and
+     * when it was made, or `?` where nothing tells. For snapshots only when the archive is
+     * on this machine. Absent when no run got to the transfer.
      */
     folders?: string[];
     /** Sanitized error message when the run did not succeed cleanly, or null. */
@@ -172,6 +173,8 @@ export interface TargetRunReport {
         previousCount: number;
         /** How many now sit at or below `previousNewest` - greater than `previousCount` is the trip. */
         count: number;
+        /** The ones among them that are of something else, once a run has found out which. The guard stays up while one of them is there. */
+        strangers?: string[];
     } | null;
     /**
      * On a run without a `completeCount`: what the next run compares with, handed
@@ -183,6 +186,8 @@ export interface TargetRunReport {
         newest: string;
         /** How many complete snapshots there were. */
         count: number;
+        /** As in `historyInsertion`. */
+        strangers?: string[];
     };
     /**
      * Set by `backupkit prune --force`, and by a `prune` that deleted something,
@@ -237,6 +242,8 @@ export type RunReason =
     | "verify-failed"
     /** Stopped by a shutdown signal. */
     | "aborted"
+    /** A mirror that is being updated now, or whose run was killed in the middle of that. */
+    | "unfinished"
     /** A dry run - nothing was written. */
     | "dry-run"
     /** The backup server's key could not be loaded, or its rsync could not be checked. */

@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Backupkit, defaultRuntimeDir, type BackupkitDeps } from "../backupkit.js";
 import { readTargetReports, writeTargetReport } from "../internal/reports.js";
 import { ConfigError, SshError, TransferError } from "../../shared/errors.js";
+import { loadConfig } from "../../config/config.js";
 import type { ResolvedTarget } from "../../config/types.js";
 import type { ResolvedRemote } from "../../shared/types.js";
 import {
@@ -1884,6 +1885,70 @@ describe("Backupkit", () => {
         await writeFile(files[0], "{ }");
         await new Promise((resolve) => setTimeout(resolve, 100));
         expect(said()).toBe(2);
+    });
+
+    // It went on with the old config, by which a mirror emptied a disk that the new one had put snapshots on.
+    describe("whether the config still says the same of a target", () => {
+        /** The entry of the target `web` in the file, with what a test changes. */
+        const entry = (over: object = {}) => ({ mode: "mirror", direction: "pull", remote: "srv", source: "/data", destination: "/disk", exclude: ["a"], ...over });
+        const snapshots = { mode: "snapshot", retention: { keepLast: 3 } };
+        const other = { ...entry(), destination: "/elsewhere" };
+
+        it.each([
+            { name: "the same", was: entry(), is: { web: entry() }, changed: false },
+            { name: "another target was added", was: entry(), is: { web: entry(), db: other }, changed: false },
+            { name: "another time", was: entry(), is: { web: entry({ schedule: { interval: "week" } }) }, changed: false },
+            { name: "another destination", was: entry(), is: { web: entry({ destination: "/disk/web" }) }, changed: true },
+            { name: "another source", was: entry(), is: { web: entry({ source: "/data/web" }) }, changed: true },
+            { name: "one more exclude", was: entry(), is: { web: entry({ exclude: ["a", "b"] }) }, changed: true },
+            { name: "it is off", was: entry(), is: { web: entry({ enabled: false }) }, changed: true },
+            { name: "it makes snapshots", was: entry(), is: { web: entry(snapshots) }, changed: true },
+            { name: "it has another name", was: entry(), is: { db: entry() }, changed: true },
+            { name: "nobody can read it", was: entry(), is: "{", changed: true },
+            { name: "snapshots: the same", was: entry(snapshots), is: { web: entry(snapshots) }, changed: false },
+            { name: "snapshots: another destination", was: entry(snapshots), is: { web: entry({ ...snapshots, destination: "/disk/web" }) }, changed: false },
+            { name: "snapshots: more are kept", was: entry(snapshots), is: { web: entry({ mode: "snapshot", retention: { keepLast: 9 } }) }, changed: true },
+            { name: "snapshots: it is a mirror", was: entry(snapshots), is: { web: entry() }, changed: true },
+        ])("$name: $changed", async ({ was, is, changed }) => {
+            const fixture = track(await makeKit({}));
+            const { kit } = fixture;
+            const file = join(fixture.root, "config.jsonc");
+            const write = (targets: object | string) =>
+                writeFile(file, typeof targets === "string" ? targets : JSON.stringify({ remotes: { srv: { alias: "srv" } }, targets }), { mode: 0o600 });
+            await write({ web: was });
+            const [target] = loadConfig(file).targets;
+            Object.assign((kit as unknown as { config: object }).config, { configPath: file, includedFiles: [] });
+            await kit.preflight();
+            const outdated = () => kit["outdated"](target);
+            expect(await outdated()).toBe(false);
+            await write(is);
+            await utimes(file, new Date(), new Date(1_700_000_000_000));
+            expect(await outdated()).toBe(changed);
+            // It is said once that the config was changed, and that does not make it the one that is used.
+            await kit["lookAtConfig"](new AbortController().signal);
+            expect(await outdated()).toBe(changed);
+            // An editor can put it away for a moment.
+            await rm(file);
+            expect(await outdated()).toBe(false);
+        });
+
+        // The daemon goes on with the config that it read, also when others could write to the file at first.
+        it("a second preflight does not take the changed file for the one that was read", async () => {
+            const fixture = track(await makeKit({}));
+            const { kit } = fixture;
+            const file = join(fixture.root, "config.jsonc");
+            const write = (web: object) => writeFile(file, JSON.stringify({ remotes: { srv: { alias: "srv" } }, targets: { web } }), { mode: 0o600 });
+            await write(entry());
+            const [target] = loadConfig(file).targets;
+            Object.assign((kit as unknown as { config: object }).config, { configPath: file, includedFiles: [] });
+            await chmod(file, 0o666);
+            await expect(kit.preflight()).rejects.toThrow("writable");
+            await write(entry({ destination: "/disk/web" }));
+            await utimes(file, new Date(), new Date(1_700_000_000_000));
+            await chmod(file, 0o600);
+            await kit.preflight();
+            expect(await kit["outdated"](target)).toBe(true);
+        });
     });
 
     // The first `--force` pass can take hours, and what was added to the config meanwhile got no backup and no word.

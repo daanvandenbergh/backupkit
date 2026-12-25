@@ -907,8 +907,9 @@ export class RemoteSnapshotStore implements SnapshotStore {
          */
         const column = (offsetBeforePct: number): number => {
             const raw = tokens[pctIndex - offsetBeforePct];
-            const kib = Number(raw);
-            if (raw === undefined || !/^[0-9]+$/.test(raw) || !Number.isSafeInteger(kib * 1024)) {
+            // A BSD counts what it keeps back for root: a disk with less than that has fewer than 0 for the others.
+            const kib = Math.max(0, Number(raw));
+            if (raw === undefined || !/^-?[0-9]+$/.test(raw) || !Number.isSafeInteger(kib * 1024)) {
                 throw malformed;
             }
             return kib * 1024;

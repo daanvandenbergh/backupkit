@@ -16,7 +16,7 @@
  * flag, so neither can be handed a seam the other needs and it does not.
  */
 
-import { readdir } from "node:fs/promises";
+import { chmod, readdir, stat } from "node:fs/promises";
 import { join, posix } from "node:path";
 
 import type { ResolvedTarget } from "../../config/types.js";
@@ -34,6 +34,7 @@ import {
     type dryRunStats,
     fitToDisk,
     hasKept,
+    pathOf,
     type RsyncStats,
     type runTransfer,
     type TransferAttempt,
@@ -46,7 +47,18 @@ import type { SnapshotStore } from "../../snapshots/store.js";
 import { splitFutureSnapshots } from "../../snapshots/types.js";
 import type { ArchiveContents } from "./contents.js";
 import { evaluateDiskGuard } from "./disk-guard.js";
-import { COLLAPSE_FRACTION, collapseProblem, detectHistoryInsertion, type HistoryMark, insertionProblem, NO_FILES, runIdFor, savedFiles, snapshotCaveat } from "./reports.js";
+import {
+    COLLAPSE_FRACTION,
+    collapseProblem,
+    detectHistoryInsertion,
+    type HistoryMark,
+    insertionProblem,
+    NO_FILES,
+    runIdFor,
+    savedFiles,
+    snapshotCaveat,
+    STOPPED_WHILE_SAVING,
+} from "./reports.js";
 import type { RunReason, RunStats, TargetRunReport } from "../types.js";
 
 /** The exec/ spawn function shape (re-declared to avoid importing the value module). */
@@ -114,6 +126,12 @@ export interface TargetRunnerDeps {
     saved: (report: TargetRunReport) => Promise<void>;
     /** Whether a restore that is running reads this snapshot, which must then not be pruned. */
     beingRestored: (snapshot: string) => Promise<string | null>;
+    /** What tells the folder of a local archive from every other one (`folderOf`); null for one on a server. */
+    folder: () => Promise<DestinationFolder | null>;
+    /** Those that earlier runs of this target have written to, the last one first. */
+    knownFolders: () => Promise<readonly string[]>;
+    /** Whether the config on disk no longer says the same of this target as the one that this process goes by (`outdated`). */
+    outdated: () => Promise<boolean>;
 }
 
 /** Per-run options. */
@@ -304,10 +322,13 @@ interface CheckedCopy {
  * rsync compares times in whole seconds. A database that was written to right
  * after the second copy, in the same second, looked like a damaged file. So the
  * second check waits for the next one, unless `signal` stops the run.
+ *
+ * `missing` tells what the last copy could not read (`TransferResult.leftOut`).
  */
 async function checkCopy(
     check: () => Promise<Difference[]>,
     copyAgain: () => Promise<TargetRunReport | null>,
+    missing: () => readonly string[],
     log: Logger,
     signal?: AbortSignal,
 ): Promise<CheckedCopy> {
@@ -322,7 +343,11 @@ async function checkCopy(
     const wrong = second.filter((entry) => entry.damaged || before.get(entry.name) === entry.stamp);
     const names = second.filter((entry) => !wrong.includes(entry)).map((entry) => entry.name);
     const one = names.length === 1;
-    const settled = first.filter((entry) => entry.damaged && !second.some(({ name }) => name === entry.name)).map((entry) => entry.name);
+    // Nor what could not be read any more, which looks like other content: that was not copied again, and says nothing about a disk.
+    const lost = new Set(missing());
+    const settled = first
+        .filter((entry) => entry.damaged && !second.some(({ name }) => name === entry.name) && !lost.has(pathOf(entry.name) ?? ""))
+        .map((entry) => entry.name);
     if (settled.length > 0) {
         log.warn(
             `${firstFew(settled)} had other content than the source at the same size and time, and ${settled.length === 1 ? "was" : "were"} copied again. ` +
@@ -443,11 +468,14 @@ function startLine(target: ResolvedTarget, destination: string, options: TargetR
  * What a run says when its destination is empty although it was backed up to
  * before: an unmounted disk leaves an ordinary empty directory behind, and a run
  * that fills it reports a success while the real copy grows old. `what` is the
- * name of the destination, with what it is.
+ * name of the destination, with what it is. Without `lastAt` no run was ever
+ * finished, but an earlier one wrote to another folder in that place: a disk that
+ * dropped out in the first run, and the second one filled the system disk.
  */
-export function emptyDestination(what: string, lastAt: Date, target: ResolvedTarget): string {
+export function emptyDestination(what: string, lastAt: Date | null, target: ResolvedTarget): string {
     return (
-        `${what} is EMPTY, but this target was last backed up ${formatUtc(lastAt)} - is its disk mounted? If you moved or ` +
+        `${what} is EMPTY, but ${lastAt === null ? "an earlier run had begun to fill it" : `this target was last backed up ${formatUtc(lastAt)}`} - ` +
+        "is its disk mounted? If you moved or " +
         `emptied it yourself, start a new one with \`backupkit run ${target.name} --force\``
     );
 }
@@ -492,17 +520,38 @@ export interface MirrorRunnerDeps {
      */
     snapshotsThere: () => Promise<{ all: number; strange: number }>;
     /** What tells the folder of the copy from every other one, also from one on another disk in its place (`folderOf`). */
-    folder: () => Promise<MirrorFolder | null>;
+    folder: () => Promise<DestinationFolder | null>;
     /** Those that earlier runs of this target have mirrored to, the last one first. */
     knownFolders: () => Promise<readonly string[]>;
+    /** Whether the config on disk no longer says the same of this target as the one that this process goes by (`outdated`). */
+    outdated: () => Promise<boolean>;
+    /**
+     * Record that this run is going to write to the copy, before it does. A run that was
+     * killed left no report, and the snapshots of an archive that it had copied were taken for ones that
+     * somebody had made in the copy: every run after it was refused. The final report replaces this one.
+     */
+    saved: (report: TargetRunReport) => Promise<void>;
 }
 
-/** What tells the folder of a mirror's copy from every other one. */
-export interface MirrorFolder {
+/** What tells the folder of a destination from every other one. */
+export interface DestinationFolder {
     /** Its number and when it was made, and then the source of the copy. */
     id: string;
     /** Whether it keeps those for as long as it exists. Then a folder with others is certainly another one. */
     lasting: boolean;
+}
+
+/**
+ * Take the right to write in the top folder of a copy away from everybody but its
+ * owner. rsync gives it the mode of the source, where a group often has that right,
+ * and nobody else may write in a destination: every run after the first was refused.
+ * When it does not work, the next run says so.
+ */
+async function closeTop(path: string): Promise<void> {
+    const mode = await stat(path).then((found) => found.mode & 0o7777, () => 0);
+    if ((mode & 0o022) !== 0) {
+        await chmod(path, mode & ~0o022).catch(() => undefined);
+    }
 }
 
 /**
@@ -655,31 +704,32 @@ export async function runMirror(
         /**
          * Which folder this is: one of those that this target has mirrored this source to, or certainly another, or nobody can say.
          * `last` is whether it is the one that was written to last. Only then is it no wonder when there is nothing in it: the
-         * bare mount point of a disk that is away can have been mirrored to as well, before the disk was there.
+         * bare mount point of a disk that is away can have been mirrored to as well, before the disk was there. `elsewhere` is
+         * whether it is certainly not that one.
          */
-        const whichFolder = async (): Promise<{ which: "known" | "another" | "unsure"; last: boolean }> => {
+        const whichFolder = async (): Promise<{ which: "known" | "another" | "unsure"; last: boolean; elsewhere: boolean }> => {
             const here = await deps.folder();
             const seen = [...folders, ...(await deps.knownFolders())];
-            if (here === null || seen.length === 0) {
-                return { which: "unsure", last: false };
-            }
-            if (seen.includes(here.id)) {
-                return { which: "known", last: seen[0] === here.id };
-            }
-            const [number] = here.id.split(" ");
-            return { which: here.lasting || seen.some((id) => id.startsWith(`${number} `)) ? "another" : "unsure", last: false };
+            const other = seen.length > 0 && here !== null && (here.lasting || seen.some((id) => isSameFolder(id, here.id)));
+            return {
+                which: here !== null && seen.includes(here.id) ? "known" : other ? "another" : "unsure",
+                last: isSameFolder(seen[0], here?.id),
+                elsewhere: isElsewhere(here, seen),
+            };
         };
         /**
          * Write down which folder this is, once this run may write to it. And again after it has: rsync gives it the date of the
          * source, and a Mac then says that it was made on that date as well, if that is earlier. The next run did not know it.
          */
         const remember = async (): Promise<void> => {
-            const here = await deps.folder();
+            const id = (await deps.folder())?.id ?? (target.dst.kind === "local" ? NAMELESS : null);
             // Not when its disk went away meanwhile.
-            if (here !== null && (folders.length === 0 || folders[0].split(":")[0] === here.id.split(":")[0])) {
-                folders.unshift(here.id);
+            if (id !== null && (folders.length === 0 || folders[0].split(":")[0] === id.split(":")[0])) {
+                folders.unshift(id);
             }
         };
+        /** Write down what this run has to say of itself so far, for when it is killed. */
+        const begin = async (): Promise<void> => deps.saved(report("aborted", "unfinished", "backupkit was stopped while it updated the copy"));
         const look = async (): Promise<RunStats> => {
             const estimated = await deps.estimate({
                 rsyncBin: deps.rsyncBin,
@@ -693,17 +743,16 @@ export async function runMirror(
             // Finder leaves a `.DS_Store` in a new disk that somebody has looked at, and in the empty folder of one that is away.
             const top = target.dst.kind === "local" ? await readdir(target.dst.path).catch((): string[] => []) : [];
             const finder = top.includes(".DS_Store") ? 1 : 0;
-            foreign =
-                options.override === true || deletes <= agreed
-                    ? null
-                    : await foreignFolder(
-                          { ...estimated, deletedFiles: deletes - finder },
-                          target,
-                          mirrored,
-                          (previous?.totalFiles ?? 1) - 1,
-                          (await whichFolder()).which,
-                          deps.snapshotsThere,
-                      );
+            if (deletes > finder && (await deps.outdated())) {
+                foreign =
+                    `the config was changed since this scheduler was started, and by the old one a mirror would delete ${deletes} ` +
+                    `${deletes === 1 ? "file or folder" : "files and folders"} in ${sanitize(formatEndpoint(target.dst))}. Nothing was changed. Stop the scheduler and start it again`;
+            } else if (options.override === true || deletes <= agreed) {
+                foreign = null;
+            } else {
+                const without = { ...estimated, deletedFiles: deletes - finder };
+                foreign = await foreignFolder(without, target, mirrored, (previous?.totalFiles ?? 1) - 1, (await whichFolder()).which, deps.snapshotsThere);
+            }
             // Nothing to delete and everything to create, up to the destination
             // directory itself: there is nothing in it, or it is not there. A
             // `.DS_Store` is deleted, or the source has one too and it is not created.
@@ -711,8 +760,11 @@ export async function runMirror(
                 deletes <= finder &&
                 estimated.createdFiles >= estimated.entries - 1 - (finder - deletes) &&
                 !(spec.rewritesNames === true && (await hasKept(spec.dst.path)));
+            /** Whether the copy has to have something in it, by what is on record. */
+            const wasFilled = async (): Promise<boolean> =>
+                last === null ? (await whichFolder()).elsewhere : hadFiles && !(await whichFolder()).last;
             emptyCopy =
-                last !== null && hadFiles && nothingThere && estimated.entries > 1 && !(await whichFolder()).last
+                options.override !== true && nothingThere && estimated.entries > 1 && (await wasFilled())
                     ? emptyDestination(`the copy ${sanitize(formatEndpoint(target.dst))}`, last, target)
                     : null;
             return {
@@ -778,6 +830,7 @@ export async function runMirror(
         }
 
         await remember();
+        await begin();
         let deleted = 0;
         /** Copy, also a second time for `checkCopy`. */
         const copy = async (earlier: RunStats | null): Promise<TransferResult> => {
@@ -802,15 +855,20 @@ export async function runMirror(
                     if (problem !== null) {
                         throw new TransferError(problem, { exitCode: null, retriable: false, stderrTail: "" });
                     }
+                    await begin();
                 },
             });
             // A server that went away would only cost more time.
             const result = await copied.catch(async (error: unknown) => {
                 if (target.dst.kind === "local") {
+                    await closeTop(target.dst.path);
                     await remember();
                 }
                 throw error;
             });
+            if (target.dst.kind === "local") {
+                await closeTop(target.dst.path);
+            }
             await remember();
             missing = missingFiles(result);
             stats = transferStats(result, earlier);
@@ -831,6 +889,7 @@ export async function runMirror(
                     result = await copy(stats);
                     return null;
                 },
+                () => result.leftOut,
                 deps.log,
                 options.signal,
             );
@@ -874,6 +933,23 @@ export async function runMirror(
     }
 }
 
+/** What a run writes down for a folder that says neither its number nor when it was made, such as a whole exFAT disk. */
+const NAMELESS = "?";
+
+/** Whether two `DestinationFolder.id` are of one folder, whatever the source of the copy in it is. */
+export function isSameFolder(a: string | undefined, b: string | undefined): boolean {
+    return a !== undefined && a.split(" ")[0] === b?.split(" ")[0];
+}
+
+/**
+ * Whether the folder `here` is certainly not the one that the last run wrote to, out of
+ * those that the runs wrote to, the last one first: the disk of that one is away, and this
+ * is what was under it. Other disks have to be `lasting`, or known, to say so.
+ */
+export function isElsewhere(here: DestinationFolder | null, seen: readonly string[]): boolean {
+    return here !== null && seen.length > 0 && !isSameFolder(seen[0], here.id) && (here.lasting || seen.includes(here.id));
+}
+
 /** The report fields that say which source files are not in the copy. */
 type MissingFiles = Pick<TargetRunReport, "skippedFiles" | "skippedCount" | "mergedNames" | "stored">;
 
@@ -908,8 +984,10 @@ function logFinished(log: Logger, report: TargetRunReport, where: string, idle: 
               : `, ${stats.filesTransferred} file${stats.filesTransferred === 1 ? "" : "s"} copied (${formatBytes(stats.bytesTransferred)})`) +
         (deleted === 0 ? "" : `, ${deleted} deleted`);
     const caveat = snapshotCaveat(report);
-    if (caveat === null) {
+    if (caveat === null && report.status === "success") {
         log.success(`backup finished in ${took}${copied} - ${where}`);
+    } else if (caveat === null) {
+        log.warn(`backup finished in ${took}${copied} - ${where}, but see the warning above`);
     } else {
         log.warn(`backup finished in ${took}${copied}, ${where}, but it is ${caveat}`);
     }
@@ -966,6 +1044,8 @@ export async function runTarget(
     let completeCount: number | null = null;
     let lookedUpTo: string | undefined;
     let lastBackup: Date | null = null;
+    /** The folder of a local archive, once this run may write to it. */
+    let folder: string | undefined;
 
     /** Assemble the final report from the pipeline outcome. */
     const report = (status: TargetRunReport["status"], reason: RunReason | null, error: string | null): TargetRunReport => ({
@@ -985,6 +1065,7 @@ export async function runTarget(
         historyInsertion,
         completeCount,
         ...(lookedUpTo === undefined ? {} : { lookedUpTo }),
+        ...(folder === undefined ? {} : { folders: [folder] }),
         // The archive knows it, also when no report does.
         ...(status !== "success" && status !== "warning" && lastBackup !== null ? { lastSuccessAt: lastBackup.toISOString() } : {}),
     });
@@ -1024,8 +1105,10 @@ export async function runTarget(
             // to is never empty by itself. An unmounted archive disk is - and
             // the run then made a new archive on the system disk, called it a
             // success, and `list` showed one snapshot where there had been fifty.
-            const lastSuccess = listed.length === 0 && options.override !== true ? await deps.lastSuccessAt() : null;
-            if (lastSuccess !== null) {
+            const nothingThere = listed.length === 0 && options.override !== true;
+            const lastSuccess = nothingThere ? await deps.lastSuccessAt() : null;
+            const here = target.dst.kind === "local" ? await deps.folder() : null;
+            if (lastSuccess !== null || (nothingThere && !resumed && isElsewhere(here, await deps.knownFolders()))) {
                 const error = emptyDestination(`the archive ${sanitize(formatEndpoint(target.dst))}`, lastSuccess, target);
                 logRunFailure(deps, new Error(error), error, start);
                 return report("failed", null, error);
@@ -1249,6 +1332,7 @@ export async function runTarget(
                 }
                 return null;
             };
+            folder = target.dst.kind === "local" ? (here?.id ?? NAMELESS) : undefined;
             let result = await copy(null);
             const refused = await nothingToSave(result);
             if (refused !== null) {
@@ -1265,6 +1349,7 @@ export async function runTarget(
                         result = await copy(stats);
                         return nothingToSave(result);
                     },
+                    () => result.leftOut,
                     deps.log,
                     options.signal,
                 );
@@ -1294,10 +1379,8 @@ export async function runTarget(
             const markOf = (names: string[]): Promise<HistoryMark | null> =>
                 deps.previousHistory(names, strange ? names.filter((name) => name < snapName).at(-1) : undefined);
             historyInsertion = detectHistoryInsertion(complete, await markOf(complete));
-            if (historyInsertion) {
-                // Also when this process is killed before it has reported anything.
-                await deps.saved(report("failed", null, "backupkit stopped while it saved the snapshot"));
-            }
+            // Also when this process is killed before it has reported anything: whose snapshot is it then, and what did it find?
+            await deps.saved(report("failed", null, STOPPED_WHILE_SAVING));
 
             // Promote: atomic rename <name>.partial -> <name>.
             await deps.store.promote(snapName);
@@ -1392,7 +1475,14 @@ export async function runTarget(
             // guard (`newestUndeletable`) plus the tripwires above - planRetention
             // always claims a "newest", so a "keep is empty" check would be dead
             // code.
-            if (target.retention !== null && completeNow !== null && contentCollapse === null && historyInsertion === null) {
+            const mayPrune = target.retention !== null && completeNow !== null && contentCollapse === null && historyInsertion === null;
+            const outdated = mayPrune && (await deps.outdated());
+            if (outdated) {
+                const problem = "no old snapshots are deleted, because the config was changed since this scheduler was started - stop it and start it again";
+                problems.push(problem);
+                deps.log.warn(problem);
+            }
+            if (target.retention !== null && completeNow !== null && mayPrune && !outdated) {
                 try {
                     // Names dated in the future push the GENUINE snapshots into
                     // the prune list (`planPruning`), and the clock-skew guard
@@ -1440,6 +1530,8 @@ export async function runTarget(
                     const stuck: string[] = [];
                     try {
                         for (const name of [...prune].reverse()) {
+                            // One can take minutes, and a service that does not stop in time is killed.
+                            options.signal?.throwIfAborted();
                             const restore = await deps.beingRestored(name);
                             if (restore !== null) {
                                 deps.log.info(`not pruning ${sanitize(name)} yet - ${restore}`);
@@ -1472,9 +1564,14 @@ export async function runTarget(
                         throw new Error(`${stuck[0]}${stuck.length === 1 ? "" : `, and ${stuck.length - 1} more`}`);
                     }
                 } catch (error) {
-                    problems.push(`retention failed: ${describeError(error)}`);
-                    // A warning: the backup itself is saved. The next run prunes again.
-                    deps.log.warn(`could not prune old snapshots - ${describeError(error)}`);
+                    if (options.signal?.aborted === true) {
+                        // Nothing is wrong with this backup, so `status` must not say so until the next one.
+                        deps.log.info("stopped before all old snapshots were deleted - the next run does the rest");
+                    } else {
+                        problems.push(`retention failed: ${describeError(error)}`);
+                        // A warning: the backup itself is saved. The next run prunes again.
+                        deps.log.warn(`could not prune old snapshots - ${describeError(error)}`);
+                    }
                 }
             }
 

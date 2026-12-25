@@ -222,7 +222,8 @@ export function parseFlags(argv: string[], flags: Record<string, FlagSpec>, allo
         // parseArgs capitalizes ("Unknown option '--nope'"), which reads as a
         // second sentence start right after this CLI's own `Error: ` prefix.
         // Every other message backupkit prints begins lower-case.
-        const first = describeError(error).split(". ")[0];
+        // Only its first sentence: the next ones are on lines of their own.
+        const first = describeError(new Error((error as Error).message.split("\n")[0])).split(/\.(?:\s|$)/)[0];
         const lowered = first.charAt(0).toLowerCase() + first.slice(1);
         const valid = Object.keys(options)
             .map((name) => `--${name}`)
@@ -393,6 +394,7 @@ const REASON_TEXT: Record<RunReason, string> = {
     "clock-skew": "this host's clock is behind the newest snapshot",
     "verify-failed": "the copy does not match the source",
     aborted: "the run was stopped before its turn",
+    unfinished: "the run is not finished, or was killed",
     "dry-run": "dry run, nothing was written",
     "remote-unavailable": "could not reach the backup server",
     "destination-unavailable": "the destination folder cannot be used",

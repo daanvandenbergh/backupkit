@@ -142,13 +142,13 @@ describe("lacksHardLinks", () => {
         const base = "--link-dest=../2026-08-09T031500Z";
         const stats = "Number of files: 1 (dir: 1)\nNumber of regular files transferred: 0\nTotal transferred file size: 0 bytes\n";
         /** The options of one look at what a run would copy, to this disk or to a server. */
-        const look = async (dst: TransferSpec["dst"], linkDestBase: string | null = "2026-08-09T031500Z", more: { compare?: boolean; mirror?: TransferSpec["mirror"] } = {}): Promise<string[]> => {
+        const look = async (dst: TransferSpec["dst"], linkDestBase: string | null = "2026-08-09T031500Z", more: { compare?: boolean; mirror?: TransferSpec["mirror"]; separateLinks?: boolean } = {}): Promise<string[]> => {
             let argv: string[] = [];
             await dryRunStats({
                 rsyncBin: "/bin/rsync",
                 compare: more.compare,
                 spec: {
-                    src: { kind: "local", path: "/src" }, dst, exclude: [], sshTokens: [], linkDestBase, fakeSuper: false, mirror: more.mirror,
+                    src: { kind: "local", path: "/src" }, dst, exclude: [], sshTokens: [], linkDestBase, fakeSuper: false, mirror: more.mirror, separateLinks: more.separateLinks,
                     options: { compress: false, bwlimit: null, ioTimeoutSec: 600, xattrs: false, preserveOwnership: true, preserveDevices: false, remoteRsyncBin: null },
                 },
                 log: new Logger({ level: "error" }),
@@ -162,20 +162,16 @@ describe("lacksHardLinks", () => {
         const partial: TransferSpec["dst"] = { kind: "local", path: join(dir, "2026-08-10T031500Z.partial") };
         expect(await look(partial)).toEqual(expect.arrayContaining([base, "-H"]));
         expect(await look(partial, null)).toContain("-H");
-        vi.mocked(link).mockClear();
-        const remote = { kind: "alias" as const, restrictedShell: false, name: "srv", alias: "srv" };
-        expect(await look({ kind: "remote", remote, path: join(dir, "2026-08-10T031500Z.partial") })).toContain(base);
-        expect(link).not.toHaveBeenCalled();
-        // What it compares with counts, not what it costs.
-        expect(await look(partial, undefined, { compare: true })).toEqual(expect.arrayContaining([base, "-H"]));
-        expect(await look({ kind: "local", path: dir }, null, { mirror: { maxDelete: 0 } })).toContain("-H");
-        expect(link).not.toHaveBeenCalled();
-        refuse();
         // One of 80 MB with 8 names took 640 MB, also in the first snapshot, and the disk had less than its floor left.
-        for (const argv of [await look(partial), await look(partial, null)]) {
+        const separateLinks = true;
+        for (const argv of [await look(partial, undefined, { separateLinks }), await look(partial, null, { separateLinks })]) {
             expect(argv).not.toContain(base);
             expect(argv).not.toContain("-H");
         }
+        // What it compares with counts, not what it costs.
+        const compared = await look(partial, undefined, { compare: true, separateLinks });
+        expect(compared).toContain(base);
+        expect(compared).not.toContain("-H");
     });
 });
 
@@ -211,6 +207,13 @@ describe("fitToDisk", () => {
         expect(await fitToDisk({ ...root, options: { ...root.options, preserveOwnership: false } })).toMatchObject({ fakeSuper: false });
         asRoot(true);
         expect((await fitToDisk(root)).fakeSuper).toBe(false);
+    });
+
+    it("and that it has no hard links", async () => {
+        pretend((names) => names);
+        vi.mocked(link).mockRejectedValue(Object.assign(new Error("ENOTSUP"), { code: "ENOTSUP" }));
+        expect(await fitToDisk(spec("snapshot"))).toMatchObject({ separateLinks: true });
+        expect(await fitToDisk(spec("mirror"))).toMatchObject({ separateLinks: true });
     });
 
     it("and whether macOS keeps attributes in files there", async () => {

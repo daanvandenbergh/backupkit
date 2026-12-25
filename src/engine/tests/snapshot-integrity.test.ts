@@ -95,6 +95,9 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
             removeEmpty: async () => false,
             lastSuccessAt: async () => null,
             beingRestored: async () => null,
+            folder: async () => null,
+            knownFolders: async () => [],
+            outdated: async () => false,
         }, options);
     }
 
@@ -138,6 +141,8 @@ describe.skipIf(rsync === null || process.getuid?.() === 0)("snapshot integrity 
                 snapshotsThere: async () => ({ all: 0, strange: 0 }),
                 folder: async () => null,
                 knownFolders: async () => [],
+                outdated: async () => false,
+                saved: async () => undefined,
             },
             options,
         );

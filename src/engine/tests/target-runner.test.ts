@@ -68,6 +68,9 @@ function makeDeps(store: FakeStore, overrides: Partial<TargetRunnerDeps> = {}): 
         lastSuccessAt: async () => null,
         saved: async () => undefined,
         beingRestored: async () => null,
+        folder: async () => null,
+        knownFolders: async () => [],
+        outdated: async () => false,
         ...overrides,
     };
 }
@@ -118,6 +121,11 @@ describe("runTarget pipeline", () => {
         expect(missing).toContain("WARN");
         expect(missing).toContain("it is NOT complete");
         expect(missing).toContain("missing /s/a and 1 more");
+
+        // Every file is there, but not every owner, for example: the reason is in the line before.
+        const noted = await run({ transfer: fakeTransfer(makeTransferResult({ status: "warning" })) });
+        expect(noted).toContain("WARN");
+        expect(noted).toContain(`saved as snapshot ${SNAP}, but see the warning above`);
 
         const collapsed = await run({
             previousStats: async () => ({ filesTransferred: 5, bytesTransferred: 500, totalFiles: 1000, deltaBytes: 500 }),
@@ -264,7 +272,71 @@ describe("runTarget pipeline", () => {
         const store = new FakeStore();
         const saved: boolean[] = [];
         await runTarget(makeTarget(), makeDeps(store, { saved: async () => void saved.push(store.locked) }));
-        expect(saved).toEqual([true]);
+        expect(saved).toEqual([true, true]);
+    });
+
+    // The power went off between the last command and the report, and every file was new: the snapshot was a stranger's.
+    it("the run is on record before its snapshot gets its name", async () => {
+        const store = new FakeStore();
+        const saved: [string, string | null, number][] = [];
+        await runTarget(makeTarget(), makeDeps(store, { saved: async (early) => void saved.push([early.status, early.error, store.names.length]) }));
+        expect(saved).toEqual([["failed", "backupkit stopped while it saved the snapshot", 0], ["success", null, 1]]);
+    });
+
+    // The disk dropped out in the first run, and the second one filled the system disk and called it a backup.
+    describe("an archive that an earlier run began to fill", () => {
+        const LOCAL = { destination: "/data/archive", dst: { kind: "local" as const, path: "/data/archive" } };
+        const on = (id: string | null, lasting = true) => async () => (id === null ? null : { id, lasting });
+        it.each([
+            { name: "the same folder", folder: on("5:1 /src"), known: ["5:1 /src"], status: "success" },
+            { name: "the same folder, another source", folder: on("5:1 /new"), known: ["5:1 /src"], status: "success" },
+            { name: "another folder", folder: on("6:1 /src"), known: ["5:1 /src"], status: "failed" },
+            { name: "another folder, on a disk that gives new numbers", folder: on("6:1 /src", false), known: ["5:1 /src"], status: "success" },
+            { name: "the bare mount point, on such a disk", folder: on("6:1 /src", false), known: ["5:1 /src", "6:1 /src"], status: "failed" },
+            { name: "a disk that does not tell", folder: on(null), known: ["5:1 /src"], status: "success" },
+            { name: "nothing on record", folder: on("6:1 /src"), known: [], status: "success" },
+        ])("empty now, $name: $status", async ({ folder, known, status }) => {
+            const deps = (store: FakeStore) => makeDeps(store, { folder, knownFolders: async () => known });
+            const report = await runTarget(makeTarget(LOCAL), deps(new FakeStore()));
+            expect(report.status).toBe(status);
+            expect(report.folders).toEqual(status === "failed" ? undefined : [(await folder())?.id ?? "?"]);
+            if (status === "failed") {
+                expect(report.error).toMatch(/^the archive \/data\/archive is EMPTY, but an earlier run had begun to fill it - is its disk mounted\?/);
+            }
+            // A person who says so, a snapshot that is there, or what the earlier run left of one: then it is the archive.
+            expect((await runTarget(makeTarget(LOCAL), deps(new FakeStore()), { override: true })).status).toBe("success");
+            const filled = new FakeStore();
+            filled.names = ["2026-08-01T000000Z"];
+            expect((await runTarget(makeTarget(LOCAL), deps(filled))).status).toBe("success");
+            const begun = new FakeStore();
+            begun.claimPartial = async () => ({ resumed: true });
+            expect((await runTarget(makeTarget(LOCAL), deps(begun))).status).toBe("success");
+        });
+
+        it("a server is not asked for its folder, and a dry run puts nothing on record", async () => {
+            const folder = vi.fn(on("6:1 /src"));
+            const remote = { kind: "remote" as const, remote: { kind: "alias" as const, restrictedShell: false, name: "srv", alias: "srv" }, path: "/d" };
+            const pushed = await runTarget(makeTarget({ direction: "push", dst: remote }), makeDeps(new FakeStore(), { folder }));
+            expect([pushed.status, pushed.folders]).toEqual(["success", undefined]);
+            expect(folder).not.toHaveBeenCalled();
+            expect((await runTarget(makeTarget(LOCAL), makeDeps(new FakeStore(), { folder }), { dryRun: true })).folders).toBeUndefined();
+        });
+    });
+
+    // The new config keeps more of them, or there is a mirror now.
+    it("a scheduler with an old config deletes no old snapshots, and says so", async () => {
+        const store = new FakeStore();
+        store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
+        const { log, lines } = captureLogger("warn");
+        const outdated = vi.fn(async () => true);
+        const report = await runTarget(makeTarget({ retention: { keepLast: 1 } }), makeDeps(store, { log, outdated }));
+        expect(report).toMatchObject({ status: "warning", error: expect.stringMatching(/^no old snapshots are deleted, because the config was changed/) });
+        expect(store.names).toHaveLength(3);
+        expect(lines).toEqual([expect.stringContaining("no old snapshots are deleted")]);
+        // Nothing is deleted anyway.
+        outdated.mockClear();
+        expect((await runTarget(makeTarget({ retention: null }), makeDeps(new FakeStore(), { outdated }))).status).toBe("success");
+        expect(outdated).not.toHaveBeenCalled();
     });
 
     it("force bypasses the window dedup", async () => {
@@ -767,6 +839,19 @@ describe("runTarget pipeline", () => {
             expect(two.lines.some((line) => line.includes("photo.jpg, movie.jpg had other content") && line.includes("and were copied again"))).toBe(true);
         });
 
+        // Every run of an unchanged file that this user may no longer read said that a disk may be failing.
+        it("one that nobody can read any more was not copied again, and says nothing about a disk", async () => {
+            const names = ["photo.jpg", "caf\u00c3\u00a9"];
+            const lost = makeTransferResult({ status: "warning", skippedFiles: ["/s/photo.jpg"], skippedCount: 1, leftOut: names });
+            const both = ROTTEN + ROTTEN.replace("photo.jpg", "caf\\#303\\#251");
+            const { report, saved, lines } = await run([both + ROTTEN.replace("photo", "movie"), ""], [makeTransferResult(), lost]);
+            expect([report.status, saved]).toEqual(["warning", true]);
+            const said = lines.filter((line) => line.includes("had other content"));
+            expect(said).toEqual([expect.stringContaining("movie.jpg had other content")]);
+            expect(said[0]).not.toContain("photo.jpg");
+            expect((await run([both, ""], [makeTransferResult(), lost])).lines.some((line) => line.includes("had other content"))).toBe(false);
+        });
+
         it("a source that is empty by then is not saved", async () => {
             const empty = makeTransferResult({ stats: makeStats({ totalFiles: 1 }) });
             const { report, checked, saved } = await run([LOG(10), ""], [makeTransferResult(), empty]);
@@ -962,8 +1047,8 @@ describe("runTarget pipeline", () => {
                     saved: async (early) => void saved.push([early, [...store.names]]),
                 }),
             );
-            expect(saved).toHaveLength(1);
-            const [early, names] = saved[0];
+            expect(saved).toHaveLength(2);
+            const [early, names] = saved[1];
             expect(early).toMatchObject({ runId: report.runId, snapshot: SNAP, status, skippedFiles: skipped, error });
             // Promoted, and nothing deleted yet.
             expect(names).toEqual(["2026-08-01T000000Z", "2026-08-02T000000Z", SNAP]);
@@ -1393,8 +1478,26 @@ describe("runTarget pipeline", () => {
                 };
                 const report = await runTarget(makeTarget({ retention: { keepLast: 1 } }), makeDeps(store), error instanceof SshError ? {} : { signal: stop.signal });
                 expect(asked).toEqual([OLD[0]]);
-                expect(report).toMatchObject({ status: "warning", error: `retention failed: ${error.message}`, completeCount: 5 });
+                // A stop is nothing that is wrong with the backup, and `status` said so until the next one.
+                expect(report).toMatchObject(
+                    error instanceof SshError ? { status: "warning", error: `retention failed: ${error.message}`, completeCount: 5 } : { status: "success", error: null, completeCount: 5 },
+                );
             }
+        });
+
+        it("a stop is looked at before each of them", async () => {
+            const stop = new AbortController();
+            const store = new FakeStore();
+            store.names = [...OLD];
+            const { log, lines } = captureLogger();
+            const report = await runTarget(
+                makeTarget({ retention: { keepLast: 1 } }),
+                makeDeps(store, { log, beingRestored: async () => (stop.abort(), null) }),
+                { signal: stop.signal },
+            );
+            expect(store.names).toEqual([...OLD.slice(1), SNAP]);
+            expect(report).toMatchObject({ status: "success", error: null, completeCount: OLD.length });
+            expect(lines.join("\n")).toContain("stopped before all old snapshots were deleted - the next run does the rest");
         });
     });
 

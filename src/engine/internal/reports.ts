@@ -120,7 +120,13 @@ export async function writeTargetReport(stateDir: string, report: TargetRunRepor
 /** Whether `value` is absent, or an object with the text `name` and the number `count`, as the history fields have them. */
 function isMark(value: unknown, name: string, count: string): boolean {
     const mark = (value ?? { [name]: "", [count]: 0 }) as Record<string, unknown>;
-    return typeof mark[name] === "string" && typeof mark[count] === "number";
+    const strangers = mark.strangers ?? [];
+    return (
+        typeof mark[name] === "string" &&
+        typeof mark[count] === "number" &&
+        Array.isArray(strangers) &&
+        strangers.every((stranger) => typeof stranger === "string")
+    );
 }
 
 /** Whether a parsed value has the TargetRunReport shape this module relies on. */
@@ -264,9 +270,17 @@ function completed(report: TargetRunReport): boolean {
     return report.status === "success" || report.status === "warning";
 }
 
+/** The error of a run that was killed while it gave its snapshot its name, or right after. */
+export const STOPPED_WHILE_SAVING = "backupkit stopped while it saved the snapshot";
+
+/** The snapshot that a run made, or may have, and null for one that failed before: another target can have made one of that name in the same second. */
+export function madeSnapshot(report: TargetRunReport): string | null {
+    return completed(report) || report.error === STOPPED_WHILE_SAVING ? report.snapshot : null;
+}
+
 /** Whether a run wrote something to the destination, or may have. */
 function wrote(report: TargetRunReport): boolean {
-    return completed(report) || report.attempts?.length > 0;
+    return completed(report) || report.attempts?.length > 0 || report.reason === "unfinished";
 }
 
 /**
@@ -559,8 +573,20 @@ export function insertionProblem({ target, historyInsertion }: Pick<TargetRunRep
 export interface HistoryMark {
     /** Newest complete snapshot name at that point. */
     newest: string;
-    /** How many complete snapshots existed at that point. */
+    /** How many complete snapshots existed at that point, without the `strangers`. */
     count: number;
+    /**
+     * Those up to `newest` that are of something else, where that is known. By their
+     * number alone the guard went away once somebody had deleted as many of this target's
+     * own, as it had asked for itself: the ones that were left were those
+     * of another target, and retention deleted them.
+     */
+    strangers?: string[];
+}
+
+/** Whether `mark` is about the archive with the snapshots `complete`, and not about another disk in its place. */
+function isAbout(mark: HistoryMark | null, complete: readonly string[]): boolean {
+    return mark !== null && [mark.newest, ...(mark.strangers ?? [])].some((name) => complete.includes(name));
 }
 
 /**
@@ -576,7 +602,8 @@ function markOn({ snapshot, completeCount, historyAccepted, historyInsertion, hi
         return historyAccepted;
     }
     if (historyInsertion) {
-        return { newest: historyInsertion.previousNewest, count: historyInsertion.previousCount };
+        const { previousNewest: newest, previousCount: count, strangers } = historyInsertion;
+        return { newest, count, ...(strangers === undefined ? {} : { strangers }) };
     }
     return snapshot !== null && typeof completeCount === "number" ? { newest: snapshot, count: completeCount } : (historyMark ?? null);
 }
@@ -593,7 +620,7 @@ function historyReport(reports: readonly TargetRunReport[], complete: readonly s
     return (
         marked.find(
             (report) =>
-                complete.includes(markOn(report)?.newest ?? "") ||
+                isAbout(markOn(report), complete) ||
                 // The mark that a tripped run hands on is older than the run, and its snapshot can be gone.
                 (report.historyInsertion && !report.historyAccepted && complete.includes(report.snapshot ?? "")),
         ) ?? marked[0]
@@ -622,8 +649,10 @@ export function newestHistoryMark(reports: readonly TargetRunReport[], complete:
  */
 export function ownAmong(names: readonly string[], reports: readonly TargetRunReport[], made: ReadonlySet<string>): string[] {
     const mark = newestHistoryMark(reports, names);
-    const counted = mark !== null && names.includes(mark.newest) && detectHistoryInsertion(names, mark) === null ? mark.newest : "";
-    return names.filter((name) => made.has(name) || name <= counted);
+    const strangers = new Set(mark?.strangers);
+    const counted = names.filter((name) => mark !== null && name <= mark.newest && !strangers.has(name));
+    const known = new Set(mark !== null && isAbout(mark, names) && counted.length <= mark.count ? counted : []);
+    return names.filter((name) => made.has(name) || known.has(name));
 }
 
 /**
@@ -635,9 +664,15 @@ export function ownAmong(names: readonly string[], reports: readonly TargetRunRe
  */
 export function markBelow(stranger: string, complete: readonly string[], reports: readonly TargetRunReport[], made: ReadonlySet<string>): HistoryMark {
     const mark = newestHistoryMark(reports, complete);
-    const known = mark !== null && complete.includes(mark.newest) ? mark : { newest: "", count: 0 };
-    const counted = Math.min(known.count, complete.filter((name) => name <= known.newest).length);
-    return { newest: stranger, count: counted + complete.filter((name) => name > known.newest && name <= stranger && made.has(name)).length };
+    const known: HistoryMark = mark !== null && isAbout(mark, complete) ? mark : { newest: "", count: 0 };
+    const before = new Set(known.strangers);
+    const counted = Math.min(known.count, complete.filter((name) => name <= known.newest && !before.has(name)).length);
+    const since = complete.filter((name) => name > known.newest && name <= stranger);
+    return {
+        newest: stranger,
+        count: counted + since.filter((name) => made.has(name)).length,
+        strangers: [...complete.filter((name) => before.has(name)), ...since.filter((name) => !made.has(name))],
+    };
 }
 
 /**
@@ -720,6 +755,9 @@ export async function acceptHistory(
  * archive. It is the past-dated counterpart to `splitFutureSnapshots`, which
  * cannot see a plant whose timestamp the planter chose to put in the past.
  *
+ * Those that are known to be of something else count for as long as they are there,
+ * however few others are left.
+ *
  * ONE owner, called by both the run pipeline and `prune`. The run path and the
  * prune path drifting apart is the single most repeated bug shape in this
  * codebase - a guard added where the bug was noticed and its sibling left open -
@@ -728,11 +766,15 @@ export async function acceptHistory(
 export function detectHistoryInsertion(
     complete: readonly string[],
     mark: HistoryMark | null,
-): { previousNewest: string; previousCount: number; count: number } | null {
+): NonNullable<TargetRunReport["historyInsertion"]> | null {
     if (mark === null) {
         return null;
     }
     const count = complete.filter((name) => name <= mark.newest).length;
+    const strangers = complete.filter((name) => mark.strangers?.includes(name));
+    if (strangers.length > 0) {
+        return { previousNewest: mark.newest, previousCount: Math.min(mark.count, count - strangers.length), count, strangers };
+    }
     if (count <= mark.count) {
         return null;
     }
@@ -944,7 +986,8 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
     return {
         consecutiveFailures,
         lastFailedAt,
-        lastResult: reports[0]?.status ?? null,
+        // One that goes on right now, or was killed, has no result.
+        lastResult: reports.find(({ reason }) => reason !== "unfinished")?.status ?? null,
         lastSuccessAt,
         lastError,
         lastErrorAt,

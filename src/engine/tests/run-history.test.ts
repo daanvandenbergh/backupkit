@@ -1525,6 +1525,50 @@ describe("run history", () => {
             expect((await reports(fixture))[0].folders).toEqual(folders);
         });
 
+        it("the folder of a local archive is on record as well, and none of one on a server", async () => {
+            const fixture = await kit({});
+            await fixture.kit.run();
+            const { ino, birthtimeNs } = await stat(fixture.destination, { bigint: true });
+            expect((await reports(fixture))[0].folders).toEqual([expect.stringMatching(new RegExp(`^${ino}:${birthtimeNs} /`))]);
+        });
+
+        // Only the runs that write to the copy count, and what they have on record is whole when they are killed.
+        it.each([
+            { mode: "mirror" as const, retention: null, minFree: null },
+            { mode: "snapshot" as const },
+        ])("a run that is killed has handed on what it knew: $mode", async (over) => {
+            const fixture = await kit({ target: over });
+            await again(fixture, source(10)).run();
+            const [before] = await reports(fixture);
+            fixture.clock.now = new Date("2026-08-11T12:00:00Z");
+            let killed: TargetRunReport | undefined;
+            /** What is on disk of the run that goes on now. */
+            const look = async (): Promise<void> => {
+                killed ??= (await reports(fixture)).find(({ startedAt }) => startedAt.startsWith("2026-08-11"));
+            };
+            const promote = LocalSnapshotStore.prototype.promote;
+            const spy = vi.spyOn(LocalSnapshotStore.prototype, "promote").mockImplementation(async function (this: LocalSnapshotStore, name) {
+                await look();
+                return promote.call(this, name);
+            });
+            await again(fixture, { ...source(10), transfer: async (params) => {
+                await look();
+                return (source(10).transfer as NonNullable<BackupkitDeps["transfer"]>)(params);
+            } }).run();
+            spy.mockRestore();
+            expect(killed).toMatchObject({
+                status: over.mode === "mirror" ? "aborted" : "failed",
+                reason: over.mode === "mirror" ? "unfinished" : null,
+                mode: over.mode,
+                archive: fixture.destination,
+                lastSuccessAt: "2026-08-10T12:00:00.000Z",
+                folders: before.folders,
+                baselineFiles: 10,
+                ...(over.mode === "mirror" ? {} : { historyMark: { newest: "2026-08-10T120000Z", count: 1 } }),
+            });
+            expect((await reports(fixture)).map(({ status }) => status)).toEqual(["success", "success"]);
+        });
+
         it("a folder that cannot be asked is none, and no error", async () => {
             const { kit: engine, destination } = await kit({});
             const target = makeTarget({ dst: { kind: "local", path: join(destination, "gone") } });
@@ -2118,6 +2162,37 @@ describe("run history", () => {
             }
             await chmod(fixture.destination, 0o700);
             expect((await again(fixture).check()).errors).toEqual([]);
+        });
+
+        // Its first run began on the disk that is away now, and never ended.
+        it.each([{}, { mode: "mirror" as const, retention: null, minFree: null }])("is one as well when an earlier run had only begun to fill it (%j)", async (over) => {
+            const fixture = await kit({ target: over });
+            await again(fixture, { transfer: badTransfer }).run();
+            expect((await again(fixture).check()).errors).toEqual([]);
+            const [report] = await reports(fixture);
+            await writeTargetReport(fixture.stateDir, { ...report, folders: ["1:1 /src"] });
+            const there = keepsNumbers(fixture.destination);
+            const says = [expect.stringMatching(/^target web: .* is EMPTY, but an earlier run had begun to fill it - is its disk mounted\?/)];
+            expect((await again(fixture).check()).errors).toEqual((await there) ? says : []);
+            // What is left of the run is the proof that this is the disk.
+            await mkdir(join(fixture.destination, "2026-08-10T120000Z.partial"));
+            expect((await again(fixture).check()).errors).toEqual([]);
+        });
+
+        // The source has a top folder that nobody may write in, so its copy has as well, and every run succeeds.
+        it.skipIf(process.getuid?.() === 0)("a mirror whose top folder nobody may write in is no error, when it is this user's", async () => {
+            const fixture = await emptied({ mode: "mirror", retention: null, minFree: null });
+            await writeFile(join(fixture.destination, "file"), "x");
+            await chmod(fixture.destination, 0o555);
+            expect((await again(fixture).check()).errors).toEqual([]);
+            const uid = process.getuid?.() as number;
+            vi.spyOn(process as { getuid: () => number }, "getuid").mockReturnValue(uid + 1);
+            try {
+                expect((await again(fixture).check()).errors).toEqual(expect.arrayContaining([expect.stringMatching(/permission denied/)]));
+            } finally {
+                vi.restoreAllMocks();
+                await chmod(fixture.destination, 0o700);
+            }
         });
 
         it("is a warning for a target that is disabled", async () => {

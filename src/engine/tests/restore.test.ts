@@ -6,7 +6,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -15,6 +15,9 @@ import { probeLocalRsync } from "../../rsync/rsync.js";
 import { ConfigError, RestoreError } from "../../shared/errors.js";
 import { Backupkit } from "../backupkit.js";
 import { captureLogger, makeConfig, makeExecResult, makeKit, makeTarget, type KitFixture } from "./fakes.js";
+
+/** Whether the disks have hard links. */
+const disks = vi.hoisted(() => ({ link: true }));
 
 /** Whose a file is said to be, by path: only root can give one away. */
 const owners = vi.hoisted(() => new Map<string, number>());
@@ -25,7 +28,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         const found = await real.lstat(path);
         return owners.has(path) ? Object.assign(found, { uid: owners.get(path) }) : found;
     };
-    return { ...real, lstat };
+    const link = async (from: string, to: string): Promise<void> =>
+        disks.link ? real.link(from, to) : Promise.reject(Object.assign(new Error("ENOTSUP"), { code: "ENOTSUP" }));
+    return { ...real, lstat, link };
 });
 
 /** Snapshot fixture names, oldest to newest. */
@@ -421,6 +426,52 @@ describe("restore", () => {
         expect((await scripted([denied], { dryRun: true })).calls).toHaveLength(1);
     });
 
+    // exFAT and most network shares: the further names of a file were missing, and so the restore failed.
+    it("on a disk without hard links every name is a file of its own", async () => {
+        disks.link = false;
+        try {
+            const { outcome, calls, out } = await scripted([{}], { verify: true });
+            expect(outcome).toMatchObject({ verified: true });
+            expect(calls[0]).not.toContain("-H");
+            expect(await readdir(out)).toEqual(["a.txt"]);
+            // A preview does not make the folder, so it cannot try.
+            await rm(fixture?.root as string, { recursive: true, force: true });
+            expect((await scripted([{}], { dryRun: true })).calls[0]).toContain("-H");
+        } finally {
+            disks.link = true;
+        }
+    });
+
+    describe("owners, modes or times that the disk does not take", () => {
+        const chown = 'rsync: [receiver] chown "/out/.a.txt.AbCdEf" failed: Operation not permitted (1)';
+
+        it("are a warning, and no failure", async () => {
+            const { outcome, calls, lines, out } = await scripted([{ exitCode: 23, stderr: chown }], { verify: true });
+            expect(outcome).toMatchObject({ verified: true });
+            // Nothing that a second pass can do about it.
+            expect(calls).toHaveLength(2);
+            expect(lines.filter((line) => line.includes("WARN"))).toEqual([
+                expect.stringContaining(`every file was restored, but the disk of ${out} does not keep all of their owners, permissions or times: ${chown}`),
+            ]);
+        });
+
+        it("a restore with attributes keeps those then", async () => {
+            const calls: string[][] = [];
+            fixture = await makeKit({
+                target: { rsync: { ...makeTarget().rsync, xattrs: true } },
+                deps: { execFn: async (_bin, args) => (calls.push([...args]), makeExecResult({ exitCode: 23, stderr: chown })) },
+            });
+            await seedSnapshots(fixture);
+            await fixture.kit.restore({ target: "web", snapshot: "latest", output: join(fixture.root, "out") });
+            expect(calls.map((args) => args.includes("--xattrs"))).toEqual([true]);
+        });
+
+        it("next to something else are a failure", async () => {
+            const { outcome } = await scripted([{ exitCode: 23, stderr: `${chown}\nrsync: [receiver] mkstemp "/out/.b.AbCdEf" failed: File name too long (63)` }]);
+            expect(outcome).toBeInstanceOf(RestoreError);
+        });
+    });
+
     describe("a snapshot whose attributes macOS keeps in `._name` files", () => {
         const sidecar = 'rsync: [sender] get_xattr_names: llistxattr("/a/2026-08-05T000000Z/._a.txt",1024) failed: Operation not permitted (1)';
 
@@ -682,13 +733,13 @@ describe("restore", () => {
     it("verify: output that was cut off is not a clean pass", async () => {
         let call = 0;
         const limits: (number | undefined)[] = [];
-        const few: (boolean | undefined)[][] = [];
+        const few: string[][] = [];
         fixture = await makeKit({ deps: { execFn: async (_bin, _args, options) => {
             limits.push(options?.maxCapturedChars);
             few.push([
                 'rsync: [sender] failed to read xattr rsync.%stat for "/a/2026-08-10T000000Z/docs/._x": Operation not permitted (1)',
                 'rsync: [sender] send_files failed to open "/a/2026-08-10T000000Z/docs/x": Permission denied (13)',
-            ].map((line) => options?.fewOf?.(line)));
+            ].map((line) => typeof options?.fewOf?.(line)));
             return makeExecResult({ truncated: (call += 1) === 2 });
         } } });
         await seedSnapshots(fixture);
@@ -699,7 +750,7 @@ describe("restore", () => {
         );
         expect(limits).toEqual([16 * 1024 * 1024, 16 * 1024 * 1024]);
         // One for each file on an exFAT disk: 100,000 of them filled that, and no snapshot could be restored.
-        expect(few).toEqual([[true, false], [true, false]]);
+        expect(few).toEqual([["string", "object"], ["string", "object"]]);
     });
 
     it("verify: a content-change itemize line is a RestoreError listing the path", async () => {

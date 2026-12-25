@@ -47,11 +47,11 @@ export interface ExecOptions {
      */
     stopOn?: (part: string) => boolean;
     /**
-     * Keep only the first FEW_LINES of the stderr lines for which this is true:
-     * for a child that says the same of every file. A hundred thousand of them
-     * filled the whole capture, and nobody could read what else it had said.
+     * What a stderr line says, of one that a child can say of every file, or null
+     * for any other line. Only the first FEW_LINES of each kind are kept. A hundred
+     * thousand of them filled the whole capture, and nobody could read what else it had said.
      */
-    fewOf?: (line: string) => boolean;
+    fewOf?: (line: string) => string | null;
     /**
      * Do not keep this process running for the child: it ends when all else is
      * done, whether the child has or not. For one that may never end, not even
@@ -96,8 +96,11 @@ export interface ExecResult {
  */
 const MAX_CAPTURED_CHARS = 1024 * 1024;
 
-/** How many of the lines that `ExecOptions.fewOf` is about are kept. */
+/** How many of the lines of each kind that `ExecOptions.fewOf` tells are kept. */
 const FEW_LINES = 100;
+
+/** How many kinds there can be. The other machine writes these lines, and could go on with new ones for ever. */
+const FEW_KINDS = 100;
 
 /** The longest line that `ExecOptions.fewOf` can be about. One that never ends must not be looked through again with every part of it. */
 const LINE_MAX_CHARS = 64 * 1024;
@@ -160,7 +163,18 @@ export function exec(bin: string, args: readonly string[], options: ExecOptions 
         let stderr = "";
         /** What of a line has arrived, for `fewOf`. */
         let half = "";
-        let few = 0;
+        /** How many lines of each kind that `fewOf` tells have come. */
+        const few = new Map<string, number>();
+        /** Whether there have been enough lines of the kind of this one. */
+        const enough = (line: string): boolean => {
+            const kind = options.fewOf?.(line) ?? null;
+            const count = few.get(kind ?? "") ?? 0;
+            if (kind === null || (count === 0 && few.size >= FEW_KINDS)) {
+                return false;
+            }
+            few.set(kind, count + 1);
+            return count >= FEW_LINES;
+        };
         let truncated = false;
         let stopped = false;
         const cap = options.maxCapturedChars ?? MAX_CAPTURED_CHARS;
@@ -257,13 +271,12 @@ export function exec(bin: string, args: readonly string[], options: ExecOptions 
             if (stopped) {
                 return;
             }
-            const { fewOf } = options;
-            if (fewOf === undefined) {
+            if (options.fewOf === undefined) {
                 keep(chunk);
             } else {
                 const lines = (half + chunk).split("\n");
                 half = lines.pop() as string;
-                keep(lines.filter((line) => !fewOf(line) || (few += 1) <= FEW_LINES).map((line) => `${line}\n`).join(""));
+                keep(lines.filter((line) => !enough(line)).map((line) => `${line}\n`).join(""));
                 if (half.length > LINE_MAX_CHARS) {
                     keep(half);
                     half = "";

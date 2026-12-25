@@ -10,7 +10,7 @@
  * archive.
  */
 
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -96,6 +96,8 @@ function makeDeps(overrides: Partial<MirrorRunnerDeps> = {}): MirrorRunnerDeps {
         snapshotsThere: async () => NONE,
         folder: async () => null,
         knownFolders: async () => [],
+        outdated: async () => false,
+        saved: async () => undefined,
         ...overrides,
     };
 }
@@ -415,6 +417,29 @@ describe("runMirror pipeline", () => {
                 expect((await run(4, 5, {}, over)).report.status).toBe("success");
             });
 
+            // The disk dropped out in the first run, and the second one filled the system disk and called it a backup.
+            it.each([
+                { name: "another folder", folder: here("7:19 /src"), status: "failed" },
+                { name: "the same one", folder: here(), status: "success" },
+                { name: "the same one, another source", folder: here("5:17 /other"), status: "success" },
+                { name: "another one of a disk that gives new numbers", folder: here("7:19 /src", false), status: "success" },
+            ])("empty after a first run that did not end, in $name: $status", async ({ folder, status }) => {
+                const over = on({ folder, knownFolders: async () => [HERE] });
+                const { report } = await run(9, 0, {}, over);
+                expect(report.status).toBe(status);
+                if (status === "failed") {
+                    expect(report.error).toMatch(/^the copy .* is EMPTY, but an earlier run had begun to fill it - is its disk mounted\?/);
+                }
+                expect((await run(9, 0, { override: true }, over)).report.status).toBe("success");
+            });
+
+            // A whole exFAT disk. Without a word for it, the bare mount point stayed "the last one" on record.
+            it("a disk that does not tell is on record as that, and a server that does not is not", async () => {
+                expect((await run(1, 1, {}, on({ folder: async () => null }))).report.folders).toEqual(["?"]);
+                const over = on({ knownFolders: async () => ["?", HERE], lastRunAt: async () => new Date("2026-08-09T09:00:00Z"), previousStats: left(9) });
+                expect((await run(9, 0, {}, over)).report.error).toContain("is EMPTY, but this target was last backed up");
+            });
+
             it.each([{ override: true }, { override: true, force: true }])("is on record after a person let it go: %j", async (options) => {
                 const { report } = await run(9, 40, options, on({ knownFolders: async () => [] }));
                 expect([report.status, report.folders]).toEqual(["success", [HERE]]);
@@ -483,6 +508,75 @@ describe("runMirror pipeline", () => {
                 expect(report.status).toBe(status);
                 expect(report.error ?? "").toContain(status === "failed" ? "is EMPTY, but this target was last backed up" : "");
             });
+        });
+
+        // The mirror had got a folder of its own, so that snapshots could go next to it. The scheduler was not started
+        // again, and emptied the whole disk, with those snapshots.
+        it.each([{}, { force: true }, { override: true, force: true }])("nothing is deleted by an old config: %j", async (options) => {
+            const outdated = { outdated: async () => true };
+            const { report, transfers } = await run(0, 1, options, outdated);
+            expect([report.status, transfers]).toEqual(["failed", 0]);
+            expect(report.error).toMatch(
+                /^the config was changed since this scheduler was started, and by the old one a mirror would delete 1 file or folder in .*\. Nothing was changed\. Stop the scheduler and start it again$/,
+            );
+            expect((await run(0, 2, options, outdated)).report.error).toContain("would delete 2 files and folders in");
+            // What only adds and changes files goes on.
+            expect((await run(3, 0, options, outdated)).report.status).toBe("success");
+            // The next look can be a retry, hours later.
+            const looks = [makeStats({ createdFiles: 1, deletedFiles: 0 }), makeStats({ createdFiles: 1, deletedFiles: 3 })];
+            const later = await run(0, 0, options, {
+                ...outdated,
+                estimate: async () => looks.shift() as RsyncStats,
+                transfer: async (params) => (await params.recheck?.(), makeTransferResult()),
+            });
+            expect(later.report.error).toContain("would delete 3 files and folders in");
+        });
+
+        it("the `.DS_Store` of Finder is not worth a refusal", async () => {
+            await writeFile(join(dir, ".DS_Store"), "x");
+            expect((await run(0, 1, {}, { outdated: async () => true })).report.status).toBe("success");
+        });
+
+        // Killed runs left no word, and the snapshots of an archive that they had copied were strangers in the copy.
+        it("is on record before the copy starts, and before each retry", async () => {
+            const saved: [string, string | null, string[] | undefined, boolean][] = [];
+            let copying = false;
+            const { report } = await run(1, 1, {}, {
+                folder: async () => ({ id: "5:17 /src", lasting: true }),
+                saved: async (early) => void saved.push([early.status, early.reason, early.folders, copying]),
+                transfer: async (params) => {
+                    copying = true;
+                    await params.recheck?.();
+                    return makeTransferResult();
+                },
+            });
+            expect(saved).toEqual([["aborted", "unfinished", ["5:17 /src"], false], ["aborted", "unfinished", ["5:17 /src"], true]]);
+            expect(report).toMatchObject({ status: "success", reason: null });
+            saved.length = 0;
+            await run(1, 1, { dryRun: true }, { saved: async (early) => void saved.push([early.status, null, [], false]) });
+            await run(9, 40, {}, { saved: async (early) => void saved.push([early.status, null, [], false]) });
+            expect(saved).toEqual([]);
+        });
+
+        // rsync gives the copy the mode of the source, where the group may write, and nobody else may in a destination.
+        it.each([
+            { name: "a run that ends well", fails: false },
+            { name: "one that fails", fails: true },
+        ])("only its owner may write in the top folder after $name", async ({ fails }) => {
+            for (const [mode, after] of [[0o775, 0o755], [0o777, 0o755], [0o1777, 0o1755], [0o2770, 0o2750], [0o500, 0o500], [0o700, 0o700]]) {
+                await run(1, 1, {}, {
+                    transfer: async () => {
+                        await chmod(dir, mode);
+                        return fails ? Promise.reject(new Error("no space left")) : makeTransferResult();
+                    },
+                });
+                expect((await stat(dir)).mode & 0o7777).toBe(after);
+            }
+        });
+
+        it("a folder that is gone after the copy ends no run", async () => {
+            const gone = async () => (await rm(dir, { recursive: true, force: true }), makeTransferResult());
+            expect((await run(1, 1, {}, { transfer: gone })).report.status).toBe("success");
         });
 
         // Finder leaves one in the empty folder of a disk that is away, and everything was copied to the system disk.

@@ -234,17 +234,44 @@ function contentArrived(line: string): boolean {
 }
 
 /**
- * Whether the line is about one of macOS's own `._name` files in a copy. On an exFAT disk there is one for each file of a
- * snapshot, and so there is such a line: after 100,000 of them the output was cut off, and every run with an unfinished
- * one before it, every `verify` and every restore failed, for ever.
+ * What the line says of a file whose content is in the copy, or null for a line that says anything else: the
+ * beginning of rsync's sentence, without the name, and the error. A disk can make rsync say the same of each file: about
+ * the `._name` files of macOS on exFAT, an owner that it refuses, or a hard link that it does not have.
+ * After 100,000 of them the output was cut off, and then nobody could tell what was missing: every run failed, for ever.
+ *
+ * A hard link that was refused is missing. But that it was refused once is all there is to know: the next pass copies
+ * every name by itself, and says what is missing then.
  */
-export function isSidecarOfCopy(line: string): boolean {
-    return SIDECAR.test(line) && contentArrived(line);
+export function ofEveryFile(line: string): string | null {
+    const refused = /^rsync: (\[\w+\] )?link "/.test(line) && /: Operation not (supported|permitted) \(\d+\)$/.test(line.slice(-60));
+    return refused || contentArrived(line) ? sayingOf(line) : null;
+}
+
+/** Whether the line is about an attribute of one of macOS's own `._name` files (`SIDECAR`). */
+export function isSidecar(line: string): boolean {
+    return SIDECAR.test(line);
 }
 
 /** The same in a restore, where the copy is what is read. */
-export function isSidecar(line: string): boolean {
-    return SIDECAR.test(line);
+export function ofEveryRestoredFile(line: string): string | null {
+    return SIDECAR.test(line) || REFUSED_BY_DISK.test(line) ? sayingOf(line) : null;
+}
+
+/** The line up to the first name in it, and its error. */
+function sayingOf(line: string): string {
+    return `${/^[^"/]*/.exec(line)?.[0]}${/: [^:]*$/.exec(line.slice(-60))?.[0] ?? ""}`;
+}
+
+/** Lines of a restore about a file that is there, but for an owner, a mode or a time that the disk does not take. */
+const REFUSED_BY_DISK = /^rsync: (\[\w+\] )?(chown |chgrp |failed to set (times|permissions) )/;
+
+/**
+ * The first line about an owner, a mode or a time that the disk a snapshot is restored to refused, when there is
+ * nothing else that went wrong with the copy; null otherwise.
+ */
+export function refusedByDisk(stderr: string): string | null {
+    const lines = stderrLines(stderr).filter((line) => line !== "" && !line.startsWith("rsync error: "));
+    return lines.every((line) => SIDECAR.test(line) || REFUSED_BY_DISK.test(line)) ? (lines.find((line) => REFUSED_BY_DISK.test(line)) ?? null) : null;
 }
 
 /** Whether an rsync stderr line reports a metadata failure, i.e. the content did arrive. */
@@ -562,11 +589,12 @@ export interface SkippedPath {
 /**
  * Every file an exit 23 left out of the backup, for a person to read, each with
  * rsync's own reason for it when the line carries one ("Permission denied",
- * "No such file or directory").
+ * "No such file or directory"). `onlyUnreadable`: only what could not be read. What the disk of the copy did not take
+ * is said again by every pass, and can be there after a pass that goes about it in another way.
  */
-export function skippedPaths(stderr: string): SkippedPath[] {
+export function skippedPaths(stderr: string, onlyUnreadable = false): SkippedPath[] {
     const found: SkippedPath[] = [];
-    for (const line of stderrLines(stderr)) {
+    for (const line of stderrLines(stderr).filter((line) => !onlyUnreadable || unreadablePath(line) !== null)) {
         const unlisted = UNLISTED.find((kind) => kind.line.test(line));
         const noRoom = NO_ROOM.exec(line)?.[1];
         const path = unreadablePath(line) ?? unstorablePath(line) ?? unlisted?.line.exec(line)?.[1] ?? noRoom;
@@ -674,6 +702,11 @@ export function parseDifference(line: string): Difference | null {
     const [, shown, stamp = ""] = /^(.*?)(?: \[(\d+ \S+)\])?$/.exec(line.trim()) ?? ["", line, ""];
     const name = shown.slice("*deleting   ".length).replace(/ [-=]> .*$/, "");
     return { line: shown, name, stamp, damaged: /^[<>c][fL]c\.\./.test(shown) };
+}
+
+/** The path of a `Difference.name`, as a byte string like those of `UncopiedPaths`; null for one that is not below the source. */
+export function pathOf(name: string): string | null {
+    return relativePath(unescapeName(name));
 }
 
 /** A byte string from this module as text. */
