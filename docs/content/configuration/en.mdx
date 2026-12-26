@@ -110,7 +110,7 @@ Backupkit owns the identity, loads the key, and manages known_hosts.
 | `port` | integer | `22` | SSH port, 1-65535 |
 | `passphrase` | string | none | `"file:/abs/path"` or `"prompt"` - never the passphrase itself. **Not usable under the service** |
 | `knownHostsFile` | string | `<configDir>/known_hosts` | Override the dedicated known_hosts path (no whitespace, quotes, `%` or `${`) |
-| `restrictedShell` | boolean | `false` | The remote's shell parses no quoting (an appliance account) - send bare, charset-checked words. Only usable on a target with `"jail": false` |
+| `restrictedShell` | boolean | `false` | The remote's shell parses no quoting (an appliance account) - send bare, charset-checked words. A push target that uses it needs `"jail": false` |
 
 ```jsonc
 "remotes": {
@@ -262,7 +262,7 @@ In snapshot mode this can never reach your history: each run writes a fresh `<sn
 
 **A broad exclude can trip the collapse guard on its first run.** The guard compares the file count against the last successful run, so excluding something that was more than half the tree looks exactly like a source that has gone missing: a mirror refuses the transfer and reports `content-collapse`, and a snapshot target saves the snapshot with a warning but prunes nothing. That is the guard doing its job - confirm the shrink is the exclude you just added. For a mirror, run `backupkit run --force <target>` once; from the following run the new count is the baseline. For a snapshot target, run `backupkit prune <target> --force` once: it applies retention, and makes the new count [the baseline](/retention/#the-content-collapse-tripwire).
 
-Only `NUL`, newline and carriage return are refused in a pattern (write `Icon?` for the file with the icon of a Mac folder); everything else rsync's filter syntax accepts is passed through untouched.
+`NUL`, newline and carriage return are refused in a pattern (write `Icon?` for the file with the icon of a Mac folder), and so is a `"+ "` or `"- "` without a name behind it. A `"!"` of its own cancels the patterns before it: backupkit drops those and says so. Everything else that rsync's filter syntax accepts is passed through untouched.
 
 ### Upgrading a 1.x config
 

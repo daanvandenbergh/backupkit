@@ -317,6 +317,25 @@ describe("answers", () => {
         expect(exec).toHaveBeenCalledTimes(1);
     });
 
+    // A run that got its answer after 11 s had a lock of its own, and a second rsync deleted the unfinished files of the first.
+    it("the lock of a mirror waits as long as its run does", async () => {
+        const [real, link] = [join(root, "web"), join(root, "link")];
+        await symlink(real, link);
+        const target = makeTarget({ name: "web", mode: "mirror", dst: { kind: "local", path: link } });
+        const kit = new Backupkit(makeConfig({ configPath: join(root, "config.jsonc"), stateDir: join(root, "state"), targets: [target] }), { logger: captureLogger("error").log, env: {}, hasTty: false });
+        const lockOf = (path: string): Promise<string> =>
+            (kit as unknown as { mirrorLock: (of: ResolvedTarget) => Promise<string> }).mirrorLock({ ...target, destination: path, dst: { kind: "local", path } });
+        vi.mocked(exec).mockResolvedValue(makeExecResult({}));
+        const quick = await lockOf(real);
+        vi.mocked(exec).mockImplementation(async (_bin, _args, options) => {
+            await new Promise((resolve) => setTimeout(resolve, 30_000));
+            return makeExecResult((options?.timeoutMs ?? 0) < 30_000 ? { exitCode: null, timedOut: true } : {});
+        });
+        const slow = lockOf(link);
+        await vi.advanceTimersByTimeAsync(31_000);
+        expect(await slow).toBe(quick);
+    });
+
     // The end of the program came first, and the target had FAILED: "the disk does not answer".
     it("a Ctrl-C that this process hears of a little later is a stop by the time there is an answer", async () => {
         vi.mocked(exec).mockResolvedValueOnce(makeExecResult({ exitCode: null, signal: "SIGINT" }));

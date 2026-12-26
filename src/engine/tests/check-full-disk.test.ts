@@ -83,6 +83,20 @@ it("a link to a folder that is away takes no reports", async () => {
     expect(errors).toEqual([expect.stringMatching(new RegExp(`^the state directory ${fixture.stateDir} cannot be written: .*ENOENT.*/runs/`))]);
 });
 
+// Of root, after one run with sudo, or a link to a disk that is away. The folder above it took a file, so all was well.
+it.skipIf(process.getuid?.() === 0).each(["may not write in it", "away"])("the folder of a target that is on has to take one (%s)", async (how) => {
+    for (const enabled of [true, false]) {
+        const fixture = await makeKit({ target: { enabled } });
+        fixtures.push(fixture);
+        const before = (await fixture.kit.check()).errors;
+        await mkdir(join(fixture.stateDir, "runs"), { mode: 0o700 });
+        const dir = join(fixture.stateDir, "runs", "web");
+        await (how === "away" ? symlink(join(fixture.root, "away"), dir) : mkdir(dir, { mode: 0o500 }));
+        const found = (await fixture.kit.check()).errors.filter((line) => !before.includes(line));
+        expect(found).toEqual(enabled ? [expect.stringMatching(new RegExp(`^the state directory ${fixture.stateDir} cannot be written: .*(EACCES|ENOENT).*/runs/web/`))] : []);
+    }
+});
+
 it("a file in its place is said once", async () => {
     const fixture = await makeKit();
     fixtures.push(fixture);

@@ -206,6 +206,9 @@ describe("include", () => {
     it("refuses ~user in an include path", () => {
         write("config.jsonc", { include: "~root/base.jsonc" });
         expect(() => load("config.jsonc")).toThrow('"~user" is not supported');
+        // That of nobody: something from a web page stands behind the "~".
+        write("config.jsonc", { include: "~\u200b/base.jsonc" });
+        expect(() => load("config.jsonc")).toThrow('"~user" is not supported - write the absolute path - it has U+200B, an invisible character, in it: delete that');
     });
 
     it("expands a leading ~ against the home directory", () => {

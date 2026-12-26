@@ -102,8 +102,12 @@ describe("root level", () => {
 
     // `expected one of "snapshot", "mirror"`, of a value that said "snapshot".
     it("names one in a value that is refused for it, and in no other", () => {
-        expectFail(base({ targets: { t1: { ...TARGET, mode: "snapshot\u200b" } } }), 'expected one of "snapshot", "mirror" - it has U+200B, an invisible character, in it: delete that');
-        expectFail(base({ targets: { t1: { ...TARGET, minFree: "5\u00a0%" } } }), "it has U+00A0, an invisible character, in it: delete that");
+        expectFail(base({ targets: { t1: { ...TARGET, mode: "snapshot\u200b" } } }), 'expected one of "snapshot", "mirror" - its value has U+200B, an invisible character, in it: delete that');
+        expectFail(base({ targets: { t1: { ...TARGET, minFree: "5\u00a0%" } } }), "its value has U+00A0, an invisible character, in it: delete that");
+        // The key is wrong and has none: "unknown key "sourc" - it has U+2068".
+        expectFail(base({ targets: { t1: { ...TARGET, sourc: "\u2068/srv" } } }), 'unknown key "sourc" - its value has U+2068, an invisible character, in it: delete that');
+        // And here it is the key that has one, which looks like the one field that is allowed.
+        expectFail(base({ remotes: { hetz: { alias: "hetz", "restrictedShell\u200b": true } } }), "use an explicit remote for per-field control - this field has U+200B, an invisible character, in it: delete that");
         let message = "";
         try {
             validate(base({ targets: { t1: { ...TARGET, mode: "snapshots" } } }));
@@ -631,8 +635,14 @@ describe("targets", () => {
             `"${list[1]}" takes nothing back from the other patterns, and only excludes what is called that - an exception is written with a "+ " and goes before the pattern that leaves it out, ` +
                 `and every folder above it has to be let in as well (if that is the name, write "- ${list[1]}")`,
         ]),
-        // "+ **/keep/***" kept nothing of uploads/keep.
-        [["!**/keep/", "uploads/"], '"!**/keep/" takes nothing back from the other patterns, and only excludes what is called that - an exception is written with a "+ " and goes before the pattern that leaves it out, and every folder above it has to be let in as well (if that is the name, write "- !**/keep/")'],
+        // What stood here had no word about the folder, and "+ customers.db" in front of it kept nothing of what is in uploads.
+        [["uploads/", "!customers.db"], '"!customers.db" takes nothing back from the other patterns, and only excludes what is called that - to keep "customers.db" in the backup, write "+ customers.db" at the start of the list instead, and for one in a folder that "uploads/" leaves out its whole path, as in "+ folder/customers.db" (if that is the name, write "- !customers.db")'],
+        [["uploads/", "!keep/"], '"!keep/" takes nothing back from the other patterns, and only excludes what is called that - to keep "keep/" in the backup, write "+ keep/***" at the start of the list instead, and for one in a folder that "uploads/" leaves out its whole path, as in "+ folder/keep/" (if that is the name, write "- !keep/")'],
+        [["uploads/", "!**/keep/"], '"!**/keep/" takes nothing back from the other patterns, and only excludes what is called that - to keep "**/keep/" in the backup, write "+ **/keep/***" at the start of the list instead, and for one in a folder that "uploads/" leaves out its whole path, as in "+ folder/keep/" (if that is the name, write "- !**/keep/")'],
+        [["*.log", "uploads", "!keep.log"], '"!keep.log" takes nothing back from the other patterns, and only excludes what is called that - to keep "keep.log" in the backup, write "+ keep.log" right before "*.log" instead, and for one in a folder that "uploads" leaves out its whole path, as in "+ folder/keep.log" (if that is the name, write "- !keep.log")'],
+        [[".*", "!settings"], '"!settings" takes nothing back from the other patterns, and only excludes what is called that - to keep "settings" in the backup, write "+ settings" at the start of the list instead, and for one in a folder that ".*" leaves out its whole path, as in "+ folder/settings" (if that is the name, write "- !settings")'],
+        // Nor of one that is no folder, or that is about this name as well.
+        [["*.tmp", "- *.o", "+ a/", "*.log", "!keep.log"], '"!keep.log" takes nothing back from the other patterns, and only excludes what is called that - to keep "keep.log" in the backup, write "+ keep.log" right before "*.log" instead (if that is the name, write "- !keep.log")'],
         // Another one in the list does not matter once it is known which one leaves it out.
         [["[Tt]mp", "build/", "!build/keep"], '"!build/keep" takes nothing back from the other patterns, and only excludes what is called that - to keep "build/keep" in the backup, write "+ build/", "+ build/keep", "build/*" right before "build/" instead (if that is the name, write "- !build/keep")'],
         // One at the top is in no folder that could be left out.
@@ -643,6 +653,13 @@ describe("targets", () => {
         [["*/", "!**/a.pdf"], '"!**/a.pdf" takes nothing back from the other patterns, and only excludes what is called that (if that is the name, write "- !**/a.pdf")'],
         // Written as advised, these kept nothing, and with the first one there was no warning any more.
         [["*", "! ~/Documents"], '"! ~/Documents" takes nothing back from the other patterns, and only excludes what is called that - to keep "/Documents" in the backup, write "+ /Documents", "+ /Documents/***" right before "*" instead when the source is that home folder (if that is the name, write "- ! ~/Documents")'],
+        // A folder of any name in front: the folders were kept, and all of them empty.
+        [["+ */Documents/", "*"], '"+ */Documents/" keeps nothing, because "*" leaves out the folder "*", and nothing in it is looked at - write "+ */", "+ */Documents/***", "*/*" right before "*" instead'],
+        [["+ photos/*/", "*"], '"+ photos/*/" keeps nothing, because "*" leaves out the folder "photos", and nothing in it is looked at - write "+ photos/", "+ photos/*/***", "photos/*" right before "*" instead'],
+        [["+ */keep", "*/"], '"+ */keep" keeps nothing, because "*/" leaves out the folder "*", and nothing in it is looked at - write "+ */", "+ */keep", "+ */keep/***", "*/*" right before "*/" instead'],
+        [["+ */", "+ */Documents/", "*/*", "*"], '"+ */Documents/" keeps the folder, but "*/*" leaves out what is in it - to keep that as well, add "+ */Documents/***" right before "*/*"'],
+        // The folders in it were still left out, by the first of the two.
+        [["+ Documents/", "*/", "*"], '"+ Documents/" keeps the folder, but "*" leaves out what is in it - to keep that as well, add "+ Documents/***" right before "*/"'],
         [["*", "!./x"], '"!./x" takes nothing back from the other patterns, and only excludes what is called that - to keep "/x" in the backup, write "+ /x", "+ /x/***" right before "*" instead (if that is the name, write "- !./x")'],
         // A no-break space, as from a web page: the advice was the same pattern once more.
         [["+\u00a0tmp", "*.o"], '"+\u00a0tmp" has U+00A0, an invisible character, and no space after the "+", so it only excludes what is called that - write "+ tmp" (if that is the name, write "- +\u00a0tmp")'],
@@ -675,7 +692,7 @@ describe("targets", () => {
         expect(warnings).toEqual([expect.stringContaining('"!keep.log" takes nothing back from the other patterns')]);
     });
 
-    it.each([[["!Archive"]], [["+Archive"]], [["- !Archive", "*.log"]], [["- +Archive", "*.log"]], [["+", "*.log"]], [["!", "*.log"]], [["+ keep.log", "*.log"]], [["*.log", "a!b"]], [["+ up/", "+ up/a", "up/*"]], [["+ */", "+ *.js", "*"]]])("does not warn about %j", (exclude) => {
+    it.each([[["!Archive"]], [["+Archive"]], [["- !Archive", "*.log"]], [["- +Archive", "*.log"]], [["+", "*.log"]], [["!", "*.log"]], [["+ keep.log", "*.log"]], [["*.log", "a!b"]], [["+ up/", "+ up/a", "up/*"]], [["+ */", "+ *.js", "*"]], [["+ */", "+ */Documents/", "+ alice/Documents/work/***", "*/*"]], [["+ photos/", "+ photos/*/", "photos/*"]], [["+ */", "+ */keep/***", "*/*"]]])("does not warn about %j", (exclude) => {
         expect(validate(base({ targets: { t1: { ...TARGET, exclude } } })).warnings).toEqual([]);
     });
 

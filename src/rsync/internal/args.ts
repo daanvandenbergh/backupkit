@@ -229,14 +229,20 @@ const NO_SSH = `/bin/sh -c 'shift; exec "$@"' sh`;
  * Ubuntu 24.04 (popt 1.19) has thrown away the two paths by then. It copied to a folder with a random name in its current
  * directory or, with `--delete`, made that one like the source, whatever was in it - and exited 0.
  *
- * `-s` sends the path over the connection, so no shell reads it. The rsync at that end reads it as a pattern all the same:
- * a restore to `restored [1]` went into `restored 1`, over the files that were in there. It takes a backslash for itself
- * where there is no wildcard. The files go whole, as in any local copy.
+ * The rsync at that end reads the second path as a pattern: a restore to `restored [1]` went into `restored 1`, over the files that
+ * were in there. When it is one, give `isInside` and start this in that folder, which it then calls `.`; with a pattern that
+ * matches nothing it makes a folder with the backslashes in its name. That is no matter in a dry run to a folder that is not there. It takes a backslash for
+ * itself in a part of the path that has no wildcard. The files go whole, as in any local copy.
  */
-export function asServerCopy(args: readonly string[], bin: string): string[] {
+export function asServerCopy(args: readonly string[], bin: string, isInside = false): string[] {
     const [src, dst] = args.slice(-2);
-    const exact = /[*?[]/.test(dst) ? dst.replace(/[\\*?[]/g, "\\$&") : dst;
-    return [...args.slice(0, -2), "--whole-file", "-s", `--rsync-path=${bin}`, "-e", NO_SSH, src, `localhost:${exact}`];
+    const exact = dst.split("/").map((part) => (isPattern(part) ? part.replace(/[\\*?[]/g, "\\$&") : part)).join("/");
+    return [...args.slice(0, -2), "--whole-file", "-s", `--rsync-path=${bin}`, "-e", NO_SSH, src, `localhost:${isInside ? "." : exact}`];
+}
+
+/** Whether rsync takes a path on a server for a pattern. */
+export function isPattern(path: string): boolean {
+    return /[*?[]/.test(path);
 }
 
 /**

@@ -12,6 +12,7 @@ import { join, resolve } from "node:path";
 import { ConfigError } from "../shared/errors.js";
 import { loadDocument } from "./internal/include.js";
 import { expandHome, SSH_EXPANDS } from "./internal/home.js";
+import { strayNote } from "./internal/jsonc.js";
 import { validateConfig } from "./internal/validate.js";
 import { resolveConfig } from "./internal/defaults.js";
 import type { ResolvedConfig } from "./types.js";
@@ -128,7 +129,7 @@ export function resolveConfigPath(cliArg?: string, options?: ResolvePathOptions)
     if (verbatim !== undefined) {
         const path = normalizeConfigPath(verbatim, home);
         if (!existsSync(path)) {
-            throw new ConfigError(`config file not found: ${path}`);
+            throw new ConfigError(`config file not found: ${path}${strayNote(verbatim)}`);
         }
         return path;
     }

@@ -1,4 +1,8 @@
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
 import type { ExecResult } from "../../exec/exec.js";
 import { Logger } from "../../shared/logger.js";
 import { clearRemoteVersionCache, execForRsync, isRemoteMac, probeLocalRsync, probeRemoteRsync, type ExecFn } from "../rsync.js";
@@ -62,13 +66,30 @@ describe("execForRsync: a copy on this machine with -M", () => {
     });
 
     // The rsync at the other end takes the path for a pattern: a restore to "restored [1]" went over the files in "restored 1".
+    it("starts in a folder whose path is a pattern, and names it by that", async () => {
+        const root = await mkdtemp(join(tmpdir(), "backupkit-probe-"));
+        try {
+            const seen: [string | undefined, unknown][] = [];
+            const fn: ExecFn = async (_bin, args, options) => (seen.push([args.at(-1), options]), res({}));
+            const start = execForRsync({ bin: "rsync", version: "3.2.7" }, fn);
+            for (const name of ["a [1]", "plain"]) {
+                await mkdir(join(root, name));
+                await start("rsync", ["-a", "-M--no-super", "/src/", join(root, name)], { timeoutMs: 7 });
+            }
+            expect(seen).toEqual([["localhost:.", { timeoutMs: 7, cwd: join(root, "a [1]") }], [`localhost:${join(root, "plain")}`, { timeoutMs: 7 }]]);
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
     it.each([
+        ["/r/a\\b/dry [1]", "/r/a\\b/dry \\[1]"],
         ["/r/restored [1]", "/r/restored \\[1]"],
         ["/r/a*b?", "/r/a\\*b\\?"],
         ["/r/a\\b [x]", "/r/a\\\\b \\[x]"],
         ["/r/a\\b", "/r/a\\b"],
         ["/r/{a,b}]", "/r/{a,b}]"],
-    ])("names %j and no other", async (to, given) => {
+    ])("names %j and no other, when that is not there", async (to, given) => {
         const { fn, calls } = fakeExecByBin({ rsync: res({}) });
         await execForRsync({ bin: "rsync", version: "3.2.7" }, fn)("rsync", ["-a", "-M--no-super", "/a [b]/", to]);
         expect(calls[0].args.slice(-2)).toEqual(["/a [b]/", `localhost:${given}`]);

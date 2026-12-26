@@ -107,10 +107,10 @@ export function invisible(ch: string): string {
     return `U+${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}, an invisible character`;
 }
 
-/** What to add to a message that refuses `text`, which looks right when it has such a character in it: "" when it has none. */
-export function strayNote(text: string): string {
+/** What to add to a message that refuses `text`, or `what` it is, which looks right when it has such a character in it: "" when it has none. */
+export function strayNote(text: string, what = "it"): string {
     const stray = STRAY.exec(text)?.[0];
-    return stray === undefined ? "" : ` - it has ${invisible(stray)}, in it: delete that`;
+    return stray === undefined ? "" : ` - ${what} has ${invisible(stray)}, in it: delete that`;
 }
 
 /** Recursive-descent JSONC parser over one source text. */

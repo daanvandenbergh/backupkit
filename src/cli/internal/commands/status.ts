@@ -49,7 +49,7 @@ function failureNotes(rows: TargetStatus[], now: Date): string[] {
                 ? []
                 : [
                       `  No run of this target is known to have made the newest snapshot there, ${row.lastSnapshot}: another target can have ` +
-                          'the same "destination", and may have deleted what this one made, or the run history is gone. The next backup finds out.',
+                          'the same "destination", and may have deleted what this one made, or the run history is gone or could not be written (`backupkit check` says so). The next backup finds out.',
                   ];
         lines.push("");
         if (error === null) {

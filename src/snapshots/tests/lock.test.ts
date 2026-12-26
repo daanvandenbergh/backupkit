@@ -385,6 +385,21 @@ describe("local store lock (mkdir + meta)", () => {
         await expect(store.withLock(async () => "took over")).resolves.toBe("took over");
     });
 
+    // A Mac that has just woken up can be too slow with `ps`: the lock of a run that had slept for a day was taken.
+    it("one whose start time cannot be looked up now, but was recorded, is not robbed where nothing hides processes", async () => {
+        const { platform, env } = process;
+        const path = env.PATH;
+        Object.defineProperty(process, "platform", { value: "darwin" });
+        env.PATH = "/nonexistent";
+        try {
+            await plantLock({ pid: process.pid, pidStartTime: "12345", hostname: hostname(), createdAt: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() });
+            await expect(store.withLock(async () => "never")).rejects.toThrow(LockHeldError);
+        } finally {
+            env.PATH = path;
+            Object.defineProperty(process, "platform", { value: platform });
+        }
+    });
+
     // After a power cut its pid was that of another user's process, on a Linux that hides those: the target stayed locked for as long as that ran.
     it("so is one whose start time cannot be looked up any more", async () => {
         disk.hidden = true;

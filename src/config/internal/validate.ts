@@ -168,8 +168,8 @@ class Validator {
 
     /** Throw the fail-first ConfigError: `<file>:<line>: <dotted.path>: <problem>`. */
     private fail(node: JsoncNode, path: string, problem: string): never {
-        // The value looks right, and the message said of a right one what is wrong with it.
-        const why = node.kind !== "string" || problem.includes("invisible character") ? "" : strayNote(node.value);
+        // The value looks right, and the message said of a right one what is wrong with it. "Its", because it can be the key that is refused.
+        const why = node.kind !== "string" || problem.includes("invisible character") ? "" : strayNote(node.value, "its value");
         throw new ConfigError(`${node.file}:${node.line}: ${path}: ${problem}${why}`, {
             file: node.file,
             line: node.line,
@@ -344,7 +344,7 @@ class Validator {
                     this.fail(
                         valueNode,
                         `${path}.${key}`,
-                        "alias remotes take no other fields - host, user, key, and port come from ssh_config; use an explicit remote for per-field control",
+                        `alias remotes take no other fields - host, user, key, and port come from ssh_config; use an explicit remote for per-field control${strayNote(key, "this field")}`,
                     );
                 }
             }
@@ -673,13 +673,17 @@ class Validator {
                     // A folder without what is in it is not what somebody means who has "*.log" as well. And nothing takes back all.
                     const write = shut?.write ?? (isAll ? [] : [`+ ${kept}${kept.endsWith("/") ? "***" : ""}`]);
                     // Nothing is known of what those leave out: the list that this came with kept nothing either, and was not warned about.
-                    // Nor where a `**/` begins: any folder can be the one that is left out.
-                    const isOdd = shut === null && (/^\*\*\/./.test(kept) || (/[^/]\/[^/]/.test(kept) && [kept, ...others].some((one) => /[[\\]/.test(one))));
+                    const isOdd = shut === null && /[^/]\/[^/]/.test(kept) && [kept, ...others].some((one) => /[[\\]/.test(one));
+                    // Nobody knows where a name without a path is: with "uploads/" in the list, "+ customers.db" kept nothing of what is in there.
+                    // So one that is about something else than this name is named. Not "*.log", which is hardly ever a folder.
+                    const bareName = kept.replace(/^(\/?\*\*\/)+/, "");
+                    const closing = isAll || /^\/|[^/]\/[^/]/.test(bareName) ? undefined : others.find((one) => !/^!$|^\+ |^(- )?\*\.\w+$|[[\\]/.test(one) && shutOut(bareName, [one], [one]) === null);
+                    const elsewhere = closing === undefined ? "" : `, and for one in a folder that ${quoted([closing])} leaves out its whole path, as in ${quoted([`+ folder/${bareName}`])}`;
                     this.warnings.push(
                         `${path}.exclude: "${pattern}" takes nothing back from the other patterns, and only excludes what is called that` +
                             (isOdd
                                 ? ` - an exception is written with a "+ " and goes before the pattern that leaves it out, and every folder above it has to be let in as well`
-                                : write.length === 0 ? "" : ` - to keep "${kept}" in the backup, write ${quoted(write)} ${shut === null ? "at the start of the list" : `right before ${quoted([shut.at])}`} instead${name.startsWith("~/") ? " when the source is that home folder" : ""}`) +
+                                : write.length === 0 ? "" : ` - to keep "${kept}" in the backup, write ${quoted(write)} ${shut === null ? "at the start of the list" : `right before ${quoted([shut.at])}`} instead${name.startsWith("~/") ? " when the source is that home folder" : elsewhere}`) +
                             ` (if that is the name, write ${quoted([`- ${pattern}`])})`,
                     );
                 } else if (/^[+-][^ ]/.test(pattern) && (target.exclude.length > 1 || STRAY.test(pattern[1]))) {

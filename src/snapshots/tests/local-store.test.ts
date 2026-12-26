@@ -338,6 +338,28 @@ describe("LocalSnapshotStore", () => {
             expect((await stat(join(root, OLD, "file.txt"))).nlink).toBe(1);
         });
 
+        // From an old file server: read as text such a name is another one, there was "no such file", and all of it was thrown away.
+        it("also with a name that is not UTF-8, and one that is can be told from it", async (ctx) => {
+            await makeDir(OLD);
+            await makeDir(`${MID}.partial`);
+            /** `name` as latin1, in the folder `d\xe9` of `dir`. */
+            const odd = (dir: string, name: string): Buffer => Buffer.concat([Buffer.from(`${join(root, dir)}/`), Buffer.from(name, "latin1")]);
+            const made = await mkdir(odd(`${MID}.partial`, "d\xe9")).then(() => true, () => false);
+            // APFS and HFS+ take no such name.
+            ctx.skip(!made);
+            await link(join(root, OLD, "file.txt"), odd(`${MID}.partial`, "d\xe9/M\xfcller.doc"));
+            await writeFile(odd(`${MID}.partial`, "d\xe9/new \xfc"), "copied");
+            const bytes = await store.partialBytes(MID);
+            expect(bytes).toBeGreaterThan(0);
+            await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: true });
+            expect((await readdir(odd(`${NEW}.partial`, "d\xe9"), { encoding: "latin1" }))).toEqual(["new \xfc"]);
+            expect((await stat(join(root, OLD, "file.txt"))).nlink).toBe(1);
+            // Deleting it works as well, also when Node cannot delete such a name at the first try, as before version 24.
+            vi.mocked(rm).mockRejectedValueOnce(Object.assign(new Error("ENOTEMPTY"), { code: "ENOTEMPTY" }));
+            await store.discardPartial(NEW);
+            expect(await readdir(root)).toEqual([OLD]);
+        });
+
         // Unknown is not the same as safe.
         it("discards the partial when a file that a snapshot shares cannot be taken out of it", async () => {
             await makeDir(OLD);

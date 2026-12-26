@@ -57,6 +57,22 @@ const FOREIGN_LOCK_TTL_MS = 24 * 60 * 60 * 1000;
 /** A folder with a longer path than this moves up before it is deleted: any name below it still fits in the 1023 bytes of a Mac, where one has 255 letters of up to 3 bytes. */
 const DEEP_BYTES = 250;
 
+/** `name` in the folder `dir`, as the bytes that the disk has for it. */
+function below(dir: Buffer, name: Buffer | string): Buffer {
+    return Buffer.concat([dir, Buffer.from("/"), typeof name === "string" ? Buffer.from(name) : name]);
+}
+
+/**
+ * What is in the folder `dir`, never followed. By their bytes, because a Linux takes any: read as text, a name of an old file
+ * server that is not UTF-8 is another name, and there is no such file. The unfinished snapshot with one was thrown away
+ * before every pass, and over a link that drops no big day was ever saved. A name and a path of the same kind,
+ * because Node takes no other pair on a disk that does not say what is a folder.
+ */
+async function childrenOf(dir: Buffer): Promise<{ name: Buffer; path: Buffer; isFolder: boolean }[]> {
+    const found = await readdir(dir, { withFileTypes: true, encoding: "buffer" });
+    return found.map((entry) => ({ name: entry.name, path: below(dir, entry.name), isFolder: entry.isDirectory() }));
+}
+
 /**
  * Delete a directory and everything in it, also what cannot be deleted as it
  * is. Without that, no old snapshot was ever freed:
@@ -66,33 +82,34 @@ const DEEP_BYTES = 250;
  *   nothing in it can be deleted. It gets another mode.
  * - macOS 15 on exFAT lists a name with an accent in another way than it was
  *   written, and says there is no such file when that name is to be deleted.
- *   Renaming works, so it gets another name.
+ *   Renaming works, so it gets another name. So does one that is not UTF-8 on Linux, which Node 20 and 22 cannot delete.
  * - A path that rsync wrote from inside its folder can be too long from the top
  *   (1023 bytes on a Mac). A folder that deep moves up, to right below `root`.
  */
-async function removeTree(root: string): Promise<void> {
+async function removeTree(root: string | Buffer): Promise<void> {
     const remove = () => rm(root, { recursive: true, force: true });
     await remove().catch(async (error) => {
         if (!["EACCES", "ENOTEMPTY", "ENAMETOOLONG"].includes(errnoCode(error) ?? "")) {
             throw error;
         }
         let renamed = 0;
-        const todo = [root];
+        const top = Buffer.from(root);
+        const todo: Buffer[] = [top];
         for (let dir = todo.pop(); dir !== undefined; dir = todo.pop()) {
             // Folders only: a file can share its inode with a snapshot that
             // stays. One that cannot be changed is what the second try reports.
             await chmod(dir, 0o700).catch(() => undefined);
-            for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
-                let path = join(dir, entry.name);
-                if (entry.name !== entry.name.normalize("NFC")) {
-                    const plain = join(dir, `.deleting-${(renamed += 1)}`);
+            for (const entry of await childrenOf(dir).catch(() => [])) {
+                let { path } = entry;
+                if (!entry.name.equals(Buffer.from(entry.name.toString().normalize("NFC")))) {
+                    const plain = below(dir, `.deleting-${(renamed += 1)}`);
                     path = await rename(path, plain).then(() => plain, () => path);
                 }
-                if (entry.isDirectory()) {
-                    if (Buffer.byteLength(path) > DEEP_BYTES) {
+                if (entry.isFolder) {
+                    if (path.length > DEEP_BYTES) {
                         // Its own mode decides as well, because its `..` changes.
                         await chmod(path, 0o700).catch(() => undefined);
-                        const up = join(root, `.deleting-${(renamed += 1)}`);
+                        const up = below(top, `.deleting-${(renamed += 1)}`);
                         path = await rename(path, up).then(() => up, () => path);
                     }
                     todo.push(path);
@@ -132,7 +149,7 @@ function assertSnapshotName(name: string): void {
  * is not recursed into. `dir` ITSELF is still followed by this `readdir` - which
  * is exactly why the caller lstats the partial for a symlink BEFORE getting here.
  */
-async function unshare(dir: string, names: Map<bigint, number>, signal?: AbortSignal): Promise<void> {
+async function unshare(dir: Buffer, names: Map<bigint, number>, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     /** As its owner, who may not always write into a folder with the mode of the source. A folder has no second name. */
     const opened = async <T>(work: () => Promise<T>): Promise<T> =>
@@ -143,9 +160,8 @@ async function unshare(dir: string, names: Map<bigint, number>, signal?: AbortSi
             await chmod(dir, 0o700);
             return work();
         });
-    for (const child of await opened(() => readdir(dir, { withFileTypes: true }))) {
-        const path = join(dir, child.name);
-        if (child.isDirectory()) {
+    for (const { path, isFolder } of await opened(() => childrenOf(dir))) {
+        if (isFolder) {
             await unshare(path, names, signal).catch(async (error: unknown) => {
                 if (errnoCode(error) !== "ENAMETOOLONG") {
                     throw error;
@@ -174,11 +190,10 @@ interface Within {
 }
 
 /** Count the names in `dir`, and add them to `found`. It changes nothing: a folder that may not be read counts for nothing. */
-async function within(dir: string, signal?: AbortSignal, found: Within = { names: new Map(), bytes: 0 }): Promise<Within> {
+async function within(dir: Buffer, signal?: AbortSignal, found: Within = { names: new Map(), bytes: 0 }): Promise<Within> {
     signal?.throwIfAborted();
-    for (const child of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
-        const path = join(dir, child.name);
-        if (child.isDirectory()) {
+    for (const { path, isFolder } of await childrenOf(dir).catch(() => [])) {
+        if (isFolder) {
             await within(path, signal, found);
             continue;
         }
@@ -421,8 +436,9 @@ class LocalLockBackend implements LockBackend {
         if (await isPidRecycled(meta.pid, meta)) {
             return stale(`pid ${meta.pid} was recycled`);
         }
-        if ((await startTime(meta.pid)).pidStartTime === null) {
-            // A Linux that hides the processes of other users (`hidepid`): after a power cut this can be one of theirs.
+        if (process.platform === "linux" && (await startTime(meta.pid)).pidStartTime === null) {
+            // One that hides the processes of other users (`hidepid`): after a power cut this can be one of theirs. On a Mac that has
+            // just woken up `ps` can be too slow, and the lock of a run that had slept for a day was taken.
             return byAge(`pid ${meta.pid}, start time cannot be looked up`);
         }
         return {
@@ -662,7 +678,7 @@ export class LocalSnapshotStore implements SnapshotStore {
             return true;
         }
         try {
-            const dir = join(this.root, partial);
+            const dir = Buffer.from(join(this.root, partial));
             await unshare(dir, alone ? new Map() : (await within(dir, signal)).names, signal);
             return true;
         } catch (error) {
@@ -705,7 +721,7 @@ export class LocalSnapshotStore implements SnapshotStore {
     /** See `SnapshotStore.partialBytes`. */
     async partialBytes(name: string, signal?: AbortSignal): Promise<number> {
         assertSnapshotName(name);
-        return (await within(join(this.root, `${name}.partial`), signal)).bytes;
+        return (await within(Buffer.from(join(this.root, `${name}.partial`)), signal)).bytes;
     }
 
     /** Delete this run's `<name>.partial` (see `SnapshotStore.discardPartial`). */

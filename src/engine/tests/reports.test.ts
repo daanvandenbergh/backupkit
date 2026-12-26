@@ -6,7 +6,7 @@
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
     fulfilledAt,
@@ -30,6 +30,7 @@ import {
     collapseProblem,
     deriveBackoff,
     disownEmpty,
+    FOLDERS_KEPT,
     forgetReport,
     lastWroteMirror,
     latestBackup,
@@ -48,6 +49,21 @@ import {
 } from "../internal/reports.js";
 import type { RunStats, RunStatus, TargetRunReport } from "../types.js";
 import { captureLogger, makeReport } from "./fakes.js";
+
+/** How many files are being read, and the most there were at a time. */
+const reading = vi.hoisted(() => ({ now: 0, most: 0 }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+    const real = await importOriginal<typeof import("node:fs/promises")>();
+    return {
+        ...real,
+        readFile: async (...args: Parameters<typeof real.readFile>) => {
+            reading.now += 1;
+            reading.most = Math.max(reading.most, reading.now);
+            return real.readFile(...args).finally(() => (reading.now -= 1));
+        },
+    };
+});
 
 /** A report list entry for the derivation tables (newest first). */
 function seq(status: RunStatus, finishedAt = "2026-08-10T12:00:41.000Z", snapshot: string | null = null): TargetRunReport {
@@ -158,6 +174,82 @@ describe("report persistence", () => {
         expect(names).toHaveLength(REPORTS_KEPT);
         // The oldest five rotated out.
         expect(names[0]).toBe("2026-01-01T000500Z_web.json");
+    });
+
+    describe("of disks that take turns", () => {
+        /** Write the report of run `i`, one per minute, about `folder`. */
+        const run = async (i: number, folder: string | undefined, over: Partial<TargetRunReport> = {}): Promise<void> => {
+            const start = new Date(Date.UTC(2026, 0, 1, 0, i, 0));
+            await writeTargetReport(stateDir, makeReport({ runId: runIdFor(start, "web"), ...(folder === undefined ? {} : { folders: [folder] }), ...over }));
+        };
+        /** The minutes of the reports that are left, oldest first. */
+        const left = async (): Promise<number[]> =>
+            (await readdir(reportDir(stateDir, "web"))).sort().map((name) => Number(name.slice(11, 13)) * 60 + Number(name.slice(13, 15)));
+
+        // Changed every week, with a backup every two hours: the snapshots of the one that came back looked planted, and
+        // nothing on it was ever deleted again. Each `--force` helped until the next change.
+        it("the last one about each stays, whatever it had in it", async () => {
+            for (let i = 0; i < 3; i += 1) {
+                await run(i, `1:2:3 a${i}`);
+            }
+            await run(3, "?");
+            for (let i = 4; i < 4 + REPORTS_KEPT + 3; i += 1) {
+                await run(i, "7:8:9 b");
+            }
+            expect((await left()).slice(0, 3)).toEqual([2, 3, 7]);
+            expect(await left()).toHaveLength(REPORTS_KEPT + 2);
+            // It is back, and its new report takes the place of the old one.
+            await run(100, "1:2:3 a2");
+            expect((await left()).slice(0, 2)).toEqual([3, 8]);
+            expect(await left()).toHaveLength(REPORTS_KEPT + 1);
+        });
+
+        it("the one that comes back is compared with its own snapshots", async () => {
+            const names = (day: string): string[] => ["01", "02", "03"].map((hour) => `2025-12-${day}T${hour}0000Z`);
+            await run(0, "1:2:3 a", { snapshot: names("10")[2], completeCount: 3 });
+            for (let i = 1; i <= REPORTS_KEPT + 5; i += 1) {
+                await run(i, "7:8:9 b", { snapshot: names("20")[0], completeCount: 1 });
+            }
+            const reports = await readTargetReports(stateDir, "web", log);
+            expect(newestHistoryMark(reports, names("10"))).toMatchObject({ newest: names("10")[2], count: 3 });
+            expect(newestHistoryMark(reports, names("20").slice(0, 1))).toMatchObject({ count: 1 });
+        });
+
+        it("a disk with a new number at every mount leaves only so many", async () => {
+            for (let i = 0; i < REPORTS_KEPT + FOLDERS_KEPT + 5; i += 1) {
+                await run(i, `1:${i}:3 a`);
+            }
+            const found = await left();
+            expect(found).toHaveLength(REPORTS_KEPT + FOLDERS_KEPT);
+            expect(found[0]).toBe(5);
+        });
+
+        it("reports without a folder, and what cannot be read, go as before", async () => {
+            await run(0, undefined);
+            await run(1, undefined, { folders: "x" as unknown as string[] });
+            await run(2, undefined, { folders: [] });
+            await writeFile(join(reportDir(stateDir, "web"), "2026-01-01T000300Z_web.json"), "{ broken");
+            for (let i = 4; i < 4 + REPORTS_KEPT; i += 1) {
+                await run(i, "7:8:9 b");
+            }
+            expect((await left())[0]).toBe(4);
+            expect(await left()).toHaveLength(REPORTS_KEPT);
+        });
+    });
+
+    // With 24 targets `status` had 1,200 files open, more than a process may have, and lost the history of some.
+    it("reads a few at a time, and mixes nothing up", async () => {
+        const ids = Array.from({ length: 20 }, (_, i) => runIdFor(new Date(Date.UTC(2026, 0, 1, 0, i, 0)), "web"));
+        for (const runId of ids) {
+            await writeTargetReport(stateDir, makeReport({ runId, snapshot: runId.slice(0, 18) }));
+        }
+        await writeFile(join(reportDir(stateDir, "web"), `${ids[7]}.json`), "{");
+        reading.most = 0;
+        const read = await readTargetReports(stateDir, "web", log);
+        expect(read.map(({ runId, snapshot }) => [runId, snapshot])).toEqual(ids.filter((_, i) => i !== 7).reverse().map((id) => [id, id.slice(0, 18)]));
+        expect(await readdir(reportDir(stateDir, "web"))).toContain(`${ids[7]}.json.corrupt`);
+        expect(reading.most).toBeGreaterThan(1);
+        expect(reading.most).toBeLessThanOrEqual(8);
     });
 
     it("what killed runs have left halfway does not pile up", async () => {

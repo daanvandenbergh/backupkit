@@ -2174,7 +2174,7 @@ export class Backupkit {
      * as of two users or two machines, do not see each other's, and neither do two names of one server.
      */
     private async mirrorLock({ dst }: ResolvedTarget): Promise<string> {
-        const folder = dst.kind === "local" && (await answers(dst.path)) ? await realpath(dst.path).catch(() => null) : null;
+        const folder = dst.kind === "local" && (await answers(dst.path, OWN_DISK_MS)) ? await realpath(dst.path).catch(() => null) : null;
         return join(this.config.stateDir, "mirrors", archiveKey(folder ?? this.placeOf(dst)));
     }
 
@@ -3620,10 +3620,14 @@ export class Backupkit {
         // Every run would say that it cannot write its history down. What else is wrong with that folder is said elsewhere.
         const { stateDir, targets } = this.config;
         const isThere = (path: string): Promise<boolean> => lstat(path).then(() => true, () => false);
-        const [runs, mirrors] = [join(stateDir, "runs"), join(stateDir, "mirrors")];
+        const runs = join(stateDir, "runs");
+        const dirs = [...targets.filter(({ enabled }) => enabled).map(({ name }) => reportDir(stateDir, name)), runs];
         // And a mirror would run without its lock.
-        const locks = targets.some(({ enabled, mode }) => enabled && mode === "mirror") && (await isThere(mirrors));
-        for (const dir of [(await isThere(runs)) ? runs : stateDir, ...(locks ? [mirrors] : [])]) {
+        if (targets.some(({ enabled, mode }) => enabled && mode === "mirror")) {
+            dirs.push(join(stateDir, "mirrors"));
+        }
+        const there = (await Promise.all(dirs.map(async (dir) => ((await isThere(dir)) ? [dir] : [])))).flat();
+        for (const dir of there.includes(runs) ? there : [stateDir, ...there]) {
             const probe = join(dir, `.check-${process.pid}`);
             const refused = await writeFile(probe, Buffer.alloc(4096), { mode: 0o600 }).then(() => null, (error: NodeJS.ErrnoException) => error);
             await rm(probe, { force: true }).catch(() => undefined);

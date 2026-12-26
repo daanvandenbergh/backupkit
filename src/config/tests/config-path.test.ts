@@ -42,7 +42,9 @@ describe("resolveConfigPath", () => {
     it("fails on a missing --config path - never a fallthrough", () => {
         writeFileSync(join(dirA, "config.jsonc"), VALID_CONFIG);
         expect(() => resolvePath(join(root, "missing.jsonc"))).toThrow(ConfigError);
-        expect(() => resolvePath(join(root, "missing.jsonc"))).toThrow("config file not found");
+        expect(() => resolvePath(join(root, "missing.jsonc"))).toThrow(/^config file not found: .*missing\.jsonc$/);
+        // It is there, and the path looks right.
+        expect(() => resolvePath(`${join(dirA, "config.jsonc")}\u200b`)).toThrow("config.jsonc\u200b - it has U+200B, an invisible character, in it: delete that");
     });
 
     it("uses $BACKUPKIT_CONFIG verbatim", () => {

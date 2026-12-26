@@ -93,7 +93,7 @@ function includePaths(node: JsoncNode, from: string, home: string): string[] {
         }
         const expanded = expandHome(item.value, home);
         if ("error" in expanded) {
-            fail(item, expanded.error);
+            fail(item, `${expanded.error}${strayNote(item.value)}`);
             continue;
         }
         if (expanded.path === "") {

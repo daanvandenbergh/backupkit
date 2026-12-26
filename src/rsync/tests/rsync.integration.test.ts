@@ -253,7 +253,7 @@ describe.skipIf(rsyncProbe === null)("rsync integration (real local rsync)", () 
             await symlink(found.bin.includes("/") ? found.bin : `/usr/bin/${found.bin}`, bin);
             await mkdir(join(cwd, "keep"), { recursive: true });
             await writeFile(join(cwd, "keep", "me"), "x");
-            const execFn = execForRsync({ bin, version: as === "3.2.8" ? as : found.version }, (command, args, options) => exec(command, args, { ...options, cwd }));
+            const execFn = execForRsync({ bin, version: as === "3.2.8" ? as : found.version }, (command, args, options) => exec(command, args, { cwd, ...options }));
             await writeFile(join(srcDir, "key"), "secret", { mode: 0o400 });
             const store = join(root, name);
             const [first, second] = ["2026-08-10T031500Z", "2026-08-11T031500Z"].map((snapshot) => join(store, snapshot));

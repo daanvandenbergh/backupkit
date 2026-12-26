@@ -11,6 +11,7 @@
  * must have exactly one owner.
  */
 
+import { existsSync } from "node:fs";
 import { basename, dirname } from "node:path";
 
 import { exec, type ExecOptions, type ExecResult } from "../exec/exec.js";
@@ -19,7 +20,7 @@ import type { Logger } from "../shared/logger.js";
 import { CONTROL_RETRY_POLICY, transferRetryPolicy, withTransientRetry } from "../shared/retry.js";
 import { sanitize } from "../shared/sanitize.js";
 import { describeTransientSshStderr, sshStderrTail } from "../ssh/classify.js";
-import { asServerCopy, buildArgs, DISK_FOLDERS, REWRITTEN, REWRITTEN_PATTERNS, type TransferSpec } from "./internal/args.js";
+import { asServerCopy, buildArgs, DISK_FOLDERS, isPattern, REWRITTEN, REWRITTEN_PATTERNS, type TransferSpec } from "./internal/args.js";
 import {
     changedPath,
     classifyExit,
@@ -162,8 +163,15 @@ export function execForRsync({ bin, version }: { bin: string; version: string },
     if (major > 3 || (major === 3 && minor >= 3)) {
         return execFn;
     }
-    return (command, args, options) =>
-        execFn(command, command === bin && args.some((arg) => arg.startsWith("-M")) ? asServerCopy(args, bin) : args, options);
+    return (command, args, options) => {
+        if (command !== bin || !args.some((arg) => arg.startsWith("-M"))) {
+            return execFn(command, args, options);
+        }
+        const dst = args[args.length - 1];
+        // Only then: in its errors rsync names the files by the real path of the folder that it was started in, not by a symlink to it.
+        const isInside = isPattern(dst) && existsSync(dst);
+        return execFn(command, asServerCopy(args, bin, isInside), isInside ? { ...options, cwd: dst } : options);
+    };
 }
 
 /**

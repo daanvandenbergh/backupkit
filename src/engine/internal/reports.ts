@@ -1,7 +1,7 @@
 /**
  * Run-report persistence and the backoff derivation (spec section 6/8): one
  * JSON per run at `<stateDir>/runs/<target>/<runId>.<archive>.json`, written
- * atomically (tmp + rename, 0600), newest 50 kept per target and archive. There is no state file -
+ * atomically (tmp + rename, 0600), newest 50 kept per target and archive, and the last one about each other disk. There is no state file -
  * backoff counters, `lastResult`, and restart recovery all derive from these
  * reports. A report that reads fine but is unparseable/wrong-shaped is renamed
  * aside to `.corrupt` and ignored (treat as absent, never block). A report that
@@ -96,7 +96,8 @@ function fileOf(stateDir: string, report: TargetRunReport): string {
  * behind now. They are counted on their own: together with the others they would
  * push out every real one from here on, or be pushed out. Those about another
  * archive stay as well: the target of the same name in another config, run every
- * hour, pushed out all that the weekly one had to compare with.
+ * hour, pushed out all that the weekly one had to compare with. And so does the last one about each other disk that
+ * takes turns at this destination (`lastElsewhere`).
  */
 export async function writeTargetReport(stateDir: string, report: TargetRunReport): Promise<void> {
     const dir = reportDir(stateDir, report.target);
@@ -115,11 +116,43 @@ export async function writeTargetReport(stateDir: string, report: TargetRunRepor
     for (const suffixes of [own, [".json.corrupt"], [".json.tmp"]]) {
         for (const ahead of [false, true]) {
             const kept = names.filter((name) => suffixes.some((suffix) => name.endsWith(suffix)) && name.slice(0, ended.length) > ended === ahead).sort();
-            for (const stale of kept.slice(0, -REPORTS_KEPT)) {
+            const old = kept.splice(0, Math.max(0, kept.length - REPORTS_KEPT));
+            const last = suffixes === own && !ahead ? await lastElsewhere(dir, old, kept, report) : new Set<string>();
+            for (const stale of old.filter((name) => !last.has(name))) {
                 await rm(join(dir, stale), { force: true });
             }
         }
     }
+}
+
+/**
+ * Those of the `old` reports in `dir`, oldest first, that are the last word on a folder that neither `report` nor one of the
+ * `kept` ones is about. Two disks that were changed every week, with a backup every two hours: the one that came back was compared
+ * with the snapshots of the other one, its own looked planted, and nothing on it was ever deleted again.
+ */
+async function lastElsewhere(dir: string, old: readonly string[], kept: readonly string[], report: TargetRunReport): Promise<Set<string>> {
+    /** The folder that a report is about, without what was put in it. */
+    const nameOf = ({ folders }: Partial<TargetRunReport>): string | undefined => (Array.isArray(folders) && typeof folders[0] === "string" ? folders[0].split(" ")[0] : undefined);
+    const read = async (name: string): Promise<string | undefined> => readFile(join(dir, name), "utf8").then((text) => nameOf(JSON.parse(text) as Partial<TargetRunReport>)).catch(() => undefined);
+    const last = new Set<string>();
+    const seen = new Set([undefined, nameOf(report)]);
+    let isRead = false;
+    for (const name of [...old].reverse()) {
+        const folder = await read(name);
+        if (seen.has(folder)) {
+            continue;
+        }
+        // Only now, as most have one disk: that takes one look per run.
+        for (const newer of isRead ? [] : kept) {
+            seen.add(await read(newer));
+        }
+        isRead = true;
+        if (!seen.has(folder) && last.size < FOLDERS_KEPT) {
+            last.add(name);
+        }
+        seen.add(folder);
+    }
+    return last;
 }
 
 /** Whether `value` is absent, or an object with the text `name` and the number `count`, as the history fields have them. */
@@ -197,8 +230,13 @@ export async function readTargetReports(
     /** The archive of the oldest report that names one. */
     let oldest: string | undefined;
     const paths = names.filter((entry) => entry.endsWith(".json")).sort().reverse().map((name) => join(dir, name));
-    // All at once: a run asks for its history dozens of times, and one file after another took it seconds on a busy machine.
-    const texts = await Promise.all(paths.map((path) => readFile(path, "utf8").catch((error: unknown) => ({ error }))));
+    // A few at a time: a run asks for its history dozens of times, and one after another took seconds on a busy machine. All at
+    // once, `status` of many targets needed more open files than a process may have, and lost the history of some.
+    const texts: (string | { error: unknown })[] = [];
+    while (texts.length < paths.length) {
+        const some = paths.slice(texts.length, texts.length + 8);
+        texts.push(...(await Promise.all(some.map((path) => readFile(path, "utf8").catch((error: unknown) => ({ error }))))));
+    }
     for (const [index, path] of paths.entries()) {
         // Split READ failure from CORRUPTION. A failed read is NOT corruption:
         // a permission error (reports written by a root daemon, read by a

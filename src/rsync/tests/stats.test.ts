@@ -42,6 +42,21 @@ describe("parseStats2", () => {
         expect(parseStats2(output, true)).toMatchObject({ entries: 120433, folders: 20400 });
     });
 
+    // A mirror whose files were all gone, with as many sockets left, deleted the whole copy under "Success".
+    it.each([
+        ["(dir: 2, special: 40)", false, 2],
+        ["(dir: 2, dev: 1, special: 39)", false, 2],
+        ["(reg: 1, dir: 2, special: 39)", false, 42],
+        ["(dir: 2, link: 1, special: 39)", false, 42],
+        // These are copied, as a file each.
+        ["(dir: 2, special: 40)", true, 42],
+        // An rsync that does not say what they are.
+        ["", false, 42],
+    ])("sockets, pipes and devices are no files when they are all there is: %s, as files: %s", (kinds, asFiles, totalFiles) => {
+        const output = FULL_STATS.replace("120,433 (reg: 100,001, dir: 20,432)", `42 ${kinds}`.trim());
+        expect(parseStats2(output, asFiles)).toMatchObject({ totalFiles });
+    });
+
     it("parses small ungrouped values", () => {
         const output = [
             "Number of files: 3 (reg: 2, dir: 1)",
