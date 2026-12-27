@@ -1779,7 +1779,7 @@ export async function runTarget(
                         }
                     } finally {
                         if (pruned.length > 0) {
-                            deps.log.info(`pruned ${pruned.length} old snapshot${pruned.length === 1 ? "" : "s"}`, {
+                            deps.log.housekeeping(`pruned ${pruned.length} old snapshot${pruned.length === 1 ? "" : "s"}`, {
                                 snapshots: pruned.map(sanitize).join(", "),
                             });
                         }

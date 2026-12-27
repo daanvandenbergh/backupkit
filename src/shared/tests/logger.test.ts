@@ -407,6 +407,23 @@ describe("Logger consoleMute", () => {
     });
 });
 
+describe("Logger.housekeeping", () => {
+    // "pruned 1 old snapshot" stood between the outcomes of every hour. Which one it was is written down nowhere else.
+    it.each([
+        { options: { human: true }, shown: 0, kept: 1 },
+        { options: { human: true, level: "debug" as const }, shown: 1, kept: 1 },
+        // The journal is a record too.
+        { options: {}, shown: 1, kept: 1 },
+        { options: { human: true, level: "warn" as const }, shown: 0, kept: 0 },
+    ])("is in the file, and on the screen of a person only at debug: %j", ({ options, shown, kept }) => {
+        const file: string[] = [];
+        const { logger, stdout, stderr } = testLogger({ ...options, fileSink: (line) => file.push(line) });
+        logger.with({ target: "web1" }).housekeeping("pruned 1 old snapshot", { snapshots: "x" });
+        expect([stdout.chunks.length, stderr.chunks.length, file.length]).toEqual([shown, 0, kept]);
+        expect(file.every((line) => line.endsWith("INFO [target=web1] pruned 1 old snapshot snapshots=x"))).toBe(true);
+    });
+});
+
 describe("Logger human console colour", () => {
     afterEach(() => {
         vi.unstubAllEnvs();
@@ -417,7 +434,7 @@ describe("Logger human console colour", () => {
         return Object.assign(captureStream(), { isTTY: true });
     }
 
-    it("colours the block by the outcome on a TTY, red, yellow or green, and not the sentence", () => {
+    it("colours the block and the target by the outcome on a TTY, red, yellow or green, and not the sentence", () => {
         vi.stubEnv("NO_COLOR", "");
         const stderr = ttyStream();
         const stdout = ttyStream();
@@ -426,15 +443,15 @@ describe("Logger human console colour", () => {
         target.error("cannot use this backup server", { error: "key refused", hint: "ssh-add k" });
         target.warn("waiting 15m before trying this target again");
         expect(stderr.chunks).toEqual([
-            "\x1b[1;7;31m FAILED  \x1b[0m \x1b[1mweb1: \x1b[0mcannot use this backup server - key refused. \x1b[1mFix:\x1b[0m ssh-add k\n",
-            "\x1b[1;7;33m WARNING \x1b[0m \x1b[1mweb1: \x1b[0mwaiting 15m before trying this target again\n",
+            "\x1b[1;7;31m FAILED  \x1b[0m \x1b[1;31mweb1: \x1b[0mcannot use this backup server - key refused. \x1b[36mFix:\x1b[0m ssh-add k\n",
+            "\x1b[1;7;33m WARNING \x1b[0m \x1b[1;33mweb1: \x1b[0mwaiting 15m before trying this target again\n",
         ]);
         target.success("backup finished in 3s");
         target.info("backing up /srv");
         expect(stdout.chunks).toEqual([
-            "\x1b[1;7;32m   OK    \x1b[0m \x1b[1mweb1: \x1b[0mbackup finished in 3s\n",
+            "\x1b[1;7;32m   OK    \x1b[0m \x1b[1;32mweb1: \x1b[0mbackup finished in 3s\n",
             // No outcome: below the sentences, with nothing in the column of the blocks.
-            "          web1: backing up /srv\n",
+            "          web1: \x1b[2mbacking up /srv\x1b[0m\n",
         ]);
     });
 
@@ -448,9 +465,8 @@ describe("Logger human console colour", () => {
         logger.with({ target: "web1" }).success("done");
         logger.info("backing up /srv");
         expect(tty.chunks).toEqual([
-            "\x1b[2m2026-08-10T03:15:00Z\x1b[0m \x1b[1;7;32m   OK    \x1b[0m done\n",
-            // Only the time is grey, also of a line that is no outcome.
-            "\x1b[2m2026-08-10T03:15:00Z\x1b[0m           web1: backing up /srv\n",
+            "\x1b[2m2026-08-10T03:15:00Z\x1b[0m \x1b[1;7;32m   OK    \x1b[0m \x1b[1;32mdone\x1b[0m\n",
+            "\x1b[2m2026-08-10T03:15:00Z\x1b[0m           web1: \x1b[2mbacking up /srv\x1b[0m\n",
         ]);
         // Children inherit it, like human mode itself.
         expect(stdout.chunks).toEqual(["2026-08-10T03:15:00Z web1: Success: done\n", "2026-08-10T03:15:00Z backing up /srv\n"]);

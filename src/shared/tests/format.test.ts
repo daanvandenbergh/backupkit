@@ -10,6 +10,7 @@ import {
     NO_BADGE,
     paintDim,
     paintLine,
+    paintProgress,
     parseMinFree,
     parseSize,
     wantsColor,
@@ -211,42 +212,45 @@ describe("wantsColor", () => {
 describe("paintLine", () => {
     /** The blocks as they are printed, all as wide. */
     const [OK, WARNING, FAILED, ERROR] = ["   OK    ", " WARNING ", " FAILED  ", "  ERROR  "];
-    /** The expected sentence: `*bold*`, and `_words_` in bold and in the colour of the block. */
-    const styled = (text: string, sgr: number) => text.replace(/\*([^*]+)\*/g, "\x1b[1m$1\x1b[0m").replace(/_([^_]+)_/g, `\x1b[1;${sgr}m$1\x1b[0m`);
+    /** The expected sentence: `*words*` in bold and in the colour of the block, `{command}` in cyan and `<details>` in grey. */
+    const styled = (text: string, sgr: number) =>
+        text.replace(/\*([^*]+)\*/g, `\x1b[1;${sgr}m$1\x1b[0m`).replace(/\{([^}]+)\}/g, "\x1b[36m$1\x1b[0m").replace(/<([^>]+)>/g, "\x1b[2m$1\x1b[0m");
 
     it.each([
-        // The sentence is text like any other.
-        ["Success: 2 targets backed up.", OK, 32, "2 targets backed up."],
-        ["web1@srv: Success: backup finished in 3s", OK, 32, "*web1@srv: *backup finished in 3s"],
-        ["Check passed - ready", OK, 32, "Check passed - ready"],
-        ["Restored snapshot x of web", OK, 32, "Restored snapshot x of web"],
-        ["Warning: jail drift", WARNING, 33, "jail drift"],
-        ["web1: Warning: backup finished, but it is NOT complete", WARNING, 33, "*web1: *backup finished, but it is _NOT complete_"],
+        // A target leads, or what comes before the first comma, colon or dash. The details of a success are grey.
+        ["Success: 2 targets backed up.", OK, 32, "*2 targets backed up.*"],
+        ["Success: both targets are backed up - next backup in 1h", OK, 32, "*both targets are backed up*< - next backup in 1h>"],
+        ["web1@srv: Success: backup finished in 3s, 2 files copied - saved as snapshot x - y", OK, 32, "*web1@srv: *backup finished in 3s, 2 files copied< - saved as snapshot x - y>"],
+        ["web1: Success: installed - see `backupkit logs`", OK, 32, "*web1: *installed - see {`backupkit logs`}"],
+        ["Check passed - ready", OK, 32, "*Check passed*< - ready>"],
+        ["Restored snapshot x of web", OK, 32, "*Restored snapshot x of web*"],
+        ["Warning: jail drift", WARNING, 33, "*jail drift*"],
+        ["web1: Warning: backup finished, but it is NOT complete", WARNING, 33, "*web1: *backup finished, but it is *NOT complete*"],
         // There is no backup, and it is tried again by itself.
-        ["web1: Warning: NOT backed up, disk full", FAILED, 33, "*web1: *_NOT backed up_, disk full"],
-        ["web1: Warning: not backed up this time, next try in 15m", FAILED, 33, "*web1: *not backed up this time, next try in 15m"],
-        ["web1: Warning: backup FAILED on a temporary problem", FAILED, 33, "*web1: *backup _FAILED_ on a temporary problem"],
-        ["Warning: 1 of 2 targets NOT backed up: db", FAILED, 33, "1 of 2 targets _NOT backed up_: db"],
-        ["Warning: 1 of 1 target NOT backed up: db", FAILED, 33, "1 of 1 target _NOT backed up_: db"],
+        ["web1: Warning: NOT backed up, disk full", FAILED, 33, "*web1: **NOT backed up*, disk full"],
+        ["web1: Warning: not backed up this time - last successful backup was 1d 2h ago (2026)", FAILED, 33, "*web1: *not backed up this time - *last successful backup was 1d 2h ago* (2026)"],
+        ["web1: Warning: backup FAILED on a temporary problem", FAILED, 33, "*web1: *backup *FAILED* on a temporary problem"],
+        ["Warning: 1 of 2 targets NOT backed up: db", FAILED, 33, "*1 of 2 targets NOT backed up*: db"],
+        ["Warning: 1 of 1 target NOT backed up: db", FAILED, 33, "*1 of 1 target NOT backed up*: db"],
         // There is no backup, and somebody has to act.
         ["web1: Error: cannot read the source", FAILED, 31, "*web1: *cannot read the source"],
-        ["web1@srv: FAILED - key refused. Fix: ssh-add k", FAILED, 31, "*web1@srv: *key refused. *Fix:* ssh-add k"],
-        ["FAILED - 1 of 2 targets", FAILED, 31, "1 of 2 targets"],
-        ["web1: FAILED", FAILED, 31, "*web1: *_FAILED_"],
-        ["web1: NOT BACKED UP - never", FAILED, 31, "*web1: *_NOT BACKED UP_ - never"],
-        ["Check FAILED - 2 problems above", FAILED, 31, "Check _FAILED_ - 2 problems above"],
+        ["web1@srv: FAILED - key refused. Fix: ssh-add k", FAILED, 31, "*web1@srv: *key refused. {Fix:} ssh-add k"],
+        ["FAILED - 1 of 2 targets", FAILED, 31, "*1 of 2 targets*"],
+        ["web1: FAILED", FAILED, 31, "*web1: **FAILED*"],
+        ["web1: NOT BACKED UP - there is NO successful backup on record", FAILED, 31, "*web1: **NOT BACKED UP* - there is *NO successful backup* on record"],
+        ["Check FAILED - 2 problems above", FAILED, 31, "*Check FAILED* - 2 problems above"],
         // `Error: ` in front is no target of that name.
-        ["Error: NOT BACKED UP: db (never backed up) - 1 of 4 targets", FAILED, 31, "_NOT BACKED UP_: db (never backed up) - 1 of 4 targets"],
-        ["Error: config not found", ERROR, 31, "config not found"],
+        ["Error: NOT BACKED UP: db (never backed up), x (last backup 2d ago) - 2 of 4 targets", FAILED, 31, "*NOT BACKED UP*: db (*never backed up*), x (*last backup 2d ago*) - 2 of 4 targets"],
+        ["Error: config not found", ERROR, 31, "*config not found*"],
         // Which targets to look at, and what to run. Not every other thing that is quoted.
-        ["Warning: both targets are backed up, next backup in 1h - but look at db: see `backupkit status`", WARNING, 33, "both targets are backed up, next backup in 1h - but look at *db*: see *`backupkit status`*"],
-        ["Warning: all 3 targets are backed up, but look at web, db", WARNING, 33, "all 3 targets are backed up, but look at *web, db*"],
+        ["Warning: both targets are backed up, next backup in 1h - but look at db: see `backupkit status`", WARNING, 33, "*both targets are backed up*, next backup in 1h - but look at *db*: see {`backupkit status`}"],
+        ["Warning: all 3 targets are backed up, but look at web, db", WARNING, 33, "*all 3 targets are backed up*, but look at *web, db*"],
         ["web: Error: disk full, `minFree` keeps 2 GiB. Prefix: /x", FAILED, 31, "*web: *disk full, `minFree` keeps 2 GiB. Prefix: /x"],
-        // The table of `status`, whose next column keeps its place.
-        ["OK        web  4h ago", OK, 32, "web  4h ago"],
-        ["WARNING   web  4h ago", WARNING, 33, "web  4h ago"],
-        ["FAILED    web  never", FAILED, 31, "web  never"],
-    ])("puts the outcome in a block in front, and only key words stand out behind it: %s", (line, word, sgr, text) => {
+        // The table of `status`, whose next column keeps its place, and whose empty columns are no details.
+        ["OK        web  -  4h ago", OK, 32, "*web*  -  4h ago"],
+        ["WARNING   web  4h ago", WARNING, 33, "*web*  4h ago"],
+        ["FAILED    web  never", FAILED, 31, "*web*  never"],
+    ])("puts the outcome in a block in front, and colours what leads and what matters behind it: %s", (line, word, sgr, text) => {
         expect(paintLine(line)).toBe(`\x1b[1;7;${sgr}m${word}\x1b[0m ${styled(text, sgr)}`);
         expect(`${word} `).toHaveLength(NO_BADGE.length);
     });
@@ -270,6 +274,15 @@ describe("firstFew", () => {
         [["a", "b", "c", "d", "e", "f", "g"], "a, b, c, d, e and 2 more"],
     ])("%j", (names, text) => {
         expect(firstFew(names)).toBe(text);
+    });
+});
+
+describe("paintProgress", () => {
+    it.each([
+        ["web1: backing up /srv: all", "web1: \x1b[2mbacking up /srv: all\x1b[0m"],
+        ["backing up /srv", "\x1b[2mbacking up /srv\x1b[0m"],
+    ])("is grey behind its target, below the sentences next to the blocks: %s", (line, text) => {
+        expect(paintProgress(line)).toBe(NO_BADGE + text);
     });
 });
 

@@ -32,7 +32,7 @@
  * renderings are of the same event, chosen by who is reading.
  */
 
-import { formatUtc, NO_BADGE, paintDim, paintLine, wantsColor } from "./format.js";
+import { formatUtc, paintDim, paintLine, paintProgress, wantsColor } from "./format.js";
 import { sanitize } from "./sanitize.js";
 
 /** Log verbosity level, most to least severe. */
@@ -310,6 +310,16 @@ export class Logger {
         this.log("info", message, fields, true);
     }
 
+    /**
+     * Log housekeeping that went as it should: info level, and kept in the log
+     * file and the journal, which are the record of it. Not on the screen of a
+     * person, unless they have set the level to `debug`: between the outcomes
+     * it is only something more to read.
+     */
+    housekeeping(message: string, fields?: LogFields): void {
+        this.log("info", message, fields, false, true);
+    }
+
     /** Log at debug level (stdout). */
     debug(message: string, fields?: LogFields): void {
         this.log("debug", message, fields);
@@ -319,9 +329,9 @@ export class Logger {
      * Format and emit one line if the level passes the configured threshold.
      * The machine line is always what the file sink receives; the console gets
      * the human rendering when `human` is set, and nothing at all when the
-     * level is muted.
+     * level is muted, or for a person when it is `quiet` (`housekeeping`).
      */
-    private log(level: LogLevel, message: string, fields?: LogFields, success = false): void {
+    private log(level: LogLevel, message: string, fields?: LogFields, success = false, quiet = false): void {
         if (LEVEL_RANK[level] > LEVEL_RANK[this.options.level]) {
             return;
         }
@@ -339,7 +349,7 @@ export class Logger {
         }
         const line = parts.join(" ");
         this.options.fileSink?.(line);
-        if (this.options.consoleMute.includes(level)) {
+        if (this.options.consoleMute.includes(level) || (quiet && this.options.human && this.options.level !== "debug")) {
             return;
         }
         const stream = level === "error" || level === "warn" ? this.options.stderr : this.options.stdout;
@@ -353,8 +363,7 @@ export class Logger {
         const stamp = timestamps ? `${color ? paintDim(formatUtc(at)) : formatUtc(at)} ` : "";
         let shown = color ? paintLine(text) : text;
         if (color && shown === text) {
-            // Progress, not an outcome: below the sentences next to the blocks.
-            shown = NO_BADGE + text;
+            shown = paintProgress(text);
         }
         stream.write(`${stamp}${shown}\n`);
     }
