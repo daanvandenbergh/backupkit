@@ -2,7 +2,8 @@
 #
 # Uses npm trusted publishing (OIDC): no token, no 2FA prompt. Requires a one-time setup on
 # npmjs.com -> package Settings -> Trusted Publisher -> GitHub Actions, with this repo and the
-# workflow filename `publish.yml`.
+# workflow filename `publish.yml`, and `npm publish` ticked under "Allowed actions": a publisher made after
+# September 2026 may only stage a release until it is.
 #
 # Two jobs, because `npm ci` and the tests run third-party code: only the second one, which runs
 # none, can ask for the identity token that npm accepts as "this repository". It publishes the
