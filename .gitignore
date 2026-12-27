@@ -7,3 +7,5 @@ dist/
 .env.*
 # One file per agent at work in this checkout; never part of a commit.
 .agentstore/active_sessions/
+# Temporary agent files, deleted by the job that made them; `npm run release` stages everything else.
+.agentstore/tmp/
