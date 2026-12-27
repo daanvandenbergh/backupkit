@@ -234,17 +234,26 @@ function badgeFor(label: string, target: boolean, rest: string): keyof typeof BA
 }
 
 /**
+ * What stands out in the sentence behind a block. That there is no backup, or not a whole one, in the colour of the block (the group); in bold
+ * the targets to look at, a command of ours, and where the advice begins.
+ */
+const KEY_WORDS = /\b(NOT (?:BACKED UP|backed up|complete)|FAILED)\b|(?<=but look at )[^:]+|`backupkit [^`]+`|\bFix:/g;
+
+/**
  * Render one line for a terminal by its outcome: a solid block that says `OK`,
  * `WARNING`, `FAILED` or `ERROR`, always in the same column, and behind it the
- * sentence in the same colour with its target in bold. A label in the middle of
- * the line, behind target names of all lengths, had to be read to be seen, and a
- * week of failures was missed that way. A line that is no outcome is returned
- * unchanged.
+ * sentence with its target in bold. A label in the middle of the line, behind
+ * target names of all lengths, had to be read to be seen, and a week of failures
+ * was missed that way. The sentence itself has the colour of any other text,
+ * except for its `KEY_WORDS`: with every line in some colour, none stood out. A
+ * line that is no outcome is returned unchanged.
  */
 export function paintLine(line: string): string {
-    /** The block, and the sentence with its `bold` part. */
-    const paint = ([word, color]: (typeof BADGE)[keyof typeof BADGE], bold: string, rest: string): string =>
-        `\x1b[1;7;${color}m${word}\x1b[0m \x1b[1;${color}m${bold}\x1b[22m${rest}\x1b[0m`;
+    /** The block, the target in bold, and the sentence with its key words. */
+    const paint = ([word, color]: (typeof BADGE)[keyof typeof BADGE], target: string, text: string): string => {
+        const said = text.replace(KEY_WORDS, (words, missing?: string) => `\x1b[1${missing === undefined ? "" : `;${color}`}m${words}\x1b[0m`);
+        return `\x1b[1;7;${color}m${word}\x1b[0m ${target === "" ? "" : `\x1b[1m${target}\x1b[0m`}${said}`;
+    };
     const row = STATE_ROW.exec(line);
     if (row !== null) {
         return paint(BADGE[row[1].toLowerCase() as "ok" | "warning" | "failed"], "", line.slice(NO_BADGE.length));
@@ -255,10 +264,7 @@ export function paintLine(line: string): string {
     }
     const [all, target = "", label] = match;
     const rest = line.slice(all.length);
-    const badge = BADGE[badgeFor(label, target !== "", rest)];
-    const head = target + (SAID_BY_BADGE.includes(label) ? "" : label);
-    // Without a target it is the verdict on all of them.
-    return head === "" ? paint(badge, rest, "") : paint(badge, head, rest);
+    return paint(BADGE[badgeFor(label, target !== "", rest)], target, (SAID_BY_BADGE.includes(label) ? "" : label) + rest);
 }
 
 /** The first five of `names`, and how many more there are. */
@@ -266,7 +272,7 @@ export function firstFew(names: readonly string[]): string {
     return `${names.slice(0, 5).join(", ")}${names.length > 5 ? ` and ${names.length - 5} more` : ""}`;
 }
 
-/** Dim a timestamp, or a line that is only progress, so that the outcomes are what is read. */
+/** Dim a timestamp, so that the outcomes are what is read. */
 export function paintDim(text: string): string {
     return `\x1b[2m${text}\x1b[0m`;
 }

@@ -157,7 +157,7 @@ const HINT_FIELD = "hint";
 /**
  * The console line for a person: `<target>: [Error: |Warning: |Success:
  * ]<message>[ - <cause>][. Fix: <hint>]`. A SENTENCE, and nothing else. The
- * label is also what `paintLine` colours the line by when a terminal is there
+ * label is also what `paintLine` picks the block by when a terminal is there
  * to see it, so the words and the colour can never disagree.
  *
  * The TARGET LEADS, because it is the one thing that makes a line findable when
@@ -353,8 +353,8 @@ export class Logger {
         const stamp = timestamps ? `${color ? paintDim(formatUtc(at)) : formatUtc(at)} ` : "";
         let shown = color ? paintLine(text) : text;
         if (color && shown === text) {
-            // Progress, not an outcome: below the sentences next to the blocks, and dim where it is read weeks later.
-            shown = timestamps ? paintDim(NO_BADGE + text) : NO_BADGE + text;
+            // Progress, not an outcome: below the sentences next to the blocks.
+            shown = NO_BADGE + text;
         }
         stream.write(`${stamp}${shown}\n`);
     }

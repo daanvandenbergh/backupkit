@@ -447,7 +447,7 @@ The same log event is written twice, in two shapes, for the two people who read 
 | `FAILED`, red | Not backed up, and it needs you. |
 | `ERROR`, red | Something other than one target is wrong, such as the config. |
 
-A line without a block is progress. `start` dims those, because you read it hours later.
+A line without a block is progress. The text itself has the normal colour of your terminal, and only what you look for stands out in it: the target, a `backupkit` command and `Fix:` in bold, and `NOT BACKED UP`, `NOT complete` or `FAILED` in the colour of the block. The time that `start` puts in front is grey.
 
 **The last line of a pass is about every target.** Whenever `start` has made a backup, or tried to, and there are two targets or more, it ends with where all of them stand: `all 4 targets are backed up - next backup in 17h`, or which ones are not and how old their last backup is. When a last backup was saved with a problem, the line is yellow and says which: `all 4 targets are backed up, next backup in 17h - but look at photos: NOT complete - missing /srv/photos/private.db`. With more than one of those it names them, and `backupkit status` has the reasons. Once you have dealt with it, also in another terminal, the next pass no longer says it. The hourly successes of one target can no longer push the failure of another off your screen. It is left out when the line above it says the same.
 
