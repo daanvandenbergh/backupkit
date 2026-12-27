@@ -116,11 +116,6 @@ export interface TargetRunReport {
     /** How many of those are folders, when that is known (`RunStats.folders`). */
     baselineFolders?: number;
     /**
-     * On the same reports: the `contentCollapse` of the last backup while nobody has
-     * accepted it, so that `prune` still knows of it when that run's report is gone.
-     */
-    openCollapse?: NonNullable<TargetRunReport["contentCollapse"]>;
-    /**
      * On a run that failed or was stopped: the connection went while its snapshot got its name, so the
      * server may have saved it. Without this, the target's own snapshot was called foreign from then on.
      */
@@ -131,33 +126,18 @@ export interface TargetRunReport {
      */
     lookedUpTo?: string;
     /**
-     * Set when the content-collapse tripwire fired: this snapshot holds far
-     * fewer files than the previous run's, so the snapshot was promoted but
-     * RETENTION WAS SKIPPED (no snapshot was pruned this run). Absent or null
-     * when it did not fire. Optional so older persisted reports still parse.
+     * Set when the content-collapse tripwire of a MIRROR fired: the source holds far
+     * fewer files than at the last run, so nothing was transferred. Up to version
+     * 2.6.3 a snapshot could have one too. Absent or null when it did not fire.
      */
     contentCollapse?: {
-        /** File count of the newest previous run that completed a transfer WITHOUT tripping this wire. */
+        /** File count of the last run that mirrored something. */
         previousFiles: number;
         /** How many folders there were besides. Absent when either of the two runs did not count them apart: then they are in `previousFiles` and `files`. */
         previousFolders?: number;
-        /**
-         * File count of this run, or null when it could not be measured at all
-         * (rsync's stats block did not parse). Unmeasurable is treated as a trip,
-         * not as a pass: with a baseline on record, "this run moved far less than
-         * the last one" and "we cannot tell what this run moved" are the same
-         * answer as far as deleting history goes.
-         */
+        /** File count of this run, or null when it could not be measured at all. That is a trip, not a pass: a mirror would delete on it. */
         files: number | null;
-        /** The first snapshot with so few files, when runs before this one said the same. */
-        since?: string;
     } | null;
-    /**
-     * Set by a successful `backupkit prune --force` on the newest completed run, when
-     * that one has a `contentCollapse`: the source really is that much smaller,
-     * and the next run compares with this one.
-     */
-    collapseAccepted?: true;
     /**
      * Number of COMPLETE snapshots in the archive when this run finished, or
      * null/absent when the run never got far enough to list them. Persisted for

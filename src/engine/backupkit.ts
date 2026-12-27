@@ -69,7 +69,6 @@ import { newestUndeletable, splitFutureSnapshots, type SnapshotInfo } from "../s
 import { HOUR_MS, isDue } from "../shared/time.js";
 import {
     acceptHistory,
-    acceptShrink,
     archiveKey,
     deriveBackoff,
     type DerivedBackoff,
@@ -100,13 +99,11 @@ import {
     handOnFolders,
     lastMirrorAt,
     ofMode,
-    openCollapse,
     readTargetReports,
     recordEmpty,
     reportDir,
     runIdFor,
     alsoSaying,
-    collapseProblem,
     snapshotCaveat,
     maybeSaved,
     unattestedBelow,
@@ -1236,9 +1233,8 @@ export class Backupkit {
      * snapshot that any run on record knows is known there, and not where it is now (`settled`). None when it is, or when nobody has
      * listed the archive, or for a mirror. The newest, because an archive can come back to where it was: what had been found out about
      * it at the other place was forgotten, and deleted. The run that goes on does not count, whatever it has written down already.
-     * With `late` also when there have been runs here, before the snapshots of the other place came.
      */
-    private async movedFrom(target: ResolvedTarget, late = false): Promise<TargetRunReport[]> {
+    private async movedFrom(target: ResolvedTarget): Promise<TargetRunReport[]> {
         const names = target.mode === "mirror" ? [] : (this.listed.get(target.name) ?? []);
         const place = this.aboutTarget(target).archive;
         const reports = ofMode(await this.reportsOf(target, true), target.mode).filter(({ runId }) => runId !== this.going.get(target.name));
@@ -1249,12 +1245,12 @@ export class Backupkit {
                 const date = validDate(lastSuccessAt ?? "");
                 return date !== null && formatSnapshotName(date) === name;
             };
-            if (!late && here.some((report) => this.settled(report) === name)) {
+            if (here.some((report) => this.settled(report) === name)) {
                 return [];
             }
             // The report of the run that made it goes after 50 more, and those have its date.
             const last = elsewhere.find((report) => madeSnapshot(report) === name) ?? elsewhere.find(knows);
-            if (last !== undefined || (!late && here.some(knows))) {
+            if (last !== undefined || here.some(knows)) {
                 return elsewhere.filter(({ archive }) => archive === last?.archive);
             }
         }
@@ -1262,10 +1258,8 @@ export class Backupkit {
     }
 
     /**
-     * The reports that say what keeps retention from deleting: how many files there were, a shrink that nobody has accepted,
-     * and snapshots of something else. Those of the place that the archive came from until there is a run here, as if about
-     * another disk: somebody moved an archive that only grew, because of a shrink, to a bigger disk, and the first run there
-     * deleted every full snapshot.
+     * The reports that say what keeps retention from deleting: whether there were files, and snapshots of something else.
+     * Those of the place that the archive came from until there is a run here, as if about another disk.
      */
     private async guardedBy(target: ResolvedTarget): Promise<TargetRunReport[]> {
         const moved = await this.movedFrom(target);
@@ -1278,14 +1272,12 @@ export class Backupkit {
             : moved.map((report) => ({ ...report, folders: [MOVED], historyMark: away(report.historyMark), historyAccepted: away(report.historyAccepted) }));
     }
 
-    /** What keeps retention from deleting in an archive with the snapshots `complete`: a shrink that nobody has accepted, and snapshots of something else. */
-    private async guardsOf(target: ResolvedTarget, complete: string[]): Promise<Pick<TargetRunReport, "historyInsertion"> & { mark: HistoryMark | null; collapse: ReturnType<typeof openCollapse> }> {
+    /** What keeps retention from deleting in an archive with the snapshots `complete`: snapshots of something else. */
+    private async guardsOf(target: ResolvedTarget, complete: string[]): Promise<Pick<TargetRunReport, "historyInsertion"> & { mark: HistoryMark | null }> {
         // The snapshots of an archive that was moved here have their reports at the old place.
         const reports = await this.guardedBy(target);
         const mark = newestHistoryMark(reports, complete, await this.awayFrom(target));
-        const historyInsertion = detectHistoryInsertion(complete, mark);
-        // Those that came after the first run here: `--force` accepts them, and deleted every full one of a source that had shrunk.
-        return { mark, historyInsertion, collapse: openCollapse(reports) ?? (historyInsertion === null ? null : openCollapse(await this.movedFrom(target, true))) };
+        return { mark, historyInsertion: detectHistoryInsertion(complete, mark) };
     }
 
     /** Those of the snapshots `names` in the archive that are backups of this target (`ownAmong`). */
@@ -1630,8 +1622,8 @@ export class Backupkit {
          * deleted by hand, or killed before it could say so, `status` said nothing.
          */
         const guarded = async (history: DerivedBackoff): Promise<DerivedBackoff> => {
-            const { historyInsertion, collapse } = await this.guardsOf(target, names);
-            const problems = [...collapseProblem({ target: target.name, contentCollapse: collapse }), insertionProblem({ target: target.name, historyInsertion }).join("; ")];
+            const { historyInsertion } = await this.guardsOf(target, names);
+            const problems = [insertionProblem({ target: target.name, historyInsertion }).join("; ")];
             // Not what a run has found of the snapshots that somebody has deleted since, as it had asked for.
             const lastWarning = names.length === 0 ? history.lastWarning : without(history.lastWarning, reports.flatMap(insertionProblem));
             return { ...history, lastWarning: alsoSaying(lastWarning, problems) };
@@ -1770,14 +1762,10 @@ export class Backupkit {
         // Without what this run has written down of itself already.
         this.going.set(target.name, report.runId);
         const earlier = (await this.guardedBy(target)).filter(({ runId }) => runId !== report.runId);
-        if (report.contentCollapse && report.snapshot !== null) {
-            report.contentCollapse.since = openCollapse(earlier)?.since ?? report.snapshot;
-        }
         if (report.lastSuccessAt !== undefined) {
             const baseline = newestStats(earlier, this.deps.now());
             report.baselineFiles = baseline?.totalFiles;
             report.baselineFolders = baseline?.folders;
-            report.openCollapse = openCollapse(earlier) ?? undefined;
         }
         // Fifty runs that failed before they got there, and nobody knew any more that a new archive had been begun.
         if (report.lastSuccessAt !== undefined && report.reason !== "window" && isStartedOver((await this.reportsOf(target)).filter(({ runId }) => runId !== report.runId))) {
@@ -2700,12 +2688,6 @@ export class Backupkit {
             this.log.warn("cannot tell which snapshots are incomplete", { target: target.name, error: describeError(error) });
             return [];
         });
-        // Those of a source that has shrunk, also when their own reports are gone: `restore latest` put back
-        // a fifth of the files without a word, two weeks after the first of them.
-        const open = openCollapse(await this.guardedBy(target).catch(() => []));
-        for (const name of open?.since === undefined ? [] : names.filter((name) => name >= (open.since as string))) {
-            caveats.set(name, `possibly NOT complete - it has far fewer files than an earlier one, which had ${open?.previousFiles}`);
-        }
         // Whatever its report is read as by now, a snapshot that is there was saved.
         for (const report of reports) {
             const caveat = snapshotCaveat(report);
@@ -3138,10 +3120,8 @@ export class Backupkit {
     }
 
     /**
-     * Apply retention now (or plan only with `dryRun`). This is also the
-     * operator's override for the pipeline's content-collapse tripwire: a run
-     * that tripped it promotes but prunes nothing, and `prune` is what clears
-     * the backlog once a human has confirmed the shrink is real.
+     * Apply retention now (or plan only with `dryRun`). With `force` this is also
+     * how a person accepts older snapshots that appeared, or are dated in the future.
      */
     async prune(options: { targets?: string[]; dryRun?: boolean; force?: boolean } = {}): Promise<PruneReport> {
         // Before any ssh: this verb DELETES, so invariant 8's "fail closed on
@@ -3183,8 +3163,8 @@ export class Backupkit {
             if (stuck !== null || options.force === true) {
                 return stuck === null ? [] : [stuck];
             }
-            const { mark, collapse } = await this.guardsOf(target, complete);
-            return this.pruneRefusals(target, complete, contents, mark, collapse, await this.reportsOf(target, true));
+            const { mark } = await this.guardsOf(target, complete);
+            return this.pruneRefusals(target, complete, contents, mark, await this.reportsOf(target, true));
         };
 
         /** Those that nobody knows the maker of (`leftAlone`). They are accepted with `--force`, like everything else. */
@@ -3289,25 +3269,6 @@ export class Backupkit {
                     await this.correctHistory(target, (reports) => acceptHistory(this.config.stateDir, reports, complete, mark, isAway));
                 }
             }
-            // The message about a source that has shrunk sends people here.
-            if (options.force === true && errors.length === 0) {
-                let files: number | null = null;
-                let isUnknown = false;
-                await this.correctHistory(target, async (reports) => {
-                    const accepted = await acceptShrink(this.config.stateDir, reports);
-                    files ??= accepted;
-                    isUnknown ||= accepted === null && openCollapse(reports) !== null;
-                });
-                if (isUnknown) {
-                    this.log.warn("the smaller source is not accepted yet: how many files its last backup has is not known. The next one counts them", {
-                        target: target.name,
-                    });
-                } else if (files !== null) {
-                    this.log.info(`the smaller source is accepted: later backups are compared with its ${files} files`, {
-                        target: target.name,
-                    });
-                }
-            }
             return { ...inner, prune: inner.prune.filter((name) => !kept.has(name)) };
         });
         return { target: target.name, plan, executed: plan.prune.length > 0, errors };
@@ -3333,11 +3294,6 @@ export class Backupkit {
      * while the planted names take every keep slot. So: detect, refuse by
      * default, require `--force`, and let `--dry-run` still print the plan.
      *
-     * And a source that has SHRUNK. The runs since then deleted nothing, so the
-     * snapshots with everything in them are the oldest, and the first to go: `prune`
-     * is what a person reaches for when the disk is full, which is how an endless
-     * "nothing is deleted" ends, and it said what it had accepted when they were gone.
-     *
      * Deliberately NOT "delete the unattested names and keep the rest": run
      * reports rotate, so a genuine snapshot older than the report window is
      * unattested exactly like a plant. The count knows HOW MANY names appeared,
@@ -3358,7 +3314,6 @@ export class Backupkit {
         complete: readonly string[],
         contents: ArchiveContents,
         mark: HistoryMark | null,
-        collapse: ReturnType<typeof openCollapse>,
         everyReport: readonly TargetRunReport[],
     ): string[] {
         const now = this.deps.now();
@@ -3372,16 +3327,6 @@ export class Backupkit {
                     `${ahead.length === 1 ? "is dated after that and has" : `and ${ahead.length - 1} more are dated after that and have`} files. ` +
                     "Check the clock first: if it is behind, pruning now would delete good backups, so fix it and try again. Only if it is " +
                     `right, delete every snapshot dated after it with \`backupkit prune ${target.name} --force\`.`,
-            );
-        }
-        if (collapse !== null) {
-            this.log.error("not pruning - the last backup has far fewer files than an earlier one", {
-                target: target.name, files: collapse.files ?? "unmeasured", previousFiles: collapse.previousFiles,
-            });
-            refusals.push(
-                `the last backup has ${collapse.files ?? "an unknown number of"} files where an earlier one had ${collapse.previousFiles}, so pruning now ` +
-                    "may delete the last snapshots that have everything. Look at the source first: a folder or a disk may be missing there. Only if it " +
-                    `really is that much smaller, or you added to "exclude", prune and accept it with \`backupkit prune ${target.name} --force\`.`,
             );
         }
         const insertion = detectHistoryInsertion(complete, mark);

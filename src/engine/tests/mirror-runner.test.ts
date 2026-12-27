@@ -194,6 +194,20 @@ describe("runMirror pipeline", () => {
     // The whole reason the guard moved ahead of the transfer: an unmounted
     // source volume presents an (almost) empty tree, and `--delete --force`
     // against a live destination cannot be undone afterwards.
+    // 90 of 100 dumps had gone, next to 100 folders that were still there. Version 2.5.0 did not count them apart: then the sums are compared.
+    it.each([
+        { was: { totalFiles: 201, folders: 101 }, now: { totalFiles: 111, folders: 101 }, collapse: { previousFiles: 100, previousFolders: 101, files: 10 } },
+        { was: { totalFiles: 201, folders: 101 }, now: { totalFiles: 151, folders: 101 }, collapse: null },
+        { was: { totalFiles: 151 }, now: { totalFiles: 110, folders: 50 }, collapse: null },
+        { was: { totalFiles: 151 }, now: { totalFiles: 75, folders: 50 }, collapse: { previousFiles: 151, files: 75 } },
+    ])("what has shrunk is told by the files, not by the folders: $was -> $now", async ({ was, now, collapse }) => {
+        const report = await runMirror(mirrorTarget(), makeDeps({
+            previousStats: async () => ({ ...previous(was.totalFiles), ...was }),
+            estimate: async () => makeStats({ ...now, totalTransferredSize: 1000 }),
+        }));
+        expect([report.status, report.contentCollapse]).toEqual([collapse === null ? "success" : "failed", collapse]);
+    });
+
     it("refuses BEFORE transferring when the source collapsed against the last run", async () => {
         const seen: unknown[] = [];
         const report = await runMirror(

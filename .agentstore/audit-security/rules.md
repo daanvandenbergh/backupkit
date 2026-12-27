@@ -291,22 +291,18 @@ even when nothing visibly fails.
     run, is pruned by prune --force, and the target then runs again", "prune refuses on a clock that is
     behind %s", "prune names the clock and the planted snapshots at once", "...that is the ONLY snapshot
     is never pruned away").*
-27. A run whose content COLLAPSES against the previous snapshot promotes but prunes nothing - and a
-    completely EMPTY source, once there is history, does not promote at all (`emptySource`, no
-    `--force` override: it is what an unmounted disk looks like, and an empty snapshot becomes both
-    `latest` and the next hard-link base).
-    `--delete --force` plus count-based retention means a compromised source that presents an
-    empty or selectively-emptied tree promotes empty snapshots until retention has aged out
-    every snapshot holding real data - destroying the archive from the source side, which is
-    exactly what the README promises cannot happen. Retention selects purely on names and
-    counts, so it has no content signal of its own; the tripwire supplies one. It fails SAFE in
-    one direction only: skipping a prune costs disk, never data, so a false trip is cheap and a
-    missed trip is permanent. `backupkit prune --force` is the operator's override once a human has
-    confirmed the shrink is real, and one that succeeds is that confirmation (invariant 40). What counts is what is IN a snapshot (`savedFiles`), on both sides
-    of the comparison: a source of files that nobody may read any more lists as many as ever, and
-    folders alone made a "backup" of it. *graduated: `src/engine/tests/target-runner.test.ts` (collapse
-    -> no removes + an error log; a shrink inside the threshold still prunes; "counts what is in the
-    snapshot, not what the source lists").*
+27. A source with nothing in it is never backed up over what there is, and a MIRROR whose source COLLAPSED is not run. A
+    completely EMPTY source, once there is history, does not promote at all (`emptySource`, no `--force` override: it is what an
+    unmounted disk looks like, and an empty snapshot becomes both `latest` and the next hard-link base). A mirror deletes in place,
+    so under half the files of the last good run it refuses before its transfer (`collapseAgainst`), and only `run --force <target>`
+    overrules that. A SNAPSHOT target does not compare its count with an earlier run any more, on Daan's decision of 2026-12-27:
+    a longer `exclude` looks the same, and stopped retention until a `prune --force`. What that leaves open is accepted risk A17.
+    It does look within ONE run: when less than half of what the source lists got into the snapshot, or rsync gave no count (a
+    hostile source picks whether its rsync emits a parsable stats block), nothing is deleted after it. A source of files that nobody
+    may read any more lists as many as ever, and retention went on until no snapshot with files was left.
+    ✗ `mayPrune = retention !== null && completeNow !== null`   / ✓ `... && tooLittle === null && historyInsertion === null`
+    *graduated: `src/engine/tests/target-runner.test.ts` ("what keeps retention from running after a backup"),
+    `src/engine/tests/run-history.test.ts` ("a source with far fewer files than before"), `src/engine/tests/mirror-runner.test.ts`.*
 **THE SIBLING-PATH RULE (read this before adding any guard).** Seven separate Critical/High bugs in
 this repo have had the identical shape: a guard was added to the path where the bug was noticed, and
 its sibling - a second call site reaching the same sink - was left unguarded. `listSnapshots`/`prune`
@@ -420,8 +416,8 @@ the sink, not the file.
     the REMOTE onto the local client's stdout, ahead of the client's own `--info=stats2` block, so
     `RegExp.exec` (first match) let a hostile source dictate `totalFiles` and
     `totalTransferredSize`. Measured: the disk guard flipped from correctly refusing to proceeding,
-    and the content-collapse tripwire (invariant 27) went silent - re-opening the
-    archive-destruction path 27 exists to close. Every numeric parse of remote output also carries
+    and the content-collapse tripwire (invariant 27) went silent, which for a mirror
+    is the only copy. Every numeric parse of remote output also carries
     the `Number.isSafeInteger` bound the `df` parsers already had.
     *graduated: `src/rsync/tests/stats.test.ts` ("takes the LAST match, so a fake block relayed from
     the remote cannot win", plus the safe-integer bound).*
@@ -492,32 +488,15 @@ the sink, not the file.
     head) and sets `truncated`. A new capture path that accumulates without a cap re-opens it.
     *graduated: `src/exec/tests/exec.test.ts` ("caps captured stdout ... keeps the HEAD", "caps
     captured stderr ... keeps the TAIL").*
-40. The content-collapse baseline is the newest TRUSTED run, never merely the newest run with
-    stats. A collapsed run persists its own (tiny) stats, so taking "the newest report that
-    completed a transfer" made the tripwire disarm itself after exactly ONE run: run N tripped and
-    skipped its prune, run N+1 compared empty against empty, saw no collapse, and pruned on
-    schedule. Measured end-to-end: run 3 deleted the last two genuine snapshots and by run 7 the
-    archive was two empty snapshots - i.e. invariant 27's guarantee, and the README sentence
-    promising retention stays off "until you confirm the shrink is real", were both worth one
-    schedule interval. `newestStats` takes from a report carrying `contentCollapse` what it was
-    compared with (`previousFiles`), never its own count, and the count a failed run hands on
-    (`baselineFiles`, invariant 48). So nothing ends it but the files coming back or a person. It was
-    bounded by `REPORTS_KEPT` once, "so that retention can resume": for an hourly target that is two
-    days, and after a weekend every good snapshot was gone without a word. `backupkit prune
-    --force` is the operator's override, and without `--force` it refuses (`pruneRefusals`): it deleted the last
-    full snapshots and said afterwards what it had accepted, to whoever only wanted room on a full disk. The runs
-    that fail on that disk hand the shrink on (`openCollapse`), as they do the count. `acceptShrink` makes the smaller count the baseline - also over the
-    old count that failed runs since then hand on.
-    It did not, so everybody who did what the message says got the same error again. Only a `prune` that was not refused and deleted all it planned accepts
-    anything: ✗ `await acceptShrink(dir, reports)` / ✓ `if (errors.length === 0) { ... }`. Note also the asymmetry inside the comparison - NO
-    BASELINE (a first run) means "nothing to compare", but NO CURRENT STATS with a baseline on
-    record means the wire cannot do its job, and the destructive path used to score that as "no
-    collapse" while its read-only sibling `dryRunStats` THREW on the same unparsable output. A
-    hostile source picks whether its rsync emits a parsable stats block, so it picked the branch.
-    *graduated: `src/engine/tests/reports.test.ts` ("newestStats - the content-collapse baseline",
-    incl. "outlives the last good report", and "a shrink that a person has accepted"),
-    `src/engine/tests/run-history.test.ts` ("after a source has shrunk"), `src/engine/tests/target-runner.test.ts` ("trips when this
-    run's file count cannot be measured at all, rather than pruning blind").*
+40. What a source is compared with is the newest run that SAVED something, never merely the newest run with stats: for a mirror how
+    many files there were (invariant 27), for a snapshot target only whether there were any. A run that was refused for a collapse has
+    its own, tiny, count on record too, and taking that one disarmed the guard after ONE run: run N was refused, run N+1 compared
+    empty against empty. So `newestStats` skips what did not complete, and the runs that fail after a good one hand its count on
+    (`baselineFiles`, invariant 48): fifty failures push every other report out. Only `run --force <target>` on a mirror makes a
+    smaller count the baseline. Note the asymmetry inside the comparison - NO BASELINE (a first run) means "nothing to compare", but
+    NO CURRENT STATS with a baseline on record means the wire cannot do its job, and counts as a collapse.
+    ✗ `reports.find((report) => report.stats !== null)`   / ✓ `newestStats(reports, now)`
+    *graduated: `src/engine/tests/reports.test.ts` ("newestStats - the content-collapse baseline"), `src/engine/tests/mirror-runner.test.ts`.*
 41. A planted snapshot name is not always a FUTURE-dated one. `splitFutureSnapshots` (invariant 26)
     only separates names dated ahead of now - and the party planting names chooses the timestamp, so
     dating each plant one second AFTER a real snapshot puts a planted name in every retention bucket
@@ -527,8 +506,8 @@ the sink, not the file.
     creates snapshots named for the current time, so the number of complete snapshots AT OR BELOW a
     fixed past point can shrink (retention) or hold, but never grow. Each run records
     `completeCount`, and the next run compares against it; growth means names appeared underneath us,
-    and is treated exactly like a content collapse (promote, skip retention, log at error) because
-    the safe direction is identical. A run that TRIPPED hands on the mark it compared against, never
+    and the run promotes, skips retention and logs at error: a false alarm costs disk, a missed one the
+    archive. A run that TRIPPED hands on the mark it compared against, never
     its own count: that count includes the plants, and recording it as the baseline disarmed the
     guard after one run - the next one deleted 10 of 10 real snapshots. Only `prune --force`
     (`historyAccepted`) moves the mark. A run that never got to counting hands it on as well
@@ -978,7 +957,7 @@ the sink, not the file.
     quarter hours off is the same process seen from another time zone (`isPidRecycled`).
     And what an old record leaves out is not known, never zero: 2.5.0 kept the names of 100 files it
     could not copy, and not how many there were, so the first run after an upgrade looked like a
-    collapse, and retention was off for 50 runs. It is not a baseline then (`newestStats`).
+    collapse, and retention was off for 50 runs. Snapshots are not compared any more (invariant 27); the lesson stays.
     ✗ `pidStartTime: <the same moment, written differently>`
     ✓ `{ pidStartTime, pidStartTimeUtc }`, and `foundNoSource(report)` inside `readTargetReports`
     ```hunt
@@ -1710,7 +1689,7 @@ the sink, not the file.
     witness: src/engine/internal/target-runner.ts
     ```
     *graduated: `src/engine/tests/snapshot-integrity.test.ts` ("folders without a file are an EMPTY source") and
-    `src/engine/tests/run-history.test.ts` ("what has shrunk is told by the files, not by the folders").*
+    `src/engine/tests/mirror-runner.test.ts` ("what has shrunk is told by the files, not by the folders").*
 108. Whatever goes over an unfinished snapshot again can change the finished ones. `--link-dest` puts the unchanged files of the last
     snapshot into the new one as further names, and rsync gives a file that it finds there the mode, the owner and the date of
     the source: in every snapshot that has it. Not only a run that resumes does that, but every pass after the first, such as

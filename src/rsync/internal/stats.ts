@@ -47,7 +47,7 @@ export interface RsyncStats {
  * backupkit acts on - `Total transferred file size: 0` walked the disk guard
  * past a full filesystem, and an inflated `Number of files` silenced the
  * content-collapse tripwire (invariant 27), the only content signal protecting
- * the archive. The client's own block is always printed last.
+ * a mirror. The client's own block is always printed last.
  *
  * The bound is `Number.isSafeInteger`, not `Number.isFinite`: a 400-digit run
  * of digits parses to Infinity, and an infinite delta or file count makes every

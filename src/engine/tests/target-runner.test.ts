@@ -12,6 +12,7 @@ import type { dryRunStats, RsyncStats, runTransfer } from "../../rsync/rsync.js"
 import type { TransferResult } from "../../rsync/rsync.js";
 import { sortArchive } from "../internal/contents.js";
 import { runTarget, type TargetRunnerDeps, type TargetRunOptions } from "../internal/target-runner.js";
+import type { ResolvedTarget } from "../../config/types.js";
 import type { TargetRunReport } from "../types.js";
 import { allGood, captureLogger, FakeStore, makeExecResult, makeReport, makeStats, makeTarget, makeTransferResult } from "./fakes.js";
 
@@ -127,13 +128,6 @@ describe("runTarget pipeline", () => {
         const noted = await run({ transfer: fakeTransfer(makeTransferResult({ status: "warning" })) });
         expect(noted).toContain("WARN");
         expect(noted).toContain(`saved as snapshot ${SNAP}, but see the warning above`);
-
-        const collapsed = await run({
-            previousStats: async () => ({ filesTransferred: 5, bytesTransferred: 500, totalFiles: 1000, deltaBytes: 500 }),
-            transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 3 }) })),
-        });
-        expect(collapsed).toContain("WARN");
-        expect(collapsed).toContain("it is possibly NOT complete - it has 3 files, an earlier one had 1000");
     });
 
     it("hands the transfer the state of its staging directory and a way to empty it", async () => {
@@ -395,16 +389,13 @@ describe("runTarget pipeline", () => {
         await runTarget(target, { ...deps, log }, { dryRun: true });
         expect(lines.some((line) => line.includes("retention would prune 1 snapshot "))).toBe(true);
         // It announced 22 deletions, and the run right after it deleted nothing.
-        for (const [over, why] of [
-            [{ previousHistory: async () => ({ newest: "2026-08-03T000000Z", count: 2 }) }, "1 older snapshot appeared that this backupkit did not make"],
-            [{ previousStats: async () => ({ filesTransferred: 0, bytesTransferred: 0, totalFiles: 1000, deltaBytes: 0 }) }, "the source has far fewer files than an earlier backup"],
-        ] as const) {
-            lines.length = 0;
-            await runTarget(target, { ...deps, log, ...over }, { dryRun: true });
-            expect(lines.filter((line) => line.includes("retention would"))).toEqual([expect.stringContaining(`dry run: retention would delete nothing: ${why}`)]);
-        }
         lines.length = 0;
         const planted = async () => ({ newest: "2026-08-03T000000Z", count: 2 });
+        await runTarget(target, { ...deps, log, previousHistory: planted }, { dryRun: true });
+        expect(lines.filter((line) => line.includes("retention would"))).toEqual([
+            expect.stringContaining("dry run: retention would delete nothing: 1 older snapshot appeared that this backupkit did not make"),
+        ]);
+        lines.length = 0;
         await runTarget(makeTarget({ retention: null }), { ...deps, log, previousHistory: planted }, { dryRun: true });
         expect(lines.filter((line) => line.includes("retention would"))).toEqual([]);
         expect((await runTarget(target, makeDeps(new FakeStore()))).others).toBeUndefined();
@@ -1352,100 +1343,47 @@ describe("runTarget pipeline", () => {
     // names and counts, so a compromised source presenting an empty tree on each
     // scheduled run promotes empty snapshots and retention ages the real history
     // out - the one way a source can destroy its own archive despite the jail.
-    describe("content-collapse tripwire", () => {
-        it("skips retention, reports the collapse and logs at error level when the file count collapses", async () => {
+    describe("what keeps retention from running after a backup", () => {
+        /** The archive before a run that keeps one snapshot: what is left of it, the report, and the warnings. */
+        const run = async (transfer: Partial<TransferResult>, over: Partial<ResolvedTarget> = {}) => {
+            const { log, lines } = captureLogger("warn");
             const store = new FakeStore();
-            store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
-            const { log, lines } = captureLogger("error");
-            const report = await runTarget(
-                makeTarget({ retention: { keepLast: 1 } }),
-                makeDeps(store, {
-                    log,
-                    previousStats: async () => ({
-                        filesTransferred: 5,
-                        bytesTransferred: 500,
-                        totalFiles: 1000,
-                        deltaBytes: 500,
-                    }),
-                    transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 3 }) })),
-                }),
-            );
-            // Saved, but never reported as a clean success.
-            expect(report.status).toBe("warning");
-            expect(report.contentCollapse).toEqual({ previousFiles: 1000, files: 3 });
-            // Promoted (the data is already transferred), but nothing pruned.
-            expect(store.names).toContain(SNAP);
-            expect(store.calls.filter((call) => call.startsWith("remove:"))).toEqual([]);
-            expect(lines.some((line) => line.includes("ERROR") && line.includes("where an earlier one had"))).toBe(true);
-            // Without its name it prunes every other target as well.
-            expect(report.error).toContain("no old ones are deleted until you accept that with `backupkit prune web --force`");
-            expect(report.error).toContain("where an earlier one had");
+            store.names = ["2026-08-07T120000Z", "2026-08-08T120000Z", "2026-08-09T120000Z"];
+            const previousStats = async () => ({ filesTransferred: 1, bytesTransferred: 1, totalFiles: 1000, deltaBytes: 1 });
+            const deps = makeDeps(store, { log, previousStats, transfer: fakeTransfer(makeTransferResult(transfer)) });
+            const report = await runTarget(makeTarget({ retention: { keepLast: 1 }, ...over }), deps, { force: true });
+            return { report, kept: store.names.length, lines };
+        };
+
+        // A longer `exclude` was a warning, and stopped retention until somebody had accepted it.
+        it("not that an earlier run had far more files", async () => {
+            const { report, kept, lines } = await run({ stats: makeStats({ totalFiles: 28 }) });
+            expect([report.status, report.error, kept, lines]).toEqual(["success", null, 1, []]);
+            expect(report).not.toHaveProperty("contentCollapse");
         });
 
         // 24 of 28 files could not be read any more, and the source still listed
         // 28. Retention went on until no snapshot with files was left.
-        it("counts what is in the snapshot, not what the source lists", async () => {
-            const { log } = captureLogger("error");
-            const store = new FakeStore();
-            store.names = ["2026-08-07T120000Z", "2026-08-08T120000Z", "2026-08-09T120000Z"];
-            const previousStats = async () => ({ filesTransferred: 1, bytesTransferred: 1, totalFiles: 28, deltaBytes: 1 });
-            const run = (skippedCount: number, mergedNames = 0) => {
-                const transfer = fakeTransfer(makeTransferResult({ status: "warning", stats: makeStats({ totalFiles: 28 }), skippedFiles: ["/a"], skippedCount, mergedNames }));
-                return runTarget(makeTarget({ retention: { keepLast: 1 } }), makeDeps(store, { log, transfer, previousStats }), { force: true });
-            };
-            expect((await run(24)).contentCollapse).toEqual({ previousFiles: 28, files: 4 });
-            expect(store.calls.some((call) => call.startsWith("remove"))).toBe(false);
-            store.names = store.names.filter((name) => name !== SNAP);
-            expect((await run(12, 3)).contentCollapse).toEqual({ previousFiles: 28, files: 13 });
-            store.names = store.names.filter((name) => name !== SNAP);
-            expect((await run(14)).contentCollapse).toBeNull();
-            expect(store.names).toEqual([SNAP]);
+        it.each([
+            { skippedCount: 24, mergedNames: 0, kept: 4 },
+            { skippedCount: 12, mergedNames: 3, kept: 4 },
+            { skippedCount: 14, mergedNames: 0, kept: 1 },
+        ])("that less than half of what the source lists is in the snapshot: %j", async ({ skippedCount, mergedNames, kept }) => {
+            const missing = { status: "warning" as const, stats: makeStats({ totalFiles: 28 }), skippedFiles: ["/a"], skippedCount, mergedNames };
+            const result = await run(missing);
+            expect(result.kept).toBe(kept);
+            const why = "this snapshot has less than half of the files in the source, so no old ones are deleted after this run";
+            expect([result.report.error, result.lines.some((line) => line.includes("WARN") && line.includes(why))]).toEqual(kept === 4 ? [why, true] : [null, false]);
+            // There is nothing to say about retention without any.
+            expect((await run(missing, { retention: null })).report.error).toBeNull();
         });
 
-        it("a shrink inside the threshold prunes normally and reports no collapse", async () => {
-            const store = new FakeStore();
-            store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
-            const report = await runTarget(
-                makeTarget({ retention: { keepLast: 1 } }),
-                makeDeps(store, {
-                    previousStats: async () => ({
-                        filesTransferred: 5,
-                        bytesTransferred: 500,
-                        totalFiles: 20,
-                        deltaBytes: 500,
-                    }),
-                    transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 10 }) })),
-                }),
-            );
-            expect(report.contentCollapse).toBeNull();
-            expect(store.calls.filter((call) => call.startsWith("remove:")).length).toBeGreaterThan(0);
-        });
-
-        it("trips when this run's file count cannot be measured at all, rather than pruning blind", async () => {
-            // The read-only sibling (dryRunStats) THROWS on unparsable rsync
-            // stats; this path used to score the same input as "no collapse" and
-            // go on to delete. A hostile source chooses whether its rsync emits a
-            // parsable stats block, so it also chose which branch ran.
-            const store = new FakeStore();
-            store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
-            const { log, lines } = captureLogger("error");
-            const report = await runTarget(
-                makeTarget({ retention: { keepLast: 1 } }),
-                makeDeps(store, {
-                    log,
-                    previousStats: async () => ({
-                        filesTransferred: 5,
-                        bytesTransferred: 500,
-                        totalFiles: 1000,
-                        deltaBytes: 500,
-                    }),
-                    transfer: fakeTransfer(makeTransferResult({ stats: null })),
-                }),
-            );
-
-            expect(report.contentCollapse).toEqual({ previousFiles: 1000, files: null });
-            expect(store.calls.filter((call) => call.startsWith("remove:"))).toEqual([]);
-            expect(lines.some((line) => line.includes("ERROR") && line.includes("could not measure"))).toBe(true);
+        // The read-only sibling (dryRunStats) THROWS on unparsable rsync stats. A hostile
+        // source chooses whether its rsync emits a parsable stats block.
+        it("that its files could not be counted at all, rather than pruning blind", async () => {
+            const { report, kept } = await run({ stats: null });
+            expect([report.status, report.error, kept]).toEqual(["warning", "how many files this snapshot has is not known, so no old ones are deleted after this run", 4]);
+            expect((await run({ stats: null }, { retention: null })).report).toMatchObject({ status: "success", error: null });
         });
 
         it("PAST-dated planted names trip the insertion guard, so retention never runs on a poisoned listing", async () => {
@@ -1621,20 +1559,6 @@ describe("runTarget pipeline", () => {
                 });
                 expect(report).toMatchObject({ status: "success", historyInsertion: null, completeCount: 1 });
             });
-        });
-
-        it("a first run with no baseline never trips the wire", async () => {
-            const store = new FakeStore();
-            store.names = ["2026-08-01T000000Z", "2026-08-02T000000Z"];
-            const report = await runTarget(
-                makeTarget({ retention: { keepLast: 1 } }),
-                makeDeps(store, {
-                    previousStats: async () => null,
-                    transfer: fakeTransfer(makeTransferResult({ stats: makeStats({ totalFiles: 2, filesTransferred: 1 }) })),
-                }),
-            );
-            expect(report.contentCollapse).toBeNull();
-            expect(store.calls.filter((call) => call.startsWith("remove:")).length).toBeGreaterThan(0);
         });
 
         // rsync exits 0 on the bare mount point of an unplugged disk. The empty

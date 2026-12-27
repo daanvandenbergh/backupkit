@@ -32,8 +32,8 @@ function failureNotes(rows: TargetStatus[], now: Date): string[] {
     /** A message, cut off where it gets too long for a line. */
     const short = (text: string): string => (text.length > ERROR_MAX_CHARS ? `${text.slice(0, ERROR_MAX_CHARS)}...` : text);
     for (const row of rows) {
-        // Also of a target that fails since: it can be why. After a source has
-        // shrunk nothing is deleted, and then the disk is full.
+        // Also of a target that fails since: it can be why. Next to snapshots of
+        // something else nothing is deleted, and then the disk is full.
         if (row.lastWarning !== null) {
             lines.push("", `${row.target}: Warning: the last backup has a problem`, `  ${short(row.lastWarning)}`);
         }

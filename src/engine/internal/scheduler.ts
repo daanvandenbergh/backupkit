@@ -548,7 +548,7 @@ export class Scheduler {
         const next = Math.min(...targets.map((target) => nextDueAt(target.schedule, backoff.fulfilledFor(target.name), backoff.untilFor(target.name), now).getTime()));
         const all = `${targets.length === 2 ? "both" : `all ${targets.length}`} targets are backed up`;
         const when = `next backup in ${formatDuration(next - now.getTime())}`;
-        // Somebody may have dealt with it meanwhile, in another process: `prune --force` accepts a source that has shrunk.
+        // Somebody may have dealt with it meanwhile, in another process: `prune --force` accepts snapshots that appeared.
         for (const target of targets.filter(({ name }) => backoff.isFlawed(name))) {
             await this.deps.refresh?.(target);
         }

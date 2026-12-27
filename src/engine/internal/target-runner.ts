@@ -50,7 +50,6 @@ import type { ArchiveContents } from "./contents.js";
 import { type DiskGuardDecision, evaluateDiskGuard, shortOf } from "./disk-guard.js";
 import {
     COLLAPSE_FRACTION,
-    collapseProblem,
     detectHistoryInsertion,
     type HistoryMark,
     insertionProblem,
@@ -94,8 +93,7 @@ export interface TargetRunnerDeps {
     diskLowTargets: Set<string>;
     /**
      * Stats of this target's newest run that completed a transfer, or null when
-     * there is no such run on record - the baseline for the content-collapse
-     * tripwire. Called at most once per run, after the transfer.
+     * there is no such run on record: whether its source ever had files.
      */
     previousStats: () => Promise<RunStats | null>;
     /**
@@ -225,17 +223,11 @@ function deletionLimit(estimated: RsyncStats): number {
  * `previous`'s files - or when `current` could not be measured at all - else
  * null.
  *
- * The two missing-stats cases are NOT symmetric, and treating them as one was a
- * fail-open. No baseline (`previous === null`, a first run) genuinely means
- * "nothing to compare against", so retention proceeds. But no CURRENT stats,
- * with a baseline on record, means the wire cannot do its job - and the sibling
- * read-only path (`dryRunStats`) already throws on exactly that unparsable
- * output while this, the path that goes on to DELETE, silently scored it as
- * "no collapse" and pruned. A hostile source picks whether its rsync emits a
- * parsable stats block, so it also picked which branch ran.
- *
- * The direction is deliberate and one-way: an unnecessary trip costs disk (a
- * skipped prune), a missed trip costs the archive.
+ * The two missing-stats cases are NOT symmetric. No baseline (`previous === null`,
+ * a first run) genuinely means "nothing to compare against". But no CURRENT stats,
+ * with a baseline on record, means the wire cannot do its job, and a hostile source
+ * picks whether its rsync emits a parsable stats block. For a MIRROR only (see
+ * COLLAPSE_FRACTION): an unnecessary trip costs one run, a missed one the copy.
  */
 function collapseAgainst(
     previous: RunStats | null,
@@ -1115,7 +1107,6 @@ export async function runTarget(
     let snapshot: string | null = null;
     let stats: RunStats | null = null;
     let missing: MissingFiles = { skippedFiles: [] };
-    let contentCollapse: TargetRunReport["contentCollapse"] = null;
     let historyInsertion: TargetRunReport["historyInsertion"] = null;
     let completeCount: number | null = null;
     /** The snapshots of which nobody knows whose they are, and that are left alone. */
@@ -1143,7 +1134,6 @@ export async function runTarget(
         stats,
         ...missing,
         error,
-        contentCollapse,
         historyInsertion,
         completeCount,
         ...(others.length === 0 ? {} : { others }),
@@ -1452,9 +1442,7 @@ export async function runTarget(
                 const held =
                     insertion !== null
                         ? insertionProblem({ target: target.name, historyInsertion: insertion })[0]
-                        : collapseAgainst(await deps.previousStats(), stats) !== null
-                          ? "the source has far fewer files than an earlier backup"
-                          : null;
+                        : null;
                 if (target.retention !== null && held !== null) {
                     deps.log.info(`dry run: retention would delete nothing: ${held}`);
                 } else if (target.retention !== null) {
@@ -1568,10 +1556,9 @@ export async function runTarget(
             }
 
             // Judged BEFORE the promote, so the finish line and the report call
-            // a collapsed snapshot - or the empty first one of a source with no
-            // files in it, or no disk - what it is instead of a success.
-            contentCollapse = collapseAgainst(await deps.previousStats(), stats === null ? null : savedStats(stats, missing));
-            const flawed = contentCollapse !== null || changing !== null || (stats !== null && hasNoFiles(stats));
+            // the empty first snapshot of a source with no files in it, or no
+            // disk, what it is instead of a success.
+            const flawed = changing !== null || (stats !== null && hasNoFiles(stats));
             const status = flawed ? "warning" : result.status;
             if (changing !== null) {
                 deps.log.warn(changing);
@@ -1619,23 +1606,21 @@ export async function runTarget(
             const outcome = (): TargetRunReport =>
                 report(problems.length === 0 ? status : "warning", null, problems.length === 0 ? null : problems.join("; "));
 
-            // Content-collapse tripwire (see COLLAPSE_FRACTION): a source that
-            // presents an empty or selectively-emptied tree gets its snapshot
-            // promoted (the data is already transferred and refusing to promote
-            // would throw it away) but retention is NOT run, so the older
-            // snapshots that still hold the real history cannot be aged out.
-            if (contentCollapse !== null) {
-                const said = collapseProblem({ target: target.name, contentCollapse });
-                const [problem, hint = "look at the source first - a folder or a disk may be missing there"] = said;
-                problems.push(...said);
-                deps.log.error(
-                    problem,
-                    {
-                        previousFiles: contentCollapse.previousFiles,
-                        files: contentCollapse.files ?? "unmeasured",
-                        hint,
-                    },
-                );
+            // A source whose files nobody may read any more lists as many as ever, and the snapshots that have them went one by one.
+            // Not compared with an earlier run: fewer files are what a longer `exclude` or a clean-up gives as well.
+            const lost = missing.skippedFiles.length > 0 || (missing.mergedNames ?? 0) > 0;
+            const tooLittle =
+                target.retention === null
+                    ? null
+                    : stats === null
+                      ? "how many files this snapshot has is not known"
+                      : lost && countFiles(savedStats(stats, missing)) * 2 < countFiles(stats)
+                        ? "this snapshot has less than half of the files in the source"
+                        : null;
+            if (tooLittle !== null) {
+                const problem = `${tooLittle}, so no old ones are deleted after this run`;
+                problems.push(problem);
+                deps.log.warn(problem);
             }
 
             // The past-dated twin of the future-dated guard below. That guard
@@ -1651,9 +1636,8 @@ export async function runTarget(
             // snapshots at or below a fixed past point can shrink (retention) or
             // hold, never grow. Growth means names appeared underneath us.
             //
-            // Treated exactly like a content collapse - promote, skip retention,
-            // log loudly - because the safe direction is identical: an
-            // unnecessary skip costs disk, a missed one costs the archive. An
+            // So promote, skip retention and log loudly: an unnecessary skip
+            // costs disk, a missed one costs the archive. An
             // operator restoring an old snapshot into the archive by hand trips
             // this too, and `backupkit prune --force` is their override.
             let completeNow: string[] | null = null;
@@ -1700,7 +1684,7 @@ export async function runTarget(
             // guard (`newestUndeletable`) plus the tripwires above - planRetention
             // always claims a "newest", so a "keep is empty" check would be dead
             // code.
-            const mayPrune = target.retention !== null && completeNow !== null && contentCollapse === null && historyInsertion === null;
+            const mayPrune = target.retention !== null && completeNow !== null && tooLittle === null && historyInsertion === null;
             const outdated = mayPrune && (await deps.outdated());
             if (outdated) {
                 // Not in the report: nothing is wrong with the backup, and `status` went on about it long after that restart.

@@ -879,7 +879,7 @@ describe("status", () => {
         expect(await main(["status"], h.deps)).toBe(0);
         const at = h.out.indexOf("web: Warning: the last backup has a problem");
         expect(h.out.slice(at - 1, at + 2)).toEqual(["", "web: Warning: the last backup has a problem", "  NOT complete - missing /srv/private.db"]);
-        // After a shrink nothing is deleted, the disk gets full, and `status` said only that.
+        // Next to snapshots of something else nothing is deleted, the disk gets full, and `status` said only that.
         const db = h.out.indexOf("db: Warning: the last backup has a problem");
         expect(h.out.slice(db - 1, db + 3)).toEqual(["", "db: Warning: the last backup has a problem", "  NOT complete - missing /a", ""]);
         expect(h.out.slice(db + 3).join("\n")).toMatch(/^db: FAILED .*\n.*key refused/);

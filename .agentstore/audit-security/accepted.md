@@ -48,7 +48,7 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
   stay explicit in config rather than becoming a default anyone can drift into.
 - **Compensating controls.** The opt-out is explicit per target and never implicit; `backupkit check`
   notes each `"jail": false` target rather than silently omitting it; the client-side guards
-  (newest-snapshot floor, two-phase delete, content-collapse tripwire, path normal form) still apply
+  (newest-snapshot floor, two-phase delete, planted-snapshot guard, path normal form) still apply
   because they live in the client, though a *compromised* client simply skips them.
 - **wrong_if:** `"jail": false` ever becomes the default, or is reachable by omission rather than by
   an explicit value; or `check` stops distinguishing jailed from unjailed targets in its output.
@@ -256,8 +256,6 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
      each, the disks are exchanged, and the names of the snapshots are the same to the second, each takes the other's for its own.
      So does a disk that gives its folders other numbers at every mount and does not say when they were made: some network
      shares, and an old FAT driver.
-  3. After a shrink that nobody has accepted, with two disks that take turns: `prune` refuses on the disk that has not seen a
-     run since, while `status` says nothing of it until there is one.
 - **Why it is not fixed.** A state directory knows a target by its name. A mark in the archive itself would tell, and would be the
   first thing in there that is no snapshot: a mirror of an archive, a jail and every older version would have to know of it.
 - **Compensating controls.** The first case needs a warning on every run that was left as it is, the second an exchange of
@@ -273,3 +271,17 @@ Reprinted in every `/audit-security` report. Reviewed whenever the code they nam
 - **Why it is not fixed.** The date of half a file and that of a whole one of that time look the same, and half a file that is saved as a good one is
   worse than one that is sent twice.
 - **wrong_if:** a file that did not change since the first session is sent again.
+
+## A17. A snapshot target whose source hands over far fewer files goes on deleting old snapshots
+
+- **Rule in play:** invariant 27. Until 2.6.3 a snapshot with under half the files of the one before it stopped retention until a
+  person ran `prune --force`.
+- **What is accepted.** A folder that is missing at the source, or a compromised source that hands over a nearly empty tree, makes small
+  snapshots without a warning, and retention deletes the full ones one by one by the rules of the target.
+- **Why.** Daan's decision of 2026-12-27. The count cannot tell that from a longer `exclude`, which is what it was in practice:
+  adding `node_modules` and `.next` gave a warning on every run and in `status`, and an archive that only grew.
+- **Compensating controls.** A source without any file is refused, `--force` or not; a snapshot with less than half of what the source
+  lists, or without a count, deletes nothing; the newest snapshot is never deleted; a mirror, which has no older copy, still refuses.
+  How long there is to notice is the retention: `keepWeekly` and `keepMonthly` reach back months. `docs/content/retention/en.mdx`,
+  `security-model/en.mdx` and `README.md` say so.
+- **wrong_if:** somebody loses the last full snapshot to a source that shrank unnoticed, or a source without files is saved over one that had some.

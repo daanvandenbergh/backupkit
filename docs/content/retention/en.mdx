@@ -160,29 +160,26 @@ backupkit prune --dry-run    # print the plan and stop
 
 Pruning runs under the snapshot store lock, and deletion happens in two phases, so a prune interrupted halfway never leaves a half-deleted snapshot behind. A snapshot that is [being restored](/restore/#restoring-while-backups-run) is left alone until a later prune. One that cannot be deleted, such as a locked folder, does not keep the others: they go, and the run ends as a warning that names it.
 
+## When the source gets smaller
+
+Retention picks snapshots by name and date, never by content. **A snapshot with far fewer files than the one before it is an ordinary backup**: you added `node_modules` to `exclude`, or cleaned up. Backupkit says nothing about it, and old snapshots keep going by your rules.
+
+The other side of that: when a folder is missing at the source and nobody notices, the new snapshots do not have it either, and the old ones that do are deleted one by one, as your rules say. How long you have to notice is up to those rules. With `keepMonthly: 12` a snapshot of almost a year ago is still there; with only `keepLast: 7` and a daily schedule it is gone in a week.
+
+What does stop is what cannot be a longer `exclude`:
+
+- **A source with no files at all** is [refused](#what-a-failed-run-leaves-behind). That is what a disk that is not mounted looks like.
+- **A snapshot with less than half of the files that the source lists**, because the rest could not be read, is saved with a warning, and no old snapshot is deleted after that run. The same goes when rsync did not report how many files there were. The next run that gets them deletes as usual again.
+
 ## The content-collapse tripwire
 
-Retention picks snapshots by name and count, never by content. A source that is completely empty is [refused outright](#what-a-failed-run-leaves-behind), but one that suddenly hands over a near-empty tree would produce near-empty snapshots, and retention would dutifully age out the ones holding your real data. That is how an archive gets destroyed from the source side without anyone running a delete.
-
-To catch it: when a promoted snapshot holds fewer than **half** the files of the previous trusted run - because the source has fewer, or because they could not be read - **the automatic prune after that run is skipped**. A run whose file count rsync did not report at all trips the wire too, as long as a baseline exists - an unmeasurable count counts as a collapse, deliberately, since a hostile source decides whether its rsync emits a parsable stats block. The first-ever run has no baseline and cannot trip it.
-
-The snapshot itself is still stored - the data has already crossed the wire, and throwing it away would be the more destructive choice. The archive just grows until a human looks. The run is logged at error level and finishes as a **warning**, `backupkit status` shows the target as `WARNING`, and `backupkit list` marks the snapshot as possibly not complete, with both file counts. `list`, `status` and `restore` keep saying so for the snapshots since the shrink, also when more than 50 runs have come after it.
-
-The baseline it compares against is the newest run that did **not** itself trip the wire. That distinction is the whole guarantee: comparing against the newest run with any stats at all would mean the collapsed run became the new normal, so the next run would compare empty against empty, see nothing wrong, and prune on schedule - the tripwire would buy exactly one interval instead of holding until a human looks.
-
-A sustained collapse therefore keeps retention off run after run, for as long as it takes. A new `destination` does not end it either, when the archive was moved or copied there, and neither does moving it back. When there has been a backup at the new place before the old snapshots came, only `backupkit prune <target>` says it. It ends when the files are back, or when you accept the smaller source:
-
-`backupkit prune <target> --force` is how you say that the shrink is real - you did delete half the source, the application moved its data directory, or **you added something big to `exclude`**, such as `node_modules`. Backupkit counts what it backs up and cannot tell those from a disk that is missing, so the messages name both. Without `--force`, `prune` refuses until then: the snapshots that still have everything are the oldest, and the first it would delete. When it succeeds, the smaller count is the new normal: it says so in one line, later runs are compared with it, and scheduled retention works again. One that is refused, or that could not delete a snapshot, accepts nothing, and neither does `--dry-run`. Once it is accepted, `status` and `list` no longer warn about those snapshots. So do not run `prune --force` from a timer: it would accept every shrink before you have seen it. A snapshot with less than half of the files you accept, such as one made while even more was missing, keeps its warning.
-
-### On a mirror it fires earlier, and refuses
-
-A [mirror target](/configuration/#snapshot-or-mirror) has the same wire at the same threshold, moved one step ahead of the transfer: backupkit estimates the source first, and if the count has collapsed it **refuses to transfer at all**, reporting the run as `content-collapse` and leaving the destination untouched.
+A [mirror target](/configuration/#snapshot-or-mirror) has no older snapshots to fall back on, so there the file count does matter. Backupkit estimates the source first, and if it has fewer than **half** the files of the last good run it **refuses to transfer at all**, reporting the run as `content-collapse` and leaving the destination untouched.
 
 An empty source is refused even when there is nothing to compare it with, such as on a first run. The file count of the last good run is also handed on by the runs that fail after it, so a target that has been failing for weeks still has it.
 
-It has to be that way round. A snapshot target can promote and then skip the prune, because the previous snapshots are still there to protect; a mirror deletes in place, so by the time its transfer has finished there is nothing left to protect. The typical trigger is not a hostile source at all - it is a volume that failed to mount, or a directory restored halfway.
+A mirror deletes in place, so by the time its transfer has finished there is nothing left to protect. The typical trigger is not a hostile source at all - it is a volume that failed to mount, or a directory restored halfway.
 
-`backupkit run --force <target>`, with the name of the target, is the override here, the way `backupkit prune <target> --force` is for a snapshot target: it performs the run once you have confirmed the shrink is real, or that it comes from what you added to `exclude`.
+`backupkit run --force <target>`, with the name of the target, is the override: it performs the run once you have confirmed that the source really is that much smaller, or that it comes from what you added to `exclude`.
 
 ## The planted-snapshot guard
 
