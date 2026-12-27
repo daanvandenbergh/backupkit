@@ -180,7 +180,15 @@ async function agentState(options: AliasAuthDiagnosisOptions): Promise<AgentStat
  */
 function withFix(problem: string, keys: readonly string[], first = "", then = ""): string {
     const words = keys.map((key) => pasteable(sanitize(key)));
-    return `${problem}. Fix: ${first}ssh-add ${words.join(" ")}${then}`;
+    return `${LOCKED_KEY} ${problem}. Fix: ${first}ssh-add ${words.join(" ")}${then}`;
+}
+
+/** How every reason of `diagnoseAliasAuth` begins. */
+const LOCKED_KEY = "the SSH key needs a passphrase and";
+
+/** Whether an error, of this process or from a run report, is a reason that `diagnoseAliasAuth` gave: one that `ssh-add` fixes. */
+export function isMissingKey(error: string): boolean {
+    return error.includes(LOCKED_KEY);
 }
 
 /**
@@ -224,13 +232,13 @@ export async function diagnoseAliasAuth(
 
     const agent = await agentState(options);
     if (agent.kind === "absent") {
-        return withFix("the SSH key needs a passphrase and no ssh-agent is running", encrypted, 'eval "$(ssh-agent)"; ', AND_START_AGAIN);
+        return withFix("no ssh-agent is running", encrypted, 'eval "$(ssh-agent)"; ', AND_START_AGAIN);
     }
     if (agent.kind === "unreachable") {
-        return withFix("the SSH key needs a passphrase and the ssh-agent is not answering", encrypted, "", AND_START_AGAIN);
+        return withFix("the ssh-agent is not answering", encrypted, "", AND_START_AGAIN);
     }
     if (agent.fingerprints.size === 0) {
-        return withFix("the SSH key needs a passphrase and the ssh-agent is empty", encrypted);
+        return withFix("the ssh-agent is empty", encrypted);
     }
     const missing: string[] = [];
     for (const key of encrypted) {
@@ -246,5 +254,5 @@ export async function diagnoseAliasAuth(
     if (missing.length === 0) {
         return null;
     }
-    return withFix("the SSH key needs a passphrase and is not in the ssh-agent", missing);
+    return withFix("is not in the ssh-agent", missing);
 }

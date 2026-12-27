@@ -22,7 +22,7 @@ import {
     SSH_TOO_SLOW_MESSAGE,
     sshStderrTail,
 } from "./classify.js";
-import { diagnoseAliasAuth } from "./internal/keydiag.js";
+import { diagnoseAliasAuth, isMissingKey } from "./internal/keydiag.js";
 import { bareShellArg, quoteShellArg } from "./internal/quote.js";
 
 export { isBareWord } from "./internal/quote.js";
@@ -204,6 +204,24 @@ async function sshFailureMessage(
     // offline" was a guess, and wrong about a server that had just answered.
     const by = remote.kind === "alias" ? "" : ` -p ${remote.port} -i ${remote.identityFile} -o IdentitiesOnly=yes -o IdentityAgent=SSH_AUTH_SOCK -o ControlPath=none -o UserKnownHostsFile=${remote.knownHostsFile}`;
     return `${dest}: ssh failed and did not say why. To see why, run: ${options.sshBin} -v${by} ${dest}`;
+}
+
+/**
+ * Whether `error` was about the key of an alias that no ssh-agent held, and that
+ * is over: somebody has done the `ssh-add` it asks for. Looks on this machine
+ * only, so it can be asked often. A server that is sent a wrong key again and
+ * again may shut this machine out.
+ */
+export async function isKeyBack(
+    remote: ResolvedRemote,
+    error: string,
+    options: Pick<RunRemoteOptions, "sshBin" | "authSock" | "env">,
+): Promise<boolean> {
+    if (remote.kind !== "alias" || !isMissingKey(error)) {
+        return false;
+    }
+    const env = { ...(options.env ?? minimalEnv()), ...(options.authSock === null ? {} : { SSH_AUTH_SOCK: options.authSock }) };
+    return (await diagnoseAliasAuth(remote.alias, { sshBin: options.sshBin, env })) === null;
 }
 
 /**

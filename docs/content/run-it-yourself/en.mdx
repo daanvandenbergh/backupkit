@@ -81,7 +81,7 @@ Four details worth knowing:
 
 - **An undeclared encrypted key still works here.** If the key file turns out to be encrypted and the remote declares no `passphrase`, `start` prompts anyway, because a terminal is right there. Declaring `"prompt"` does the same.
 - **The agent outlives the process.** It is a persistent socket, and stopping the scheduler never kills it. Restart `backupkit start` and keys already loaded are not re-prompted. Should it lose a key while the scheduler runs - somebody stopped the agent - the scheduler starts a new one and loads the key again before the next backup. It does not stop to ask you for a passphrase: that target fails with ``the ssh-agent no longer has the key ... Fix: run `backupkit check` in a terminal`` until you do, and needs no restart after it.
-- **Alias remotes use your own agent.** A `{ "alias": "..." }` remote is resolved by ssh against *your* `ssh_config` and *your* agent; backupkit never primes its key. If your login agent already holds it, it just works - and a config whose remotes are all aliases starts no backupkit agent at all. If it does not - a reboot empties the agent - `start` finds out before it schedules anything: on a terminal it connects to every remote once, and exits 1 with the `ssh-add` to run when a server refuses the key.
+- **Alias remotes use your own agent.** A `{ "alias": "..." }` remote is resolved by ssh against *your* `ssh_config` and *your* agent; backupkit never primes its key. If your login agent already holds it, it just works - and a config whose remotes are all aliases starts no backupkit agent at all. If it does not - a reboot empties the agent - `start` finds out before it schedules anything: on a terminal it connects to every remote once, and exits 1 with the `ssh-add` to run when a server refuses the key. Should your agent lose the key later, the target fails with that same `ssh-add`, and the scheduler goes on within 30 seconds after you ran it - no restart needed.
 
 `backupkit check` does the same key-unlocking on a terminal, which is why it is the command to run after a reboot on a passphrase setup - though `start` does it too, and then keeps the schedule running.
 
@@ -97,7 +97,7 @@ backupkit start      # schedule, in this terminal, until Ctrl-C
 
 **`run`** is one pass, not a scheduler: it backs up every target that is due (or only the ones you name, which then do not wait after an earlier failure) and exits. `--force` ignores due-ness, failure backoff, and bucket dedup; `--dry-run` writes nothing and takes no lock.
 
-**`start`** is the scheduler. Everything it does - windows, catch-up, retention pruning, destination locking, the free-space guard, per-target failure backoff - is identical to the service; the differences are who runs it, where the keys come from, and one thing you do not get: nothing restarts `start` if it dies, where systemd or launchd restarts the service.
+**`start`** is the scheduler. Everything it does - windows, catch-up, retention pruning, destination locking, the free-space guard, per-target failure backoff - is identical to the service; the differences are who runs it, where the keys come from, that on a terminal it tries what failed before at once instead of [waiting](/daemon-setup/#crash-loop-backoff), and one thing you do not get: nothing restarts `start` if it dies, where systemd or launchd restarts the service.
 
 ```bash
 backupkit start --force

@@ -34,7 +34,7 @@ import {
     type PermissionDeps,
 } from "../ssh/permissions.js";
 import { reachRemote, remoteEndpoint, type ReachResult, type RemoteEndpoint } from "../ssh/reach.js";
-import { isBareWord, resolveAlias, runRemote, runRemotePinning, sshArgs, type SshContext } from "../ssh/ssh.js";
+import { isBareWord, isKeyBack, resolveAlias, runRemote, runRemotePinning, sshArgs, type SshContext } from "../ssh/ssh.js";
 import {
     changedPath,
     classifyExit,
@@ -630,7 +630,8 @@ export class Backupkit {
      * good (see `requireRemotes`) - but only when a TTY is present, so a person
      * is there to fix it. Without one (e.g. `start` under the user's own
      * launchd/systemd file) it stays per-remote fault-isolated, or a single bad
-     * key would become a crash loop.
+     * key would become a crash loop. That person has often just repaired
+     * something, so no target waits for what failed before.
      */
     preflight(options?: { serviceMode?: boolean; requireKeys?: boolean }): Promise<void> {
         this.serviceMode ||= options?.serviceMode === true;
@@ -712,6 +713,8 @@ export class Backupkit {
         }
         if (requireKeys && this.isInteractive()) {
             await this.requireRemotes(signal);
+            // `start` refused for want of a key, and once that was added it waited an hour, for failures from before.
+            this.config.targets.forEach((target) => this.backoff.tryNow(target.name));
         }
     }
 
@@ -2558,6 +2561,12 @@ export class Backupkit {
                 }
                 return aheadOf(await this.reportsOf(target).catch(() => []), this.deps.now()).length;
             },
+            repaired: async (target) => {
+                const remote = remoteOf(target);
+                const error = this.backoff.lastErrorFor(target.name);
+                // Not `authSockFor`, which can throw: nothing connects here, and only an alias is looked at.
+                return remote !== null && error !== null && isKeyBack(remote, error, { sshBin: this.sshBin(), authSock: this.deps.env.SSH_AUTH_SOCK ?? null });
+            },
             startedOver: async (target) => isStartedOver(await this.reportsOf(target).catch(() => [])),
             saidAt: this.saidAt,
             recordOutcome: async (target, status, reason, error) => {
@@ -2602,7 +2611,7 @@ export class Backupkit {
             // Once this process has looked at the config it is `start`, which says when the next backup is.
             const derived = await this.historyOf(target, undefined, this.configVersions !== null);
             const now = this.deps.now();
-            const until = backoffUntil(derived.consecutiveFailures, derived.lastFailedAt, now);
+            const until = this.backoff.triesNow(target.name) ? null : backoffUntil(derived.consecutiveFailures, derived.lastFailedAt, now);
             // Deliberately NOT `lastFulfilledAt`: `status` is documented as
             // read-only and always instant, and that method lists the archive
             // (an ssh round-trip for a push target). Reports are what it reads,

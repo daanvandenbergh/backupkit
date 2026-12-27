@@ -2035,6 +2035,82 @@ describe("Backupkit", () => {
             expect(made.probes()).toBe(probes);
         });
 
+        // `start` refused, naming the `ssh-add`. After that it started, showed the old failure, and waited an hour.
+        it("a start by a person tries what failed before at once, and any other start waits", async () => {
+            const failed = async (hasTty: boolean, requireKeys: boolean) => {
+                let working = false;
+                const fixture = track(
+                    await makeKit({
+                        deps: {
+                            hasTty,
+                            transfer: async (params) => {
+                                if (!working) {
+                                    throw new TransferError("no key", { exitCode: 255, retriable: false, stderrTail: "" });
+                                }
+                                await mkdir(params.spec.dst.path, { recursive: true });
+                                await writeFile(join(params.spec.dst.path, "a.txt"), "alpha\n");
+                                return makeTransferResult();
+                            },
+                        },
+                    }),
+                );
+                for (const minute of [0, 1, 2]) {
+                    fixture.clock.now = new Date(Date.UTC(2026, 7, 10, 12, minute));
+                    await fixture.kit.run({ force: true });
+                }
+                working = true;
+                await fixture.kit.preflight({ requireKeys });
+                const [{ nextDueAt, consecutiveFailures }] = await fixture.kit.status();
+                const [row] = (await fixture.kit.run()).targets;
+                return { nextDueAt, consecutiveFailures, status: row.status, reason: row.reason };
+            };
+            expect(await failed(true, true)).toEqual({ nextDueAt: "2026-08-10T12:02:00.000Z", consecutiveFailures: 3, status: "success", reason: null });
+            const waits = { nextDueAt: "2026-08-10T13:02:00.000Z", consecutiveFailures: 3, status: "skipped", reason: "backoff" };
+            // Under a supervisor that starts it again and again, the wait is all that spares the server.
+            expect(await failed(false, true)).toEqual(waits);
+            // `backupkit run`, and the service.
+            expect(await failed(true, false)).toEqual(waits);
+        });
+
+        it("a scheduler that waits for want of a key goes on by itself after the ssh-add", async () => {
+            const { root, kit, target, destination } = track(
+                await makeKit({
+                    target: { dst: { kind: "remote", remote: { ...alias, restrictedShell: false }, path: "/unused" }, jail: false },
+                    // A server that lets in whoever has the key in the agent.
+                    ssh: 'case "$1" in -G) echo "identityfile $PWD/id"; exit 0;; esac; [ -e loaded ] || { echo "Permission denied (publickey)." >&2; exit 255; }; for last; do :; done; eval "$last"',
+                    deps: {
+                        hasTty: false,
+                        tickMs: 20,
+                        env: { SSH_AUTH_SOCK: "/fake.sock" },
+                        probeRemote: async ({ runRemote }) => (await runRemote(["echo", "3.2.7"])).stdout.trim(),
+                        transfer: async (params) => {
+                            await mkdir(params.spec.dst.path, { recursive: true });
+                            await writeFile(join(params.spec.dst.path, "a.txt"), "alpha\n");
+                            return makeTransferResult();
+                        },
+                    },
+                }),
+            );
+            target.dst.path = destination;
+            await writeFile(join(root, "id"), "locked");
+            await writeFile(join(root, "ssh-keygen"), '#!/bin/sh\n[ "$1" = -lf ] && { echo "256 SHA256:MINE key"; exit 0; }\necho "incorrect passphrase supplied" >&2; exit 255\n', { mode: 0o700 });
+            await writeFile(join(root, "ssh-add"), `#!/bin/sh\n[ -e '${root}/loaded' ] && { echo "256 SHA256:MINE key"; exit 0; }\nexit 1\n`, { mode: 0o700 });
+            vi.stubEnv("PATH", `${root}:${process.env.PATH}`);
+            const loop = kit.start();
+            try {
+                await vi.waitFor(async () => expect((await kit.status())[0].lastError).toContain("the ssh-agent is empty. Fix: ssh-add"), 10_000);
+                await new Promise((resolve) => setTimeout(resolve, 300));
+                // It waits: one failure on record, however many ticks went by.
+                expect((await kit.status())[0]).toMatchObject({ consecutiveFailures: 1, nextDueAt: "2026-08-10T12:15:00.000Z" });
+                await writeFile(join(root, "loaded"), "");
+                await vi.waitFor(async () => expect((await kit.status())[0]).toMatchObject({ lastResult: "success", consecutiveFailures: 0, lastError: null }), 10_000);
+            } finally {
+                await kit.stop();
+                await loop;
+                vi.unstubAllEnvs();
+            }
+        });
+
         it("a stop() during the check ends it without an error", async () => {
             const made = await aliasKit({ answer: null });
             const kit = track(

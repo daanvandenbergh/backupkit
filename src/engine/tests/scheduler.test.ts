@@ -359,6 +359,26 @@ describe("BackoffTracker transitions", () => {
         expect(tracker.untilFor("web")?.toISOString()).toBe("2026-08-10T12:15:00.000Z");
     });
 
+    it("a target that is to be tried now does not wait, until it was tried", () => {
+        const { log } = captureLogger("error");
+        const tracker = new BackoffTracker(log, () => finished);
+        const failing = { ...deriveBackoff([]), consecutiveFailures: 3, lastFailedAt: finished, lastError: "no key" };
+        tracker.rehydrate("web", failing);
+        expect(tracker.untilFor("web")).not.toBeNull();
+        tracker.tryNow("web");
+        // Also when the reports, which still say the same, are read again; and a run that was stopped has not tried it.
+        tracker.rehydrate("web", failing);
+        tracker.record("web", "aborted", finished);
+        tracker.record("web", "skipped", finished);
+        expect([tracker.triesNow("web"), tracker.untilFor("web"), tracker.failuresFor("web")]).toEqual([true, null, 3]);
+        expect(tracker.triesNow("db")).toBe(false);
+        tracker.record("web", "failed", finished);
+        expect([tracker.triesNow("web"), tracker.untilFor("web")]).toEqual([false, new Date(finished.getTime() + backoffDelayMs(4))]);
+        tracker.tryNow("web");
+        tracker.record("web", "success", finished);
+        expect([tracker.triesNow("web"), tracker.untilFor("web")]).toEqual([false, null]);
+    });
+
     it("rehydrates from a derived report history", () => {
         const tracker = new BackoffTracker(captureLogger("error").log);
         tracker.rehydrate(
@@ -396,6 +416,8 @@ describe("Scheduler loop (fake timers)", () => {
         /** What reading the run reports again puts into the tracker. */
         refresh?: (tracker: BackoffTracker) => unknown;
         startedOver?: () => boolean;
+        /** Whether what a target failed on has been repaired. */
+        repaired?: (target: string) => boolean;
         /** Reported before the loop started. */
         saidAt?: ReadonlyMap<string, number>;
     }): {
@@ -428,6 +450,7 @@ describe("Scheduler loop (fake timers)", () => {
             reachable: params.reachable,
             refresh: async () => Number(params.refresh?.(tracker) ?? 0),
             startedOver: async () => params.startedOver?.() ?? false,
+            repaired: async (target) => params.repaired?.(target.name) ?? false,
             saidAt: params.saidAt,
             // `newest` stays snapshot-NAMED in these fixtures (that is what a
             // snapshot target's store answers with); the engine's own parse to a
@@ -1120,7 +1143,59 @@ describe("Scheduler loop (fake timers)", () => {
             expect(errors(lines)[0]).toContain("last successful backup was 1d ago");
             // The key can be there by now: `start` gave a reason of the day before as that of today.
             expect(errors(lines)[0]).toContain("NOT BACKED UP, next try in 5h 59m - ");
-            expect(errors(lines)[0]).toContain('error="at 2026-08-10T11:59:00Z: the ssh-agent is empty"');
+            expect(errors(lines)[0]).toContain('error="last tried 1m ago: the ssh-agent is empty"');
+        });
+
+        // A clock that was corrected by a minute since is no reason for "-60s ago".
+        it("a failure dated a little ahead of the clock was a moment ago", async () => {
+            const { scheduler, lines } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: HOURLY })],
+                lastSuccessAt: LAST,
+                failures: { count: 9, at: new Date("2026-08-10T12:01:00Z"), error: "the disk is full" },
+            });
+            await runFor(scheduler, 1_000);
+            expect(errors(lines)[0]).toContain('error="last tried 0ms ago: the disk is full"');
+        });
+
+        // "Fix: ssh-add", said the line, and after it nothing happened for up to 6 hours.
+        it("a target whose failure has been repaired is tried on the next tick, and waits again when that fails too", async () => {
+            let repaired = false;
+            const asked: string[] = [];
+            const { scheduler, runs, tracker } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: HOURLY })],
+                lastSuccessAt: LAST,
+                failures: { count: 9, at: new Date("2026-08-10T11:59:00Z"), error: "the ssh-agent is empty" },
+                outcome: () => report("web", "failed", null),
+                repaired: (name) => {
+                    asked.push(name);
+                    return repaired;
+                },
+            });
+            const loop = scheduler.start();
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(asked).toEqual(["web", "web", "web"]);
+            expect(runs).toEqual([]);
+            repaired = true;
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(runs).toEqual(["web"]);
+            repaired = false;
+            await vi.advanceTimersByTimeAsync(3_600_000);
+            expect(runs).toEqual(["web"]);
+            expect(tracker.failuresFor("web")).toBe(10);
+            scheduler.stop();
+            await loop;
+        });
+
+        it("a target that has its backup is not asked about a repair", async () => {
+            const asked: string[] = [];
+            const { scheduler, runs } = makeLoop({
+                targets: [makeTarget({ name: "web", schedule: HOURLY })],
+                lastSuccessAt: new Date("2026-08-10T12:00:00Z"),
+                failures: { count: 1, at: new Date("2026-08-10T12:00:00Z"), error: "the ssh-agent is empty" },
+                repaired: (name) => asked.push(name) > 0,
+            });
+            await runFor(scheduler, 60_000);
+            expect([asked, runs]).toEqual([[], []]);
         });
 
         // A lock or a full disk that has kept it from running since is the reason that is given, with the time of the failure before it.
@@ -1131,7 +1206,7 @@ describe("Scheduler loop (fake timers)", () => {
                 failures: { count: 9, at: new Date("2026-08-10T11:59:00Z"), error: "the disk is full", errorAt: new Date("2026-08-10T11:59:30Z") },
             });
             await runFor(scheduler, 60_000);
-            expect(errors(lines)[0]).toContain('error="at 2026-08-10T11:59:30Z: the disk is full"');
+            expect(errors(lines)[0]).toContain('error="last tried 30s ago: the disk is full"');
         });
 
         it("a target that is up to date is never reported, and needs no network to know it", async () => {

@@ -148,6 +148,9 @@ export class BackoffTracker {
     /** Targets whose run reports could not be read: that none is known does not mean that there was none. */
     private readonly unread = new Set<string>();
 
+    /** Targets that do not wait after the failures on record, until this process has tried them itself. */
+    private readonly atOnce = new Set<string>();
+
     /** Logger for the failure lines. */
     private readonly log: Logger;
 
@@ -184,6 +187,20 @@ export class BackoffTracker {
         });
     }
 
+    /**
+     * Let a target be tried without the wait that its failures so far have
+     * earned, because what they failed on may well be repaired. Their number
+     * stays, and the next failure is waited out again.
+     */
+    tryNow(target: string): void {
+        this.atOnce.add(target);
+    }
+
+    /** Whether `tryNow` was called for a target, and it was not tried since. */
+    triesNow(target: string): boolean {
+        return this.atOnce.has(target);
+    }
+
     /** Note that a run has begun a new archive, or goes on with one: the last backup is in the old one. */
     startOver(target: string): void {
         this.state.set(target, { ...(this.state.get(target) ?? NO_HISTORY), startedOver: true });
@@ -203,6 +220,9 @@ export class BackoffTracker {
      */
     record(target: string, status: RunStatus, finishedAt: Date, startedAt: Date = finishedAt, error: string | null = null, extra = false): void {
         const current = this.state.get(target) ?? NO_HISTORY;
+        if (status !== "aborted" && status !== "skipped") {
+            this.atOnce.delete(target);
+        }
         if (status === "failed") {
             const failures = current.failures + 1;
             this.state.set(target, { ...current, failures, anchor: finishedAt, lastError: error ?? current.lastError, lastErrorAt: finishedAt });
@@ -333,7 +353,7 @@ export class BackoffTracker {
     /** The instant before which the target must not be retried, or null when no backoff is active. */
     untilFor(target: string): Date | null {
         const current = this.state.get(target) ?? NO_HISTORY;
-        return backoffUntil(current.failures, current.anchor, this.now());
+        return this.triesNow(target) ? null : backoffUntil(current.failures, current.anchor, this.now());
     }
 }
 
@@ -379,6 +399,11 @@ export interface SchedulerDeps {
      * Omitted, what this process knows is taken as it is.
      */
     refresh?: (target: ResolvedTarget) => Promise<number>;
+    /**
+     * Whether what a target last failed on has been repaired since. Asked on every tick that a due target waits
+     * after a failure, so it may look at this machine only, not at a server.
+     */
+    repaired?: (target: ResolvedTarget) => Promise<boolean>;
     /**
      * Whether the run reports on disk say that somebody has begun a new archive with `--force` that has no backup yet. Asked every
      * few minutes for a target that has its backup, so it may not look at the archive: next to a dead share that took ten seconds.
@@ -572,6 +597,10 @@ export class Scheduler {
             // Somebody may have repaired it and made the backup by hand. That
             // ends the wait, or the windows after it go by without one.
             await this.deps.refresh?.(target);
+            // The line about the failure says to run `ssh-add`. That went unnoticed for up to 6 hours.
+            if ((await this.deps.repaired?.(target)) === true) {
+                backoff.tryNow(target.name);
+            }
             until = backoff.untilFor(target.name);
         }
         if (until !== null && now.getTime() < until.getTime()) {
@@ -768,8 +797,8 @@ export class Scheduler {
         const failedAt = why === undefined ? backoff.lastErrorAtFor(target.name) : null;
         log.error(`NOT BACKED UP${until === null ? "" : `, next try in ${formatDuration(Math.max(0, until.getTime() - now.getTime()))}`} - ${backoff.describeLast(target.name, now)}`, {
             target: target.name,
-            // A key that was not loaded then can be by now: the first line of `start` gave the old reason as if it were true.
-            error: `${failedAt === null ? "" : `at ${formatUtc(failedAt)}: `}${why ?? backoff.lastErrorFor(target.name) ?? "waiting after the last failure"}`,
+            // Not the reason alone, and not the date of it: right after an `ssh-add` both read as if the key were still missing.
+            error: `${failedAt === null ? "" : `last tried ${formatDuration(now.getTime() - failedAt.getTime())} ago: `}${why ?? backoff.lastErrorFor(target.name) ?? "waiting after the last failure"}`,
         });
     }
 

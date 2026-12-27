@@ -143,7 +143,7 @@ The guards against a disk that is not mounted hold under `--force` too. A mirror
 
 Run the scheduler in the foreground **in your own session**, for as long as the process lives. Ctrl-C stops it cleanly.
 
-This is the supported home for **passphrase-protected keys**. On startup it launches backupkit's ssh-agent and adds the key of every explicit remote that an enabled target uses, prompting on your terminal for each encrypted one; the schedule then runs against that unlocked agent. On a terminal, a key that fails to load - no passphrase, a missing file, a file that others can read - makes `start` exit 1 naming each affected remote instead of scheduling. Only remotes that an enabled target uses count. It then connects once to every remote an enabled target uses, `ssh_config` aliases included, and a server that **refuses** this machine - an empty ssh-agent, a wrong key, a changed host key - stops it the same way, with the fix. A server that is merely offline does not: that passes by itself. Without a terminal it starts anyway and only the affected targets fail. Everything else - windows, retention, locking, the disk guard - is identical to the service.
+This is the supported home for **passphrase-protected keys**. On startup it launches backupkit's ssh-agent and adds the key of every explicit remote that an enabled target uses, prompting on your terminal for each encrypted one; the schedule then runs against that unlocked agent. On a terminal, a key that fails to load - no passphrase, a missing file, a file that others can read - makes `start` exit 1 naming each affected remote instead of scheduling. Only remotes that an enabled target uses count. It then connects once to every remote an enabled target uses, `ssh_config` aliases included, and a server that **refuses** this machine - an empty ssh-agent, a wrong key, a changed host key - stops it the same way, with the fix. A server that is merely offline does not: that passes by itself. Once it has started, every due target is tried at once, also one that was still waiting after an earlier failure: you have often just repaired it. Without a terminal it starts anyway, only the affected targets fail, and those waits go on. Everything else - windows, retention, locking, the disk guard - is identical to the service.
 
 Use it when a key has a passphrase, when you want to watch a schedule run before installing it, or on a machine where you would rather not install a root service. Its schedule dies with the process: nothing runs while you are logged out, and nothing comes back after a reboot. See [Run It Yourself](/run-it-yourself/) for the whole mode - which config it reads, where its state lives, and how to survive a logout.
 
@@ -156,7 +156,7 @@ Scheduler started - 2 of 3 configured targets scheduled. Backups run while this 
 Next backup in 17h - both targets.
 ```
 
-It names a target only when it means one in particular - the soonest of several with different times, or the only one scheduled - and then says why that time sits further out than the schedule implies:
+It names a target only when it means one in particular - the soonest of several with different times, or the only one scheduled - and then says why that time sits further out than the schedule implies, as the service does when it still waits after earlier failures:
 
 ```
 Next backup in 12h - persistance, the soonest of 3 targets (after 9 failures in a row).

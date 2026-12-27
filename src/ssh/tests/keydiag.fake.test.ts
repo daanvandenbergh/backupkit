@@ -14,7 +14,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { diagnoseAliasAuth } from "../internal/keydiag.js";
+import { diagnoseAliasAuth, isMissingKey } from "../internal/keydiag.js";
+import type { ResolvedRemote } from "../../shared/types.js";
+import { isKeyBack } from "../ssh.js";
 import { FakeBinDir, type FakeCallBehavior } from "./fake-bin.js";
 
 /** A `ssh -G` stdout block naming the given identity files. */
@@ -273,5 +275,47 @@ describe("diagnoseAliasAuth (fake binaries)", () => {
         );
         expect(message).toContain(`ssh-add ${keyPath}`);
         expect(message).not.toContain(`${keyPath} ${keyPath}`);
+    });
+
+    describe("isKeyBack", () => {
+        const alias: ResolvedRemote = { kind: "alias", restrictedShell: false, name: "nas", alias: "archive" };
+        const EMPTY: FakeCallBehavior = { exit: 1, stderr: "The agent has no identities." };
+
+        /** Whether the key is back, after a failure with `error`, with these answers of ssh-keygen and ssh-add. */
+        async function back(remote: ResolvedRemote, error: string, keygen: FakeCallBehavior[], add: FakeCallBehavior[], authSock: string | null = "/run/a.sock"): Promise<boolean> {
+            const { env } = options(resolvesFixtureKey(), keygen, add);
+            return isKeyBack(remote, error, { sshBin, env, authSock });
+        }
+
+        it.each<[string, FakeCallBehavior[], string | undefined]>([
+            ["no agent", [], undefined],
+            ["an agent that does not answer", [{ exit: 2 }], "/run/a.sock"],
+            ["an empty agent", [EMPTY], "/run/a.sock"],
+            ["an agent without this key", [{ exit: 0, stdout: agentListing("SHA256:OTHER") }], "/run/a.sock"],
+        ])("knows its own reason again: %s", async (_name, add, authSock) => {
+            const reason = await diagnoseAliasAuth("archive", options(resolvesFixtureKey(), [LOCKED, { exit: 0, stdout: agentListing("SHA256:MINE") }], add, authSock));
+            expect(isMissingKey(reason ?? "")).toBe(true);
+        });
+
+        it("does not take a key that the server refuses for one that is missing", () => {
+            expect(isMissingKey("nas refused backupkit's SSH key")).toBe(false);
+        });
+
+        it("is so once the agent holds the key, and not before", async () => {
+            const error = `the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add ${keyPath}`;
+            expect(await back(alias, error, [LOCKED], [EMPTY])).toBe(false);
+            expect(await back(alias, error, [LOCKED], [], null)).toBe(false);
+            const mine: FakeCallBehavior = { exit: 0, stdout: agentListing("SHA256:MINE") };
+            expect(await back(alias, error, [LOCKED, mine], [mine])).toBe(true);
+        });
+
+        it("looks at nothing after another failure, or for a remote whose key backupkit loads itself", async () => {
+            const explicit: ResolvedRemote = {
+                kind: "explicit", restrictedShell: false, name: "nas", host: "h", port: 22, user: "u", identityFile: keyPath, knownHostsFile: "/k", passphrase: null,
+            };
+            expect(await back(alias, "the disk is full", [LOCKED], [EMPTY])).toBe(false);
+            expect(await back(explicit, "the SSH key needs a passphrase and the ssh-agent is empty", [LOCKED], [EMPTY])).toBe(false);
+            expect(await fake.calls()).toEqual([]);
+        });
     });
 });
