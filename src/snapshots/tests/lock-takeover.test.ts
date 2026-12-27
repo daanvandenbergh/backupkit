@@ -1288,7 +1288,7 @@ describe("the claim on a local lock", () => {
     // Whoever judged the lock before this one leaves its claim in the lock of a
     // live backup, and that one is still the holder.
     it("a claim that comes late neither stops the holder's refresh nor its release", async () => {
-        vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+        vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
         try {
             await open().withLock(async () => {
                 await mkdir(join(lock, "takeover-1"));

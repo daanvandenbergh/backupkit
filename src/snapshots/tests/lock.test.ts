@@ -514,12 +514,14 @@ describe("local store lock (mkdir + meta)", () => {
         });
 
         it("is kept while the run that took it goes on, hour after hour", async () => {
-            vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+            // The clock as well: on a fast disk the refresh was in the millisecond of the lock itself, and wrote the same text.
+            vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
             try {
                 await store.withLock(async () => {
-                    const before = await readFile(join(lockPath, "meta"), "utf8");
+                    const createdAt = async (): Promise<number> => Date.parse((JSON.parse(await readFile(join(lockPath, "meta"), "utf8")) as LockMeta).createdAt);
+                    const before = await createdAt();
                     vi.advanceTimersByTime(60 * 60 * 1000);
-                    await vi.waitFor(async () => expect(await readFile(join(lockPath, "meta"), "utf8")).not.toBe(before), 30_000);
+                    await vi.waitFor(async () => expect(await createdAt()).toBeGreaterThanOrEqual(before + 60 * 60 * 1000), 30_000);
                     await expect(new LocalSnapshotStore(root, log).withLock(async () => "never")).rejects.toBeInstanceOf(LockHeldError);
                 });
             } finally {
