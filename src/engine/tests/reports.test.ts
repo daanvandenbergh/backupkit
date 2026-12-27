@@ -1141,7 +1141,8 @@ describe("deriveBackoff - a backup that exists settles the failures before it", 
     });
 
     /** What a run says of a source that has shrunk. */
-    const SMALLER = "this snapshot has 3 files where an earlier one had 9 - no old ones are deleted until you accept that with `backupkit prune web --force`";
+    const SMALLER_2_6_2 = "this snapshot has 3 files where an earlier one had 9 - no old ones are deleted until you accept that with `backupkit prune web --force`";
+    const SMALLER = `${SMALLER_2_6_2}; do that if you deleted a lot or added to "exclude" since, and if not, look at the source first: a folder or a disk may be missing there`;
 
     // Another machine had made this window's backup. `prune` refused, and `status` said nothing.
     it("a shrink that nobody has accepted is said after a later backup too", () => {
@@ -1159,6 +1160,9 @@ describe("deriveBackoff - a backup that exists settles the failures before it", 
         [{ error: "there were no files in the source" }, "there were no files in the source"],
         // 2.5.0 did not say it, and neither did a run that was killed.
         [{ contentCollapse: { previousFiles: 9, files: 3 } }, SMALLER],
+        // The report of 2.6.2 had the first half only: neither half is said twice.
+        [{ error: SMALLER_2_6_2, contentCollapse: { previousFiles: 9, files: 3 } }, SMALLER],
+        [{ contentCollapse: { previousFiles: 9, files: null } }, "could not measure this run's file count - retention skipped"],
         [{}, null],
         [{ status: "success" }, null],
         [{ status: "success", error: "nothing to mention" }, null],
@@ -1188,7 +1192,7 @@ describe("deriveBackoff - a backup that exists settles the failures before it", 
     it("a shrink that the runs since the last backup hand on is said as well, and one of that backup itself not twice", () => {
         const collapse = { previousFiles: 101, files: 21 };
         const handed = makeReport({ status: "skipped", reason: "window", snapshot: null, baselineFiles: 101, openCollapse: collapse });
-        const said = collapseProblem({ target: "web", contentCollapse: collapse });
+        const said = collapseProblem({ target: "web", contentCollapse: collapse }).join("; ");
         expect(deriveBackoff([handed, makeReport({})]).lastWarning).toBe(said);
         expect(deriveBackoff([handed, makeReport({ status: "warning", error: said, contentCollapse: collapse })]).lastWarning).toBe(said);
     });
@@ -1611,12 +1615,17 @@ describe("newestStats - the content-collapse baseline", () => {
         // snapshot is possibly not complete for as long as its report was there.
         it("nothing goes on saying that retention is off, or that the snapshot may not be complete", async () => {
             const collapse = { contentCollapse: { previousFiles: 101, files: 21 } };
-            const said = collapseProblem({ target: "web", ...collapse }) as string;
-            expect(said).toBe("this snapshot has 21 files where an earlier one had 101 - no old ones are deleted until you accept that with `backupkit prune web --force`");
+            const both = collapseProblem({ target: "web", ...collapse });
+            // What 2.6.2 wrote is taken back as well.
+            const [said] = both;
+            expect(both).toEqual([
+                "this snapshot has 21 files where an earlier one had 101 - no old ones are deleted until you accept that with `backupkit prune web --force`",
+                'do that if you deleted a lot or added to "exclude" since, and if not, look at the source first: a folder or a disk may be missing there',
+            ]);
             const day = (at: number, over: Partial<TargetRunReport>) =>
                 makeReport({ runId: `2026-08-0${at}T000000Z_web`, snapshot: `2026-08-0${at}T000000Z`, finishedAt: `2026-08-0${at}T00:00:01.000Z`, status: "warning", ...over });
             const [, read] = await accept([
-                day(9, { ...collapse, stats: small.stats, error: `could not delete 1; ${said}; and more` }),
+                day(9, { ...collapse, stats: small.stats, error: `could not delete 1; ${both.join("; ")}; and more` }),
                 day(8, { status: "failed", ...collapse, error: said }),
                 day(7, { ...collapse, error: said }),
                 day(6, {}),

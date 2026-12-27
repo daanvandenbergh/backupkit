@@ -641,7 +641,7 @@ export async function acceptShrink(stateDir: string, reports: readonly TargetRun
         if ((report.contentCollapse?.files ?? 0) < files * COLLAPSE_FRACTION) {
             continue;
         }
-        await writeTargetReport(stateDir, { ...report, error: without(report.error, [collapseProblem(report)]), collapseAccepted: true });
+        await writeTargetReport(stateDir, { ...report, error: without(report.error, collapseProblem(report)), collapseAccepted: true });
     }
     return files;
 }
@@ -656,16 +656,22 @@ export function alsoSaying(warning: string | null, problems: readonly (string | 
     return [warning, ...problems.filter((problem) => problem && !warning?.includes(problem))].filter(Boolean).join("; ") || null;
 }
 
-/** What a run says that saved far fewer files than an earlier one, or null when it did not. */
-export function collapseProblem({ target, contentCollapse }: Pick<TargetRunReport, "target" | "contentCollapse">): string | null {
-    if ((contentCollapse ?? null) === null) {
-        return null;
+/**
+ * What a run says that saved far fewer files than an earlier one, and when that is fine; nothing when it did not.
+ * Without the second part, a longer `exclude` looked like a loss of data, and the reports did not say that it can be why.
+ */
+export function collapseProblem({ target, contentCollapse }: Pick<TargetRunReport, "target" | "contentCollapse">): string[] {
+    if (!contentCollapse) {
+        return [];
     }
-    const { files, previousFiles } = contentCollapse as { files: number | null; previousFiles: number };
+    const { files, previousFiles } = contentCollapse;
     return files === null
-        ? "could not measure this run's file count - retention skipped"
-        : `this snapshot has ${files} files where an earlier one had ${previousFiles} - no old ones are deleted until you accept that ` +
-              `with \`backupkit prune ${target} --force\``;
+        ? ["could not measure this run's file count - retention skipped"]
+        : [
+              `this snapshot has ${files} files where an earlier one had ${previousFiles} - no old ones are deleted until you accept that ` +
+                  `with \`backupkit prune ${target} --force\``,
+              'do that if you deleted a lot or added to "exclude" since, and if not, look at the source first: a folder or a disk may be missing there',
+          ];
 }
 
 /** What a run says that found older snapshots which its target did not make, and what to do about it. */
@@ -1202,7 +1208,7 @@ export function deriveBackoff(all: readonly TargetRunReport[], now: Date = new D
     }
     // Its report is gone after 50 runs that failed, or is at the place that the archive was moved from, and `status` said nothing more about it.
     const open = openCollapse(reports);
-    const problems = [open === null ? null : collapseProblem({ target: reports[0].target, contentCollapse: open }), added.join("; ")];
+    const problems = [...collapseProblem({ target: reports[0]?.target ?? "", contentCollapse: open }), added.join("; ")];
     return {
         consecutiveFailures,
         lastFailedAt,

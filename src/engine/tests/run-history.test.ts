@@ -44,14 +44,14 @@ describe("run history", () => {
     });
 
     /** A second engine over the same directories: what a restart, or another terminal, sees. */
-    function again(fixture: KitFixture, deps: Partial<BackupkitDeps> = {}, over: Partial<ResolvedTarget> = {}): Backupkit {
+    function again(fixture: KitFixture, deps: Partial<BackupkitDeps> = {}, over: Partial<ResolvedTarget> = {}, more: ResolvedTarget[] = []): Backupkit {
         const ssh = join(fixture.root, "ssh");
         return new Backupkit(
             {
                 ...makeConfig({
                     configPath: join(fixture.root, "config.jsonc"),
                     stateDir: fixture.stateDir,
-                    targets: [{ ...fixture.target, ...over }],
+                    targets: [{ ...fixture.target, ...over }, ...more],
                 }),
                 sshBin: existsSync(ssh) ? ssh : null,
             },
@@ -1415,7 +1415,7 @@ describe("run history", () => {
                     expect([executed, plan.prune]).toEqual([false, dryRun ? ["2026-08-02T120000Z"] : []]);
                     expect(errors).toEqual([
                         "the last backup has 21 files where an earlier one had 101, so pruning now may delete the last snapshots that have everything. Look at " +
-                            "the source first: a folder or a disk may be missing there. Only if it really is that much smaller, prune and accept it with `backupkit prune web --force`.",
+                            "the source first: a folder or a disk may be missing there. Only if it really is that much smaller, or you added to \"exclude\", prune and accept it with `backupkit prune web --force`.",
                     ]);
                 }
                 expect(await names(fixture.destination)).toEqual(before);
@@ -1430,6 +1430,26 @@ describe("run history", () => {
                 expect((await engine(fixture).prune()).targets[0]).toMatchObject({ executed: false });
                 await engine(fixture).prune({ force: true });
                 expect((await engine(fixture).status())[0].lastWarning).toBeNull();
+            });
+
+            // `start` keeps what it knows in memory, and said for a day what had been accepted in another terminal.
+            it("a running start says what the problem is, and nothing any more once another process has accepted it", async () => {
+                const fixture = await shrunk();
+                const path = join(fixture.root, "other");
+                await mkdir(path, { mode: 0o700 });
+                const other: ResolvedTarget = { ...fixture.target, name: "other", destination: path, dst: { kind: "local", path }, schedule: { ...fixture.target.schedule, interval: "hour" } };
+                const { log, lines } = captureLogger("info");
+                const daemon = again(fixture, { logger: log, tickMs: 5 }, { schedule: { ...fixture.target.schedule, interval: "day" } }, [other]);
+                const verdicts = (): string[] => lines.filter((line) => line.includes("both targets are backed up"));
+                const loop = daemon.start();
+                await vi.waitFor(() => expect(verdicts()).toHaveLength(1), 30_000);
+                expect(verdicts()[0]).toMatch(/ WARN .* look at web: this snapshot has 21 files where an earlier one had 101 .* or added to "exclude" since/);
+                await engine(fixture).prune({ force: true });
+                fixture.clock.now = new Date(fixture.clock.now.getTime() + 3_600_000);
+                await vi.waitFor(() => expect(verdicts()).toHaveLength(2), 30_000);
+                await daemon.stop();
+                await loop;
+                expect(verdicts()[1]).toMatch(/ INFO both targets are backed up - next backup in /);
             });
 
             // The disk is full, which nothing is deleted from any more, and that is all the reports say.

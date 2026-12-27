@@ -120,12 +120,12 @@ interface BackoffState {
     lastErrorAt: Date | null;
     /** Whether the last backup is in an archive that was given up for a new one (`DerivedBackoff.startedOver`). */
     startedOver: boolean;
-    /** Whether the last backup was saved with a problem, such as a file that could not be read. */
-    flawed: boolean;
+    /** The problem that the last backup was saved with, such as a file that could not be read, empty when it is not known here, or null. */
+    flaw: string | null;
 }
 
 /** The state of a target nothing is known about. */
-const NO_HISTORY: BackoffState = { failures: 0, anchor: null, lastSuccessAt: null, seenAt: null, lastError: null, lastErrorAt: null, startedOver: false, flawed: false };
+const NO_HISTORY: BackoffState = { failures: 0, anchor: null, lastSuccessAt: null, seenAt: null, lastError: null, lastErrorAt: null, startedOver: false, flaw: null };
 
 /** How often a target that has its backup is looked at, in case somebody began a new archive by hand and that was cut off. */
 const RELOOK_MS = 5 * 60_000;
@@ -183,7 +183,7 @@ export class BackoffTracker {
             lastError: derived.lastError,
             lastErrorAt: derived.lastErrorAt,
             startedOver: derived.startedOver === true,
-            flawed: derived.lastWarning !== null,
+            flaw: derived.lastWarning,
         });
     }
 
@@ -243,7 +243,7 @@ export class BackoffTracker {
             return;
         }
         if (status === "success" || status === "warning") {
-            this.state.set(target, { ...NO_HISTORY, lastSuccessAt: startedAt, seenAt: current.seenAt, flawed: status === "warning" });
+            this.state.set(target, { ...NO_HISTORY, lastSuccessAt: startedAt, seenAt: current.seenAt, flaw: status === "warning" ? (error ?? "") : null });
         }
     }
 
@@ -269,7 +269,7 @@ export class BackoffTracker {
             lastSuccessAt,
             seenAt: latestBackup(current.seenAt, at, this.now()),
             // Of one that somebody else made nothing is known.
-            flawed: current.flawed && !unknown,
+            flaw: unknown ? null : current.flaw,
         });
         return fulfils && (unknown || current.failures > 0 || current.lastError !== null || current.startedOver);
     }
@@ -317,7 +317,12 @@ export class BackoffTracker {
 
     /** Whether the last backup of a target was saved with a problem. */
     isFlawed(target: string): boolean {
-        return this.state.get(target)?.flawed === true;
+        return this.flawOf(target) !== null;
+    }
+
+    /** What is wrong with the last backup of a target, empty when it is not known here, or null when nothing is. */
+    flawOf(target: string): string | null {
+        return this.state.get(target)?.flaw ?? null;
     }
 
     /** When a target last completed a backup, or null when none is on record. */
@@ -392,7 +397,7 @@ export interface SchedulerDeps {
     /**
      * Read a target's run reports into `backoff` again. Another backupkit on
      * this host (the `run` a failure line advises) may have made the backup this
-     * process still thinks is missing. Asked when a line is about to say so, on
+     * process still thinks is missing, or have dealt with a problem of the last one. Asked when a line is about to say so, on
      * every tick that a due target waits after a failure, on every tick while the
      * last backup is dated in the future, and before a run. Resolves to the number
      * of runs in them that are dated in the future.
@@ -513,7 +518,7 @@ export class Scheduler {
                 await this.tickTarget(target);
             }
         }
-        this.verdict();
+        await this.verdict();
     }
 
     /**
@@ -523,7 +528,7 @@ export class Scheduler {
      * the failure of another off the screen. With a single target its own line
      * is the answer, and so is that of the only target that is behind.
      */
-    private verdict(): void {
+    private async verdict(): Promise<void> {
         const { backoff, log } = this.deps;
         const now = this.deps.now();
         const targets = this.deps.targets.filter((target) => target.enabled);
@@ -543,9 +548,14 @@ export class Scheduler {
         const next = Math.min(...targets.map((target) => nextDueAt(target.schedule, backoff.fulfilledFor(target.name), backoff.untilFor(target.name), now).getTime()));
         const all = `${targets.length === 2 ? "both" : `all ${targets.length}`} targets are backed up`;
         const when = `next backup in ${formatDuration(next - now.getTime())}`;
+        // Somebody may have dealt with it meanwhile, in another process: `prune --force` accepts a source that has shrunk.
+        for (const target of targets.filter(({ name }) => backoff.isFlawed(name))) {
+            await this.deps.refresh?.(target);
+        }
         const flawed = targets.map((target) => target.name).filter((name) => backoff.isFlawed(name));
         if (flawed.length > 0) {
-            log.warn(`${all}, but the last backup of ${firstFew(flawed)} has a problem, see \`backupkit status\` - ${when}`);
+            const why = (flawed.length === 1 && backoff.flawOf(flawed[0])) || "see `backupkit status`";
+            log.warn(`${all}, ${when} - but look at ${firstFew(flawed)}: ${why}`);
         } else {
             log.success(`${all} - ${when}`);
         }

@@ -855,7 +855,7 @@ export async function runMirror(
                 `the source holds ${contentCollapse.files ?? "an unmeasurable number of"} files against ` +
                     `${contentCollapse.previousFiles} at the last run, and mirroring that deletes the rest of the copy - ` +
                     `${isMounted(target.exclude)} ` +
-                    "Nothing was changed; if the files really are gone, run " +
+                    'Nothing was changed; if the files really are gone, or you added to "exclude", run ' +
                     `\`backupkit run --force ${target.name}\``,
             );
         }
@@ -1625,14 +1625,15 @@ export async function runTarget(
             // would throw it away) but retention is NOT run, so the older
             // snapshots that still hold the real history cannot be aged out.
             if (contentCollapse !== null) {
-                const problem = collapseProblem({ target: target.name, contentCollapse }) as string;
-                problems.push(problem);
+                const said = collapseProblem({ target: target.name, contentCollapse });
+                const [problem, hint = "look at the source first - a folder or a disk may be missing there"] = said;
+                problems.push(...said);
                 deps.log.error(
                     problem,
                     {
                         previousFiles: contentCollapse.previousFiles,
                         files: contentCollapse.files ?? "unmeasured",
-                        hint: "look at the source first - a folder or a disk may be missing there",
+                        hint,
                     },
                 );
             }

@@ -1687,11 +1687,12 @@ describe("Scheduler loop (fake timers)", () => {
         });
 
         it("a backup with a problem is not green, also when it was made before this process", async () => {
-            const said = "WARN both targets are backed up, but the last backup of db has a problem, see `backupkit status` - next backup in 1h";
-            expect(await pass(makeLoop({ targets: [web, db], outcome: (name) => report(name, name === "db" ? "warning" : "success", null) }))).toEqual([said]);
+            const said = "WARN both targets are backed up, next backup in 1h - but look at db: ";
+            expect(await pass(makeLoop({ targets: [web, db], outcome: (name) => report(name, name === "db" ? "warning" : "success", null) }))).toEqual([`${said}see \`backupkit status\``]);
             const loop = makeLoop({ targets: [web, db], newest: { db: "2026-08-10T000000Z" } });
-            loop.tracker.rehydrate("db", history(new Date("2026-08-10T00:00:00Z"), { lastWarning: "NOT complete" }));
-            expect(await pass(loop)).toEqual([said]);
+            loop.tracker.rehydrate("db", history(new Date("2026-08-10T00:00:00Z"), { lastWarning: "NOT complete - missing /a" }));
+            // The reason itself: "has a problem" sent people to another command every hour.
+            expect(await pass(loop)).toEqual([`${said}NOT complete - missing /a`]);
             // Found in the archive again, it is the same backup. Another one is not.
             loop.tracker.sawBackup("db", new Date("2026-08-10T00:00:00Z"), true);
             expect(loop.tracker.isFlawed("db")).toBe(true);
@@ -1701,6 +1702,20 @@ describe("Scheduler loop (fake timers)", () => {
             loop.tracker.record("db", "success", new Date());
             expect(loop.tracker.isFlawed("db")).toBe(false);
             expect(loop.tracker.isFlawed("nobody")).toBe(false);
+        });
+
+        it("only names them when there are more with a problem", async () => {
+            const loop = makeLoop({ targets: [web, db], newest: { db: "2026-08-10T000000Z" }, outcome: (name) => report(name, "warning", null) });
+            loop.tracker.rehydrate("db", history(new Date("2026-08-10T00:00:00Z"), { lastWarning: "NOT complete" }));
+            expect(await pass(loop)).toEqual(["WARN both targets are backed up, next backup in 1h - but look at web, db: see `backupkit status`"]);
+        });
+
+        // `prune --force` in another terminal accepted a smaller source, and `start` went on about it every hour until the next day.
+        it("says nothing any more of a problem that somebody has dealt with in another process", async () => {
+            const at = new Date("2026-08-10T00:00:00Z");
+            const loop = makeLoop({ targets: [web, db], newest: { db: "2026-08-10T000000Z" }, refresh: (tracker) => tracker.rehydrate("db", history(at)) });
+            loop.tracker.rehydrate("db", history(at, { lastWarning: "far fewer files" }));
+            expect(await pass(loop)).toEqual(["INFO both targets are backed up - next backup in 1h"]);
         });
 
         it("counts a run that failed before it could start", async () => {

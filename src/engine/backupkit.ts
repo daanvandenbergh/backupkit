@@ -1631,7 +1631,7 @@ export class Backupkit {
          */
         const guarded = async (history: DerivedBackoff): Promise<DerivedBackoff> => {
             const { historyInsertion, collapse } = await this.guardsOf(target, names);
-            const problems = [collapse === null ? null : collapseProblem({ target: target.name, contentCollapse: collapse }), insertionProblem({ target: target.name, historyInsertion }).join("; ")];
+            const problems = [...collapseProblem({ target: target.name, contentCollapse: collapse }), insertionProblem({ target: target.name, historyInsertion }).join("; ")];
             // Not what a run has found of the snapshots that somebody has deleted since, as it had asked for.
             const lastWarning = names.length === 0 ? history.lastWarning : without(history.lastWarning, reports.flatMap(insertionProblem));
             return { ...history, lastWarning: alsoSaying(lastWarning, problems) };
@@ -3381,7 +3381,7 @@ export class Backupkit {
             refusals.push(
                 `the last backup has ${collapse.files ?? "an unknown number of"} files where an earlier one had ${collapse.previousFiles}, so pruning now ` +
                     "may delete the last snapshots that have everything. Look at the source first: a folder or a disk may be missing there. Only if it " +
-                    `really is that much smaller, prune and accept it with \`backupkit prune ${target.name} --force\`.`,
+                    `really is that much smaller, or you added to "exclude", prune and accept it with \`backupkit prune ${target.name} --force\`.`,
             );
         }
         const insertion = detectHistoryInsertion(complete, mark);
