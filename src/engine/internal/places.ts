@@ -66,7 +66,7 @@ export async function keepsNumbers(path: string): Promise<boolean> {
 }
 
 /** How long a disk that is not the target's own may take to answer: one that is asleep, or a busy machine, needs a few seconds. */
-const ANSWER_MS = 10_000;
+export const ANSWER_MS = 10_000;
 
 /** The same for the target's own disk. Without it there is no backup, so it gets the time that a slow one can need. */
 export const OWN_DISK_MS = 60_000;

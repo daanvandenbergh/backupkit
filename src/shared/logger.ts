@@ -32,7 +32,7 @@
  * renderings are of the same event, chosen by who is reading.
  */
 
-import { formatUtc, paintDim, paintLine, wantsColor } from "./format.js";
+import { formatUtc, NO_BADGE, paintDim, paintLine, wantsColor } from "./format.js";
 import { sanitize } from "./sanitize.js";
 
 /** Log verbosity level, most to least severe. */
@@ -349,9 +349,13 @@ export class Logger {
         }
         const color = wantsColor(stream);
         const text = humanLine(level, message, fields, this.context, success);
-        const stamp = this.options.timestamps ? formatUtc(at) : null;
-        stream.write(
-            (stamp === null ? "" : `${color ? paintDim(stamp) : stamp} `) + (color ? paintLine(text) : text) + "\n",
-        );
+        const { timestamps } = this.options;
+        const stamp = timestamps ? `${color ? paintDim(formatUtc(at)) : formatUtc(at)} ` : "";
+        let shown = color ? paintLine(text) : text;
+        if (color && shown === text) {
+            // Progress, not an outcome: below the sentences next to the blocks, and dim where it is read weeks later.
+            shown = timestamps ? paintDim(NO_BADGE + text) : NO_BADGE + text;
+        }
+        stream.write(`${stamp}${shown}\n`);
     }
 }

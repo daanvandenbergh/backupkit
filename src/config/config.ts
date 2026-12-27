@@ -86,7 +86,7 @@ export function normalizeConfigPath(value: string, home: string): string {
     }
     const expanded = expandHome(value, home);
     if ("error" in expanded) {
-        throw new ConfigError(`config file path: ${expanded.error}`);
+        throw new ConfigError(`config file path: ${expanded.error}${strayNote(value)}`);
     }
     // First, so that the folder a relative path starts from is judged as well: from
     // "/Volumes/My Disk", `check` passed and no backup over ssh ever worked.
@@ -98,7 +98,7 @@ export function normalizeConfigPath(value: string, home: string): string {
         throw new ConfigError(
             "config file path may not contain whitespace or quote characters. " +
                 "Fix: move the config to a path without spaces or quotes - its directory becomes the default " +
-                "known_hosts location, which rsync word-splits out of its -e command string",
+                `known_hosts location, which rsync word-splits out of its -e command string${strayNote(value)}`,
         );
     }
     if (SSH_EXPANDS.test(value)) {

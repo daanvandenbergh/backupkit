@@ -117,7 +117,7 @@ export async function writeTargetReport(stateDir: string, report: TargetRunRepor
         for (const ahead of [false, true]) {
             const kept = names.filter((name) => suffixes.some((suffix) => name.endsWith(suffix)) && name.slice(0, ended.length) > ended === ahead).sort();
             const old = kept.splice(0, Math.max(0, kept.length - REPORTS_KEPT));
-            const last = suffixes === own && !ahead ? await lastElsewhere(dir, old, kept, report) : new Set<string>();
+            const last = suffixes === own ? await lastElsewhere(dir, old, kept, report) : new Set<string>();
             for (const stale of old.filter((name) => !last.has(name))) {
                 await rm(join(dir, stale), { force: true });
             }
@@ -129,28 +129,33 @@ export async function writeTargetReport(stateDir: string, report: TargetRunRepor
  * Those of the `old` reports in `dir`, oldest first, that are the last word on a folder that neither `report` nor one of the
  * `kept` ones is about. Two disks that were changed every week, with a backup every two hours: the one that came back was compared
  * with the snapshots of the other one, its own looked planted, and nothing on it was ever deleted again.
+ *
+ * A word on a folder is what was counted there (its history mark), or a run that ended there. The note that a run has
+ * begun is neither: it names the folder of the disk that has just come back, with the mark of the other one. It took the place
+ * of the last report about that disk before anything was compared with it, and then snapshots that somebody had put there were
+ * no longer too many, and the real ones were deleted.
  */
 async function lastElsewhere(dir: string, old: readonly string[], kept: readonly string[], report: TargetRunReport): Promise<Set<string>> {
-    /** The folder that a report is about, without what was put in it. */
-    const nameOf = ({ folders }: Partial<TargetRunReport>): string | undefined => (Array.isArray(folders) && typeof folders[0] === "string" ? folders[0].split(" ")[0] : undefined);
-    const read = async (name: string): Promise<string | undefined> => readFile(join(dir, name), "utf8").then((text) => nameOf(JSON.parse(text) as Partial<TargetRunReport>)).catch(() => undefined);
+    /** What a report is the word on: the folders that its mark and its run are about, without what was put in them. */
+    const wordOn = (one: TargetRunReport): string[] =>
+        [["counted", markOn(one)?.folder], ["ended", one.reason === "unfinished" ? undefined : one.folders?.[0]]]
+            .filter(([, folder]) => Array.isArray(one.folders) && typeof folder === "string")
+            .map(([what, folder]) => `${what} ${(folder as string).split(" ")[0]}`);
+    const read = async (name: string): Promise<string[]> => readFile(join(dir, name), "utf8").then((text) => wordOn(JSON.parse(text) as TargetRunReport)).catch(() => []);
     const last = new Set<string>();
-    const seen = new Set([undefined, nameOf(report)]);
-    let isRead = false;
+    const seen = new Set(wordOn(report));
+    const unread = [...kept];
     for (const name of [...old].reverse()) {
-        const folder = await read(name);
-        if (seen.has(folder)) {
-            continue;
+        const words = await read(name);
+        const isNews = (): boolean => words.some((word) => !seen.has(word));
+        // The newest first, and no more than it takes: with one disk that is a look or two per run.
+        while (isNews() && unread.length > 0) {
+            (await read(unread.pop() as string)).forEach((word) => seen.add(word));
         }
-        // Only now, as most have one disk: that takes one look per run.
-        for (const newer of isRead ? [] : kept) {
-            seen.add(await read(newer));
-        }
-        isRead = true;
-        if (!seen.has(folder) && last.size < FOLDERS_KEPT) {
+        if (isNews() && last.size < FOLDERS_KEPT) {
             last.add(name);
         }
-        seen.add(folder);
+        words.forEach((word) => seen.add(word));
     }
     return last;
 }

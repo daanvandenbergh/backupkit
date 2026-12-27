@@ -26,7 +26,7 @@ import type {
 import { describeError } from "../../shared/errors.js";
 import { pasteable } from "../../ssh/internal/quote.js";
 import type { LoggerOptions } from "../../shared/logger.js";
-import { CLOCK_SLACK_MS, describeLastSuccess, formatBytes, formatDuration } from "../../shared/format.js";
+import { CLOCK_SLACK_MS, describeLastSuccess, firstFew, formatBytes, formatDuration } from "../../shared/format.js";
 import type { SnapshotInfo } from "../../snapshots/types.js";
 
 /** The exec/ spawn function shape used by the service/logs passthroughs. */
@@ -499,25 +499,26 @@ function runLine(target: RunReport["targets"][number]): string {
  * read, not only in a warning further up.
  */
 export function printRunReport(report: RunReport, stdout: (line: string) => void): number {
-    let failed = 0;
-    let warned = 0;
     let skipped = 0;
     let dryRun = 0;
     let ok = 0;
-    let blocked = 0;
+    let failed = false;
+    /** The targets that were saved with a problem, and those that were not saved. */
+    const warned: string[] = [];
+    const missed: string[] = [];
     for (const target of report.targets) {
         // A success was already logged the moment it finished. Repeating it
         // here only pads the rows that do need reading.
         if (target.status !== "success" || target.reason === "dry-run") {
             stdout(runLine(target));
         }
-        if (target.status === "failed") {
-            failed += 1;
-        } else if (target.status === "warning") {
-            warned += 1;
-        } else if (target.status === "skipped" || target.status === "aborted") {
+        if (target.status === "warning") {
+            warned.push(target.target);
+        } else if (target.status === "skipped" && target.reason === "window") {
             skipped += 1;
-            blocked += target.reason === "window" ? 0 : 1;
+        } else if (target.status === "failed" || target.status === "skipped" || target.status === "aborted") {
+            missed.push(target.target);
+            failed ||= target.status === "failed";
         } else if (target.reason === "dry-run") {
             dryRun += 1;
         } else {
@@ -528,22 +529,23 @@ export function printRunReport(report: RunReport, stdout: (line: string) => void
     // and "did the whole pass succeed?" is the one question the exit code
     // answers but a terminal full of rows does not.
     const total = report.targets.length;
-    if (failed > 0) {
-        const missed = failed + blocked;
-        stdout(`FAILED - ${missed} of ${count(total, "target")} not backed up, see above or run: backupkit status`);
-        return missed;
+    const behind = `${missed.length} of ${count(total, "target")} NOT backed up: ${firstFew(missed)}`;
+    if (failed) {
+        stdout(`FAILED - ${behind}. See above or run: backupkit status`);
+        return missed.length;
     }
     const clauses = [
+        missed.length === 0 ? null : behind,
         ok === 0 ? null : `${count(ok, "target")} backed up`,
-        warned === 0 ? null : `${count(warned, "target")} backed up with problems (see above)`,
+        warned.length === 0 ? null : `${count(warned.length, "target")} backed up with problems (see above): ${firstFew(warned)}`,
         dryRun === 0 ? null : `${count(dryRun, "target")} checked, nothing written`,
         skipped === 0 ? null : `${skipped} skipped`,
     ].filter((clause) => clause !== null);
     // "Done." when there is nothing to be happy or worried about: a dry run, or
     // a pass in which every target was already covered.
-    const label = warned > 0 || blocked > 0 ? "Warning:" : ok > 0 ? "Success:" : "Done.";
+    const label = warned.length > 0 || missed.length > 0 ? "Warning:" : ok > 0 ? "Success:" : "Done.";
     stdout(`${label} ${clauses.join(", ")}.`);
-    return blocked;
+    return missed.length;
 }
 
 /**

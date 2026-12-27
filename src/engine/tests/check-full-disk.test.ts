@@ -8,7 +8,8 @@ import { dirname, join } from "node:path";
 
 import { afterEach, expect, it, vi } from "vitest";
 
-import { makeKit, type KitFixture } from "./fakes.js";
+import { Backupkit } from "../backupkit.js";
+import { captureLogger, makeConfig, makeKit, type KitFixture } from "./fakes.js";
 
 /** With what error the test file of `check` cannot be written, or null when it can. */
 const refused = vi.hoisted(() => ({ code: null as string | null, asked: 0 }));
@@ -95,6 +96,43 @@ it.skipIf(process.getuid?.() === 0).each(["may not write in it", "away"])("the f
         const found = (await fixture.kit.check()).errors.filter((line) => !before.includes(line));
         expect(found).toEqual(enabled ? [expect.stringMatching(new RegExp(`^the state directory ${fixture.stateDir} cannot be written: .*(EACCES|ENOENT).*/runs/web/`))] : []);
     }
+});
+
+// Made with sudo, and its folders were given back one by one: every run writes in those, and `check` failed.
+it.skipIf(process.getuid?.() === 0)("the folder above those is not asked when nothing is written in it", async () => {
+    const fixture = await makeKit();
+    fixtures.push(fixture);
+    await mkdir(join(fixture.stateDir, "runs", "web"), { recursive: true, mode: 0o700 });
+    await chmod(fixture.stateDir, 0o700);
+    await chmod(join(fixture.stateDir, "runs"), 0o500);
+    const { ok, errors } = await fixture.kit.check();
+    await chmod(join(fixture.stateDir, "runs"), 0o700);
+    expect([ok, errors]).toEqual([true, []]);
+});
+
+// Repaired, checked, and there was the next one.
+it.skipIf(process.getuid?.() === 0)("all that cannot be written are named at once, next to one that cannot be read", async () => {
+    const fixture = await makeKit();
+    fixtures.push(fixture);
+    const runs = join(fixture.stateDir, "runs");
+    const targets = ["a", "b", "c", "d"].map((name) => ({ ...fixture.target, name, destination: join(fixture.root, name), dst: { kind: "local" as const, path: join(fixture.root, name) } }));
+    for (const [{ name, destination }, mode] of targets.map((target, index) => [target, [0o000, 0o500, 0o700, 0o500][index]] as const)) {
+        await mkdir(destination, { mode: 0o700 });
+        await mkdir(join(runs, name), { recursive: true });
+        await chmod(join(runs, name), mode);
+    }
+    await chmod(fixture.stateDir, 0o700);
+    const kit = new Backupkit(makeConfig({ configPath: join(fixture.root, "config.jsonc"), stateDir: fixture.stateDir, targets }), {
+        now: () => fixture.clock.now, runtimeDir: join(fixture.root, "run"), env: {}, hasTty: false, logger: captureLogger("error").log,
+        probeRsync: async () => ({ bin: "/fake/rsync", version: "3.4.4" }),
+    });
+    const { errors } = await kit.check();
+    await chmod(join(runs, "a"), 0o700);
+    const said = errors.filter((line) => /run history|state directory/.test(line));
+    expect(said).toEqual([expect.stringContaining("cannot read the run history of a"), expect.stringMatching(new RegExp(`cannot be written: EACCES.*/runs/b/.* - and neither can ${join(runs, "d")}$`))]);
+    // A full disk is one thing that is wrong, however many there are.
+    refused.code = "ENOSPC";
+    expect((await kit.check()).errors.filter((line) => line.includes("state directory"))).toEqual([expect.not.stringContaining("neither")]);
 });
 
 it("a file in its place is said once", async () => {

@@ -107,7 +107,7 @@ backupkit start --force
 
 ## While it runs
 
-It prints one line on startup naming how many targets are scheduled, then logs each run: green when a backup finished, yellow for a warning, red when a target is not being backed up - always with the date of its last successful backup, and repeated every 6 hours until it works again. A change to the config, such as a new target, counts only after you stop it and start it again; a yellow line says so when it sees one. Logs go to this terminal - `backupkit logs` reads the *service's* logs (the journal on Linux, `/var/log/backupkit` on macOS) and has nothing to show for a session scheduler. To keep a file copy, set it in the config:
+It prints one line on startup naming how many targets are scheduled, then logs each run. Every outcome starts with [a coloured block](/cli-reference/#log-lines-two-audiences): green `OK`, yellow `WARNING`, or `FAILED` when a target is not backed up - always with the date of its last successful backup, and repeated every 6 hours until it works again. With several targets each pass ends with one line about all of them, so the last line on your screen says whether everything is backed up. A change to the config, such as a new target, counts only after you stop it and start it again; a warning says so when it sees one. Logs go to this terminal - `backupkit logs` reads the *service's* logs (the journal on Linux, `/var/log/backupkit` on macOS) and has nothing to show for a session scheduler. To keep a file copy, set it in the config:
 
 ```jsonc
 "logging": { "level": "info", "file": "/home/dan/.backupkit/backupkit.log" },
@@ -127,7 +127,7 @@ Output that cannot be written never stops a backup. Ctrl-S in the terminal only 
 From a second terminal, the read-only commands work as usual - as the **same user**, so they resolve the same `stateDir`:
 
 ```bash
-backupkit status         # last run, next due, lock state (pull targets), per target
+backupkit status         # state, last run, next due, lock state (pull targets), per target
 backupkit list           # the snapshots on disk
 ```
 

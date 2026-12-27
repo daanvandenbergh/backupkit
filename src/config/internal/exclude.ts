@@ -58,8 +58,9 @@ export function shutOut(kept: string, before: readonly string[], all: readonly s
     const isContent = /[^/]\/\*$/.test(kept);
     /** The folder that `kept` is about, if it is one: a name without a slash behind it can be that of a file. */
     const whole = isContent ? path.slice(0, -2) : path;
-    /** Whether its last part stands for any name: a folder like that is let in for the sake of what is below it, and no more is said of it. */
-    const isAnyName = /[*?]/.test(whole.split("/").pop() as string);
+    const last = whole.split("/").pop() as string;
+    // "+ .zshrc" and "+ keep.log" are files, most likely: a warning at every command about a list that is right is one too many.
+    const isFolder = kept.endsWith("/") || !parts[parts.length - 1].includes(".");
     /** Whether an exception is for something in that folder: then it is there to let rsync in, and is as good as empty on purpose. */
     const isFor = (rule: string, by: string): boolean => {
         const bare = rule.slice(2).replace(/^\//, "");
@@ -71,18 +72,17 @@ export function shutOut(kept: string, before: readonly string[], all: readonly s
     const within = isContent ? `${whole}/${ANYTHING}/${ANYTHING}` : `${whole}/${ANYTHING}`;
     /** The pattern that leaves that out. A `+ *` with a slash is how all folders are let in, and says nothing of the files. */
     const emptiedBy =
-        (isAnyName && !kept.endsWith("/")) || (isContent && against(all, `${whole}/${ANYTHING}`, true) !== undefined) ? undefined : (against(all, within, false) ?? against(all, within, true));
+        (/[*?]/.test(last) && !isFolder) || (isContent && against(all, `${whole}/${ANYTHING}`, true) !== undefined) ? undefined : (against(all, within, false) ?? against(all, within, true));
     const isEmptied = emptiedBy !== undefined && !all.some((rule) => isFor(rule, emptiedBy));
     /** Those that leave out the files or the folders in it, when that is so. */
     const inside = isEmptied ? [against(all, within, false), against(all, within, true)] : [];
     const firstOf = (rules: (string | undefined)[]): string => all.find((rule) => rules.includes(rule)) as string;
     const top = folders.findIndex((folder) => against(all, folder, true) !== undefined);
-    // "+ .zshrc" and "+ keep.log" are files, most likely: a warning at every command about a list that is right is one too many.
-    const isFolder = kept.endsWith("/") || !parts[parts.length - 1].includes(".");
     const by = top === -1 ? (against(before, path, false) ?? (isFolder && (kept.endsWith("/") || !/[*?]/.test(parts[parts.length - 1])) ? against(before, path, true) : undefined)) : against(all, folders[top], true);
     if (by === undefined) {
         const anchor = kept.startsWith("/") || /^(- )?\//.test(emptiedBy ?? "") ? "/" : "";
-        return isEmptied && isFolder && !isAnyName ? { by: emptiedBy, folder: null, emptied: true, write: [`+ ${anchor}${whole}/***`], at: firstOf([against(all, path, true), ...inside]) } : null;
+        // `+ */` lets every folder in for the sake of what is below it. "+ Photos 20*" does not, and saved a folder for each year, all empty.
+        return isEmptied && isFolder && !/^[*?]+$/.test(last) ? { by: emptiedBy, folder: null, emptied: true, write: [`+ ${anchor}${whole}/***`], at: firstOf([against(all, path, true), ...inside]) } : null;
     }
     const shut = top === -1 ? [] : folders.slice(top);
     // From the top of the source when one of the two is: another folder of that name is not meant.

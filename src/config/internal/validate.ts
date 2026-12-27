@@ -660,7 +660,9 @@ class Validator {
                 /** A path as rsync sees it, inside the source, or null when it is written as one already. */
                 const within = (path: string): string | null =>
                     source !== "" && path.startsWith(`${source}/`) ? path.slice(source.length) : /^[.~]\/./.test(path) ? path.slice(1) : null;
-                const inside = within(bare);
+                // "a//b" as well: no path has that.
+                const single = /^[!+-]/.test(bare) ? bare : bare.replace(/\/{2,}/g, "/");
+                const inside = within(single) ?? (single === bare ? null : single);
                 const quoted = (patterns: string[]): string => patterns.map((one) => JSON.stringify(one)).join(", ");
                 if (pattern === "!" && index > 0) {
                     this.warnings.push(`${path}.exclude: "!" cancels every pattern before it`);
@@ -672,12 +674,15 @@ class Validator {
                     const shut = isAll ? null : shutOut(kept, others, others);
                     // A folder without what is in it is not what somebody means who has "*.log" as well. And nothing takes back all.
                     const write = shut?.write ?? (isAll ? [] : [`+ ${kept}${kept.endsWith("/") ? "***" : ""}`]);
-                    // Nothing is known of what those leave out: the list that this came with kept nothing either, and was not warned about.
-                    const isOdd = shut === null && /[^/]\/[^/]/.test(kept) && [kept, ...others].some((one) => /[[\\]/.test(one));
                     // Nobody knows where a name without a path is: with "uploads/" in the list, "+ customers.db" kept nothing of what is in there.
                     // So one that is about something else than this name is named. Not "*.log", which is hardly ever a folder.
                     const bareName = kept.replace(/^(\/?\*\*\/)+/, "");
-                    const closing = isAll || /^\/|[^/]\/[^/]/.test(bareName) ? undefined : others.find((one) => !/^!$|^\+ |^(- )?\*\.\w+$|[[\\]/.test(one) && shutOut(bareName, [one], [one]) === null);
+                    const isPath = /[^/]\/[^/]/.test(bareName);
+                    const closers = isAll || isPath || bareName.startsWith("/") ? [] : others.filter((one) => !/^!$|^\+ |^(- )?\*\.\w+$|[[\\]/.test(one) && shutOut(bareName, [one], [one]) === null);
+                    const closing = closers.find((one) => one.endsWith("/")) ?? closers[0];
+                    // Nothing is known of what patterns with `[ ]` leave out, nor which folder a `*` above it stands for: the list that this came
+                    // with kept nothing either, and was not warned about.
+                    const isOdd = shut === null && isPath && (/[*?][^/]*\/[^/]/.test(kept) || [kept, ...others].some((one) => /[[\\]/.test(one)));
                     const elsewhere = closing === undefined ? "" : `, and for one in a folder that ${quoted([closing])} leaves out its whole path, as in ${quoted([`+ folder/${bareName}`])}`;
                     this.warnings.push(
                         `${path}.exclude: "${pattern}" takes nothing back from the other patterns, and only excludes what is called that` +
@@ -716,8 +721,14 @@ class Validator {
                 }
                 if (inside !== null) {
                     this.warnings.push(
-                        `${path}.exclude: "${pattern}" ${sign === "+ " ? "keeps" : "excludes"} nothing, because a pattern is compared with the path inside the source - write ${quoted([`${sign ?? ""}${inside}`])}` +
+                        `${path}.exclude: "${pattern}" ${sign === "+ " ? "keeps" : "excludes"} nothing, because ${within(single) === null ? "no path has two slashes in a row" : "a pattern is compared with the path inside the source"} - write ${quoted([`${sign ?? ""}${inside}`])}` +
                             (bare.startsWith("~") ? " when the source is that home folder" : ""),
+                    );
+                }
+                if (/^[ \t]|[ \t]$/.test(bare) && !/^[+-] [ \t]/.test(pattern)) {
+                    this.warnings.push(
+                        `${path}.exclude: "${pattern}" ${/^[ \t]/.test(bare) ? "begins" : "ends"} with a space, so it is only about what is called that - write ${quoted([`${sign ?? ""}${bare.trim()}`])}` +
+                            ` (if that is the name, write ${quoted([`${sign ?? ""}${bare.replace(/^[ \t]+|[ \t]+$/g, (spaces) => "?".repeat(spaces.length))}`])})`,
                     );
                 }
             }

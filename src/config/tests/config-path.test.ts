@@ -199,7 +199,14 @@ describe("resolveConfigPath", () => {
         expect(() => resolvePath(value)).toThrow(ConfigError);
         expect(() => resolvePath(value)).toThrow("whitespace or quote characters");
         expect(() => resolvePath(undefined, { BACKUPKIT_CONFIG: value })).toThrow("whitespace or quote characters");
+        expect(() => resolvePath(value)).not.toThrow("invisible");
     });
+});
+
+// "Move the config to a path without spaces", of one in which nobody saw a space.
+it("names the character that nobody can see in a path that is refused", () => {
+    expect(() => resolvePath("/etc/backupkit/config.jsonc\u00a0")).toThrow("-e command string - it has U+00A0, an invisible character, in it: delete that");
+    expect(() => resolvePath("~\u200b/config.jsonc")).toThrow("it has U+200B, an invisible character, in it: delete that");
 });
 
 describe("resolveConfigPath: values that pointed at another file", () => {

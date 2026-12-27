@@ -13,6 +13,7 @@ import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 
 import { describeError, SnapshotStoreError } from "../../shared/errors.js";
+import { formatUtc } from "../../shared/format.js";
 import type { Logger } from "../../shared/logger.js";
 import { sanitize } from "../../shared/sanitize.js";
 import { isDeletingName, isPartialName, newestPartial, parseSnapshotName, WRITE_TEST } from "../../shared/snapshot-name.js";
@@ -24,8 +25,10 @@ import {
     isElsewhere,
     isPidAlive,
     isPidRecycled,
+    LOCAL_META,
     lostLock,
     startTime,
+    timesOf,
     withLockScope,
     type LockBackend,
     type LockInspection,
@@ -82,7 +85,7 @@ async function childrenOf(dir: Buffer): Promise<{ name: Buffer; path: Buffer; is
  *   nothing in it can be deleted. It gets another mode.
  * - macOS 15 on exFAT lists a name with an accent in another way than it was
  *   written, and says there is no such file when that name is to be deleted.
- *   Renaming works, so it gets another name. So does one that is not UTF-8 on Linux, which Node 20 and 22 cannot delete.
+ *   Renaming works, so it gets another name.
  * - A path that rsync wrote from inside its folder can be too long from the top
  *   (1023 bytes on a Mac). A folder that deep moves up, to right below `root`.
  */
@@ -306,7 +309,7 @@ class LocalLockBackend implements LockBackend {
         // tmp + rename: `refresh` rewrites it under a contender that may be
         // reading. A name of its own: two that write at the same moment would
         // rename each other's text, and the holder's meta then names the other one.
-        const path = join(this.lockPath, "meta");
+        const path = join(this.lockPath, LOCAL_META);
         const tmp = `${path}.${randomUUID()}`;
         const text = JSON.stringify(meta);
         try {
@@ -350,8 +353,10 @@ class LocalLockBackend implements LockBackend {
      * this very process that no run in it holds any more. A live pid
      * with a matching (or currently unverifiable) start time is live
      * contention. A lock whose meta names a DIFFERENT host, or records no start
-     * time to verify, is judged on its age - see `byAge`. One whose meta this user
-     * may not read is held: unknown is not stale.
+     * time to verify, is judged on its age - see `byAge`. So is one that a push took,
+     * which has no meta but names of times in it: after 30 seconds it passed for one that
+     * was left behind, and two runs wrote into one snapshot, which was saved as a good one.
+     * One whose meta this user may not read is held: unknown is not stale.
      */
     async inspect(): Promise<LockInspection> {
         const stale = (detail: string): LockInspection => ({ stale: true, pid: null, hostname: null, detail });
@@ -379,13 +384,30 @@ class LocalLockBackend implements LockBackend {
         }
         // Another user of this machine wrote it, and that backup can be running
         // right now. It was called stale, and the run FAILED on the takeover.
-        const denied = await access(join(this.lockPath, "meta"), constants.R_OK).then(
+        const denied = await access(join(this.lockPath, LOCAL_META), constants.R_OK).then(
             () => false,
             (error: unknown) => errnoCode(error) === "EACCES",
         );
         if (denied) {
             const whose = `taken by another user, uid ${stats.uid}; if that run is gone, that user or root can clear the lock with \`backupkit unlock ${this.target}\``;
             return { stale: false, pid: null, hostname: null, detail: whose };
+        }
+        /** Judge a holder that this machine cannot look up by its last sign of life, that long ago. */
+        const byAge = async (detail: string, ageMs: number, pid: number | null, host: string | null): Promise<LockInspection> => {
+            // Math.abs: a future-dated one (the holder's clock is wrong) must
+            // not make the TTL unreachable and the lock permanent.
+            const expired = Math.abs(ageMs) > FOREIGN_LOCK_TTL_MS;
+            const behind = expired ? clockIsBehind(await readdir(dirname(this.lockPath)), new Date(), this.target) : null;
+            return expired && behind === null
+                ? stale(`${detail}, past the 24h TTL`)
+                : { stale: false, pid, hostname: host, detail: behind === null ? detail : `${detail}; ${behind}` };
+        };
+        if (text === null) {
+            const times = timesOf(await readdir(this.lockPath).catch(() => [])).map((name) => (parseSnapshotName(name) as Date).getTime());
+            if (times.length > 0) {
+                const ages = times.map((at) => Date.now() - at).sort((a, b) => Math.abs(a) - Math.abs(b));
+                return byAge(`held by a push from another machine, since ${formatUtc(new Date(Math.min(...times)))}`, ages[0], null, null);
+            }
         }
         let meta: LockMeta;
         try {
@@ -400,17 +422,8 @@ class LocalLockBackend implements LockBackend {
             return stale("an earlier run of this process could not release it");
         }
         const holderHost = typeof meta.hostname === "string" ? sanitize(meta.hostname) : null;
-        const byAge = async (detail: string): Promise<LockInspection> => {
-            const created = Date.parse(typeof meta.createdAt === "string" ? meta.createdAt : "");
-            const ageMs = Date.now() - (Number.isNaN(created) ? stats.mtimeMs : created);
-            // Math.abs: a future-dated meta (the holder's clock is wrong) must
-            // not make the TTL unreachable and the lock permanent.
-            const expired = Math.abs(ageMs) > FOREIGN_LOCK_TTL_MS;
-            const behind = expired ? clockIsBehind(await readdir(dirname(this.lockPath)), new Date(), this.target) : null;
-            return expired && behind === null
-                ? stale(`${detail}, past the 24h TTL`)
-                : { stale: false, pid: meta.pid, hostname: holderHost, detail: behind === null ? detail : `${detail}; ${behind}` };
-        };
+        const created = Date.parse(typeof meta.createdAt === "string" ? meta.createdAt : "");
+        const ageMs = Date.now() - (Number.isNaN(created) ? stats.mtimeMs : created);
         // A pid probe only proves something about the LOCAL process table. On a
         // shared archive (NFS/SMB, or two containers sharing a volume with
         // separate pid namespaces) another host's LIVE pid is very likely dead
@@ -420,10 +433,10 @@ class LocalLockBackend implements LockBackend {
         // alone, with the same 24 h TTL the remote backend uses. Two containers
         // can have one hostname, so the name being ours is not enough.
         if (holderHost !== null && holderHost !== hostname()) {
-            return byAge(`held by pid ${meta.pid} on another host (${holderHost})`);
+            return byAge(`held by pid ${meta.pid} on another host (${holderHost})`, ageMs, meta.pid, holderHost);
         }
         if (await isElsewhere(meta)) {
-            return byAge(`held by pid ${meta.pid} in another container`);
+            return byAge(`held by pid ${meta.pid} in another container`, ageMs, meta.pid, holderHost);
         }
         if (!isPidAlive(meta.pid)) {
             return stale(`holder pid ${meta.pid} is dead`);
@@ -431,7 +444,7 @@ class LocalLockBackend implements LockBackend {
         if (typeof meta.pidStartTime !== "string" || meta.pidStartTime === "") {
             // `ps` did not answer the holder in time. Its pid is alive, so this
             // is a running backup until its refreshes stop.
-            return byAge(`pid ${meta.pid}, start time unknown`);
+            return byAge(`pid ${meta.pid}, start time unknown`, ageMs, meta.pid, holderHost);
         }
         if (await isPidRecycled(meta.pid, meta)) {
             return stale(`pid ${meta.pid} was recycled`);
@@ -439,7 +452,7 @@ class LocalLockBackend implements LockBackend {
         if (process.platform === "linux" && (await startTime(meta.pid)).pidStartTime === null) {
             // One that hides the processes of other users (`hidepid`): after a power cut this can be one of theirs. On a Mac that has
             // just woken up `ps` can be too slow, and the lock of a run that had slept for a day was taken.
-            return byAge(`pid ${meta.pid}, start time cannot be looked up`);
+            return byAge(`pid ${meta.pid}, start time cannot be looked up`, ageMs, meta.pid, holderHost);
         }
         return {
             stale: false,
@@ -472,7 +485,7 @@ class LocalLockBackend implements LockBackend {
 
     /** The meta file as it is on disk, or null when it cannot be read. */
     private metaText(): Promise<string | null> {
-        return readFile(join(this.lockPath, "meta"), "utf8").catch(() => null);
+        return readFile(join(this.lockPath, LOCAL_META), "utf8").catch(() => null);
     }
 
     /** The highest number that a claim on the lock has (see `takeOver`), or 0 without one. */

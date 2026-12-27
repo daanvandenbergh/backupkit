@@ -426,26 +426,34 @@ describe("Logger human console colour", () => {
         target.error("cannot use this backup server", { error: "key refused", hint: "ssh-add k" });
         target.warn("waiting 15m before trying this target again");
         expect(stderr.chunks).toEqual([
-            "\x1b[1;31mweb1: Error:\x1b[22m cannot use this backup server - key refused. Fix: ssh-add k\x1b[0m\n",
-            "\x1b[1;33mweb1: Warning:\x1b[22m waiting 15m before trying this target again\x1b[0m\n",
+            "\x1b[1;7;31m FAILED  \x1b[0m \x1b[1;31mweb1: \x1b[22mcannot use this backup server - key refused. Fix: ssh-add k\x1b[0m\n",
+            "\x1b[1;7;33m WARNING \x1b[0m \x1b[1;33mweb1: \x1b[22mwaiting 15m before trying this target again\x1b[0m\n",
         ]);
         target.success("backup finished in 3s");
         target.info("backing up /srv");
         expect(stdout.chunks).toEqual([
-            "\x1b[1;32mweb1: Success:\x1b[22m backup finished in 3s\x1b[0m\n",
-            "web1: backing up /srv\n",
+            "\x1b[1;7;32m   OK    \x1b[0m \x1b[1;32mweb1: \x1b[22mbackup finished in 3s\x1b[0m\n",
+            // No outcome: below the sentences, with nothing in the column of the blocks.
+            "          web1: backing up /srv\n",
         ]);
     });
 
     it("timestamps lead the line, dimmed on a TTY and plain off one", () => {
         vi.stubEnv("NO_COLOR", "");
         const tty = ttyStream();
-        testLogger({ human: true, timestamps: true, stdout: tty }).logger.success("done");
+        const onTty = testLogger({ human: true, timestamps: true, stdout: tty }).logger;
+        onTty.success("done");
+        onTty.with({ target: "web1" }).info("backing up /srv");
         const { logger, stdout } = testLogger({ human: true, timestamps: true });
         logger.with({ target: "web1" }).success("done");
-        expect(tty.chunks).toEqual(["\x1b[2m2026-08-10T03:15:00Z\x1b[0m \x1b[1;32mSuccess:\x1b[22m done\x1b[0m\n"]);
+        logger.info("backing up /srv");
+        expect(tty.chunks).toEqual([
+            "\x1b[2m2026-08-10T03:15:00Z\x1b[0m \x1b[1;7;32m   OK    \x1b[0m \x1b[1;32mdone\x1b[22m\x1b[0m\n",
+            // Read weeks later, progress is not what is looked for.
+            "\x1b[2m2026-08-10T03:15:00Z\x1b[0m \x1b[2m          web1: backing up /srv\x1b[0m\n",
+        ]);
         // Children inherit it, like human mode itself.
-        expect(stdout.chunks).toEqual(["2026-08-10T03:15:00Z web1: Success: done\n"]);
+        expect(stdout.chunks).toEqual(["2026-08-10T03:15:00Z web1: Success: done\n", "2026-08-10T03:15:00Z backing up /srv\n"]);
     });
 
     it("stays plain when NO_COLOR is set, off a TTY, and in machine mode", () => {

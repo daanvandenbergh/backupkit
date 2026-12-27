@@ -215,6 +215,50 @@ describe("report persistence", () => {
             expect(newestHistoryMark(reports, names("20").slice(0, 1))).toMatchObject({ count: 1 });
         });
 
+        // The note that a run has begun names the folder of the disk that has just come back, with the mark of the other one. It took
+        // the place of the only report about that disk, and nothing said any more that somebody had put snapshots there.
+        it("the note of a run that has begun is no last word on the disk that is back", async () => {
+            const A = ["01", "02", "03"].map((hour) => `2025-12-10T${hour}0000Z`);
+            await run(0, "1:2:3 a", { snapshot: A[2], completeCount: 3 });
+            for (let i = 1; i <= REPORTS_KEPT + 5; i += 1) {
+                await run(i, "7:8:9 b", { snapshot: "2025-12-20T010000Z", completeCount: 1 });
+            }
+            const historyMark = newestHistoryMark(await readTargetReports(stateDir, "web", log), ["2025-12-20T010000Z"]) as NonNullable<TargetRunReport["historyMark"]>;
+            expect(historyMark).toMatchObject({ folder: "7:8:9 b" });
+            const note = { status: "aborted", reason: "unfinished", snapshot: null, historyMark } as const;
+            await run(60, "1:2:3 a", note);
+            expect((await left())[0]).toBe(0);
+            await run(61, "1:2:3 a", { ...note, status: "failed", reason: "source-unavailable" });
+            expect(newestHistoryMark(await readTargetReports(stateDir, "web", log), A)).toMatchObject({ newest: A[2], count: 3 });
+            // What the run counted there is one.
+            await run(62, "1:2:3 a", { snapshot: A[2], completeCount: 3 });
+            expect((await left())[0]).not.toBe(0);
+        });
+
+        // A mirror counts no snapshots. What it has of that disk is how many files it had.
+        it("nor is it for a mirror, and a run that has ended is", async () => {
+            const mirror = { snapshot: null } as const;
+            await run(0, "1:2:3 a", mirror);
+            for (let i = 1; i <= REPORTS_KEPT + 5; i += 1) {
+                await run(i, "7:8:9 b", mirror);
+            }
+            await run(60, "1:2:3 a", { ...mirror, status: "aborted", reason: "unfinished" });
+            expect((await left())[0]).toBe(0);
+            await run(60, "1:2:3 a", mirror);
+            expect((await left())[0]).not.toBe(0);
+        });
+
+        // `prune --force` writes an old report again, and then all newer ones are ahead of it.
+        it("stays when an older report is written again", async () => {
+            await run(1, "1:2:3 a");
+            for (let i = 2; i < 2 + REPORTS_KEPT; i += 1) {
+                await run(i, "7:8:9 b");
+            }
+            await run(0, "7:8:9 b", { finishedAt: "2026-01-01T00:00:30.000Z" });
+            await run(100, "7:8:9 b", { finishedAt: "2026-01-01T00:00:30.000Z" });
+            expect((await left()).slice(0, 2)).toEqual([0, 1]);
+        });
+
         it("a disk with a new number at every mount leaves only so many", async () => {
             for (let i = 0; i < REPORTS_KEPT + FOLDERS_KEPT + 5; i += 1) {
                 await run(i, `1:${i}:3 a`);

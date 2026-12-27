@@ -6,6 +6,8 @@ import {
     formatEndpoint,
     formatUtc,
     isValidBwlimit,
+    firstFew,
+    NO_BADGE,
     paintDim,
     paintLine,
     parseMinFree,
@@ -207,30 +209,64 @@ describe("wantsColor", () => {
 });
 
 describe("paintLine", () => {
-    /** The expected rendering: bold colour for the head, plain colour for the rest, one reset. */
-    const painted = (sgr: number, head: string, rest: string) => `\x1b[1;${sgr}m${head}\x1b[22m${rest}\x1b[0m`;
+    /** The expected rendering: the block, bold colour for the head, plain colour for the rest. */
+    const painted = (word: string, sgr: number, head: string, rest: string) => `\x1b[1;7;${sgr}m${word}\x1b[0m \x1b[1;${sgr}m${head}\x1b[22m${rest}\x1b[0m`;
+    /** The blocks as they are printed, all as wide. */
+    const [OK, WARNING, FAILED, ERROR] = ["   OK    ", " WARNING ", " FAILED  ", "  ERROR  "];
 
     it.each([
-        ["Success: 2 targets backed up.", 32, "Success:"],
-        ["web1@srv: Success: backup finished in 3s", 32, "web1@srv: Success:"],
-        ["Warning: jail drift", 33, "Warning:"],
-        ["web1: Warning: NOT backed up", 33, "web1: Warning:"],
-        ["Error: config not found", 31, "Error:"],
-        ["web1@srv: FAILED - key refused", 31, "web1@srv: FAILED"],
-        ["Check FAILED - 2 problems above", 31, "Check FAILED"],
-        ["web1: NOT BACKED UP - there is NO successful backup on record", 31, "web1: NOT BACKED UP"],
-    ])("colours the whole line by its label: %s", (line, sgr, head) => {
-        expect(paintLine(line)).toBe(painted(sgr, head, line.slice(head.length)));
+        // Without a target it is about all of them, and bold as a whole.
+        ["Success: 2 targets backed up.", OK, 32, "2 targets backed up.", ""],
+        ["web1@srv: Success: backup finished in 3s", OK, 32, "web1@srv: ", "backup finished in 3s"],
+        ["Check passed - ready", OK, 32, "Check passed", " - ready"],
+        ["Restored snapshot x of web", OK, 32, "Restored snapshot", " x of web"],
+        ["Warning: jail drift", WARNING, 33, "jail drift", ""],
+        ["web1: Warning: backup finished, but it is NOT complete", WARNING, 33, "web1: ", "backup finished, but it is NOT complete"],
+        // There is no backup, and it is tried again by itself.
+        ["web1: Warning: NOT backed up, disk full", FAILED, 33, "web1: ", "NOT backed up, disk full"],
+        ["web1: Warning: not backed up this time, next try in 15m", FAILED, 33, "web1: ", "not backed up this time, next try in 15m"],
+        ["web1: Warning: backup FAILED on a temporary problem", FAILED, 33, "web1: ", "backup FAILED on a temporary problem"],
+        ["Warning: 1 of 2 targets NOT backed up: db", FAILED, 33, "1 of 2 targets NOT backed up: db", ""],
+        ["Warning: 1 of 1 target NOT backed up: db", FAILED, 33, "1 of 1 target NOT backed up: db", ""],
+        // There is no backup, and somebody has to act.
+        ["web1: Error: cannot read the source", FAILED, 31, "web1: ", "cannot read the source"],
+        ["web1@srv: FAILED - key refused", FAILED, 31, "web1@srv: ", "key refused"],
+        ["FAILED - 1 of 2 targets", FAILED, 31, "1 of 2 targets", ""],
+        ["web1: FAILED", FAILED, 31, "web1: FAILED", ""],
+        ["web1: NOT BACKED UP - never", FAILED, 31, "web1: NOT BACKED UP", " - never"],
+        ["Check FAILED - 2 problems above", FAILED, 31, "Check FAILED", " - 2 problems above"],
+        // `Error: ` in front is no target of that name.
+        ["Error: NOT BACKED UP: db (never backed up) - 1 of 4 targets", FAILED, 31, "NOT BACKED UP: db (never backed up) - 1 of 4 targets", ""],
+        ["Error: config not found", ERROR, 31, "config not found", ""],
+        // The table of `status`, whose next column keeps its place.
+        ["OK        web  4h ago", OK, 32, "", "web  4h ago"],
+        ["WARNING   web  4h ago", WARNING, 33, "", "web  4h ago"],
+        ["FAILED    web  never", FAILED, 31, "", "web  never"],
+    ])("puts the outcome in a block in front, and colours the line: %s", (line, word, sgr, head, rest) => {
+        expect(paintLine(line)).toBe(painted(word, sgr, head, rest));
+        expect(`${word} `).toHaveLength(NO_BADGE.length);
     });
 
     // A label further into the sentence is quoted text - often a remote peer's -
     // and must never be able to turn a failure green or a success red.
-    it.each(["", "web1: backing up /srv", "web1: ran - Error: x", "an Error: mid-sentence", "web1: FAILEDX", "a b: FAILED", "x: said Success: ok"])(
+    it.each(["", "web1: backing up /srv", "web1: ran - Error: x", "an Error: mid-sentence", "web1: FAILEDX", "a b: FAILED", "x: said Success: ok", "STATE     TARGET", "-         web  -", "OK web"])(
         "leaves a line with no label where labels go untouched: %s",
         (line) => {
             expect(paintLine(line)).toBe(line);
         },
     );
+});
+
+describe("firstFew", () => {
+    it.each([
+        [[], ""],
+        [["a"], "a"],
+        [["a", "b", "c", "d", "e"], "a, b, c, d, e"],
+        [["a", "b", "c", "d", "e", "f"], "a, b, c, d, e and 1 more"],
+        [["a", "b", "c", "d", "e", "f", "g"], "a, b, c, d, e and 2 more"],
+    ])("%j", (names, text) => {
+        expect(firstFew(names)).toBe(text);
+    });
 });
 
 describe("paintDim", () => {

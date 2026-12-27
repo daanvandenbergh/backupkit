@@ -1549,6 +1549,121 @@ describe("Scheduler loop (fake timers)", () => {
         await expect(loop).resolves.toBeUndefined();
     });
 
+    // The hourly successes of one target pushed the failure of another off the screen.
+    describe("the line about all targets after a pass", () => {
+        const LAST = new Date("2026-08-08T10:00:00Z");
+        const web = makeTarget({ name: "web", schedule: HOURLY });
+        const db = makeTarget({ name: "db", schedule: DAILY });
+        /** What is on record of a target that backed up at `lastSuccessAt`. */
+        const history = (lastSuccessAt: Date | null, more: Partial<ReturnType<typeof deriveBackoff>> = {}) => ({ ...deriveBackoff([]), lastSuccessAt, ...more });
+        /** Failures that make it wait beyond the end of the test. */
+        const failing = { consecutiveFailures: 6, lastFailedAt: new Date("2026-08-10T11:59:00Z"), lastError: "disk full" };
+
+        /** One tick, and the lines about more than one target. */
+        async function pass(loop: ReturnType<typeof makeLoop>): Promise<string[]> {
+            const running = loop.scheduler.start();
+            await vi.advanceTimersByTimeAsync(0);
+            loop.scheduler.stop();
+            await running;
+            return loop.lines.filter((line) => !line.includes("target=")).map((line) => line.replace(/^\S+ /, ""));
+        }
+
+        it("says that all are backed up, and when the next backup is", async () => {
+            expect(await pass(makeLoop({ targets: [web, db] }))).toEqual(["INFO both targets are backed up - next backup in 1h"]);
+            const third = makeTarget({ name: "api", schedule: DAILY });
+            expect(await pass(makeLoop({ targets: [db, third, { ...web, enabled: false }, { ...db, name: "x" }] }))).toEqual([
+                "INFO all 3 targets are backed up - next backup in 12h",
+            ]);
+        });
+
+        it("names every target that is behind, whichever one was backed up just now", async () => {
+            const loop = makeLoop({ targets: [web, db, { ...db, name: "new" }, { ...db, name: "odd" }, { ...db, name: "lost" }] });
+            loop.tracker.rehydrate("db", history(LAST, failing));
+            loop.tracker.rehydrate("new", history(null, failing));
+            loop.tracker.rehydrate("odd", history(new Date("2029-01-01T00:00:00Z"), failing));
+            loop.tracker.rehydrate("lost", history(null, failing));
+            loop.tracker.unreadable("lost");
+            expect(await pass(loop)).toEqual([
+                "ERROR NOT BACKED UP: db (last backup 2d 2h ago), new (never backed up), odd (last backup dated in the future), lost (last backup not known) - 4 of 5 targets",
+            ]);
+            expect(loop.runs).toEqual(["web"]);
+        });
+
+        it("is an error only when a retry was not going to fix it", async () => {
+            const loop = makeLoop({ targets: [web, db], outcome: (name) => report(name, name === "db" ? "failed" : "success", null) });
+            loop.tracker.rehydrate("db", history(new Date("2026-08-09T10:00:00Z")));
+            vi.setSystemTime(new Date("2026-08-10T03:00:00Z"));
+            expect(await pass(loop)).toEqual(["WARN not backed up yet: db (last backup 17h ago) - 1 of 2 targets"]);
+            // Two that failed, and nothing that worked.
+            const both = makeLoop({ targets: [web, db], lastSuccessAt: new Date("2026-08-09T10:00:00Z"), outcome: (name) => report(name, "failed", null) });
+            both.tracker.rehydrate("web", history(new Date("2026-08-10T01:00:00Z")));
+            expect(await pass(both)).toEqual(["WARN not backed up yet: web (last backup 2h ago), db (last backup 17h ago) - 2 of 2 targets"]);
+            const often = makeLoop({ targets: [web, db] });
+            often.tracker.rehydrate("db", history(new Date("2026-08-09T10:00:00Z"), { consecutiveFailures: 5, lastFailedAt: new Date("2026-08-10T02:59:00Z") }));
+            expect(await pass(often)).toEqual(["ERROR NOT BACKED UP: db (last backup 17h ago) - 1 of 2 targets"]);
+            // Not one failure on record, and overdue all the same: behind a lock, or a server that is offline.
+            vi.setSystemTime(new Date("2026-08-10T12:00:00Z"));
+            const offline = makeLoop({
+                targets: [web, db],
+                lastSuccessAt: new Date("2026-08-09T10:00:00Z"),
+                reachable: async (target) => ({ ok: target.name === "web", failure: target.name === "web" ? null : "dns", detail: "no DNS" }),
+            });
+            expect(await pass(offline)).toEqual(["ERROR NOT BACKED UP: db (last backup 1d 2h ago) - 1 of 2 targets"]);
+        });
+
+        it("a backup with a problem is not green, also when it was made before this process", async () => {
+            const said = "WARN both targets are backed up, but the last backup of db has a problem, see `backupkit status` - next backup in 1h";
+            expect(await pass(makeLoop({ targets: [web, db], outcome: (name) => report(name, name === "db" ? "warning" : "success", null) }))).toEqual([said]);
+            const loop = makeLoop({ targets: [web, db], newest: { db: "2026-08-10T000000Z" } });
+            loop.tracker.rehydrate("db", history(new Date("2026-08-10T00:00:00Z"), { lastWarning: "NOT complete" }));
+            expect(await pass(loop)).toEqual([said]);
+            // Found in the archive again, it is the same backup. Another one is not.
+            loop.tracker.sawBackup("db", new Date("2026-08-10T00:00:00Z"), true);
+            expect(loop.tracker.isFlawed("db")).toBe(true);
+            loop.tracker.sawBackup("db", new Date("2026-08-10T01:00:00Z"), true);
+            expect(loop.tracker.isFlawed("db")).toBe(false);
+            loop.tracker.record("db", "warning", new Date());
+            loop.tracker.record("db", "success", new Date());
+            expect(loop.tracker.isFlawed("db")).toBe(false);
+            expect(loop.tracker.isFlawed("nobody")).toBe(false);
+        });
+
+        it("counts a run that failed before it could start", async () => {
+            const loop = makeLoop({
+                targets: [web, db],
+                lastFulfilledAt: async () => {
+                    throw new Error("no answer");
+                },
+            });
+            expect(await pass(loop)).toEqual(["ERROR NOT BACKED UP: web (never backed up), db (never backed up) - 2 of 2 targets"]);
+        });
+
+        it("is left out where the line above it says the same, and when nothing ran", async () => {
+            // The only one that is behind has just said so.
+            const own = makeLoop({ targets: [web, db], newest: { web: "2026-08-10T120000Z" }, outcome: (name) => report(name, "failed", null) });
+            own.tracker.rehydrate("web", history(new Date("2026-08-10T12:00:00Z")));
+            expect(await pass(own)).toEqual([]);
+            expect(own.runs).toEqual(["db"]);
+            // A single target.
+            expect(await pass(makeLoop({ targets: [web] }))).toEqual([]);
+            expect(await pass(makeLoop({ targets: [web, { ...db, enabled: false }] }))).toEqual([]);
+            // Nothing was due, or nothing came of it.
+            expect(await pass(makeLoop({ targets: [web, db], newest: { web: "2026-08-10T120000Z", db: "2026-08-10T120000Z" } }))).toEqual([]);
+            expect(await pass(makeLoop({ targets: [web, db], outcome: (name) => report(name, "aborted", null) }))).toEqual([]);
+        });
+
+        it("is about this pass only", async () => {
+            const { scheduler, lines } = makeLoop({ targets: [web, { ...db, schedule: HOURLY }] });
+            const loop = scheduler.start();
+            await vi.advanceTimersByTimeAsync(59 * 60_000);
+            expect(lines).toHaveLength(1);
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(lines).toHaveLength(2);
+            scheduler.stop();
+            await loop;
+        });
+    });
+
     it("stop() ends the loop promptly", async () => {
         const target = makeTarget({ name: "web", schedule: HOURLY });
         const { scheduler, runs } = makeLoop({ targets: [target] });

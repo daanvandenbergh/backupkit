@@ -269,6 +269,16 @@ describe("checkFilePermissions - failing rows", () => {
         await expect(checkAll(baseInput([EXPLICIT]), deps)).rejects.toThrowError(message);
     });
 
+    // The advice was "chmod 600", of a file that everybody may read, and then it had an "invalid format".
+    it("says that a key is the public half, before anything about its mode", async () => {
+        for (const mode of [0o644, 0o600]) {
+            const { deps } = makeDeps(501, { ...goodEntries(501), "/keys/id_ed25519.pub": file(mode, 501) });
+            await expect(checkAll(baseInput([{ ...EXPLICIT, identityFile: "/keys/id_ed25519.pub" }]), deps)).rejects.toThrowError(
+                /\/keys\/id_ed25519\.pub is the public half of a key - name the private one, most likely \/keys\/id_ed25519$/,
+            );
+        }
+    });
+
     // Intentional exception (security invariant 8): a root process (euid 0) can
     // read/write/chown any file, so requiring files be chown'd to root is pure
     // friction. Ownership is waived for root; the MODE check still runs. These

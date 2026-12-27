@@ -435,6 +435,30 @@ describe("the claim on a remote lock", () => {
         ]);
     });
 
+    // The other way round: a run on the server itself has no time in its lock, and after 20 minutes a push took it for one that
+    // was left behind, and saved the snapshot that this run was still writing.
+    it.each([[["meta"]], [["meta", STALE]], [["meta", "9000-01-01T000000Z"]]])("is never made on one that a run on the server has: %j", async (entries) => {
+        const world = new LockWorld(ROOT, entries);
+        const { calls, store } = open(world, await watched());
+        await expect(store.withLock(async () => "no")).rejects.toThrow("held by a backupkit that runs on the server itself");
+        await expect(store.unlock(false)).resolves.toMatchObject({ status: "held" });
+        expect(calls.filter((call) => call.startsWith("rm") || call.startsWith(`mkdir -- ${LOCK}/`))).toEqual([]);
+        expect(world.markers).toEqual(new Set(entries));
+        await expect(store.unlock(true)).resolves.toMatchObject({ status: "removed" });
+        expect(world.markers).toBeNull();
+    });
+
+    it("stays out of a lock that a run on the server took between the lock and its marker", async () => {
+        const world = new LockWorld(ROOT, null);
+        const { store } = open(world, new LockJournal(), (argv) => {
+            if (argv[0] === "mkdir" && String(argv.at(-1)).startsWith(`${LOCK}/`)) {
+                world.markers = new Set(["meta"]);
+            }
+        });
+        await expect(store.withLock(async () => "no")).rejects.toBeInstanceOf(LockHeldError);
+        expect(world.markers?.has("meta")).toBe(true);
+    });
+
     // A machine without a battery for its clock starts days behind, and every live
     // lock is out of date to it. It took one, and only then refused the backup.
     it("is not made when it is our clock that is wrong", async () => {
@@ -1128,6 +1152,48 @@ describe("the claim on a local lock", () => {
             expect(await readdir(lock)).toContain("takeover-11");
         });
         expect(existsSync(lock)).toBe(false);
+    });
+
+    // One archive folder that a push from another machine and a run here both use. After 30 seconds the lock of the push passed
+    // for one that was left behind, both wrote into one snapshot, and that was saved under "Success".
+    describe("that a push has taken", () => {
+        /** A lock with these times in it, made an hour ago as the disk has it. */
+        async function plantPush(...hoursAgo: number[]): Promise<string[]> {
+            await mkdir(lock);
+            const names = hoursAgo.map((hours) => formatSnapshotName(new Date(Date.now() - hours * 3_600_000)));
+            for (const name of names) {
+                await mkdir(join(lock, name));
+            }
+            await age(lock, 3_600);
+            return names;
+        }
+
+        it.each([[[2]], [[30, 1]], [[-2]]])("is held for as long as it is refreshed: %j hours ago", async (hours) => {
+            const names = await plantPush(...hours);
+            await expect(open().withLock(async () => "no")).rejects.toThrow(/another backupkit holds .*held by a push from another machine, since 20/);
+            await expect(open().unlock(false)).resolves.toMatchObject({ status: "held" });
+            expect((await readdir(lock)).sort()).toEqual(names.sort());
+            await open().unlock(true);
+            expect(existsSync(lock)).toBe(false);
+        });
+
+        it("is free a day after its last sign of life, unless it is our clock that is wrong", async () => {
+            await plantPush(50, 25);
+            const newer = join(root, formatSnapshotName(new Date(Date.now() + 5 * 3_600_000)));
+            await mkdir(newer);
+            await expect(open().withLock(async () => "no")).rejects.toThrow("this machine's clock is behind the newest snapshot there");
+            await rm(newer, { recursive: true });
+            await expect(open().withLock(async () => "ran")).resolves.toBe("ran");
+        });
+
+        it("and has nothing but a claim or other names in it goes by its age, as one without anything", async () => {
+            await mkdir(lock);
+            await mkdir(join(lock, "9000-01-01T000000Z"));
+            await writeFile(join(lock, "1 note"), "");
+            await expect(open().withLock(async () => "no")).rejects.toThrow("young lock");
+            await age(lock, 60);
+            await expect(open().withLock(async () => "ran")).resolves.toBe("ran");
+        });
     });
 
     it("a lock without a meta file is taken over once it is old enough", async () => {

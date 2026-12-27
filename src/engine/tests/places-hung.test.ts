@@ -334,6 +334,12 @@ describe("answers", () => {
         const slow = lockOf(link);
         await vi.advanceTimersByTimeAsync(31_000);
         expect(await slow).toBe(quick);
+        // `status` only looks whether it is held: next to a dead share it printed nothing for a minute.
+        vi.mocked(exec).mockClear().mockResolvedValue(makeExecResult({}));
+        await kit.status();
+        const waits = vi.mocked(exec).mock.calls.map(([, , options]) => options?.timeoutMs ?? 0);
+        expect(waits.length).toBeGreaterThan(0);
+        expect(Math.max(...waits)).toBeLessThan(11_000);
     });
 
     // The end of the program came first, and the target had FAILED: "the disk does not answer".

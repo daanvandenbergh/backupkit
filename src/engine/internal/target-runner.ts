@@ -25,7 +25,7 @@ import { describeError, isBackupkitError, isTransientFailure, SnapshotStoreError
 import type { Logger } from "../../shared/logger.js";
 import { sleep } from "../../shared/retry.js";
 import { sanitize } from "../../shared/sanitize.js";
-import { formatBytes, formatDuration, formatEndpoint, formatUtc } from "../../shared/format.js";
+import { firstFew, formatBytes, formatDuration, formatEndpoint, formatUtc } from "../../shared/format.js";
 import { formatSnapshotName, parseSnapshotName } from "../../shared/snapshot-name.js";
 import { windowIndex } from "../../shared/time.js";
 import type { Endpoint } from "../../shared/types.js";
@@ -303,11 +303,6 @@ function nothingCopied(result: TransferResult, kept: string): string | null {
 
 /** How long `checkCopy` waits, so that a file that is written to after the copy gets another time: a second, and some room. */
 const NEXT_SECOND_MS = 1100;
-
-/** The first five of `names`, and how many more there are. */
-function firstFew(names: string[]): string {
-    return `${names.slice(0, 5).join(", ")}${names.length > 5 ? ` and ${names.length - 5} more` : ""}`;
-}
 
 /** What to do when every good snapshot of a target is dated in the `future`: nothing deletes those. */
 export function moveAway(target: ResolvedTarget, future: readonly string[]): string {

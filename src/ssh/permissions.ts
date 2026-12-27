@@ -129,6 +129,10 @@ async function checkPrivateFile(path: string, label: string, deps: PermissionDep
     if (info.kind !== "file") {
         throw new SshError(`${label} ${path} is not a regular file`);
     }
+    // Before its mode, or the advice was to close a file that everybody may read, and then "invalid format".
+    if (path.endsWith(".pub")) {
+        throw new SshError(`${label} ${path} is the public half of a key - name the private one, most likely ${path.slice(0, -4)}`);
+    }
     if ((info.mode & 0o077) !== 0) {
         throw new SshError(`${label} ${path} is group/other-accessible (mode ${octal(info.mode)}); run: chmod 600 ${pasteable(path)}`);
     }

@@ -641,6 +641,23 @@ describe("targets", () => {
         [["uploads/", "!**/keep/"], '"!**/keep/" takes nothing back from the other patterns, and only excludes what is called that - to keep "**/keep/" in the backup, write "+ **/keep/***" at the start of the list instead, and for one in a folder that "uploads/" leaves out its whole path, as in "+ folder/keep/" (if that is the name, write "- !**/keep/")'],
         [["*.log", "uploads", "!keep.log"], '"!keep.log" takes nothing back from the other patterns, and only excludes what is called that - to keep "keep.log" in the backup, write "+ keep.log" right before "*.log" instead, and for one in a folder that "uploads" leaves out its whole path, as in "+ folder/keep.log" (if that is the name, write "- !keep.log")'],
         [[".*", "!settings"], '"!settings" takes nothing back from the other patterns, and only excludes what is called that - to keep "settings" in the backup, write "+ settings" at the start of the list instead, and for one in a folder that ".*" leaves out its whole path, as in "+ folder/settings" (if that is the name, write "- !settings")'],
+        // Of a folder that is named by a `*`, nobody knows which ones are above it. "+ **/cache/keep/***" in front saved nothing of var/cache/keep.
+        ...[["var/cache/", "!**/cache/keep/"], ["Documents/", "!*/work/plan.doc"], ["Documents/", "!*/plan.doc"], ["a/", "!/b*/c"]].map((list): [string[], string] => [
+            list,
+            `"${list[1]}" takes nothing back from the other patterns, and only excludes what is called that - an exception is written with a "+ " and goes before the pattern that leaves it out, and every folder above it has to be let in as well (if that is the name, write "- ${list[1]}")`,
+        ]),
+        // The one that is about a folder, when there is one.
+        [[".DS_Store", "*.tmp", "uploads/", "!customers.db"], '"!customers.db" takes nothing back from the other patterns, and only excludes what is called that - to keep "customers.db" in the backup, write "+ customers.db" at the start of the list instead, and for one in a folder that "uploads/" leaves out its whole path, as in "+ folder/customers.db" (if that is the name, write "- !customers.db")'],
+        // No path has two slashes in a row, and "+ Documents//work/***" was the advice.
+        [["+ Documents//work/", "*"], '"+ Documents//work/" keeps nothing, because no path has two slashes in a row - write "+ Documents/work/"'],
+        [["uploads//"], '"uploads//" excludes nothing, because no path has two slashes in a row - write "uploads/"'],
+        // A space that slipped in: all of node_modules was in every backup.
+        [["node_modules/ "], '"node_modules/ " ends with a space, so it is only about what is called that - write "node_modules/" (if that is the name, write "node_modules/?")'],
+        [["  Archive/"], '"  Archive/" begins with a space, so it is only about what is called that - write "Archive/" (if that is the name, write "??Archive/")'],
+        [["- *.log\t"], '"- *.log\t" ends with a space, so it is only about what is called that - write "- *.log" (if that is the name, write "- *.log?")'],
+        // A path says where it is.
+        [["uploads/", "!/customers.db"], '"!/customers.db" takes nothing back from the other patterns, and only excludes what is called that - to keep "/customers.db" in the backup, write "+ /customers.db" at the start of the list instead (if that is the name, write "- !/customers.db")'],
+        [["uploads/", "!a/customers.db"], '"!a/customers.db" takes nothing back from the other patterns, and only excludes what is called that - to keep "a/customers.db" in the backup, write "+ a/customers.db" at the start of the list instead (if that is the name, write "- !a/customers.db")'],
         // Nor of one that is no folder, or that is about this name as well.
         [["*.tmp", "- *.o", "+ a/", "*.log", "!keep.log"], '"!keep.log" takes nothing back from the other patterns, and only excludes what is called that - to keep "keep.log" in the backup, write "+ keep.log" right before "*.log" instead (if that is the name, write "- !keep.log")'],
         // Another one in the list does not matter once it is known which one leaves it out.

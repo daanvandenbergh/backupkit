@@ -134,7 +134,7 @@ Almost nothing. Backupkit turns `direction` into a source endpoint and a destina
 
 The archive layout is identical in both directions: snapshots at `<destination>/<timestamp>/`, each run hard-linked against the previous complete one.
 
-Because of that symmetry you can mix directions in one config - pull most of your fleet into a central archive, and let one NAT-bound host push into the same archive, all on the same daemon.
+Because of that symmetry you can mix directions in one config - pull most of your fleet into a central archive, and let one NAT-bound host push into a folder of its own next to them. Every target needs its own `destination`, in either direction. When a push and a run on the server do meet in one folder, the second one waits: it finds the archive locked.
 
 ## Related
 

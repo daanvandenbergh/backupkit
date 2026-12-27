@@ -41,7 +41,12 @@ describe("shutOut", () => {
         [["up/", "+ u*"], 1],
         [["+ /*", "up/"], 0],
         // Every folder is let in, for the files that another one keeps.
-        [["+ u*/", "*"], 0],
+        [["+ */", "*"], 0],
+        [["+ **/", "*"], 0],
+        [["+ *", "*"], 0],
+        [["+ *.jpg", "*"], 0],
+        [["+ up/", "+ up/*/", "+ up/*/in/***", "up/*/*", "*"], 1],
+        [["+ u*/", "+ *.jpg", "*"], 0],
         // Nothing is said about what is not understood.
         [["[ab].log", "+ a.log"], 1],
         [["*.log", "+ [ab].log"], 1],
@@ -77,6 +82,15 @@ describe("shutOut", () => {
         [["+ up/", "*/"], 0, { by: "*/", folder: null, emptied: true, write: ["+ up/***"] }],
         [["+ up/", "+ /*.js", "*"], 0, { by: "*", folder: null, emptied: true, write: ["+ up/***"] }],
         [["*", "+ up/"], 1, { by: "*", folder: null, write: ["+ up/***"] }],
+        // A folder per year: each of them was there, and empty, under "Success".
+        [["+ Photos 20*/", "*"], 0, { by: "*", folder: null, emptied: true, write: ["+ Photos 20*/***"], at: "*" }],
+        [["+ Photos 20*", "*"], 0, { by: "*", folder: null, emptied: true, write: ["+ Photos 20*/***"], at: "*" }],
+        [["+ up/Photos 20*", "up/", "*"], 0, { by: "up/", folder: "up", write: ["+ up/", "+ up/Photos 20*", "+ up/Photos 20*/***", "up/*"], at: "up/" }],
+        [["+ Photos 202?/", "+ a.txt", "*"], 0, { by: "*", folder: null, emptied: true, write: ["+ Photos 202?/***"], at: "*" }],
+        // Files, most likely: nothing is said of what would be in a folder of such a name.
+        [["+ up/*.jpg", "up/", "*"], 0, { by: "up/", folder: "up", write: ["+ up/", "+ up/*.jpg", "up/*"], at: "up/" }],
+        // In front of what leaves out the content as well, or the folder is there and empty.
+        [["up/in/*", "up/", "+ up/in/"], 2, { by: "up/", folder: "up", write: ["+ up/", "+ up/in/***", "up/*"], at: "up/in/*" }],
         [["+ up/", "*"], 0, { by: "*", folder: null, emptied: true, write: ["+ up/***"] }],
         [["+ /up/", "+ /b/", "/*", "/up/**"], 0, { by: "/up/**", folder: null, emptied: true, write: ["+ /up/***"] }],
         [["+ up/", "/up/*"], 0, { by: "/up/*", folder: null, emptied: true, write: ["+ /up/***"] }],

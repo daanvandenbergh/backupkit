@@ -8,7 +8,7 @@ Automated, versioned backups over SSH - a thin, dependency-free TypeScript layer
 - **Push or pull** - the source host can push to the backup server, or the backup server can pull from the source. Pull is the safe default: a compromised source host holds no credentials to reach the archive.
 - **Automated** - a scheduler runs each target on its own interval and prunes old snapshots on a GFS retention policy, under systemd or launchd.
 - **Safe by construction** - snapshots are atomic (write to `<name>.partial`, rename on success), locked per destination, and only complete snapshots ever seed the next hard-link base. A failed run is never listed, restored or built on, and a snapshot that had to leave a file out says which.
-- **Failures you cannot miss** - green, yellow or red at a glance, and every failure says when the last successful backup was. rsync and ssh are always spawned as argv arrays, never a shell string.
+- **Failures you cannot miss** - every outcome starts with a green `OK`, yellow `WARNING` or red `FAILED` block, each pass ends with one line about all targets, and every failure says when the last successful backup was. rsync and ssh are always spawned as argv arrays, never a shell string.
 
 Full documentation: **https://daanvandenbergh.github.io/backupkit/**
 
@@ -92,7 +92,7 @@ The one guard that stays is the one a mirror cannot recover from without: before
 | `backupkit init` | Write a commented starter `config.jsonc` at the resolved path. |
 | `backupkit check` | Validate config; verify rsync/ssh versions on both ends, probe each host, pin the host keys of new servers (on a TTY), see whether every destination can be written and still has its backups, print the recommended push-jail `authorized_keys` lines (informational - whether a key is really restricted to the jail is not checked). |
 | `backupkit run [TARGET...]` | Back up due targets now (a target you name does not wait after a failure, `--force` ignores the schedule, `--dry-run` transfers nothing). |
-| `backupkit status [TARGET...]` | One row per target: last run, next due, consecutive failures, lock state (`--json`). |
+| `backupkit status [TARGET...]` | One row per target: state, last run, next due, consecutive failures, lock state, and whether everything is backed up (`--json`). |
 | `backupkit list [TARGET...]` | Complete snapshots, oldest first (alias `ls`, `--json`). |
 | `backupkit target [TARGET]` | Dump one target's settings as backupkit resolved them - every default filled in; no name lists every target (`--json`). |
 | `backupkit remote [REMOTE]` | Dump one remote's settings as backupkit resolved them, and the targets using it; no name lists every remote (`--json`). |

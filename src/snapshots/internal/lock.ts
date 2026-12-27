@@ -28,6 +28,7 @@ import { exec, minimalEnv } from "../../exec/exec.js";
 import { describeError, LockHeldError, SnapshotStoreError } from "../../shared/errors.js";
 import { formatDuration, formatUtc } from "../../shared/format.js";
 import type { Logger } from "../../shared/logger.js";
+import { parseSnapshotName } from "../../shared/snapshot-name.js";
 import { splitFutureSnapshots } from "../types.js";
 
 /** Meta recorded inside the lock directory by the holder. */
@@ -725,6 +726,17 @@ function notConfirmed(where: string, from: string, forced: boolean): LockHeldErr
               `If that one has only just ended, try again in a moment. Otherwise there is nothing to do: the next run from ${from} on takes it back by itself, ${formatDuration(LATE_COMMAND_MS)} after the last try to delete it`,
         { pid: null, hostname: null },
     );
+}
+
+/** The file in a lock that a backupkit on the machine of the archive took (`LocalLockBackend`). One that a push took has names of times in it. */
+export const LOCAL_META = "meta";
+
+/** The first marker name that is a claim on a lock and not a time (see `RemoteLockBackend.takeOver`). */
+export const CLAIM_FLOOR = "9000-01-01T000000Z";
+
+/** The entries of a lock that say when a push took it or last used it, without the claims on it. */
+export function timesOf(markers: readonly string[]): string[] {
+    return markers.filter((name) => name < CLAIM_FLOOR && parseSnapshotName(name) !== null);
 }
 
 /**

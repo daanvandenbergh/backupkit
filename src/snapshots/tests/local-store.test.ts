@@ -354,7 +354,7 @@ describe("LocalSnapshotStore", () => {
             await expect(store.claimPartial(NEW)).resolves.toEqual({ resumed: true });
             expect((await readdir(odd(`${NEW}.partial`, "d\xe9"), { encoding: "latin1" }))).toEqual(["new \xfc"]);
             expect((await stat(join(root, OLD, "file.txt"))).nlink).toBe(1);
-            // Deleting it works as well, also when Node cannot delete such a name at the first try, as before version 24.
+            // Deleting it works as well, also by the second way.
             vi.mocked(rm).mockRejectedValueOnce(Object.assign(new Error("ENOTEMPTY"), { code: "ENOTEMPTY" }));
             await store.discardPartial(NEW);
             expect(await readdir(root)).toEqual([OLD]);

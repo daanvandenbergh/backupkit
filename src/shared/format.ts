@@ -186,47 +186,87 @@ export function wantsColor(stream: { isTTY?: boolean }, env: Readonly<Record<str
     return stream.isTTY === true && (env.NO_COLOR ?? "") === "" && env.TERM !== "dumb";
 }
 
-/** What a printed line means at a glance: it worked, look at it, or it did not work. */
-export type Tone = "success" | "warning" | "error";
-
-/** The SGR colour per tone: green, yellow, red. */
-const TONE_COLOR: Record<Tone, string> = { success: "32", warning: "33", error: "31" };
-
 /**
- * The words that give a line its tone, exactly where backupkit's own lines put
- * them: first, or right after `<target>: ` (or `Check `). Anchored there on
- * purpose - the same word later in a sentence is quoted text, often a remote
- * peer's, and must never colour the line.
+ * The blocks that lead an outcome on a terminal, each with its SGR colour. The
+ * WORD says whether there is a backup, the colour who has to act: a yellow
+ * `FAILED` is tried again by itself, a red one needs a person. All nine wide, so
+ * a screen of scrollback is read down one column.
  */
-const TONED_LINE = /^(?:\S+: |Check )?(Success:|Warning:|Error:|FAILED\b|NOT BACKED UP\b)/;
+const BADGE = {
+    ok: ["   OK    ", "32"],
+    warning: [" WARNING ", "33"],
+    retrying: [" FAILED  ", "33"],
+    failed: [" FAILED  ", "31"],
+    error: ["  ERROR  ", "31"],
+} as const;
 
-/** Tone per label word of {@link TONED_LINE}. */
-const LABEL_TONE: Record<string, Tone> = {
-    "Success:": "success",
-    "Warning:": "warning",
-    "Error:": "error",
-    FAILED: "error",
-    "NOT BACKED UP": "error",
-};
+/** What stands in for a block on a log line that is no outcome, so that the targets stay below each other. */
+export const NO_BADGE = " ".repeat(10);
 
 /**
- * Colour one line by its label: green for `Success:`, yellow for `Warning:`,
- * red for `Error:` and `FAILED`. The WHOLE line takes the colour, and the
- * target name plus the label are bold too, so a screen of scrollback reads as
- * coloured bands before a word of it is read - a painted label alone was one
- * coloured word per line, and a week of failures was missed next to it. A line
- * with no label is returned unchanged.
+ * The words that make a line an outcome, exactly where backupkit's own lines put
+ * them: first, or right after `<target>: `. Anchored there on purpose - the same
+ * word later in a sentence is quoted text, often a remote peer's, and must never
+ * colour the line. A label itself is no target: `Error: NOT BACKED UP: web`.
+ */
+const OUTCOME = /^((?!(?:Success|Warning|Error): )\S+: )?(Success: |Warning: |Error: |FAILED - |FAILED\b|NOT BACKED UP\b|Check FAILED\b|Check passed\b|Restored snapshot\b)/;
+
+/** A row of the `status` table, which begins with the state of its target. */
+const STATE_ROW = /^(OK|WARNING|FAILED) {2,}/;
+
+/** The labels that say no more than their block does, and are left out next to it. */
+const SAID_BY_BADGE = ["Success: ", "Warning: ", "Error: ", "FAILED - "];
+
+/** Which block a line gets, by its label, whether that is about one target, and what follows it. */
+function badgeFor(label: string, target: boolean, rest: string): keyof typeof BADGE {
+    switch (label) {
+        case "Success: ":
+        case "Check passed":
+        case "Restored snapshot":
+            return "ok";
+        case "Warning: ":
+            return /^(?:\d+ of \d+ targets? )?(?:not backed up|backup failed)\b/i.test(rest) ? "retrying" : "warning";
+        case "Error: ":
+            return target || rest.startsWith("NOT BACKED UP") ? "failed" : "error";
+        default:
+            return "failed";
+    }
+}
+
+/**
+ * Render one line for a terminal by its outcome: a solid block that says `OK`,
+ * `WARNING`, `FAILED` or `ERROR`, always in the same column, and behind it the
+ * sentence in the same colour with its target in bold. A label in the middle of
+ * the line, behind target names of all lengths, had to be read to be seen, and a
+ * week of failures was missed that way. A line that is no outcome is returned
+ * unchanged.
  */
 export function paintLine(line: string): string {
-    const match = TONED_LINE.exec(line);
+    /** The block, and the sentence with its `bold` part. */
+    const paint = ([word, color]: (typeof BADGE)[keyof typeof BADGE], bold: string, rest: string): string =>
+        `\x1b[1;7;${color}m${word}\x1b[0m \x1b[1;${color}m${bold}\x1b[22m${rest}\x1b[0m`;
+    const row = STATE_ROW.exec(line);
+    if (row !== null) {
+        return paint(BADGE[row[1].toLowerCase() as "ok" | "warning" | "failed"], "", line.slice(NO_BADGE.length));
+    }
+    const match = OUTCOME.exec(line);
     if (match === null) {
         return line;
     }
-    const head = match[0];
-    return `\x1b[1;${TONE_COLOR[LABEL_TONE[match[1]]]}m${head}\x1b[22m${line.slice(head.length)}\x1b[0m`;
+    const [all, target = "", label] = match;
+    const rest = line.slice(all.length);
+    const badge = BADGE[badgeFor(label, target !== "", rest)];
+    const head = target + (SAID_BY_BADGE.includes(label) ? "" : label);
+    // Without a target it is the verdict on all of them.
+    return head === "" ? paint(badge, rest, "") : paint(badge, head, rest);
 }
 
-/** Dim a line's timestamp, so the sentence behind it stays the thing that is read. */
+/** The first five of `names`, and how many more there are. */
+export function firstFew(names: readonly string[]): string {
+    return `${names.slice(0, 5).join(", ")}${names.length > 5 ? ` and ${names.length - 5} more` : ""}`;
+}
+
+/** Dim a timestamp, or a line that is only progress, so that the outcomes are what is read. */
 export function paintDim(text: string): string {
     return `\x1b[2m${text}\x1b[0m`;
 }

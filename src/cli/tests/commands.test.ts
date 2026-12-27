@@ -30,7 +30,7 @@ describe("run", () => {
         expect(h.engine.calls[0]).toEqual({ method: "run", options: { targets: ["web"], force: true, dryRun: true } });
         expect(h.out).toEqual([
             "db: Warning: NOT backed up, not enough free disk space",
-            "Warning: 1 target backed up, 1 skipped.",
+            "Warning: 1 of 2 targets NOT backed up: db, 1 target backed up.",
         ]);
     });
 
@@ -86,7 +86,7 @@ describe("run", () => {
         expect(await main(["run"], h.deps)).toBe(1);
         expect(h.out).toEqual([
             "web: FAILED - transfer exhausted",
-            "FAILED - 1 of 1 target not backed up, see above or run: backupkit status",
+            "FAILED - 1 of 1 target NOT backed up: web. See above or run: backupkit status",
         ]);
     });
 
@@ -105,7 +105,7 @@ describe("run", () => {
             "web: FAILED - key refused",
             "db: Warning: NOT backed up, the archive is locked (another backupkit holds /srv/db)",
             // Both: it said 1 of 2, and only the failed one was counted.
-            "FAILED - 2 of 2 targets not backed up, see above or run: backupkit status",
+            "FAILED - 2 of 2 targets NOT backed up: web, db. See above or run: backupkit status",
         ]);
     });
 
@@ -158,7 +158,7 @@ describe("run", () => {
         expect(await main(["run"], h.deps)).toBe(0);
         expect(h.out).toEqual([
             "web: Warning: backed up into snapshot 2026-08-10T031500Z - but 1 path could not be read, so it is not in the backup: /home/x/.gnupg/S.gpg-agent",
-            "Warning: 1 target backed up with problems (see above).",
+            "Warning: 1 target backed up with problems (see above): web.",
         ]);
     });
 
@@ -216,7 +216,7 @@ describe("run", () => {
         expect(await main(["run"], h.deps)).toBe(1);
         expect(h.out).toEqual([
             "db: Warning: NOT backed up, the run was stopped before its turn - there is NO successful backup on record",
-            "Warning: 1 target backed up, 1 skipped.",
+            "Warning: 1 of 2 targets NOT backed up: db, 1 target backed up.",
         ]);
     });
 });
@@ -380,7 +380,12 @@ describe("status of a target whose run history cannot be read", () => {
         h.engine.statusFailures = [UNREADABLE];
         expect(await main(argv, h.deps)).toBe(1);
         expect(h.err).toEqual([expect.stringMatching(/^Error: cannot read the run history of db: EACCES/)]);
-        expect(h.out.join("\n")).toMatch(/TARGET[^]*\nweb /);
+        expect(h.out.join("\n")).toMatch(/TARGET[^]*\nOK +web /);
+        // Not green: nothing is known of the other one.
+        expect(h.out.at(-1)).toBe("FAILED - the run history of 1 target cannot be read, see the error above");
+        h.engine.statusRows = [statusRow({ target: "web", overdue: true })];
+        await main(argv, h.deps);
+        expect(h.out.at(-1)).toBe("FAILED - 1 of 2 targets NOT backed up: web");
     });
 
     it("without any other, there is no table that says that nothing is configured", async () => {
@@ -719,7 +724,7 @@ describe("status", () => {
             statusRow({ target: "virgin", lastSuccessAt: null }),
         ];
         expect(await main(["status"], h.deps)).toBe(0);
-        const row = (name: string): string => h.out.find((line) => line.startsWith(name)) as string;
+        const row = (name: string): string => h.out.find((line) => line.split(/\s+/)[1] === name) as string;
         expect(row("fresh")).toContain("4h ago");
         expect(row("stale")).toContain("3d 20h ago");
         expect(row("mirror")).toContain("1d ago");
@@ -763,13 +768,13 @@ describe("status", () => {
             statusRow({ target: "off", nextDueAt: null }),
         ];
         expect(await main(["status"], h.deps)).toBe(0);
-        const row = (name: string): string => h.out.find((line) => line.startsWith(name)) as string;
+        const row = (name: string): string => h.out.find((line) => line.split(/\s+/)[1] === name) as string;
         expect(row("soon")).toContain("in 3h");
         expect(row("later")).toContain("in 3d 4h");
         expect(row("overdue")).toContain("due now");
         // The NEXT DUE cell is a bare dash - the LOCK column's dash makes a
         // whole-line search useless, so match the column itself.
-        expect(row("off").split(/\s{2,}/)[3]).toBe("-");
+        expect(row("off").split(/\s{2,}/)[4]).toBe("-");
     });
 
     // The table answers everything except the question a person opens `status`
@@ -878,7 +883,8 @@ describe("status", () => {
         const db = h.out.indexOf("db: Warning: the last backup has a problem");
         expect(h.out.slice(db - 1, db + 3)).toEqual(["", "db: Warning: the last backup has a problem", "  NOT complete - missing /a", ""]);
         expect(h.out.slice(db + 3).join("\n")).toMatch(/^db: FAILED .*\n.*key refused/);
-        expect(h.out.at(-1)).toBe(`  ${"x".repeat(800)}...`);
+        expect(h.out.at(-3)).toBe(`  ${"x".repeat(800)}...`);
+        expect(h.out.at(-1)).toBe("Warning: all 3 targets are backed up, but look at web, db, api");
     });
 
     // A skip (a full disk) counts no failure, and got no explanation at all.
@@ -886,7 +892,7 @@ describe("status", () => {
         const h = fakeDeps();
         h.engine.statusRows = [statusRow({ target: "web", lastResult: "failed", lastError: "key refused", consecutiveFailures })];
         await main(["status"], h.deps);
-        expect(h.out.at(-1)).toMatch(/^ {2}That was an extra run: this schedule window has its backup, the next one is due .* \(2026-08-23T03:00:00Z\)\.$/);
+        expect(h.out.at(-3)).toMatch(/^ {2}That was an extra run: this schedule window has its backup, the next one is due .* \(2026-08-23T03:00:00Z\)\.$/);
     });
 
     it("says nothing extra when every target is healthy", async () => {
@@ -908,7 +914,35 @@ describe("status", () => {
             },
         ];
         expect(await main(["status"], h.deps)).toBe(0);
-        expect(h.out.filter((line) => line.trim() !== "")).toHaveLength(2);
+        expect(h.out.slice(2)).toEqual(["", "Success: the target is backed up"]);
+    });
+
+    // A table of ten rows has to be read. The first column and the last line are seen.
+    it.each([
+        { rows: [{}, {}], states: ["OK", "OK"], says: "Success: both targets are backed up" },
+        { rows: [{}, {}, {}], states: ["OK", "OK", "OK"], says: "Success: all 3 targets are backed up" },
+        // Due, but not for long: the next tick makes it.
+        { rows: [{ due: true }], states: ["OK"], says: "Success: the target is backed up" },
+        { rows: [{}, { lastWarning: "NOT complete" }], states: ["OK", "WARNING"], says: "Warning: both targets are backed up, but look at t1" },
+        // An extra run failed: this window has its backup.
+        { rows: [{ lastError: "key refused" }], states: ["WARNING"], says: "Warning: the target is backed up, but look at t0" },
+        { rows: [{ lastError: "key refused", due: true }, { lastWarning: "x" }], states: ["FAILED", "WARNING"], says: "FAILED - 1 of 2 targets NOT backed up: t0" },
+        { rows: [{ overdue: true }, { overdue: true, due: true }], states: ["FAILED", "FAILED"], says: "FAILED - 2 of 2 targets NOT backed up: t0, t1" },
+        // A disabled one is not counted, whatever happened to it.
+        { rows: [{}, { nextDueAt: null, lastError: "key refused" }], states: ["OK", "-"], says: "Success: the target is backed up" },
+    ])("says at a glance where all of them stand: $says", async ({ rows, states, says }) => {
+        const h = fakeDeps();
+        h.engine.statusRows = rows.map((row, i) => statusRow({ target: `t${i}`, ...row }));
+        expect(await main(["status"], h.deps)).toBe(0);
+        expect(h.out.slice(1, 1 + rows.length).map((line) => line.split(/\s+/)[0])).toEqual(states);
+        expect(h.out.slice(-2)).toEqual(["", says]);
+    });
+
+    it("gives no verdict when every target is disabled", async () => {
+        const h = fakeDeps();
+        h.engine.statusRows = [statusRow({ target: "web", nextDueAt: null })];
+        expect(await main(["status"], h.deps)).toBe(0);
+        expect(h.out).toHaveLength(2);
     });
     it("prints aligned rows with placeholder dashes", async () => {
         const h = fakeDeps();
@@ -930,7 +964,7 @@ describe("status", () => {
             { target: "db", lastSnapshot: null, nextDueAt: null, lastResult: null, lastSuccessAt: null, consecutiveFailures: 3, due: false, overdue: false, lockHeld: true, lastError: null, lastErrorAt: null, lastWarning: null },
         ];
         expect(await main(["status"], h.deps)).toBe(0);
-        expect(h.out[0]).toMatch(/^TARGET\s+LAST SNAPSHOT\s+LAST SUCCESS\s+NEXT DUE\s+LAST RESULT\s+FAILS\s+LOCK$/);
+        expect(h.out[0]).toMatch(/^STATE {5}TARGET\s+LAST SNAPSHOT\s+LAST SUCCESS\s+NEXT DUE\s+FAILS\s+LOCK$/);
         expect(h.out[2]).toContain("db");
         expect(h.out[2]).toContain("held");
         expect(h.out[2]).toContain("-");

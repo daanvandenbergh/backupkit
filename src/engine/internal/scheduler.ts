@@ -18,7 +18,7 @@ import type { ResolvedTarget } from "../../config/types.js";
 import type { ReachResult } from "../../ssh/reach.js";
 import type { Logger } from "../../shared/logger.js";
 import { describeError, isBackupkitError, isTransientFailure } from "../../shared/errors.js";
-import { CLOCK_SLACK_MS, describeLastSuccess, formatDuration, formatUtc } from "../../shared/format.js";
+import { CLOCK_SLACK_MS, describeLastSuccess, firstFew, formatDuration, formatUtc } from "../../shared/format.js";
 import { isDue, windowAnchor, windowIndex, type ScheduleSpec } from "../../shared/time.js";
 import { isAhead, latestBackup, type DerivedBackoff } from "./reports.js";
 import type { RunReason, RunStatus, TargetRunReport } from "../types.js";
@@ -120,10 +120,12 @@ interface BackoffState {
     lastErrorAt: Date | null;
     /** Whether the last backup is in an archive that was given up for a new one (`DerivedBackoff.startedOver`). */
     startedOver: boolean;
+    /** Whether the last backup was saved with a problem, such as a file that could not be read. */
+    flawed: boolean;
 }
 
 /** The state of a target nothing is known about. */
-const NO_HISTORY: BackoffState = { failures: 0, anchor: null, lastSuccessAt: null, seenAt: null, lastError: null, lastErrorAt: null, startedOver: false };
+const NO_HISTORY: BackoffState = { failures: 0, anchor: null, lastSuccessAt: null, seenAt: null, lastError: null, lastErrorAt: null, startedOver: false, flawed: false };
 
 /** How often a target that has its backup is looked at, in case somebody began a new archive by hand and that was cut off. */
 const RELOOK_MS = 5 * 60_000;
@@ -178,6 +180,7 @@ export class BackoffTracker {
             lastError: derived.lastError,
             lastErrorAt: derived.lastErrorAt,
             startedOver: derived.startedOver === true,
+            flawed: derived.lastWarning !== null,
         });
     }
 
@@ -220,7 +223,7 @@ export class BackoffTracker {
             return;
         }
         if (status === "success" || status === "warning") {
-            this.state.set(target, { ...NO_HISTORY, lastSuccessAt: startedAt, seenAt: current.seenAt });
+            this.state.set(target, { ...NO_HISTORY, lastSuccessAt: startedAt, seenAt: current.seenAt, flawed: status === "warning" });
         }
     }
 
@@ -240,8 +243,14 @@ export class BackoffTracker {
     sawBackup(target: string, at: Date, fulfils = false): boolean {
         const current = this.state.get(target) ?? NO_HISTORY;
         const lastSuccessAt = latestBackup(current.lastSuccessAt, at, this.now());
-        this.state.set(target, { ...(fulfils ? NO_HISTORY : current), lastSuccessAt, seenAt: latestBackup(current.seenAt, at, this.now()) });
         const unknown = lastSuccessAt?.getTime() !== current.lastSuccessAt?.getTime();
+        this.state.set(target, {
+            ...(fulfils ? NO_HISTORY : current),
+            lastSuccessAt,
+            seenAt: latestBackup(current.seenAt, at, this.now()),
+            // Of one that somebody else made nothing is known.
+            flawed: current.flawed && !unknown,
+        });
         return fulfils && (unknown || current.failures > 0 || current.lastError !== null || current.startedOver);
     }
 
@@ -275,6 +284,20 @@ export class BackoffTracker {
         return last === null && this.unread.has(target)
             ? "when it was last backed up is not known, because its run history cannot be read"
             : describeLastSuccess(last, now);
+    }
+
+    /** The same in a few words, for a line that names several targets. */
+    lastInShort(target: string, now: Date): string {
+        const last = this.lastSuccessFor(target);
+        if (last === null) {
+            return this.unread.has(target) ? "last backup not known" : "never backed up";
+        }
+        return isAhead(last, now) ? "last backup dated in the future" : `last backup ${formatDuration(now.getTime() - last.getTime())} ago`;
+    }
+
+    /** Whether the last backup of a target was saved with a problem. */
+    isFlawed(target: string): boolean {
+        return this.state.get(target)?.flawed === true;
     }
 
     /** When a target last completed a backup, or null when none is on record. */
@@ -420,6 +443,9 @@ export class Scheduler {
      */
     private readonly lockHeld = new Map<string, { detail: string; ticks: number }>();
 
+    /** The targets of which a run ended in this tick, whether it saved a backup or failed. */
+    private readonly ended = new Set<string>();
+
     /** Construct the loop over its dependencies. */
     constructor(deps: SchedulerDeps) {
         this.deps = deps;
@@ -451,8 +477,9 @@ export class Scheduler {
         this.wake?.();
     }
 
-    /** One tick: run every due target sequentially in config order. */
+    /** One tick: run every due target sequentially in config order, and then say where all of them stand. */
     private async tick(): Promise<void> {
+        this.ended.clear();
         for (const target of this.deps.targets) {
             if (this.stopping) {
                 return;
@@ -460,6 +487,42 @@ export class Scheduler {
             if (target.enabled) {
                 await this.tickTarget(target);
             }
+        }
+        this.verdict();
+    }
+
+    /**
+     * After a tick in which a run ended: one line about ALL targets, so that the
+     * last line on the screen answers "is everything backed up?". The lines
+     * above it are each about one target, and the hourly successes of one pushed
+     * the failure of another off the screen. With a single target its own line
+     * is the answer, and so is that of the only target that is behind.
+     */
+    private verdict(): void {
+        const { backoff, log } = this.deps;
+        const now = this.deps.now();
+        const targets = this.deps.targets.filter((target) => target.enabled);
+        if (this.ended.size === 0 || targets.length < 2) {
+            return;
+        }
+        const behind = targets.filter((target) => isDue(target.schedule, backoff.fulfilledFor(target.name), now));
+        if (behind.length > 0) {
+            if (behind.length === 1 && this.ended.size === 1 && this.ended.has(behind[0].name)) {
+                return;
+            }
+            const alarm = behind.some((target) => backoff.alarming(target.name) || isOverdue(target.schedule, backoff.fulfilledFor(target.name), now));
+            const who = firstFew(behind.map((target) => `${target.name} (${backoff.lastInShort(target.name, now)})`));
+            log[alarm ? "error" : "warn"](`${alarm ? "NOT BACKED UP" : "not backed up yet"}: ${who} - ${behind.length} of ${targets.length} targets`);
+            return;
+        }
+        const next = Math.min(...targets.map((target) => nextDueAt(target.schedule, backoff.fulfilledFor(target.name), backoff.untilFor(target.name), now).getTime()));
+        const all = `${targets.length === 2 ? "both" : `all ${targets.length}`} targets are backed up`;
+        const when = `next backup in ${formatDuration(next - now.getTime())}`;
+        const flawed = targets.map((target) => target.name).filter((name) => backoff.isFlawed(name));
+        if (flawed.length > 0) {
+            log.warn(`${all}, but the last backup of ${firstFew(flawed)} has a problem, see \`backupkit status\` - ${when}`);
+        } else {
+            log.success(`${all} - ${when}`);
         }
     }
 
@@ -580,6 +643,9 @@ export class Scheduler {
         try {
             const report = await this.deps.runTarget(target);
             this.clearLockHeld(target.name, report);
+            if (report.status === "success" || report.status === "warning" || report.status === "failed") {
+                this.ended.add(target.name);
+            }
             if (report.status === "success" || report.status === "warning") {
                 this.alertedAt.delete(target.name);
                 // The run's own start time, not its snapshot name: a snapshot
@@ -649,6 +715,7 @@ export class Scheduler {
         permanentMessage: string,
     ): Promise<void> {
         const { log } = this.deps;
+        this.ended.add(target.name);
         const message = describeError(error);
         const transient = isTransientFailure(error);
         log[transient ? "warn" : "error"](transient ? transientMessage : permanentMessage, {

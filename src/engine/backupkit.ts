@@ -122,6 +122,7 @@ import {
     versionNow,
     versionOf,
     noAnswer,
+    ANSWER_MS,
     OWN_DISK_MS,
     placeOf,
     remoteIdentity,
@@ -2173,8 +2174,8 @@ export class Backupkit {
      * here, or a symlink to it, or its name in capitals on a Mac, had a lock of its own. ponytail: two state directories,
      * as of two users or two machines, do not see each other's, and neither do two names of one server.
      */
-    private async mirrorLock({ dst }: ResolvedTarget): Promise<string> {
-        const folder = dst.kind === "local" && (await answers(dst.path, OWN_DISK_MS)) ? await realpath(dst.path).catch(() => null) : null;
+    private async mirrorLock({ dst }: ResolvedTarget, patienceMs = OWN_DISK_MS): Promise<string> {
+        const folder = dst.kind === "local" && (await answers(dst.path, patienceMs)) ? await realpath(dst.path).catch(() => null) : null;
         return join(this.config.stateDir, "mirrors", archiveKey(folder ?? this.placeOf(dst)));
     }
 
@@ -2619,7 +2620,7 @@ export class Backupkit {
             // report false here (the run/prune verbs still see the real lock).
             // That of a mirror is in the state directory, wherever it goes to.
             let lockHeld = false;
-            const lockRoot = target.mode === "mirror" ? await this.mirrorLock(target) : target.dst.kind === "local" ? target.dst.path : null;
+            const lockRoot = target.mode === "mirror" ? await this.mirrorLock(target, ANSWER_MS) : target.dst.kind === "local" ? target.dst.path : null;
             // On a dead network share the look never came back, and `start` shows this table first.
             if (lockRoot !== null && (await answers(lockRoot))) {
                 lockHeld = await lstat(join(lockRoot, ".backupkit.lock")).then(
@@ -3609,10 +3610,10 @@ export class Backupkit {
         }
 
         // One of root, after a run with sudo: every run without it was refused, and `check` said "ready".
-        let readable = true;
+        const unreadable = new Set<string>();
         for (const target of this.config.targets.filter(({ enabled }) => enabled)) {
             await this.reportsOf(target).catch((error: unknown) => {
-                readable = false;
+                unreadable.add(target.name);
                 complain(target, describeError(error));
             });
         }
@@ -3620,23 +3621,37 @@ export class Backupkit {
         // Every run would say that it cannot write its history down. What else is wrong with that folder is said elsewhere.
         const { stateDir, targets } = this.config;
         const isThere = (path: string): Promise<boolean> => lstat(path).then(() => true, () => false);
-        const runs = join(stateDir, "runs");
-        const dirs = [...targets.filter(({ enabled }) => enabled).map(({ name }) => reportDir(stateDir, name)), runs];
-        // And a mirror would run without its lock.
-        if (targets.some(({ enabled, mode }) => enabled && mode === "mirror")) {
-            dirs.push(join(stateDir, "mirrors"));
+        const [runs, mirrors] = [join(stateDir, "runs"), join(stateDir, "mirrors")];
+        const outer = (await isThere(runs)) ? runs : stateDir;
+        /** Where the runs write, and whether nothing has been said yet of who may use that. */
+        const dirs = new Map<string, boolean>();
+        for (const { name, mode } of targets.filter(({ enabled }) => enabled)) {
+            const own = reportDir(stateDir, name);
+            const dir = (await isThere(own)) ? own : outer;
+            dirs.set(dir, !unreadable.has(name));
+            // And a mirror would run without its lock.
+            if (mode === "mirror" && (await isThere(mirrors))) {
+                dirs.set(mirrors, true);
+            }
         }
-        const there = (await Promise.all(dirs.map(async (dir) => ((await isThere(dir)) ? [dir] : [])))).flat();
-        for (const dir of there.includes(runs) ? there : [stateDir, ...there]) {
+        const closed: string[] = [];
+        for (const [dir, isNew] of dirs) {
             const probe = join(dir, `.check-${process.pid}`);
             const refused = await writeFile(probe, Buffer.alloc(4096), { mode: 0o600 }).then(() => null, (error: NodeJS.ErrnoException) => error);
             await rm(probe, { force: true }).catch(() => undefined);
             // A symlink to a folder that is away is there, and nothing can be in it.
             const lost = dir === stateDir ? [] : ["ENOENT", "ENOTDIR"];
-            if ([...(readable ? ["EACCES", "EPERM", ...lost] : []), "ENOSPC", "EDQUOT", "EROFS"].includes(refused?.code ?? "")) {
-                errors.push(`the state directory ${stateDir} cannot be written: ${describeError(refused)}`);
+            const isFull = ["ENOSPC", "EDQUOT", "EROFS"].includes(refused?.code ?? "");
+            if (isFull || (isNew && ["EACCES", "EPERM", ...lost].includes(refused?.code ?? ""))) {
+                closed.push(closed.length === 0 ? describeError(refused) : dir);
+            }
+            // That goes for all of them.
+            if (isFull) {
                 break;
             }
+        }
+        if (closed.length > 0) {
+            errors.push(`the state directory ${stateDir} cannot be written: ${closed[0]}${closed.length === 1 ? "" : ` - and neither can ${closed.slice(1).join(", ")}`}`);
         }
 
         // Which of the two ways to schedule this config supports. Reported, not

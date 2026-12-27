@@ -22,10 +22,13 @@ import { formatSnapshotName, isDeletingName, isPartialName, newestPartial, parse
 import type { SnapshotStore } from "../store.js";
 import { newestUndeletable } from "../types.js";
 import {
+    CLAIM_FLOOR,
     clockIsBehind,
     forceUnlock,
+    LOCAL_META,
     lostLock,
     processLocks,
+    timesOf,
     withLockScope,
     type LockBackend,
     type LockInspection,
@@ -35,9 +38,6 @@ import {
 
 /** Name of the lock directory inside a store root. */
 const LOCK_DIR_NAME = ".backupkit.lock";
-
-/** The first marker name that is a claim on a lock and not a time (see `RemoteLockBackend.takeOver`). */
-const CLAIM_FLOOR = "9000-01-01T000000Z";
 
 /**
  * How long after winning a lock or a claim, or looking at our own lock, the next
@@ -158,11 +158,6 @@ function assertSnapshotName(name: string): void {
     }
 }
 
-/** The entries of a lock that say when it was taken or last in use, without the claims on it. */
-function timesOf(markers: readonly string[]): string[] {
-    return markers.filter((name) => name < CLAIM_FLOOR);
-}
-
 /**
  * The name that claims a lock holding `markers`: its newest time moved to the
  * year 9xxx, so everybody who judged that same lock tries the same `mkdir`. It
@@ -219,6 +214,9 @@ class RemoteLockBackend implements LockBackend {
 
     /** Why the lock could not be listed the last time that failed. */
     private unreadable = "";
+
+    /** Whether the last listing of the lock had the meta file in it that a backupkit on the server itself writes. */
+    private isLocal = false;
 
     /**
      * True from the look that showed the lock to be ours until its delete is sent.
@@ -300,6 +298,9 @@ class RemoteLockBackend implements LockBackend {
         this.assertSoon(since);
         const result = await this.runner(["mkdir", "--", posix.join(this.lockPath, token)]);
         const markers = await this.markers();
+        if (markers !== null && this.isLocal) {
+            throw lostLock(this.displayPath);
+        }
         const times = timesOf(markers ?? []);
         const claimed = times.length !== markers?.length;
         if (claimed ? times.join() === token : times.at(-1) === token) {
@@ -345,7 +346,9 @@ class RemoteLockBackend implements LockBackend {
             this.unreadable = remoteFailure("lock listing", result.exitCode, result.stderr);
             return null;
         }
-        return parseListing(result.stdout, this.jailed).filter((name) => parseSnapshotName(name) !== null).sort();
+        const names = parseListing(result.stdout, this.jailed);
+        this.isLocal = names.includes(LOCAL_META);
+        return names.filter((name) => parseSnapshotName(name) !== null).sort();
     }
 
     /**
@@ -391,6 +394,10 @@ class RemoteLockBackend implements LockBackend {
      * a lock that somebody has started to take over. ponytail: a lock that stays
      * UNREADABLE is still only cleared by an operator; every marker-present,
      * readable lock auto-recovers via the 24 h TTL. Holder pid/hostname are unknowable through this command surface and stay null.
+     *
+     * A lock with the meta of a backupkit on the server itself is held, whatever else is in it: it has no marker, so a push
+     * took it from a run of an hour, and saved the snapshot that this one was still writing. Whether that run is gone only
+     * the server can tell. So `token` stays undefined for it as well.
      */
     async inspect(): Promise<LockInspection> {
         const markers = await this.markers();
@@ -406,6 +413,13 @@ class RemoteLockBackend implements LockBackend {
             // not read the lock at all" (undefined). Only the first is ever
             // reclaimable. See LockInspection.token and invariant 35.
             return { stale: false, pid: null, hostname: null, detail: "lock unreadable (assuming held)" };
+        }
+        if (this.isLocal) {
+            this.inspected = undefined;
+            const detail =
+                "held by a backupkit that runs on the server itself; if that run is gone, the next one there clears the lock, " +
+                `or \`backupkit unlock ${this.target} --force\` does`;
+            return { stale: false, pid: null, hostname: null, detail };
         }
         this.inspected = markers;
         const last = markers.at(-1);

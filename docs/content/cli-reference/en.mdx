@@ -42,8 +42,8 @@ Commands:
   service [options] <verb>               Manage the OS service unit (systemd / launchd)
   logs [options]                         Tail the daemon logs
   list|ls [options] [TARGET...]          List complete snapshots (alias: ls)
-  status [options] [TARGET...]           One row per target: last run, next due, lock
-                                         state
+  status [options] [TARGET...]           One row per target: state, last run, next due,
+                                         lock state
   target [options] [TARGET]              Show one target's settings, as backupkit resolved
                                          them
   remote [options] [REMOTE]              Show one remote's settings, as backupkit resolved
@@ -206,7 +206,25 @@ A [mirror target](/configuration/#snapshot-or-mirror) has no snapshots, only one
 
 ### status
 
-One row per target: last snapshot, how long ago it last succeeded, next due, last result, consecutive failures, and lock state. A mirror target has no snapshot to name, so its `LAST SNAPSHOT` is empty; everything else on the row works the same, dated from its newest completed run.
+One row per target: its state, last snapshot, how long ago it last succeeded, next due, consecutive failures, and lock state. The last line is the verdict on all of them:
+
+```
+STATE     TARGET  LAST SNAPSHOT       LAST SUCCESS  NEXT DUE  FAILS  LOCK
+OK        web     2026-08-23T083000Z  2h ago        in 21h    0      -
+WARNING   photos  2026-08-23T083000Z  2h ago        in 21h    0      -
+FAILED    db      2026-08-04T083000Z  19d ago       in 5h     9      -
+...
+FAILED - 1 of 3 targets NOT backed up: db
+```
+
+- `OK` - backed up, and nothing is wrong.
+- `WARNING` - backed up, but look at it: the last backup misses something, or an extra run failed after it.
+- `FAILED` - **not** backed up: the last try failed, a window has been open for more than 6 hours without its backup, or there has never been one.
+- `-` - disabled, and not in the verdict.
+
+The exit code does not depend on it; a script reads `overdue` in `--json`.
+
+A mirror target has no snapshot to name, so its `LAST SNAPSHOT` is empty; everything else on the row works the same, dated from its newest completed run.
 
 Both time columns are **relative** - `20h ago`, `3d 4h ago`, `never`; `in 17h`, `in 3d 4h`, `due now` - because that is what the questions are. "Are my backups current" and "when does this run next" both turn an absolute timestamp into arithmetic you have to do yourself. The exact instants stay in `--json` as `lastSuccessAt` and `nextDueAt`, and the failure block below the table prints the absolute retry time alongside the relative one.
 
@@ -405,26 +423,40 @@ The `authorized_keys` lines that point at the script come from `backupkit check`
 
 `run`, `prune`, `check`, `service`, and `logs` have no `--json`. The stored run reports, the printed prune plan, and journald's `-o json` already cover the machine-readable side.
 
-Everything else is plain text, aligned with padding - no table library, so it all stays greppable. The one exception is an outcome: on a terminal the whole line is **green** for a finished backup, **yellow** for a warning and **red** for a failure, with the target and its label in bold, so a glance at a full screen tells you which it was. Everything else stays plain. Only when the stream is a terminal - piped output, `logging.file` and the journal stay plain - and setting [`NO_COLOR`](https://no-color.org) or `TERM=dumb` turns it off. Errors go to stderr as `Error: message`; the machine-readable part is the exit code, not a prefix a person has to read past. Stack traces appear only when `logging.level` is `debug`.
+Everything else is plain text, aligned with padding - no table library, so it all stays greppable. The one exception is an outcome, which gets [a coloured block in front on a terminal](#log-lines-two-audiences). Only when the stream is a terminal - piped output, `logging.file` and the journal stay plain - and setting [`NO_COLOR`](https://no-color.org) or `TERM=dumb` turns it off. Errors go to stderr as `Error: message`; the machine-readable part is the exit code, not a prefix a person has to read past. Stack traces appear only when `logging.level` is `debug`.
 
 ## Log lines: two audiences
 
 The same log event is written twice, in two shapes, for the two people who read it.
 
-**On your terminal** every line has one shape:
+**On your terminal** every outcome starts with a solid coloured block, always in the same column, so you read down one column to see how it went:
+
+```
+2026-08-23T08:30:00Z           photos: backing up /srv/data -> snapshot 2026-08-23T083000Z
+2026-08-23T08:30:03Z    OK     photos: backup finished in 3s, 12 files copied (4.1 MiB) - saved as snapshot 2026-08-23T083000Z
+2026-08-23T08:30:04Z  FAILED   mail: backup FAILED and will not fix itself - the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /keys/archive
+2026-08-23T08:30:04Z  FAILED   mail: NOT BACKED UP, failed 3 times in a row, next try in 1h - last successful backup was 27d ago (2026-07-27T08:30:00Z)
+2026-08-23T08:30:04Z  FAILED   NOT BACKED UP: mail (last backup 27d ago) - 1 of 2 targets
+```
+
+| Block | Means |
+|-------|-------|
+| `OK`, green | Backed up. |
+| `WARNING`, yellow | Look at it. A backup that finished under a warning is saved, but it misses something. |
+| `FAILED`, yellow | Not backed up this time. It is tried again by itself. |
+| `FAILED`, red | Not backed up, and it needs you. |
+| `ERROR`, red | Something other than one target is wrong, such as the config. |
+
+A line without a block is progress. `start` dims those, because you read it hours later.
+
+**The last line of a pass is about every target.** Whenever `start` has made a backup, or tried to, and there are two targets or more, it ends with where all of them stand: `all 4 targets are backed up - next backup in 17h`, or which ones are not and how old their last backup is. The hourly successes of one target can no longer push the failure of another off your screen. It is left out when the line above it says the same.
+
+Behind the block the **target leads**, the cause follows the problem, and any advice ends the line after `Fix:` - the one place to look when you want the command.
+
+Without colours - a pipe, `NO_COLOR`, `TERM=dumb` - the same line has a label instead of the block, behind the target:
 
 ```
 <target>: [Success: |Warning: |Error: ]<what happened>[ - <why>][. Fix: <what to do>]
-```
-
-The **target leads**, so several targets running at once stay readable as a flush-left column. Only an outcome carries a label: `Success:`, `Warning:` or `Error:`. The cause follows the problem, and any advice ends the line after `Fix:` - the one place to look when you want the command:
-
-```
-2026-08-23T08:30:00Z photos: backing up /srv/data -> snapshot 2026-08-23T083000Z
-2026-08-23T08:30:03Z photos: Success: backup finished in 3s, 12 files copied (4.1 MiB) - saved as snapshot 2026-08-23T083000Z
-2026-08-23T08:30:04Z mail: Error: backup FAILED and will not fix itself - the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /keys/archive
-2026-08-23T08:30:04Z mail: Error: NOT BACKED UP, failed 3 times in a row, next try in 1h - last successful backup was 27d ago (2026-07-27T08:30:00Z)
-2026-08-23T08:30:09Z docs: Error: this snapshot has 3 files where an earlier one had 40000 - no old ones are deleted until you accept that with `backupkit prune docs --force`. Fix: look at the source first - a folder or a disk may be missing there
 ```
 
 **A backup that did not happen always says when the last one did.** That is the line to look for: a schedule can fail for weeks while the terminal keeps scrolling, and "failed" alone does not tell you whether you are an hour behind or a month. As long as a target is overdue and blocked - failing, server unreachable, destination locked, disk full - it is repeated every 6 hours in red.
@@ -433,10 +465,10 @@ The **target leads**, so several targets running at once stay readable as a flus
 
 ```
 persistance@archive: FAILED - the SSH key needs a passphrase and the ssh-agent is empty. Fix: ssh-add /keys/archive_ed25519 - last successful backup was 3d ago (2026-08-20T08:30:00Z)
-FAILED - 1 of 1 target not backed up, see above or run: backupkit status
+FAILED - 1 of 1 target NOT backed up: persistance@archive. See above or run: backupkit status
 ```
 
-The last line is the verdict on the whole pass: `Success:`, `Warning:` when something is missing or was not backed up, `FAILED`, or `Done.` when there was nothing to do.
+The last line is the verdict on the whole pass, and names the targets it is about: `Success:`, `Warning:` when something is missing or was not backed up, `FAILED`, or `Done.` when there was nothing to do.
 
 `backupkit start --force` does the same for its opening pass, and only for that pass: the scheduler loop it enters afterwards is the only thing that will report a failure at 3am, so its error lines come straight back the moment the pass ends.
 

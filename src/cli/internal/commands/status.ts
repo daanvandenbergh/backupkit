@@ -5,10 +5,10 @@
  */
 
 import type { TargetStatus } from "../../../engine/types.js";
-import { describeLastSuccess, formatUtc } from "../../../shared/format.js";
+import { describeLastSuccess, firstFew, formatUtc } from "../../../shared/format.js";
 import { describeError } from "../../../shared/errors.js";
 import type { CliDeps, EngineLike } from "../context.js";
-import { alignRows, parseFlags, selectTargets, timeAgo, timeUntil } from "../context.js";
+import { alignRows, count, parseFlags, selectTargets, timeAgo, timeUntil } from "../context.js";
 import { COMMAND_HELP } from "../help.js";
 
 /** How much of a failure explanation one status line carries before it is trimmed. */
@@ -76,30 +76,68 @@ function failureNotes(rows: TargetStatus[], now: Date): string[] {
 }
 
 /**
+ * The state of one target in a word, `-` for one that is disabled. `FAILED`
+ * means that a backup is missing: after an extra run that failed this schedule
+ * window still has its own, and that is a warning.
+ */
+function stateOf(row: TargetStatus): "OK" | "WARNING" | "FAILED" | "-" {
+    if (row.nextDueAt === null) {
+        return "-";
+    }
+    if (row.overdue || (row.lastError !== null && row.due)) {
+        return "FAILED";
+    }
+    return row.lastError !== null || row.lastWarning !== null ? "WARNING" : "OK";
+}
+
+/**
+ * The last line: whether everything is backed up, and which targets are not. Nothing when no target is enabled.
+ * `unread` more have a run history that cannot be read, and nothing is known of those.
+ */
+function verdict(rows: TargetStatus[], unread: number): string[] {
+    const enabled = rows.filter((row) => stateOf(row) !== "-");
+    /** The names of the targets in this state. */
+    const named = (state: string): string[] => enabled.filter((row) => stateOf(row) === state).map((row) => row.target);
+    const [failed, warned] = [named("FAILED"), named("WARNING")];
+    if (failed.length > 0) {
+        return ["", `FAILED - ${failed.length} of ${count(enabled.length + unread, "target")} NOT backed up: ${firstFew(failed)}`];
+    }
+    if (unread > 0) {
+        return ["", `FAILED - the run history of ${count(unread, "target")} cannot be read, see the error above`];
+    }
+    if (enabled.length === 0) {
+        return [];
+    }
+    const all = enabled.length === 1 ? "the target is backed up" : `${enabled.length === 2 ? "both" : `all ${enabled.length}`} targets are backed up`;
+    return ["", warned.length > 0 ? `Warning: ${all}, but look at ${firstFew(warned)}` : `Success: ${all}`];
+}
+
+/**
  * Render status rows as aligned plain-text lines: the table, then a short
  * explanation under it for every target that is failing or overdue, or whose
- * last backup has a problem. `now` is
+ * last backup has a problem, and last the verdict on all of them. `now` is
  * injectable so the relative LAST SUCCESS column is testable.
  */
-export function formatStatusRows(rows: TargetStatus[], now: Date = new Date()): string[] {
+export function formatStatusRows(rows: TargetStatus[], now: Date = new Date(), unread = 0): string[] {
     if (rows.length === 0) {
         return ["no targets configured"];
     }
     const table = alignRows(
-        ["TARGET", "LAST SNAPSHOT", "LAST SUCCESS", "NEXT DUE", "LAST RESULT", "FAILS", "LOCK"],
+        // As wide as the block that `paintLine` puts there.
+        ["STATE   ", "TARGET", "LAST SNAPSHOT", "LAST SUCCESS", "NEXT DUE", "FAILS", "LOCK"],
         rows.map((row) => [
+            stateOf(row),
             row.target,
             row.lastSnapshot ?? "-",
             // Both time columns read the same way, and the exact instants stay
             // in `--json` for anything that needs to compute on them.
             timeAgo(row.lastSuccessAt, now),
             timeUntil(row.nextDueAt, now),
-            row.lastResult ?? "-",
             String(row.consecutiveFailures),
             row.lockHeld ? "held" : "-",
         ]),
     );
-    return [...table, ...failureNotes(rows, now)];
+    return [...table, ...failureNotes(rows, now), ...verdict(rows, unread)];
 }
 
 /**
@@ -107,13 +145,13 @@ export function formatStatusRows(rows: TargetStatus[], now: Date = new Date()): 
  * read. That is said on stderr, and the others have their rows: one such folder hid that another target was failing.
  */
 export async function readStatus(engine: EngineLike, targets: string[] | undefined, deps: CliDeps): Promise<{ rows: TargetStatus[]; lines: string[]; code: number }> {
-    let code = 0;
+    let unread = 0;
     const onError = (error: unknown): void => {
-        code = 1;
+        unread += 1;
         deps.stderr(`Error: ${describeError(error)}`);
     };
     const rows = await engine.status({ ...(targets === undefined ? {} : { targets }), onError });
-    return { rows, lines: code !== 0 && rows.length === 0 ? [] : formatStatusRows(rows), code };
+    return { rows, lines: unread > 0 && rows.length === 0 ? [] : formatStatusRows(rows, new Date(), unread), code: unread > 0 ? 1 : 0 };
 }
 
 /** The `backupkit status` command entry. */
